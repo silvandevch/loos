@@ -56,6 +56,8 @@ enum Iface {
     ToplevelDecoration,
     Viewporter,
     Viewport,
+    Activation,
+    ActivationToken,
 }
 
 #[derive(Debug, Default)]
@@ -152,7 +154,7 @@ pub struct Global {
     pub version: u32,
 }
 
-const GLOBALS: [(&str, u32, Iface); 10] = [
+const GLOBALS: [(&str, u32, Iface); 11] = [
     ("wl_compositor", 5, Iface::Compositor),
     ("wl_subcompositor", 1, Iface::Subcompositor),
     ("wl_shm", 1, Iface::Shm),
@@ -162,6 +164,9 @@ const GLOBALS: [(&str, u32, Iface); 10] = [
     ("wl_data_device_manager", 3, Iface::DataDeviceManager),
     ("zxdg_decoration_manager_v1", 1, Iface::DecorationManager),
     ("wp_viewporter", 1, Iface::Viewporter),
+    // Window activation (focus hand-over). Firefox marks its window active (and lets its tabs paint) only
+    // after a token round trip through this protocol; every desktop compositor offers it.
+    ("xdg_activation_v1", 1, Iface::Activation),
     ("wl_display", 0, Iface::Display), // sentinel, never advertised
 ];
 
@@ -177,6 +182,10 @@ pub struct Server {
     in_fds: VecDeque<SharedFd>,
     frames: Vec<Frame>,
     closed: Vec<u32>,
+    /// Window surfaces whose client asked for an interactive move (`xdg_toplevel.move`).
+    moves: Vec<u32>,
+    /// Surfaces a client asked to activate (`xdg_activation_v1.activate`).
+    activations: Vec<u32>,
     serial: u32,
     /// Client-area size a maximized window gets (the output minus the window frame LoOS draws).
     pub work_area: (u32, u32),
@@ -201,7 +210,7 @@ impl Server {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
         let globals = GLOBALS.iter().take(GLOBALS.len() - 1).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), frames: Vec::new(), closed: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, time_ms: 0 }
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, time_ms: 0 }
     }
 
     /// The globals `wl_registry.global` advertises.
@@ -247,6 +256,16 @@ impl Server {
     /// Takes committed frames for presentation.
     pub fn take_frames(&mut self) -> Vec<Frame> {
         core::mem::take(&mut self.frames)
+    }
+
+    /// Window surfaces whose client started an interactive move since the last call.
+    pub fn take_moves(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.moves)
+    }
+
+    /// Surfaces whose clients asked to be activated since the last call.
+    pub fn take_activations(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.activations)
     }
 
     /// Surfaces whose toplevel/popup role ended (their windows should go away).
@@ -617,7 +636,13 @@ impl Server {
                     self.configure_toplevel_as(xdg, object, size, state);
                 }
             }
-            (XdgToplevel, 1) | (XdgToplevel, 4..=8) | (XdgToplevel, 13) => {}
+            (XdgToplevel, 5) => {
+                // move(seat, serial): the user pressed on the client-drawn titlebar; the window manager drags it.
+                if let Some(wl) = self.objects.get(&object).and_then(|o| o.surface).and_then(|x| self.objects.get(&x)).and_then(|o| o.surface) {
+                    self.moves.push(wl);
+                }
+            }
+            (XdgToplevel, 1) | (XdgToplevel, 4) | (XdgToplevel, 6..=8) | (XdgToplevel, 13) => {}
             (XdgToplevel, 14) => {}
             (XdgPopup, 1) => {}
             (XdgPopup, 2) => {
@@ -631,6 +656,24 @@ impl Server {
                 self.new_id(p, 0, DataDevice, object)?;
             }
             (DataSource, 0) | (DataSource, 2) | (DataDevice, 0) | (DataDevice, 1) => {}
+            (Activation, 0) | (ActivationToken, 4) => self.destroy(object),
+            (Activation, 1) => {
+                self.new_id(p, 0, ActivationToken, object)?;
+            }
+            (Activation, 2) => {
+                // activate(token, surface): any token we issued is good (a single-seat desktop, the user is here).
+                let (_, used) = get_string(p)?;
+                let surface = get_u32(p.get(used..).ok_or(Error::Malformed)?)?;
+                self.activations.push(surface);
+            }
+            (ActivationToken, 0..=2) => {} // serial / app id / surface: hints for focus-stealing prevention
+            (ActivationToken, 3) => {
+                // commit: hand out the token at once.
+                let serial = self.next_serial();
+                let mut b = Vec::new();
+                put_string(&mut b, &alloc::format!("loos-{serial}"));
+                self.event(object, 0, &b);
+            }
             (DecorationManager, 1) => {
                 let d = self.new_id(p, 0, ToplevelDecoration, object)?;
                 self.event(d, 0, &words(&[1])); // client-side: toolkits draw their own titlebar
@@ -784,31 +827,50 @@ impl Server {
         }
         // The window's own buffer, or (when the client draws only into subsurfaces) a transparent
         // canvas covering the window geometry or else its subsurfaces.
-        let (mut width, mut height, mut pixels) = if s.size.0 > 0 {
-            (s.size.0, s.size.1, s.pixels.clone())
+        // The window's own buffer, or (when the client draws only into subsurfaces) a transparent canvas covering
+        // the window geometry or else its subsurfaces. Full frames are megabytes: copied once, cropped in place.
+        let kids = s.children.clone();
+        let geometry = xdg.and_then(|x| self.objects.get(&x)).and_then(|o| o.geometry);
+        let s = self.objects.get(&root).and_then(|o| o.surf.as_ref()).unwrap();
+        let (mut width, mut height) = if s.size.0 > 0 {
+            s.size
         } else {
-            let geo = xdg.and_then(|x| self.objects.get(&x)).and_then(|o| o.geometry).map(|g| (g.0 + g.2, g.1 + g.3));
-            let (w, h) = geo.unwrap_or_else(|| self.extent(root));
+            let (w, h) = geometry.map(|g| (g.0 + g.2, g.1 + g.3)).unwrap_or_else(|| self.extent(root));
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            (w, h, alloc::vec![0u32; (w * h) as usize])
+            (w, h)
         };
-        let s = self.objects.get(&root).and_then(|o| o.surf.as_ref()).unwrap();
-        let kids = s.children.clone();
-        for c in kids {
-            self.blend_into(&mut pixels, width, height, c, 0, 0, 0);
-        }
-        if let Some((gx, gy, gw, gh)) = xdg.and_then(|x| self.objects.get(&x)).and_then(|o| o.geometry) {
-            // Show only the window geometry: drop the client's shadow margin.
+        // Show only the window geometry: drop the client's shadow margin.
+        let crop = geometry.and_then(|(gx, gy, gw, gh)| {
             let (gw, gh) = (gw.min(width.saturating_sub(gx)), gh.min(height.saturating_sub(gy)));
-            if gw > 0 && gh > 0 {
-                let mut out = Vec::with_capacity((gw * gh) as usize);
-                for y in gy..gy + gh {
-                    let row = (y * width + gx) as usize;
-                    out.extend_from_slice(&pixels[row..row + gw as usize]);
+            (gw > 0 && gh > 0).then_some((gx, gy, gw, gh))
+        });
+        let mut pixels = if s.size.0 == 0 {
+            alloc::vec![0u32; (width * height) as usize]
+        } else if kids.is_empty() && crop.is_some() {
+            // Common case (GTK, Firefox): one buffer, cropped while copying.
+            let (gx, gy, gw, gh) = crop.unwrap();
+            let mut out = Vec::with_capacity((gw * gh) as usize);
+            for y in gy..gy + gh {
+                let row = (y * width + gx) as usize;
+                out.extend_from_slice(&s.pixels[row..row + gw as usize]);
+            }
+            (width, height) = (gw, gh);
+            out
+        } else {
+            s.pixels.clone()
+        };
+        if !kids.is_empty() || s.size.0 == 0 {
+            for c in kids {
+                self.blend_into(&mut pixels, width, height, c, 0, 0, 0);
+            }
+            if let Some((gx, gy, gw, gh)) = crop {
+                for y in 0..gh {
+                    let from = ((gy + y) * width + gx) as usize;
+                    pixels.copy_within(from..from + gw as usize, (y * gw) as usize);
                 }
-                pixels = out;
+                pixels.truncate((gw * gh) as usize);
                 (width, height) = (gw, gh);
             }
         }
@@ -863,19 +925,21 @@ impl Server {
         }
         let (x0, y0) = (ox + s.pos.0, oy + s.pos.1);
         let (w, h) = s.size;
-        for y in 0..h as i32 {
-            let dy = y0 + y;
-            if dy < 0 || dy >= dh as i32 {
-                continue;
-            }
-            for x in 0..w as i32 {
-                let dx = x0 + x;
-                if dx < 0 || dx >= dw as i32 {
-                    continue;
+        // Clip once per surface, then walk rows as slices: opaque pixels are plain stores.
+        let (xa, xb) = (x0.max(0), (x0 + w as i32).min(dw as i32));
+        let (ya, yb) = (y0.max(0), (y0 + h as i32).min(dh as i32));
+        if xa < xb && !s.pixels.is_empty() {
+            for dy in ya..yb {
+                let srow = ((dy - y0) as u32 * w) as usize + (xa - x0) as usize;
+                let drow = (dy as u32 * dw) as usize + xa as usize;
+                let n = (xb - xa) as usize;
+                for (d, &src) in dst[drow..drow + n].iter_mut().zip(&s.pixels[srow..srow + n]) {
+                    match src >> 24 {
+                        0xff => *d = src,
+                        0 if src == 0 => {}
+                        _ => *d = over(src, *d),
+                    }
                 }
-                let src = s.pixels[(y as u32 * w + x as u32) as usize];
-                let d = &mut dst[(dy as u32 * dw + dx as u32) as usize];
-                *d = over(src, *d);
             }
         }
         for &c in &s.children {
@@ -978,12 +1042,10 @@ fn decode_pixels(b: &Buffer) -> Vec<u32> {
     let mut out = Vec::with_capacity((b.width * b.height) as usize);
     let mut row = alloc::vec![0u8; b.width as usize * 4];
     let pool = b.pool.buf.borrow();
+    let alpha = if b.format == 1 || b.format == 0x3432_5258 { 0xff00_0000 } else { 0 }; // XRGB: opaque
     for y in 0..b.height as usize {
         pool.read_at(b.offset + y * b.stride as usize, &mut row);
-        for px in row.chunks_exact(4) {
-            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-            out.push(if b.format == 1 || b.format == 0x3432_5258 { v | 0xff00_0000 } else { v });
-        }
+        out.extend(row.chunks_exact(4).map(|px| u32::from_le_bytes(px.try_into().unwrap()) | alpha));
     }
     out
 }

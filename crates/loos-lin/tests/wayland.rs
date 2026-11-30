@@ -281,3 +281,23 @@ fn viewport_scales_and_crops_the_committed_buffer() {
     s.receive(&req(31, 6, vec![])).unwrap();
     assert_eq!(s.take_frames()[0].width, 2);
 }
+
+#[test]
+fn xdg_activation_issues_token_and_reports_activation() {
+    let mut s = connected();
+    bind(&mut s, "wl_compositor", 5, 10);
+    bind(&mut s, "xdg_activation_v1", 1, 20);
+    s.receive(&req(10, 0, u32s(&[11]))).unwrap(); // surface 11
+    s.receive(&req(20, 1, u32s(&[21]))).unwrap(); // get_activation_token
+    s.receive(&req(21, 2, u32s(&[11]))).unwrap(); // set_surface
+    s.receive(&req(21, 3, vec![])).unwrap(); // commit
+    let done = events(&mut s).into_iter().find(|e| e.0 == 21 && e.1 == 0).expect("token done event");
+    let len = u32::from_ne_bytes(done.2[0..4].try_into().unwrap()) as usize;
+    let token = std::str::from_utf8(&done.2[4..4 + len - 1]).unwrap().to_string();
+    assert!(!token.is_empty());
+    let mut b = string(&token);
+    b.extend(u32s(&[11]));
+    s.receive(&req(20, 2, b)).unwrap(); // activate(token, surface)
+    assert_eq!(s.take_activations(), vec![11]);
+    s.receive(&req(21, 4, vec![])).unwrap(); // token destroy
+}

@@ -1,6 +1,7 @@
 //! Kernel side of the Linux subsystem: builds user page tables from `loos_lin::mem::UserMem`,
 //! enters ring 3 through `run_user` (usermode.S) and services SYSCALLs / exceptions with
-//! `LinSystem`. Single CPU, cooperative: a thread runs until it traps; there is no preemption.
+//! `LinSystem`. Single CPU, preemptive: a thread runs until it traps or its time slice (local-APIC one-shot timer,
+//! [`SLICE_US`]) ends, then the next runnable thread gets the CPU, as with Linux's scheduler tick.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -10,10 +11,10 @@ use loos_lin::fs::{LinFs, MemFs};
 use loos_lin::mem::{UserMem, PROT_EXEC, PROT_WRITE};
 use loos_lin::sys::{Delivery, LinSystem, Pid, Sys, TState};
 use loos_win32k::adjust_window_rect;
-use loos_win32k::{Hwnd, Point, Rect, SC_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+use loos_win32k::{Hwnd, Point, Rect, SC_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE};
 
 #[derive(Clone, Copy)]
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 pub(crate) struct UFrame {
     pub(crate) gpr: [u64; 16],
     pub(crate) vector: u64,
@@ -24,21 +25,56 @@ pub(crate) struct UFrame {
     pub(crate) rsp: u64,
     pub(crate) ss: u64,
     pub(crate) cr3: u64,
-    /// FXSAVE image; usermode.S does `fxsave`/`fxrstor 192(frame)`.
-    pub(crate) fx: [u8; 512],
+    /// XSAVE (or FXSAVE) image; usermode.S does `xsave`/`xrstor 192(frame)`, which must be 64-byte aligned.
+    pub(crate) fx: [u8; loos_lin::sys::FX_SIZE],
 }
 
 const _: () = assert!(core::mem::offset_of!(UFrame, fx) == 192, "UFrame.fx must sit where usermode.S saves the FPU state");
 
+/// Vector run_user returns when the time-slice timer ended the user thread's run.
+pub(crate) const VEC_TICK: u64 = 0x20;
+/// Time slice of a user thread (Linux's desktop scheduler granularity is a few milliseconds).
+const SLICE_US: u32 = 4000;
+
+/// Enter ring 3 with `f` until the next SYSCALL, exception or timer tick; returns the vector (0x100 = syscall). The
+/// XSAVE image is made safe for XRSTOR before and complete after (see `loos_lin::sys::fx_sanitize`/`fx_normalize`).
+/// Ring-3 entry state (SYSCALL MSRs, FPU/AVX, slice timer); idempotent. Tells the Linux layer which XSAVE features
+/// the CPU saves, for signal frames and image fix-ups.
+pub(crate) unsafe fn user_init() {
+    // SAFETY: plain kernel calls.
+    unsafe {
+        user_init_raw();
+        loos_lin::sys::set_xstate(user_xstate_features(), user_xstate_size());
+    }
+}
+
+pub(crate) unsafe fn run_user(f: &mut UFrame) -> u64 {
+    loos_lin::sys::fx_sanitize(&mut f.fx);
+    // SAFETY: the caller hands a fully initialised frame; the image was just sanitised.
+    let v = unsafe { run_user_raw(f) };
+    loos_lin::sys::fx_normalize(&mut f.fx);
+    v
+}
+
 extern "C" {
-    pub(crate) fn run_user(f: *mut UFrame) -> u64;
+    #[link_name = "run_user"]
+    fn run_user_raw(f: *mut UFrame) -> u64;
+    pub(crate) fn user_timer_ok() -> i32;
+    pub(crate) fn user_timer_arm(us: u32);
+    pub(crate) fn user_timer_stop();
+    pub(crate) fn user_timer_eoi();
+    fn user_xstate_features() -> u32;
+    fn user_xstate_size() -> u32;
     fn serial_putc(c: i8);
     fn serial_puts(s: *const u8);
     pub(crate) fn time_us() -> u64;
     fn rtc_unix() -> u64;
-    pub(crate) fn user_init();
+    #[link_name = "user_init"]
+    fn user_init_raw();
     /// Copy the kernel video backbuffer to the screen.
     fn gui_present();
+    /// Copy one rectangle of the kernel video backbuffer to the screen.
+    fn gui_present_rect(x: i32, y: i32, w: i32, h: i32);
     fn ps2_init();
     fn ps2_poll_raw(out: *mut KRaw) -> i32;
 }
@@ -368,6 +404,22 @@ struct Lin {
     presents: u64,
     /// Input diagnostics: raw (mouse packets, keys) and what reached Wayland clients (pointer, keys).
     input_stats: [u64; 4],
+    /// Threads preempted by the slice timer so far.
+    preemptions: u64,
+    /// Full page-table rebuilds (an address-space walk each) since the start.
+    rebuilds: u64,
+    /// Nanoseconds per TSC cycle (32.32 fixed point), for turning cycle counts into time.
+    tsc_mult: u64,
+    /// TSC cycles of the run loop's parts since the last heartbeat: clock advance, I/O polling, pick, page tables.
+    lprof: [u64; 4],
+    /// When the oldest key not yet followed by a new frame went to a Wayland client (input latency).
+    key_at: Option<u64>,
+    /// Since the last present only this window's content changed (see `show`).
+    content_only: Option<Hwnd>,
+    /// Window being dragged by its client-drawn titlebar: (window, pointer offset x, y).
+    drag: Option<(Hwnd, i32, i32)>,
+    /// A full compose is on screen (the fast path builds on it).
+    composed: bool,
 }
 
 impl Lin {
@@ -401,6 +453,7 @@ impl Lin {
                 return cr3;
             }
         }
+        self.rebuilds += 1;
         let p = self.sys.process(pid).unwrap();
         let cr3 = build_pml4(&p.mem);
         if let Some((_, old)) = self.pml4.insert(pid, (ver, cr3)) {
@@ -416,9 +469,7 @@ impl Lin {
     }
 
     fn pick(&mut self) -> Option<Pid> {
-        let ids = self.sys.thread_ids();
-        let runnable = |s: &LinSystem<MemFs>, t: Pid| s.thread(t).is_some_and(|t| t.state == TState::Runnable);
-        ids.iter().copied().find(|&t| t > self.last && runnable(&self.sys, t)).or_else(|| ids.iter().copied().find(|&t| runnable(&self.sys, t)))
+        self.sys.next_runnable(self.last)
     }
 
     fn present_wayland(&mut self) {
@@ -428,7 +479,9 @@ impl Lin {
                 h
             } else {
                 let title = core::str::from_utf8(if frame.title.is_empty() { &frame.app_id } else { &frame.title }).unwrap_or("").to_string();
-                let style = if frame.toplevel { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_VISIBLE };
+                // Toolkits draw their own titlebar and borders (we answer xdg-decoration with client-side), so the
+                // window gets no LoOS frame, as on a native Linux desktop; xdg_toplevel.move drags it.
+                let style = WS_POPUP | WS_VISIBLE;
                 let n = self.wayland_windows.len() as i32;
                 let outer = adjust_window_rect(style, false, Rect { left: 0, top: 0, right: frame.width as i32, bottom: frame.height as i32 });
                 let Ok(h) = self.desk.borrow_mut().create_window_ex(0, "LooSLinux", if title.is_empty() { "Linux application" } else { &title }, style, (40 + 24 * n).min(self.screen.0 - (outer.right - outer.left)).max(0), (40 + 24 * n).min(self.screen.1 - (outer.bottom - outer.top)).max(0), outer.right - outer.left, outer.bottom - outer.top, 0, 0, 0) else { continue };
@@ -436,6 +489,7 @@ impl Lin {
                     self.show_console = false; // the app is up: give it the screen (F12 brings the log back)
                 }
                 self.wayland_windows.insert(key, h);
+                self.composed = false; // new frame and title: full compose
                 if frame.toplevel {
                     // A new top-level window gets the focus, like on any desktop.
                     self.desk.borrow_mut().set_active_window(h);
@@ -443,7 +497,9 @@ impl Lin {
                     self.sys.wayland_input(conn, |w| w.keyboard_focus(surface));
                 }
                 let o = self.desk.borrow().client_to_screen(h, Point { x: 0, y: 0 }).unwrap_or_default();
-                say(&alloc::format!("lin: wayland window \"{title}\" {}x{} client at {},{}\n", frame.width, frame.height, o.x, o.y));
+                // SAFETY: monotonic clock.
+                let ms = (unsafe { time_us() } - self.started_us) / 1000;
+                say(&alloc::format!("lin: wayland window \"{title}\" {}x{} client at {},{} after {ms} ms\n", frame.width, frame.height, o.x, o.y));
                 h
             };
             {
@@ -456,12 +512,42 @@ impl Lin {
                         // Keep the grown window on screen (a maximized client fills the work area).
                         let (x, y) = (w.left.min(self.screen.0 - nw).max(0), w.top.min(self.screen.1 - nh).max(0));
                         d.move_window(hwnd, x, y, nw, nh).ok();
+                        self.composed = false;
                     }
                 }
                 d.import_window_pixels(hwnd, frame.width as i32, frame.height as i32, &frame.pixels);
             }
+            // Only this window's content changed (the common case: an app animating or typing): show() can copy
+            // just its client area. Anything else that set `dirty` needs the full desktop.
+            self.content_only = match (self.dirty, self.content_only) {
+                (false, _) => Some(hwnd),
+                (true, Some(h)) if h == hwnd => Some(hwnd),
+                _ => None,
+            };
             self.dirty = true;
             self.frames_shown += 1;
+            if let Some(t) = self.key_at.take() {
+                // SAFETY: monotonic clock.
+                say(&alloc::format!("lin: key to frame {} ms\n", (unsafe { time_us() } - t) / 1000));
+            }
+        }
+        for key in self.sys.take_wayland_moves() {
+            if let Some(&h) = self.wayland_windows.get(&key) {
+                if self.buttons & 1 != 0 {
+                    let r = self.desk.borrow().get_window_rect(h).unwrap_or_default();
+                    self.drag = Some((h, self.cursor.0 - r.left, self.cursor.1 - r.top));
+                }
+            }
+        }
+        for (conn, surface) in self.sys.take_wayland_activations() {
+            // Activation names the wl_surface; our windows are keyed by the window's root surface, and that is
+            // what xdg toplevels pass. Raise and focus it.
+            if let Some(&h) = self.wayland_windows.get(&(conn, surface)) {
+                self.desk.borrow_mut().set_active_window(h);
+                self.sys.wayland_input(conn, |w| w.keyboard_focus(surface));
+                self.dirty = true;
+                self.composed = false;
+            }
         }
         let mut gone = self.sys.take_wayland_closed();
         gone.extend(self.wayland_windows.keys().filter(|k| !self.sys.wayland_alive(k.0)).copied());
@@ -469,6 +555,7 @@ impl Lin {
             if let Some(h) = self.wayland_windows.remove(&key) {
                 self.desk.borrow_mut().destroy_window(h).ok();
                 self.dirty = true;
+                self.composed = false;
             }
         }
         self.show();
@@ -488,6 +575,21 @@ impl Lin {
             if ev.ty == 2 {
                 self.input_stats[0] += 1;
                 self.cursor = ((self.cursor.0 + ev.dx).clamp(0, self.screen.0 - 1), (self.cursor.1 + ev.dy).clamp(0, self.screen.1 - 1));
+                if let Some((h, ox, oy)) = self.drag {
+                    // Interactive move: the window follows the pointer until the button goes up.
+                    if ev.buttons & 1 == 0 {
+                        self.drag = None;
+                    } else {
+                        let mut d = self.desk.borrow_mut();
+                        if let Ok(r) = d.get_window_rect(h) {
+                            d.move_window(h, self.cursor.0 - ox, self.cursor.1 - oy, r.right - r.left, r.bottom - r.top).ok();
+                        }
+                    }
+                    self.buttons = ev.buttons;
+                    self.dirty = true;
+                    self.composed = false;
+                    continue;
+                }
                 let mut d = self.desk.borrow_mut();
                 d.inject_mouse_move(self.cursor.0, self.cursor.1);
                 for (bit, b) in [(1u32, 0u32), (2, 1), (4, 2)] {
@@ -497,6 +599,7 @@ impl Lin {
                 }
                 self.buttons = ev.buttons;
                 self.dirty = true;
+                self.composed = false;
             } else {
                 self.input_stats[1] += 1;
                 self.key(ev.key, ev.down != 0);
@@ -512,6 +615,7 @@ impl Lin {
             if down {
                 self.show_console = !self.show_console; // F12: console panel on/off
                 self.dirty = true;
+                self.composed = false;
             }
             return;
         }
@@ -536,6 +640,10 @@ impl Lin {
         let ms = (unsafe { time_us() } / 1000) as u32;
         let (mods, lock) = (self.mods, if self.caps { 2 } else { 0 });
         self.input_stats[3] += 1;
+        if self.key_at.is_none() {
+            // SAFETY: monotonic clock.
+            self.key_at = Some(unsafe { time_us() });
+        }
         self.sys.wayland_input(conn, |w| {
             w.keyboard_focus(surface);
             w.key(code, down, (mods, 0, lock), ms);
@@ -583,9 +691,11 @@ impl Lin {
     fn heartbeat(&mut self, now: u64) {
         let (procs, threads) = self.sys.counts();
         say(&alloc::format!(
-            "lin: {}s running, {} syscalls, {} processes, {} threads, {} windows, {} frames, {} screen updates, input mouse/keys {}/{} -> app pointer/keys {}/{}\n",
+            "lin: {}s running, {} syscalls, {} preemptions, {} page-table rebuilds, {} processes, {} threads, {} windows, {} frames, {} screen updates, input mouse/keys {}/{} -> app pointer/keys {}/{}\n",
             (now - self.started_us) / 1_000_000,
             self.syscalls,
+            self.preemptions,
+            self.rebuilds,
             procs,
             threads,
             self.wayland_windows.len(),
@@ -599,7 +709,7 @@ impl Lin {
         // The busiest thread/syscall pairs of the last 10 s: shows what a busy-but-stuck program spins on.
         let mut hot: Vec<((Pid, u64), u32)> = core::mem::take(&mut self.hot).into_iter().collect();
         hot.sort_by(|a, b| b.1.cmp(&a.1));
-        let top: Vec<String> = hot.iter().take(5).map(|((t, nr), n)| alloc::format!("{}x {}#{} [{}]", n, loos_lin::syscalls_generated::syscall_name(*nr), nr, t)).collect();
+        let top: Vec<String> = hot.iter().take(8).map(|((t, nr), n)| alloc::format!("{}x {}#{} [{}:{}]", n, loos_lin::syscalls_generated::syscall_name(*nr), nr, t, self.sys.thread(*t).map_or("", |th| th.name.as_str()))).collect();
         say(&alloc::format!("lin:   busiest: {}\n", top.join(", ")));
         // Live processes by program: a growing count shows what keeps getting started.
         let mut names: BTreeMap<String, Vec<Pid>> = BTreeMap::new();
@@ -613,11 +723,25 @@ impl Lin {
         let mut cost: Vec<(u64, u64)> = core::mem::take(&mut self.sys_cycles).into_iter().collect();
         cost.sort_by(|a, b| b.1.cmp(&a.1));
         let total = cost.iter().map(|c| c.1).sum::<u64>().max(1);
-        let top: Vec<String> = cost.iter().take(6).map(|(nr, c)| alloc::format!("{}#{} {}%", loos_lin::syscalls_generated::syscall_name(*nr), nr, c * 100 / total)).collect();
+        // Calls per number in this window (from the per-thread counts), and the average cost of one call.
+        let mut calls: BTreeMap<u64, u64> = BTreeMap::new();
+        for ((_, nr), n) in &hot {
+            *calls.entry(*nr).or_default() += u64::from(*n);
+        }
+        let ns_per_cycle = self.tsc_mult;
+        let top: Vec<String> = cost.iter().take(10).map(|(nr, c)| {
+            let n = calls.get(nr).copied().unwrap_or(0).max(1);
+            let us = ((*c as u128 * ns_per_cycle as u128) >> 32) as u64 / n / 1000;
+            alloc::format!("{}#{} {}% {}x {}us", loos_lin::syscalls_generated::syscall_name(*nr), nr, c * 100 / total, n, us)
+        }).collect();
+        let secs = ((total as u128 * ns_per_cycle as u128) >> 32) as u64 / 1_000_000;
+        say(&alloc::format!("lin:   syscall total {secs} ms in this window\n"));
         say(&alloc::format!("lin:   syscall time: {}\n", top.join(", ")));
         let p = core::mem::take(&mut self.prof);
         let all = p[..5].iter().sum::<u64>().max(1);
         let pct = |i: usize| p[i] * 100 / all;
+        let lp = core::mem::take(&mut self.lprof);
+        say(&alloc::format!("lin:   loop parts (% of all): clock {} io {} pick {} poll-sweeps {}\n", lp[0] * 100 / all, lp[1] * 100 / all, lp[2] * 100 / all, lp[3] * 100 / all));
         say(&alloc::format!("lin:   time: loop {}%, user {}%, syscall {}%, fault {}% ({} faults), present {}%\n", pct(0), pct(1), pct(2), pct(3), p[5], pct(4)));
         // Every process's share, so a quiet process (a renderer waiting on something) is visible too.
         let mut per: BTreeMap<Pid, u32> = BTreeMap::new();
@@ -645,10 +769,29 @@ impl Lin {
         if let Some(pid) = hot.first().and_then(|((t, _), _)| self.sys.thread(*t)).map(|t| t.pid) {
             let quiet: Vec<String> = self.sys.threads().filter(|t| t.pid == pid && !hot.iter().any(|((h, _), _)| *h == t.tid)).map(|t| {
                 let last = t.recent.back().map_or(String::from("-"), |(nr, a, _)| alloc::format!("{}({:#x},{:#x})", loos_lin::syscalls_generated::syscall_name(*nr), a[0], a[1]));
-                let st = if matches!(t.state, loos_lin::sys::TState::Blocked { .. }) { "blocked" } else { "run" };
+                let st = match &t.state {
+                    loos_lin::sys::TState::Blocked { deadline: Some(d), .. } => alloc::format!("blocked{:+}ms", (*d as i64 - self.sys.now_ns as i64) / 1_000_000),
+                    loos_lin::sys::TState::Blocked { .. } => String::from("blocked"),
+                    _ => String::from("run"),
+                };
                 alloc::format!("{}:{}:{st}:{last}", t.tid, t.name)
             }).collect();
             say(&alloc::format!("lin:   quiet threads of {pid}: {}\n", quiet.join(" ")));
+        }
+        // Main threads of processes that were nearly idle in these 10 s, with their last calls: a child (a
+        // browser tab) waiting for something its parent never sends shows here.
+        let mut per: BTreeMap<Pid, u32> = BTreeMap::new();
+        for ((t, _), n) in &hot {
+            if let Some(th) = self.sys.thread(*t) {
+                *per.entry(th.pid).or_default() += n;
+            }
+        }
+        let mains: Vec<Pid> = self.sys.threads().filter(|t| t.tid == t.pid && per.get(&t.pid).copied().unwrap_or(0) < 200).map(|t| t.tid).collect();
+        for m in mains {
+            let recent = self.sys.recent_syscalls(m);
+            let lines: Vec<&str> = recent.lines().collect();
+            let st = self.sys.thread(m).map_or(String::new(), |t| alloc::format!("{:?}", t.state));
+            say(&alloc::format!("lin:   idle main {m} {}: {}\n", st.chars().take(120).collect::<String>(), lines[lines.len().saturating_sub(4)..].join(" | ")));
         }
         // Who the busiest thread is and its last few calls (enough to tell a loop's shape).
         if let Some(((t, _), _)) = hot.first() {
@@ -688,6 +831,20 @@ impl Lin {
         }
         // SAFETY: the kernel owns a writable `w * h` backbuffer for the whole run.
         let frame = unsafe { core::slice::from_raw_parts_mut(self.back, (self.screen.0 * self.screen.1) as usize) };
+        let only = self.content_only.take();
+        if let Some(r) = only.filter(|_| !self.show_console && self.composed).and_then(|h| self.desk.borrow().compose_client(frame, h)) {
+            if self.input {
+                draw_cursor(frame, self.screen, self.cursor);
+            }
+            // SAFETY: plain kernel call; the rectangle lies on screen.
+            unsafe { gui_present_rect(r.left, r.top, r.right - r.left, r.bottom - r.top) };
+            self.presents += 1;
+            self.sys.wayland_presented();
+            self.dirty = false;
+            self.last_present_us = now;
+            return;
+        }
+        self.composed = true;
         self.desk.borrow_mut().compose(frame);
         if self.show_console {
             draw_console(frame, self.screen);
@@ -708,22 +865,30 @@ impl Lin {
     fn run(&mut self, main: Pid) -> i32 {
         // The Linux clock runs on the TSC (the vDSO reads the same counter): calibrate it once.
         let mult = tsc_mult();
+        self.tsc_mult = mult;
         let mut clock = rdtsc();
         let mut status = None;
         let mut idle_spins = 0u32;
         let mut last_io_us = 0u64;
-        let mut frame: UFrame = UFrame { gpr: [0; 16], vector: 0, error: 0, rip: 0, cs: loos_lin::sys::USER_CS as u64, rflags: 2, rsp: 0, ss: loos_lin::sys::USER_SS as u64, cr3: 0, fx: [0; 512] };
-        // Default x87/SSE state: FCW=0x37f, MXCSR=0x1f80.
-        frame.fx[0] = 0x7f;
-        frame.fx[1] = 0x03;
-        frame.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        let mut frame: UFrame = UFrame { gpr: [0; 16], vector: 0, error: 0, rip: 0, cs: loos_lin::sys::USER_CS as u64, rflags: 2, rsp: 0, ss: loos_lin::sys::USER_SS as u64, cr3: 0, fx: *loos_lin::sys::fx_default() };
+        // SAFETY: plain query of what user_init set up.
+        let preempt = unsafe { user_timer_ok() } != 0;
+        // The thread whose time slice the timer is counting (None: not armed).
+        let mut slice_of: Option<Pid> = None;
         while status.is_none() {
             let t_loop = rdtsc();
             // SAFETY: monotonic microsecond clock.
             let now = unsafe { time_us() };
             let t = rdtsc();
+            let sw = self.sys.sweeps();
             self.sys.advance(((t.wrapping_sub(clock) as u128 * mult as u128) >> 32) as u64);
             clock = t;
+            let t_adv = rdtsc();
+            if self.sys.sweeps() != sw {
+                self.lprof[3] += t_adv.wrapping_sub(t);
+            } else {
+                self.lprof[0] += t_adv.wrapping_sub(t_loop);
+            }
             // The NIC and PS/2 are hardware reads (VM exits), and poll_net re-checks every thread blocked in
             // poll(): once a millisecond is plenty. Doing it per syscall made a hundred idle poll() waiters
             // spin and cost most of the run time.
@@ -734,11 +899,17 @@ impl Lin {
                 }
                 self.poll_input();
             }
+            let t_io = rdtsc();
+            self.lprof[1] += t_io.wrapping_sub(t_adv);
             if now.saturating_sub(self.beat_us) >= 10_000_000 {
                 self.beat_us = now;
                 self.heartbeat(now);
             }
-            let Some(tid) = self.pick() else {
+            let t_pk = rdtsc();
+            let picked = self.pick();
+            self.lprof[2] += rdtsc().wrapping_sub(t_pk);
+            let Some(tid) = picked else {
+                slice_of = None;
                 self.last_present_us = 0; // idle: show any frame the throttle held back
                 self.show();
                 if (self.sys.net_attached() && self.sys.io_waiters()) || (self.input && !self.wayland_windows.is_empty()) {
@@ -803,7 +974,8 @@ impl Lin {
             frame.gpr = [r.rax, r.rcx, r.rdx, r.rbx, 0, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
             frame.rip = r.rip;
             frame.rsp = r.rsp;
-            frame.rflags = (r.rflags & 0xcd5) | 2;
+            // IF on in ring 3 when the slice timer works: its tick (VEC_TICK) preempts code that never traps.
+            frame.rflags = (r.rflags & 0xcd5) | 2 | if preempt { 0x200 } else { 0 };
             frame.cr3 = cr3;
             frame.fx = *self.sys.thread(tid).unwrap().fx;
             // vDSO clock: now_ns at TSC `clock`; advance() above uses the same reference, so it is continuous.
@@ -814,6 +986,10 @@ impl Lin {
                 // arch_prctl(ARCH_SET_GS) / Darwin's TSD base (Wine keeps the Windows TEB there): becomes GS on the
                 // swapgs into ring 3.
                 wrmsr(MSR_KERNEL_GS_BASE, r.gs_base);
+                if preempt && slice_of != Some(tid) {
+                    user_timer_arm(SLICE_US);
+                    slice_of = Some(tid);
+                }
                 let t_in = rdtsc();
                 self.prof[0] += t_in.wrapping_sub(t_loop);
                 let v = run_user(&mut frame);
@@ -831,7 +1007,14 @@ impl Lin {
                 r.rflags = frame.rflags;
                 *t.fx = frame.fx;
             }
-            if vector == 0x100 {
+            if vector == VEC_TICK {
+                // Time slice over: acknowledge the tick; the round robin in pick() moves on to the next runnable thread.
+                // SAFETY: local-APIC EOI.
+                unsafe { user_timer_eoi() };
+                slice_of = None;
+                idle_spins = 0;
+                self.preemptions += 1;
+            } else if vector == 0x100 {
                 idle_spins = 0;
                 let (nr, a) = (g[0], [g[7], g[6], g[2], g[10], g[8], g[9]]);
                 self.syscalls += 1;
@@ -942,7 +1125,7 @@ impl Lin {
                     self.sys.fault(tid, vector, frame.error, cr2);
                 }
             }
-            if vector != 0x100 {
+            if vector != 0x100 && vector != VEC_TICK {
                 self.prof[3] += rdtsc().wrapping_sub(t_out);
             }
             let t_fl = rdtsc();
@@ -952,6 +1135,8 @@ impl Lin {
                 status = Some(0);
             }
         }
+        // SAFETY: stops the slice timer (other ring-3 users run without it).
+        unsafe { user_timer_stop() };
         self.flush_console();
         status.unwrap_or(0)
     }
@@ -1106,7 +1291,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
             return (-1, core::mem::take(&mut sys.fs));
         }
     };
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), wayland_windows: BTreeMap::new(), back, screen: (screen_w, screen_h), dirty: false, last_present_us: 0, input: !back.is_null(), cursor: (screen_w / 2, screen_h / 2), buttons: 0, mods: 0, caps: false, show_console: true, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4] };
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), wayland_windows: BTreeMap::new(), back, screen: (screen_w, screen_h), dirty: false, last_present_us: 0, input: !back.is_null(), cursor: (screen_w / 2, screen_h / 2), buttons: 0, mods: 0, caps: false, show_console: true, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, content_only: None, drag: None, composed: false };
     if lin.input {
         // SAFETY: polled i8042 setup, as the desktop does.
         unsafe { ps2_init() };

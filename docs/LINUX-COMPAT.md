@@ -245,3 +245,10 @@ Limits: single CPU and cooperative (no timer preemption: a user thread that spin
 stdin is EOF, root fs is the initrd (a btrfs-backed `LinFs` still needs a btrfs write adapter), file-backed `MAP_SHARED` writes back on
 `msync`/`munmap`/exit. Real busybox/bash binaries were not available offline on the build host; they only need the same syscalls
 (drop them into the tar).
+
+### Firefox: Wayland frame-callback vsync (open bug)
+
+With `widget.wayland.vsync.enabled=true` (Firefox's default) the window and toolbar draw but web content never
+paints. Answering pending `wl_surface.frame` callbacks on a 60 Hz tick did not change this, so the stall is not just a
+missing vblank. Until it is found, `tests/lin/firefox-prefs.js` (installed as a Firefox default pref by
+`boot/lin_app_test.sh`) makes Firefox use its timer vsync, and pages render normally.

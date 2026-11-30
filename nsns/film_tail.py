@@ -1,0 +1,534 @@
+# ============================================================================
+# PART 2 — 45s film: tour tunnel, UI panels, hero reveal, logo, animation
+# ============================================================================
+S_P = [281, 450, 619, 788, 956]          # panel section starts
+P_LEN = 169
+TOUR_END = 1124
+REV_A, REV_B = 1125, 1237
+LOGO_A, LOGO_B = 1238, 1350
+F_END = 1350
+scene.frame_end = F_END
+
+CLIP_DIR = os.path.join(ROOT, "ui")
+PANEL_W, PANEL_H = 1.10, 1.375
+
+M_SLAB, _ = mat_pbr("PanelSlab", srgb("#080C14"), metal=0.65, rough=0.31)
+M_EDGEDIM, EM_EDGEDIM = mat_emit("PanelEdge", srgb("#2F7BFF"), 1.9)
+M_PED, _ = mat_pbr("Pedestal", srgb("#101725"), metal=0.85, rough=0.24)
+
+
+def mat_seq(name, first, count, offset, strength=1.25):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    img = bpy.data.images.load(first, check_existing=False)
+    img.source = "SEQUENCE"
+    img.colorspace_settings.name = "sRGB"
+    tex.image = img
+    tex.extension = "CLIP"
+    tex.interpolation = "Linear"
+    iu = tex.image_user
+    iu.frame_start = 1
+    iu.frame_offset = offset
+    iu.frame_duration = count
+    iu.use_auto_refresh = True
+    iu.use_cyclic = False
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
+    nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+    bsdf.inputs["Emission Strength"].default_value = strength
+    bsdf.inputs["Roughness"].default_value = 0.55
+    bsdf.inputs["Metallic"].default_value = 0.0
+    nt.links.new(bsdf.outputs[0], out.inputs[0])
+    m.blend_method = "BLEND"
+    m.use_backface_culling = False
+    try:
+        m.show_transparent_back = False
+    except Exception:
+        pass
+    return m, bsdf
+
+
+
+def spring(t):
+    t = clamp(t, 0, 1.4)
+    return 1 - math.exp(-5.5 * t) * math.cos(11.0 * t)
+
+
+def bake_loc(ob, frames, fn):
+    for f in frames:
+        ob.location = fn(f)
+        ob.keyframe_insert("location", frame=f)
+
+
+def bake_rot(ob, frames, fn):
+    prev = None
+    for f in frames:
+        e = fn(f)
+        if prev is not None:
+            for i in range(3):
+                while e[i] - prev[i] > math.pi:
+                    e[i] -= 2 * math.pi
+                while e[i] - prev[i] < -math.pi:
+                    e[i] += 2 * math.pi
+        ob.rotation_euler = e
+        ob.keyframe_insert("rotation_euler", frame=f)
+        prev = e
+
+
+def bake_scale(ob, frames, fn):
+    for f in frames:
+        s = fn(f)
+        if not isinstance(s, (tuple, list)):
+            s = (s, s, s)
+        ob.scale = s
+        ob.keyframe_insert("scale", frame=f)
+
+
+def bake_socket(sock, frames, fn):
+    for f in frames:
+        sock.default_value = fn(f)
+        sock.keyframe_insert("default_value", frame=f)
+
+
+def bake_val(ob, path, frames, fn):
+    for f in frames:
+        setattr(ob, path, fn(f))
+        ob.keyframe_insert(path, frame=f)
+
+# ---------------------------------------------------------------- laptop screens
+def screen_plate(name, mat, yoff=-0.0052, w=0.317, h=0.1975):
+    p = plane(name, w, h, (0, yoff, 0.1175), mat, rot=(math.radians(90), 0, 0))
+    p.parent = hinge
+    return p
+
+
+M_SYNC, _ = mat_seq("SyncUI", os.path.join(CLIP_DIR, "sync", "f0001.png"), 168, 0, 1.3)
+M_BOOT, _ = mat_seq("BootUI", os.path.join(CLIP_DIR, "boot", "f0001.png"), 50, 1 - 239, 1.25)
+M_HERO, _t, _b = mat_tex("HeroDesktop", os.path.join(CLIP_DIR, "desktop.png"), strength=1.2)
+SYNC_P = screen_plate("ScreenSync", M_SYNC)
+BOOT_P = screen_plate("ScreenBoot", M_BOOT, yoff=-0.0053)
+HERO_P = screen_plate("ScreenHero", M_HERO, yoff=-0.0054)
+
+# ---------------------------------------------------------------- tour tunnel
+tour = link(bpy.data.objects.new("TourRig", None))
+tour.location = (0, 0, 0)
+tunnel_mat, tunnel_em = mat_emit("TourRing", srgb("#1E5CB8"), 1.1)
+TOUR_RINGS = []
+for i in range(13):
+    t = torus(f"TourRing{i}", 2.02, 0.0105, (0, 3.4 - i * 1.0, 1.45), tunnel_mat,
+              rot=(math.radians(90), 0, 0), maj=96, mnr=6)
+    t.parent = tour
+    TOUR_RINGS.append(t)
+# inner thin rings for depth
+tunnel_mat2, tunnel_em2 = mat_emit("TourRing2", srgb("#3B82F6"), 0.7)
+for i in range(7):
+    t = torus(f"TourRingB{i}", 1.30, 0.006, (0, 3.0 - i * 2.0, 1.45), tunnel_mat2,
+              rot=(math.radians(90), 0, 0), maj=72, mnr=5)
+    t.parent = tour
+    TOUR_RINGS.append(t)
+
+# ---------------------------------------------------------------- UI panels
+PANELS = []
+PANEL_SPECS = [("p1_telemetry", "Telemetry"), ("p2_apps", "Apps"),
+               ("p3_packages", "Packages"), ("p4_snapshots", "Snapshots"),
+               ("p5_privacy", "Privacy")]
+for k, (clip, label) in enumerate(PANEL_SPECS):
+    start = S_P[k]
+    rig = link(bpy.data.objects.new(f"PanelRig{k}", None))
+    rig.location = (0, 0, 1.45)
+    slab = cube(f"PanelSlab{k}", (1.19, 0.058, 1.455), (0, 0, 0), M_SLAB, bevel=0.030, parent=rig)
+    mat, bsdf = mat_seq(f"PanelUI{k}", os.path.join(CLIP_DIR, clip, "f0001.png"),
+                        P_LEN, 1 - start, 1.22)
+    scr = plane(f"PanelScreen{k}", PANEL_W, PANEL_H, (0, -0.0345, 0), mat,
+                rot=(math.radians(90), 0, 0))
+    scr.parent = rig
+    for nm, dims, loc in [("T", (1.175, 0.016, 0.010), (0, -0.028, 0.723)),
+                          ("B", (1.175, 0.016, 0.010), (0, -0.028, -0.723)),
+                          ("L", (0.010, 0.016, 1.44), (-0.584, -0.028, 0)),
+                          ("R", (0.010, 0.016, 1.44), (0.584, -0.028, 0))]:
+        e = cube(f"PanelEdge{k}{nm}", dims, loc, M_EDGEDIM, bevel=0.0, parent=rig)
+    # small status dot
+    dot = sphere(f"PanelDot{k}", 0.016, (0.52, -0.05, -0.66), M_WHITE, seg=16, ring=8)
+    dot.parent = rig
+    PANELS.append((rig, start, clip))
+
+# ---------------------------------------------------------------- vault / reveal
+vault_floor = plane("VaultFloor", 60, 60, (0, -0.5, -1.85), M_GRID)
+cage_mat, cage_em = mat_emit("Cage", srgb("#2A6FD8"), 0.35)
+CAGE = 1.75
+for sx in (-1, 1):
+    for sy in (-1, 1):
+        e = cube(f"CageZ{sx}{sy}", (0.012, 0.012, 5.4), (sx * CAGE, sy * CAGE + 0.4, 0.7), cage_mat)
+for sz in (-1, 1):
+    for sy in (-1, 1):
+        e = cube(f"CageX{sz}{sy}", (3.5, 0.012, 0.012), (0, sy * CAGE + 0.4, sz * CAGE + 0.7), cage_mat)
+    for sx in (-1, 1):
+        e = cube(f"CageY{sz}{sx}", (0.012, 5.4, 0.012), (sx * CAGE, 0.4, sz * CAGE + 0.7), cage_mat)
+
+core = cube("VaultCore", (0.22, 0.22, 0.22), (0, -2.55, 0.55), M_WHITE, bevel=0.05)
+core_ring = torus("CoreRing", 0.34, 0.010, (0, -2.55, 0.55), M_BLUE,
+                  rot=(math.radians(90), 0, 0), maj=64, mnr=8)
+core_light = point_light("CoreLight", (0, -2.5, 0.55), 26, (0.45, 0.7, 1.0), radius=0.5)
+REVEAL_DUST = build_dust("DustReveal", 90, (0, 0, 0.8), (2.6, 2.0, 1.6), size=0.0045)
+
+pedestal = cube("Pedestal", (1.5, 1.5, 0.10), (0, 0, -0.06), M_PED, bevel=0.02)
+ped_ring = torus("PedRing", 0.82, 0.008, (0, 0, -0.005), M_BLUE, rot=(0, 0, 0), maj=96, mnr=6)
+
+mini_rig = link(bpy.data.objects.new("MiniRig", None))
+mini_rig.location = (0, 0, 0.5)
+MINIS = []
+for k, (clip, label) in enumerate(PANEL_SPECS):
+    m, _t, _b = mat_tex(f"MiniMat{k}", os.path.join(CLIP_DIR, f"mini_{clip}.png"), strength=1.15)
+    a = -0.62 + k * 0.31
+    p = plane(f"Mini{k}", 0.34, 0.425,
+              (math.sin(a) * 1.55, 0.92 - abs(a) * 0.18, (k % 2) * 0.34 - 0.10),
+              m, rot=(math.radians(90), 0, a * 0.55))
+    p.parent = mini_rig
+    MINIS.append((p, k))
+
+TOUR_DUST = build_dust("DustTour", 80, (0, -1.2, 1.45), (2.6, 3.2, 1.9), size=0.0045)
+
+# ---------------------------------------------------------------- lights
+tour_key = area_light("TourKey", (1.9, -2.4, 2.7), 1.8, 130, (0.80, 0.88, 1.0), (0, 0, 1.45), size_y=2.6)
+tour_rim = area_light("TourRim", (-2.1, 1.5, 2.1), 1.5, 260, (0.12, 0.32, 1.0), (0, 0, 1.45), size_y=2.6)
+tour_fill = area_light("TourFill", (0, -3.4, 0.55), 2.4, 45, (0.70, 0.82, 1.0), (0, 0, 1.45))
+rev_key = area_light("RevealKey", (1.7, -2.4, 2.4), 1.6, 150, (0.80, 0.88, 1.0), (0, 0, 0.7), size_y=2.2)
+rev_rim = area_light("RevealRim", (-2.0, 1.6, 1.4), 1.4, 230, (0.12, 0.32, 1.0), (0, 0, 0.7), size_y=2.2)
+rev_fill = area_light("RevealFill", (0, -3.8, 0.9), 2.6, 55, (0.72, 0.84, 1.0), (0, 0, 0.7))
+
+# ---------------------------------------------------------------- cameras
+def make_cam(name, loc, target, lens):
+    bpy.ops.object.camera_add(location=loc)
+    c = bpy.context.object
+    c.name = name
+    c.data.lens = lens
+    c.data.sensor_fit = "AUTO"
+    look_at(c, target)
+    return c
+
+
+cam1 = make_cam("Cam1_Hook", (0.30, -0.62, 0.36), (0, -0.02, 0.26), 50)
+cam2 = make_cam("Cam2_Cut", (2.0, -3.2, 1.15), (0, 0, 1.2), 32)
+cam3 = make_cam("Cam3_Telemetry", (0.9, -3.6, 1.2), (0, 0, 1.45), 42)
+cam4 = make_cam("Cam4_Apps", (1.7, -3.4, 1.75), (0, 0, 1.45), 45)
+cam5 = make_cam("Cam5_Packages", (0.4, -3.4, 0.6), (0, 0, 1.45), 42)
+cam6 = make_cam("Cam6_Snapshots", (0, -3.2, 2.25), (0, 0, 1.45), 44)
+cam7 = make_cam("Cam7_Privacy", (0, -2.7, 1.45), (0, 0, 1.45), 40)
+cam8 = make_cam("Cam8_Reveal", (0, -4.8, 0.30), (0, 0, 0.72), 40)
+cam9 = make_cam("Cam9_Logo", (0, -4.35, 2.50), (0, 0, 2.50), 58)
+
+for cam, fr in [(cam1, 1), (cam2, 169), (cam3, 281), (cam4, 450), (cam5, 619),
+                (cam6, 788), (cam7, 956), (cam8, 1125), (cam9, 1238)]:
+    m = scene.timeline_markers.new(cam.name, frame=fr)
+    m.camera = cam
+scene.camera = cam1
+
+# ---------------------------------------------------------------- visibility
+def with_children(objs):
+    out = set()
+    for o in objs:
+        out.add(o)
+        for c in o.children_recursive:
+            out.add(c)
+    return list(out)
+
+
+def vis(objs, intervals):
+    for ob in objs:
+        for f in range(1, F_END + 1):
+            on = any(a <= f <= b for a, b in intervals)
+            ob.hide_render = not on
+            ob.keyframe_insert("hide_render", frame=f)
+
+
+stage_objs = with_children([laptop, beam, beam_glow, cloud, cloud_core, ring_rig,
+                            shock, shock2, dust, key, rim, top, front, flash])
+stage_objs += [stage_floor, backdrop]
+vis(stage_objs, [(1, 280)])
+vis([laptop, stage_floor, backdrop, pedestal, ped_ring], [(1, 280), (REV_A, REV_B)])
+vis(with_children([vault_floor]), [(REV_A, REV_B)])
+vis(with_children([pedestal, ped_ring]), [(REV_A, REV_B)])
+vis([core, core_ring, core_light], [(REV_A, REV_B)])
+vis([REVEAL_DUST], [(REV_A, REV_B)])
+vis([TOUR_DUST], [(281, TOUR_END)])
+vis(with_children([tour]), [(281, TOUR_END)])
+vis([tour_key, tour_rim, tour_fill], [(281, TOUR_END)])
+vis([rev_key, rev_rim, rev_fill], [(REV_A, REV_B)])
+vis(with_children([mini_rig]), [(REV_A, REV_B)])
+vis(with_children([logo]) + [logo_dust], [(LOGO_A, LOGO_B)])
+vis([logo_key, logo_rim], [(LOGO_A, LOGO_B)])
+vis([blade, blade_halo], [(216, 232)])
+vis([backdrop], [(1, F_END)])
+vis(PACKETS, [(12, 270)])
+for k, (rig, start, clip) in enumerate(PANELS):
+    vis(with_children([rig]), [(start, start + P_LEN - 1)])
+
+# screen overlays last (override laptop children visibility)
+vis([SYNC_P], [(1, 238)])
+vis([BOOT_P], [(239, 280)])
+vis([HERO_P], [(REV_A, REV_B)])
+# static laptop screen stays behind overlays
+for f in range(1, F_END + 1):
+    screen.hide_render = True
+    screen.keyframe_insert("hide_render", frame=f)
+
+# ---------------------------------------------------------------- animation
+def shake(f, amp=0.006, seed=1.0):
+    return (amp * math.sin(f * 1.73 + seed), amp * math.sin(f * 2.31 + seed * 2.1),
+            amp * math.sin(f * 1.19 + seed * 3.3))
+
+
+# laptop powers on / edge glow
+bake_socket(sbsdf.inputs["Emission Strength"], range(1, 12), lambda f: [
+    0.0, 1.3, 0.15, 0.9, 0.35, 1.3, 1.15, 1.15, 1.15, 1.15, 1.15][min(f - 1, 10)])
+bake_socket(EM_EDGE.inputs[1], range(1, 14),
+            lambda f: 0.0 if f == 1 else (2.5 if f in (2, 3) else 9.0))
+
+# beam ignition + cut
+bake_scale(beam, range(1, 20), lambda f: (1, 1, lerp(0.02, 2.56, ease_out((f - 1) / 15))))
+bake_scale(beam_glow, range(1, 20), lambda f: (5.0, 5.0, lerp(0.02, 2.56, ease_out((f - 1) / 15))))
+bake_socket(EM_BEAM.inputs[1], range(1, 20), lambda f: lerp(0, 9, smooth((f - 1) / 11)))
+bake_socket(BEAMG_STR, range(1, 20), lambda f: lerp(0, 2.0, smooth((f - 1) / 11)))
+bake_scale(beam, range(221, 248), lambda f: (1, 1, lerp(2.56, 0.06, ease_in((f - 221) / 27))))
+bake_scale(beam_glow, range(221, 248), lambda f: (5.0, 5.0, lerp(2.56, 0.06, ease_in((f - 221) / 27))))
+bake_socket(EM_BEAM.inputs[1], range(221, 248), lambda f: lerp(9, 0, smooth((f - 221) / 27)))
+bake_socket(BEAMG_STR, range(221, 248), lambda f: lerp(2.0, 0, smooth((f - 221) / 27)))
+
+# cloud breathing then collapse
+bake_socket(CLOUD_BSDF.inputs["Emission Strength"], range(1, 281),
+            lambda f: (0.75 + 0.22 * math.sin(f * 0.11) + 0.08 * math.sin(f * 0.031)) *
+            (1 - smooth((f - 230) / 28)))
+for ob in (cloud, cloud_core):
+    bake_scale(ob, range(230, 281),
+               lambda f: max(0.001, 1 - ease_in((f - 230) / 30, 2)))
+
+# packets
+FREEZE = 222
+for o in PACKETS:
+    ph, sp, rad, spin = o["phase"], o["speed"], o["rad"], o["spin"]
+
+    def pkt_loc(f, ph=ph, sp=sp, rad=rad):
+        tf = min(f, FREEZE)
+        t = (tf - 12) / FPS * sp + ph
+        z = 0.12 + (t % 1.0) * 2.50
+        ang = t * 2.0 + ph * 6.28
+        x = rad * math.cos(ang)
+        y = rad * math.sin(ang) - 0.06
+        if f > FREEZE:
+            z -= 0.0024 * (f - FREEZE) ** 2
+        return (x, y, z)
+
+    bake_loc(o, range(12, 271), pkt_loc)
+
+    def pkt_rot(f, spin=spin, ph=ph):
+        tf = min(f, FREEZE)
+        t = (tf - 12) / FPS
+        return (t * spin, t * spin * 0.7 + ph * 6.28, t * spin * 0.4)
+
+    bake_rot(o, range(12, 271), pkt_rot)
+    bake_scale(o, range(12, 271),
+               lambda f: clamp((f - 12) / 6) * (1 - smooth((f - 224) / 30)))
+
+# ring slam
+def ring_z(f):
+    if f < 176:
+        return 7.5
+    if f < 206:
+        return lerp(7.5, 0.03, ease_in((f - 176) / 30, 3.2))
+    if f < 212:
+        return lerp(0.03, 0.22, ease_out((f - 206) / 6, 2))
+    if f < 220:
+        return lerp(0.22, 0.03, ease_in((f - 212) / 8, 2))
+    if f < 248:
+        return lerp(0.03, 1.45, smooth((f - 220) / 28))
+    return 1.45
+
+
+bake_loc(ring_rig, range(1, 281), lambda f: (0, 0, ring_z(f)))
+bake_rot(ring_rig, range(1, 281), lambda f: (
+    math.radians(88) * smooth((f - 244) / 22) if f >= 244 else 0.0,
+    0,
+    math.radians(14) * smooth((f - 220) / 28) if f >= 220 else 0.0,
+))
+bake_scale(ring_rig, range(1, 281), lambda f: (
+    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
+    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
+    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
+))
+
+# blade sweep
+bake_rot(blade, range(216, 232),
+         lambda f: (0, math.radians(35), math.radians(lerp(-58, 50, ease_out((f - 218) / 8)))))
+bake_rot(blade_halo, range(216, 232),
+         lambda f: (0, math.radians(35), math.radians(lerp(-58, 50, ease_out((f - 218) / 8)))))
+bake_loc(blade, range(216, 232), lambda f: (0, 0, 2.30 if f < 228 else lerp(2.30, 4.6, ease_in((f - 228) / 4))))
+bake_loc(blade_halo, range(216, 232), lambda f: (0, 0, 2.30 if f < 228 else lerp(2.30, 4.6, ease_in((f - 228) / 4))))
+
+# cut flash / shockwaves
+bake_scale(flash, range(206, 244), lambda f: max(0.001, (1 - smooth((f - 216) / 16)) *
+                                                lerp(0.3, 2.6, smooth((f - 216) / 5))) if f >= 216 else 0.001)
+bake_scale(shock, range(200, 252),
+           lambda f: max(0.001, lerp(0.2, 4.8, ease_out((f - 206) / 30))) if f >= 206 else 0.001)
+bake_scale(shock2, range(210, 252),
+           lambda f: max(0.001, lerp(0.2, 3.2, ease_out((f - 216) / 24))) if f >= 216 else 0.001)
+bake_socket(EM_SHOCK.inputs[1], range(200, 252),
+            lambda f: 5 * (1 - smooth((f - 206) / 38)) if f >= 206 else 5)
+
+# tunnel scroll
+bake_loc(tour, range(281, TOUR_END + 1),
+         lambda f: (0, -(((f - 281) * 0.018) % 12.0), 0))
+bake_rot(tour, range(281, TOUR_END + 1), lambda f: (0, 0, math.radians(2.2) * math.sin((f - 281) * 0.006)))
+
+# panels: pop in, breathe, fly out
+for k, (rig, start, clip) in enumerate(PANELS):
+    end = start + P_LEN - 1
+    for f in range(start - 2, end + 3):
+        t = (f - start) / 9.0
+        s = 0.80 + 0.20 * spring(t) if f >= start else 0.001
+        if f < start:
+            s = 0.001
+        if f > end - 12:
+            s *= 1 + 0.10 * smooth((f - (end - 12)) / 12)
+        rig.scale = (s, s, s)
+        rig.keyframe_insert("scale", frame=f)
+        yaw = math.radians([-7, 8, -5, 6, -8][k]) * (0.4 + 0.6 * smooth((f - start) / 18))
+        roll = math.radians([2.2, -2.6, 1.8, -2.0, 2.4][k]) * smooth((f - start) / 20)
+        pitch = math.radians(1.4) * math.sin((f - start) * 0.02 + k)
+        rig.rotation_euler = (pitch, roll, yaw)
+        rig.keyframe_insert("rotation_euler", frame=f)
+
+# reveal: cards + core + pedestal
+bake_rot(mini_rig, range(REV_A, REV_B + 1), lambda f: (0, 0, math.radians(3) * math.sin((f - REV_A) * 0.012)))
+for p, k in MINIS:
+    base = p.scale.copy()
+    for f in range(REV_A, REV_B + 1):
+        t = clamp((f - REV_A - 4 - k * 5) / 12)
+        s = 0.001 if t <= 0 else 0.7 + 0.3 * spring(t)
+        p.scale = (s, s, s)
+        p.keyframe_insert("scale", frame=f)
+bake_rot(core, range(REV_A, REV_B + 1), lambda f: (f * 0.02, f * 0.03, 0))
+bake_scale(ped_ring, range(REV_A, REV_B + 1), lambda f: 1 + 0.03 * math.sin(f * 0.08))
+bake_rot(REVEAL_DUST, range(REV_A, REV_B + 1), lambda f: (0, 0, math.radians(6) * math.sin((f - REV_A) * 0.02)))
+
+# logo reveal
+bake_loc(logo, range(LOGO_A, F_END + 1), lambda f: (0, 0, 2.55 + 0.010 * math.sin((f - LOGO_A) * 0.06)))
+bake_rot(logo, range(LOGO_A, F_END + 1), lambda f: (0, math.radians(7) * math.sin((f - LOGO_A) * 0.035), 0))
+for ob, d in [(logo_ring, 0), (ld, 3), (slash, 7)]:
+    bake_scale(ob, range(LOGO_A, F_END + 1),
+               lambda f, d=d: max(0.001, ease_out(clamp((f - LOGO_A - d) / 14), 2)))
+bake_scale(word, range(LOGO_A, F_END + 1),
+           lambda f: max(0.001, ease_out(clamp((f - LOGO_A - 12) / 16), 2)))
+bake_loc(word, range(LOGO_A, F_END + 1),
+         lambda f: (0, 0.06, -0.98 + 0.012 * math.sin((f - LOGO_A) * 0.05)))
+for (t, em, i) in bg_rings:
+    bake_rot(t, range(LOGO_A, F_END + 1), lambda f, i=i: (math.radians(90), 0, f * 0.004 * (i + 1)))
+bake_rot(logo_dust, range(LOGO_A, F_END + 1), lambda f: (0, 0, f * 0.0008))
+bake_rot(dust, range(1, 281), lambda f: (0, 0, f * 0.0006))
+bake_rot(TOUR_DUST, range(281, TOUR_END + 1), lambda f: (0, 0, math.radians(6) * math.sin((f - 281) * 0.01)))
+
+# ---------------------------------------------------------------- camera moves
+for f in range(1, 169):
+    t = smooth((f - 1) / 167)
+    loc = vlerp((0.30, -0.62, 0.36), (1.02, -2.40, 1.26), ease_in(t, 1.5))
+    loc = Vector(loc) + Vector(shake(f, 0.004, 1.0)) * (1 - t * 0.5)
+    cam1.location = loc
+    look_at(cam1, vlerp((0, -0.02, 0.26), (0, -0.05, 1.50), t))
+    cam1.data.lens = lerp(50, 34, t)
+    cam1.keyframe_insert("location", frame=f)
+    cam1.keyframe_insert("rotation_euler", frame=f)
+    cam1.data.keyframe_insert("lens", frame=f)
+
+for f in range(169, 281):
+    t = smooth((f - 169) / 111)
+    loc = vlerp((2.05, -3.3, 1.10), (0.85, -2.25, 1.50), ease_out(t, 2))
+    loc = Vector(loc) + Vector(shake(f, 0.010, 2.3)) * (1 - t)
+    cam2.location = loc
+    look_at(cam2, vlerp((0, 0, 1.05), (0, 0, 1.45), smooth(t * 1.3)))
+    cam2.data.lens = lerp(32, 38, t)
+    cam2.keyframe_insert("location", frame=f)
+    cam2.keyframe_insert("rotation_euler", frame=f)
+    cam2.data.keyframe_insert("lens", frame=f)
+
+CAM_MOVES = [
+    (cam3, 281, (1.05, -3.7, 1.10), (0.18, -2.72, 1.52), (0, 0, 1.45), 44, 40),
+    (cam4, 450, (1.75, -3.5, 1.80), (-0.62, -2.85, 1.34), (0, 0, 1.45), 45, 41),
+    (cam5, 619, (0.45, -3.45, 0.58), (0.16, -2.62, 1.60), (0, 0, 1.45), 43, 40),
+    (cam6, 788, (0.02, -3.3, 2.28), (0.22, -2.68, 1.36), (0, 0, 1.45), 44, 42),
+    (cam7, 956, (0.02, -2.62, 1.45), (0.02, -4.35, 1.48), (0, 0, 1.45), 40, 37),
+]
+for cam, start, a, b, tgt, l0, l1 in CAM_MOVES:
+    for f in range(start, start + P_LEN):
+        t = smooth((f - start) / (P_LEN - 1))
+        loc = Vector(vlerp(a, b, t)) + Vector(shake(f, 0.004, 3.0 + start))
+        cam.location = loc
+        look_at(cam, tgt)
+        cam.data.lens = lerp(l0, l1, t)
+        cam.keyframe_insert("location", frame=f)
+        cam.keyframe_insert("rotation_euler", frame=f)
+        cam.data.keyframe_insert("lens", frame=f)
+
+for f in range(REV_A, REV_B + 1):
+    t = smooth((f - REV_A) / (REV_B - REV_A))
+    cam8.location = (0, lerp(-4.9, -4.35, t), lerp(0.26, 1.55, ease_out(t, 1.6)))
+    look_at(cam8, (0, 0, lerp(0.70, 0.95, t)))
+    cam8.keyframe_insert("location", frame=f)
+    cam8.keyframe_insert("rotation_euler", frame=f)
+
+for f in range(LOGO_A, F_END + 1):
+    t = smooth((f - LOGO_A) / (F_END - LOGO_A))
+    cam9.location = (0, lerp(-4.35, -3.95, t), 2.50)
+    look_at(cam9, (0, 0, 2.50))
+    cam9.keyframe_insert("location", frame=f)
+    cam9.keyframe_insert("rotation_euler", frame=f)
+
+# ---------------------------------------------------------------- linearize
+try:
+    n = 0
+    for act in bpy.data.actions:
+        for layer in act.layers:
+            for strip in layer.strips:
+                for slot in act.slots:
+                    cb = strip.channelbag(slot)
+                    if cb:
+                        for fc in cb.fcurves:
+                            for kp in fc.keyframe_points:
+                                kp.interpolation = "LINEAR"
+                                n += 1
+    print("linearized keys", n)
+except Exception as e:
+    print("linearize fail", e)
+
+# ---------------------------------------------------------------- compositor
+try:
+    scene.use_nodes = True
+    ng = bpy.data.node_groups.new("LoOSComp", "CompositorNodeTree")
+    ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    out = ng.nodes.new("NodeGroupOutput")
+    rl = ng.nodes.new("CompositorNodeRLayers")
+    glare = ng.nodes.new("CompositorNodeGlare")
+    glare.inputs["Type"].default_value = "Fog Glow"
+    glare.inputs["Quality"].default_value = "High"
+    glare.inputs["Threshold"].default_value = 1.05
+    glare.inputs["Strength"].default_value = 0.80
+    glare.inputs["Size"].default_value = 0.70
+    lens = ng.nodes.new("CompositorNodeLensdist")
+    lens.inputs["Distortion"].default_value = 0.0
+    lens.inputs["Dispersion"].default_value = 0.005
+    ng.links.new(rl.outputs["Image"], glare.inputs["Image"])
+    ng.links.new(glare.outputs["Image"], lens.inputs["Image"])
+    ng.links.new(lens.outputs["Image"], out.inputs[0])
+    scene.compositing_node_group = ng
+    print("compositor ok")
+except Exception as e:
+    print("compositor fail", e)
+
+scene.frame_set(1)
+out = os.path.join(ROOT, "loos_film.blend")
+bpy.ops.wm.save_as_mainfile(filepath=out)
+print("SAVED", out, "objects", len(bpy.data.objects))

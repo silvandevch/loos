@@ -31,7 +31,7 @@ ffwin="MOZ_CRASHREPORTER_DISABLE=1"
 wenv="WINEPREFIX=/home/.wine HOME=/home USER=user WINEDLLOVERRIDES=mscoree,mshtml= WINEDEBUG=${WINEDEBUG:-err+all,fixme-all} VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 # name | rootfs paths (besides $common) | environment | command line | keys to type (QEMU names; default l o o s)
 table() { cat <<EOF
-firefox|/usr/lib64/firefox /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0|MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/tmp|/usr/lib64/firefox/firefox --no-remote about:blank|ctrl-l l o o s
+firefox|/usr/lib64/firefox $root/tests/lin/firefox-prefs.js=/usr/lib64/firefox/defaults/pref/loos.js /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0|MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/tmp GTK_THEME=Adwaita:dark|/usr/lib64/firefox/firefox --no-remote|ctrl-l l o o s
 kcalc|$qt /usr/bin/kcalc|QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software|/usr/bin/kcalc|1 2 3
 kwrite|$qt /usr/bin/kwrite /usr/lib64/qt6/plugins/kf6 /usr/share/katepart5 /usr/share/kf6|QT_QPA_PLATFORM=wayland|/usr/bin/kwrite|ctrl-n l o o s
 vscode|$nss /usr/share/code /usr/bin/code /usr/bin/bash|ELECTRON_DISABLE_SANDBOX=1 SHELL=/usr/bin/bash|/usr/share/code/code $electron --user-data-dir=/tmp/code --disable-extensions|ctrl-n l o o s
@@ -57,7 +57,7 @@ args=$out/app.args              # too long for the kernel command line: loos.lin
 } > "$args.new"
 cmp -s "$args.new" "$args" && rm -f "$args.new" || mv "$args.new" "$args"   # unchanged: keeps the cached rootfs valid
 sockdir=$(mktemp -d); trap 'rm -rf "$sockdir"' EXIT   # the data drive cannot hold Unix sockets
-mon=$sockdir/monitor.sock; log=$out/lin-dyn.log; rm -f "$log" "$out"/shot-*.ppm
+mon=$sockdir/monitor.sock; log=$out/lin-dyn.log; rm -f "$log" "$out"/shot-*.ppm "$out/latency.txt"
 hmp() { echo "$1" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1; sleep 0.3; }
 dead="Rust panic\|kernel panic\|^lin: program finished\|^lin: deadlock\|^lin: out of memory\|^lin: unrecoverable fault\|^lin: cannot execute\|^lin: argument file not"
 drive() {
@@ -69,8 +69,12 @@ drive() {
     sleep ${SETTLE:-15}                            # let the app finish its first paints
     hmp "screendump $out/shot-before.ppm"
     for k in ${keys:-l o o s}; do hmp "sendkey $k"; done
-    sleep 5
-    hmp "screendump $out/shot-typed.ppm"
+    # One screenshot a second until the window changes: how long typing takes to show (input latency).
+    for i in $(seq 1 ${TYPED_WAIT:-5}); do
+        sleep 1
+        hmp "screendump $out/shot-typed.ppm"
+        cmp -s "$out/shot-before.ppm" "$out/shot-typed.ppm" || { echo "window changed ${i}s after typing" >> "$out/latency.txt"; break; }
+    done
     hmp "quit"
 }
 drive & driver=$!
@@ -79,6 +83,7 @@ QEMU_MEM=${QEMU_MEM:-$mem} QEMU_EXTRA="-monitor unix:$mon,server,nowait" TIMEOUT
 ROOTFS_BINS="$args $files" "$here/lin_dyn_test.sh" "@$args" > "$out/build.log" 2>&1
 kill $driver 2>/dev/null; wait   # QEMU is gone: stop waiting for a window that never came
 grep -a "^lin: wayland window\|^lin: .*running," "$log" | tail -2
+cat "$out/latency.txt" 2>/dev/null
 ok=1
 for s in before typed; do [ -s "$out/shot-$s.ppm" ] || { echo "no screenshot $s (window never came up)"; ok=0; }; done
 [ $ok = 1 ] && ! cmp -s "$out/shot-before.ppm" "$out/shot-typed.ppm" || { [ $ok = 1 ] && echo "window did not change after typing"; ok=0; }

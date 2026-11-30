@@ -84,6 +84,30 @@ static int selftest(char **envp)
     check("looswin create window", hw > 0);
     check("looswin draw", S6(0x4C4F0005, hw, 5, 5, 50, 30, 0x0000ff) == 0 && S6(0x4C4F0006, hw, 5, 40, "hi", 0, 0) == 0);
     check("looswin destroy", S1(0x4C4F0007, hw) == 0);
+    /* preemption: a child spinning on shared memory without a single syscall must not starve the parent */
+    volatile u64 *flag = (volatile u64 *)(sh + 64); *flag = 0;
+    pid = S0(57);
+    if (pid == 0) { while (!*flag) {} S1(60, 7); }
+    u64 nap[2] = { 0, 20000000 }; S2(35, nap, 0);
+    *flag = 1;
+    S4(61, pid, &st, 0, 0); check("preempted spinning child sees the parent's store", ((st >> 8) & 0xff) == 7);
+    pid = S0(57);
+    if (pid == 0) for (;;) {}
+    S2(35, nap, 0); S2(62, pid, 9);
+    st = 0; S4(61, pid, &st, 0, 0); check("busy loop killed by SIGKILL", (st & 0x7f) == 9);
+    /* AVX: enabled as on Linux (OSXSAVE + XCR0), YMM state survives syscalls and preemption */
+    unsigned a = 1, bx, c, dx; __asm__ volatile("cpuid" : "+a"(a), "=b"(bx), "=c"(c), "=d"(dx));
+    if ((c >> 28) & 1) {
+        unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        check("AVX usable (OSXSAVE, XCR0 YMM)", ((c >> 27) & 1) && (lo & 6) == 6);
+        static u64 in[4] __attribute__((aligned(32))) = { 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444 };
+        static u64 res[4] __attribute__((aligned(32)));
+        __asm__ volatile("vmovdqa %0, %%ymm7" : : "m"(in));
+        S0(39);
+        for (volatile u64 i = 0; i < 300000000; i++) {}   /* long enough to be preempted */
+        __asm__ volatile("vmovdqa %%ymm7, %0" : "=m"(res));
+        check("YMM upper half survives syscall and preemption", res[2] == in[2] && res[3] == in[3] && res[0] == in[0]);
+    } else out("skip AVX (CPU has none)\n");
     /* SSE state survives syscalls */
     volatile double d = 1.5; d = d * 2.0 + 0.25; check("SSE double math", d == 3.25);
     out(fails ? "LBOX: FAILURES\n" : "LBOX: all ok\n");

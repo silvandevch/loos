@@ -69,11 +69,17 @@ impl PageBuf {
         moved |= Rc::strong_count(slot) > 1;
         (&mut Rc::make_mut(slot).0, moved)
     }
-    /// Make every present page exclusively owned (shared-memory buffers never copy-on-write).
-    pub fn unshare(&mut self) {
+    /// Make every present page exclusively owned (shared-memory buffers never copy-on-write). Returns whether
+    /// any page moved (was copied): mappings of this buffer then point at stale physical pages.
+    pub fn unshare(&mut self) -> bool {
+        let mut moved = false;
         for p in self.pages.values_mut() {
-            Rc::make_mut(p);
+            if Rc::strong_count(p) > 1 {
+                Rc::make_mut(p);
+                moved = true;
+            }
         }
+        moved
     }
     /// Physical address of page `i` and whether it may be mapped writable (exclusively owned);
     /// `None` for an untouched page (left unmapped, filled on first fault).
@@ -521,14 +527,19 @@ impl UserMem {
             return Err(ENOMEM);
         }
         self.unmap(start, len)?;
-        {
+        let moved = {
             let mut b = buf.borrow_mut();
             if !cow {
                 b.grow_to(off + len as usize); // a private view never changes the file's length
             }
-            b.unshare();
+            b.unshare()
+        };
+        // The range's old entries were queued by unmap above and the new pages fault in on first touch, so the
+        // page tables need a full rebuild only when unshare moved pages other mappings of `buf` still point at.
+        // (Rebuilding on every file mapping made each DLL a program loads cost a whole address-space walk.)
+        if moved {
+            self.version += 1;
         }
-        self.version += 1;
         self.regions.insert(start, Region { start, prot, data: PageBuf::default(), name: name.to_string(), shared: Some((buf, off, len as usize)), vfork: false, cow });
         if cow {
             self.regions.get_mut(&start).unwrap().data = PageBuf::zeroed(len);

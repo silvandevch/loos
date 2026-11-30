@@ -152,21 +152,76 @@ pub struct Thread {
     pub robust: u64,
     /// Deadline of a poll that is being re-run after a wake-up (so waking does not restart its timeout).
     pub resume_deadline: Option<u64>,
-    /// x87/SSE register state (FXSAVE image), saved and restored by the kernel around each run.
-    pub fx: Box<[u8; 512]>,
+    /// x87/SSE/AVX register state (XSAVE standard-format image: FXSAVE legacy area, header at 512, AVX at 576),
+    /// saved and restored by the kernel around each run.
+    pub fx: Box<[u8; FX_SIZE]>,
     /// CPU exception behind the signal being delivered: (vector, error code, cr2).
     pub fault: Option<(u64, u64, u64)>,
     /// `prctl(PR_SET_NAME)` name (empty: the program's file name).
     pub name: String,
 }
 
-/// Initial FPU state: x87 control word 0x37f, MXCSR 0x1f80 (all exceptions masked).
-pub fn fx_default() -> Box<[u8; 512]> {
-    let mut fx = Box::new([0u8; 512]);
+/// Size of a thread's saved FPU area: an XSAVE image for x87 | SSE | AVX (832 bytes) with room to spare.
+pub const FX_SIZE: usize = 1024;
+
+/// XSAVE features the kernel enabled for user code (bit 0 x87, 1 SSE, 2 AVX; 0 = FXSAVE only) and their image size.
+static XSTATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Record what the CPU saves (`features` as in XCR0, 0 without XSAVE): signal frames then carry the extended
+/// state the way Linux lays it out.
+pub fn set_xstate(features: u32, size: u32) {
+    XSTATE.store(u64::from(features) | u64::from(size) << 32, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// (features, image size); features 0 means FXSAVE.
+pub fn xstate() -> (u64, usize) {
+    let v = XSTATE.load(core::sync::atomic::Ordering::Relaxed);
+    (v & 0xffff_ffff, (v >> 32) as usize)
+}
+
+/// Make an XSAVE image safe and exact for XRSTOR: x87 and SSE are always taken from the legacy area (the kernel
+/// edits xmm/MXCSR there), unknown feature bits and the reserved header are cleared (they would fault in ring 0),
+/// and reserved MXCSR bits are dropped.
+pub fn fx_sanitize(fx: &mut [u8; FX_SIZE]) {
+    let mxcsr = u32::from_le_bytes(fx[24..28].try_into().unwrap()) & 0xffff;
+    fx[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    let (features, _) = xstate();
+    let bv = (u64::from_le_bytes(fx[512..520].try_into().unwrap()) | 3) & features.max(3);
+    fx[512..520].copy_from_slice(&bv.to_le_bytes());
+    fx[520..576].fill(0);
+}
+
+/// After XSAVE: components the CPU found in their initial state are not written (their bytes are stale). Fill
+/// them in, so every reader of the legacy area (signals, Prism, Win32 float returns) sees the real registers.
+pub fn fx_normalize(fx: &mut [u8; FX_SIZE]) {
+    let (features, size) = xstate();
+    if features == 0 {
+        return;
+    }
+    let bv = u64::from_le_bytes(fx[512..520].try_into().unwrap());
+    if bv & 1 == 0 {
+        fx[0..24].fill(0);
+        fx[0] = 0x7f;
+        fx[1] = 0x03;
+        fx[32..160].fill(0);
+    }
+    if bv & 2 == 0 {
+        fx[160..416].fill(0);
+    }
+    if bv & 4 == 0 && size > 576 {
+        fx[576..size.min(FX_SIZE)].fill(0);
+    }
+    fx[512..520].copy_from_slice(&(features & 7).to_le_bytes());
+}
+
+/// Initial FPU state: x87 control word 0x37f, MXCSR 0x1f80 (all exceptions masked), AVX registers zero.
+pub fn fx_default() -> Box<[u8; FX_SIZE]> {
+    let mut fx = Box::new([0u8; FX_SIZE]);
     fx[0] = 0x7f;
     fx[1] = 0x03;
     fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
     fx[28..32].copy_from_slice(&0xffffu32.to_le_bytes()); // MXCSR_MASK
+    fx[512] = 3; // XSTATE_BV: x87 + SSE from this image
     fx
 }
 
@@ -361,6 +416,10 @@ pub struct LinSystem<F: LinFs> {
     pub wayland_work_area: (u32, u32),
     procs: BTreeMap<Pid, Process>,
     threads: BTreeMap<Pid, Thread>,
+    sweeps: u64,
+    /// Page-cache paths mapped `MAP_SHARED` through a writable descriptor: their bytes may be newer than the
+    /// file's, so they are written back when no mapping uses them any more.
+    cache_writable: alloc::collections::BTreeSet<String>,
     pipes: Vec<Pipe>,
     socks: Vec<Sock>,
     next_id: Pid,
@@ -422,6 +481,8 @@ impl<F: LinFs> LinSystem<F> {
             fs,
             procs: BTreeMap::new(),
             threads: BTreeMap::new(),
+            sweeps: 0,
+            cache_writable: Default::default(),
             pipes: Vec::new(),
             socks: vec![Sock { key: Some("unix:/run/user/1000/wayland-0".into()), listening: true, ..Sock::default() }],
             page_cache: BTreeMap::new(),
@@ -494,6 +555,15 @@ impl<F: LinFs> LinSystem<F> {
 
     /// The shared page cache for `path`, created from the file's current bytes. Entries no mapping
     /// or compositor pool uses any more are dropped.
+    /// The file at `path` changed outside the cache (truncated, renamed, unlinked): forget a cached copy no
+    /// mapping uses. A mapped one stays: the mappings keep seeing the bytes they map, as before.
+    fn cache_invalidate(&mut self, path: &str) {
+        if self.page_cache.get(path).is_some_and(|b| Rc::strong_count(b) == 1) {
+            self.page_cache.remove(path);
+            self.cache_writable.remove(path);
+        }
+    }
+
     fn cached_file(&mut self, path: &str) -> Result<SharedBuf, i64> {
         self.drop_unused_cache();
         if let Some(b) = self.page_cache.get(path) {
@@ -578,9 +648,14 @@ impl<F: LinFs> LinSystem<F> {
     /// Drop page-cache entries no mapping uses any more, writing their bytes to the file first: a mapping
     /// can end without munmap (replaced by another MAP_FIXED mapping, as Wine does when it reuses a view's
     /// address), and the cache is the file's newest content.
+    ///
+    /// Entries only ever mapped read-only (libraries, DLLs, fonts: almost all of them) stay cached, like Linux's
+    /// page cache: the next process that maps them shares the same pages instead of reading the file again.
+    /// Writes, truncation, renames and unlinks keep them in step (see `cache_invalidate`).
     fn drop_unused_cache(&mut self) {
-        let unused: Vec<String> = self.page_cache.iter().filter(|(_, b)| Rc::strong_count(b) == 1).map(|(p, _)| p.clone()).collect();
+        let unused: Vec<String> = self.page_cache.iter().filter(|(p, b)| Rc::strong_count(b) == 1 && self.cache_writable.contains(*p)).map(|(p, _)| p.clone()).collect();
         for path in unused {
+            self.cache_writable.remove(&path);
             let b = self.page_cache.remove(&path).unwrap();
             let Ok(st) = self.fs.lstat(&path) else { continue }; // deleted meanwhile
             let mut bytes = vec![0u8; (st.size as usize).min(b.borrow().len())];
@@ -678,6 +753,28 @@ impl<F: LinFs> LinSystem<F> {
                 self.wayland_flush(i);
             }
         }
+    }
+
+    /// Surfaces clients asked to activate (`xdg_activation_v1`), keyed by connection.
+    pub fn take_wayland_activations(&mut self) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for (i, s) in self.socks.iter_mut().enumerate() {
+            if let Some(server) = s.wayland.as_mut() {
+                out.extend(server.take_activations().into_iter().map(|c| (i, c)));
+            }
+        }
+        out
+    }
+
+    /// Windows to drag with the mouse (`xdg_toplevel.move`), keyed by connection.
+    pub fn take_wayland_moves(&mut self) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for (i, s) in self.socks.iter_mut().enumerate() {
+            if let Some(server) = s.wayland.as_mut() {
+                out.extend(server.take_moves().into_iter().map(|c| (i, c)));
+            }
+        }
+        out
     }
 
     /// Surfaces whose windows should close, keyed by connection (role destroyed or client gone).
@@ -782,6 +879,12 @@ impl<F: LinFs> LinSystem<F> {
         self.procs.values().filter(|p| p.exit.is_none())
     }
     /// All thread ids.
+    /// Round robin: the first runnable thread after `last` (wrapping), without collecting the thread table.
+    pub fn next_runnable(&self, last: Pid) -> Option<Pid> {
+        let run = |(&t, th): (&Pid, &Thread)| (th.state == TState::Runnable).then_some(t);
+        self.threads.range(last.saturating_add(1)..).find_map(run).or_else(|| self.threads.range(..=last).find_map(run))
+    }
+
     pub fn thread_ids(&self) -> Vec<Pid> {
         self.threads.keys().copied().collect()
     }
@@ -1047,6 +1150,11 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     /// Advance the clock: fires sleep/futex timeouts.
+    /// Safety-net poller sweeps so far (each re-runs every blocked poll/epoll wait).
+    pub fn sweeps(&self) -> u64 {
+        self.sweeps
+    }
+
     pub fn advance(&mut self, ns: u64) {
         let before = self.now_ns;
         self.now_ns += ns;
@@ -1060,6 +1168,7 @@ impl<F: LinFs> LinSystem<F> {
             self.poll_sweep_ns = now;
             self.wake_pollers();
             self.drain();
+            self.sweeps += 1;
         }
         let fired: Vec<usize> = (0..self.timers.len()).filter(|&i| self.timers[i].next != 0 && self.timers[i].next > before && self.timers[i].next <= now).collect();
         if !fired.is_empty() {
@@ -1199,10 +1308,12 @@ impl<F: LinFs> LinSystem<F> {
         let r = t.regs;
         let on_alt = act.flags & 0x0800_0000 != 0 && t.altstack.1 != 0;
         let mut sp = if on_alt { t.altstack.0 + t.altstack.1 } else { r.rsp.wrapping_sub(128) };
-        // [pretcode][ucontext 8..432][siginfo 432..560][pad][fpstate 584..1096, 16-aligned]
-        sp = (sp.wrapping_sub(1104)) & !15;
+        // [pretcode][ucontext 8..432][siginfo 432..560][pad][fpstate 584.., 64-aligned for XSAVE images]
+        let (xfeatures, xsize) = xstate();
+        let fp_len = if xfeatures != 0 { xsize + 4 } else { 512 };
+        sp = (sp.wrapping_sub(584 + fp_len as u64 + 8)) & !63;
         let frame = sp.wrapping_sub(8);
-        let mut buf = vec![0u8; 1096];
+        let mut buf = vec![0u8; 584 + fp_len];
         let put = |b: &mut Vec<u8>, off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
         put(&mut buf, 0, act.restorer);
         // ucontext @8: flags, link, stack_t(sp, flags, size)
@@ -1238,7 +1349,20 @@ impl<F: LinFs> LinSystem<F> {
             buf[440..444].copy_from_slice(&code.to_le_bytes());
             put(&mut buf, 448, if sig == 11 { cr2 } else { r.rip });
         }
-        buf[584..1096].copy_from_slice(&t.fx[..]);
+        if xfeatures != 0 {
+            // As Linux: the full XSAVE image, announced by fpx_sw_bytes in the legacy area's software-reserved tail
+            // and FP_XSTATE_MAGIC2 right after it; uc_flags gets UC_FP_XSTATE.
+            buf[584..584 + xsize].copy_from_slice(&t.fx[..xsize]);
+            let sw = 584 + 464;
+            buf[sw..sw + 4].copy_from_slice(&0x4650_5853u32.to_le_bytes());
+            buf[sw + 4..sw + 8].copy_from_slice(&(xsize as u32 + 4).to_le_bytes());
+            buf[sw + 8..sw + 16].copy_from_slice(&xfeatures.to_le_bytes());
+            buf[sw + 16..sw + 20].copy_from_slice(&(xsize as u32).to_le_bytes());
+            buf[584 + xsize..588 + xsize].copy_from_slice(&0x4650_5845u32.to_le_bytes());
+            buf[8] |= 1;
+        } else {
+            buf[584..1096].copy_from_slice(&t.fx[..512]);
+        }
         let ok = p.mem.write(frame, &buf).is_ok();
         if !ok {
             self.procs.insert(pid, p);
@@ -1644,6 +1768,11 @@ impl<F: LinFs> LinSystem<F> {
             };
         }
         let acc = flags & 3;
+        // /proc/self/fd: the process's open descriptors as a directory (listed by getdents64). Programs scan it to
+        // close inherited descriptors; without it they fall back to closing every number up to RLIMIT_NOFILE.
+        if abs == "/proc/self/fd" || abs == "/proc/thread-self/fd" || abs.strip_prefix("/proc/").and_then(|r| r.strip_suffix("/fd")) == Some(p.pid.to_string().as_str()) {
+            return Ok(self.new_fd(FKind::Dir(PROC_FD_DIR.to_string()), flags));
+        }
         let kind = match abs {
             "/dev/null" => Some(FKind::Null),
             "/dev/zero" => Some(FKind::Zero),
@@ -1680,6 +1809,7 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 if flags & 0o1000 != 0 && acc != 0 {
                     self.fs.truncate(abs, 0)?;
+                    self.cache_invalidate(abs);
                 }
                 Ok(self.new_fd(FKind::Reg(abs.to_string()), flags))
             }
@@ -2198,6 +2328,9 @@ impl<F: LinFs> LinSystem<F> {
                         }
                         let at = Self::mmap_at(p, addr, len, flags)?;
                         let buf = self.cached_file(&path)?;
+                        if acc != 0 {
+                            self.cache_writable.insert(path.clone()); // may be written through this mapping
+                        }
                         let at = p.mem.map_shared_buf(at, len, prot, buf, off as usize, &path)?;
                         p.fmaps.push((at, len, path, off));
                         return ok(at as i64);
@@ -2208,7 +2341,7 @@ impl<F: LinFs> LinSystem<F> {
                     // the live cache, so it has the newest bytes and later changes show in pages this process has
                     // not written (as on Linux). Other files are copied at mmap time.
                     let path = if let FKind::Reg(path) = &self.fd(p, fd)?.borrow().kind { Some(path.clone()) } else { None };
-                    if let Some(path) = path.filter(|pa| self.page_cache.contains_key(pa)) {
+                    if let Some(path) = path {
                         let at = Self::mmap_at(p, addr, len, flags)?;
                         let buf = self.cached_file(&path)?;
                         let at = p.mem.map_private_view(at, len, prot, buf, off as usize, &path)?;
@@ -2423,12 +2556,19 @@ impl<F: LinFs> LinSystem<F> {
                 let mask = p.mem.read_u64(mc + 256)?;
                 let fpstate = p.mem.read_u64(mc + 23 * 8)?;
                 if fpstate != 0 {
-                    let mut fx = [0u8; 512];
-                    p.mem.read(fpstate, &mut fx)?;
-                    // Reserved MXCSR bits would make FXRSTOR fault in the kernel: keep the defined ones.
-                    let mxcsr = u32::from_le_bytes(fx[24..28].try_into().unwrap()) & 0xffff;
-                    fx[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-                    t.fx = Box::new(fx);
+                    let mut fx = fx_default();
+                    p.mem.read(fpstate, &mut fx[..512])?;
+                    // An XSAVE image (fpx_sw_bytes magic + MAGIC2 after it) brings the AVX state back too; a plain
+                    // FXSAVE frame leaves the upper YMM halves zero, as XRSTOR of a legacy-only image does.
+                    let (xfeatures, xsize) = xstate();
+                    let magic1 = u32::from_le_bytes(fx[464..468].try_into().unwrap());
+                    let size = u32::from_le_bytes(fx[480..484].try_into().unwrap()) as usize;
+                    fx[512..520].copy_from_slice(&3u64.to_le_bytes());
+                    if xfeatures != 0 && magic1 == 0x4650_5853 && (576..=xsize).contains(&size) && p.mem.read_u32(fpstate + size as u64).ok() == Some(0x4650_5845) {
+                        p.mem.read(fpstate + 512, &mut fx[512..size])?;
+                    }
+                    fx_sanitize(&mut fx);
+                    t.fx = fx;
                 }
                 let r = &mut t.regs;
                 [r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx, r.rsp, r.rip, r.rflags] = v;
@@ -2633,8 +2773,12 @@ impl<F: LinFs> LinSystem<F> {
                     _ => return err(ENOTDIR),
                 };
                 let mut ents = vec![(".".to_string(), 1u64, 4u8), ("..".to_string(), 1, 4)];
-                for e in self.fs.list(&path)? {
-                    ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
+                if path == PROC_FD_DIR {
+                    ents.extend(p.fds.keys().map(|n| (n.to_string(), 0x1_0000 + *n as u64, 10u8)));
+                } else {
+                    for e in self.fs.list(&path)? {
+                        ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
+                    }
                 }
                 let mut idx = f.borrow().off as usize;
                 let mut out = Vec::new();
@@ -2731,6 +2875,7 @@ impl<F: LinFs> LinSystem<F> {
                             self.fs.remove(&abs, true)?;
                         } else {
                             self.unlink(p, &abs)?;
+                            self.cache_invalidate(&abs);
                         }
                     }
                     82 | 264 => {
@@ -2738,6 +2883,8 @@ impl<F: LinFs> LinSystem<F> {
                         let (s1, s2) = (p.mem.read_cstr(p1, 4096)?, p.mem.read_cstr(p2, 4096)?);
                         let (f, t) = (self.path_for(p, d1, &s1, false)?, self.path_for(p, d2, &s2, false)?);
                         self.fs.rename(&f, &t)?;
+                        self.cache_invalidate(&f);
+                        self.cache_invalidate(&t);
                     }
                     88 => {
                         let (t, l) = (p.mem.read_cstr(a[0], 4096)?, p.mem.read_cstr(a[1], 4096)?);
@@ -2806,6 +2953,7 @@ impl<F: LinFs> LinSystem<F> {
                     }
                 }
                 self.fs.truncate(&path, a[1])?;
+                self.cache_invalidate(&path);
                 ok(0)
             }
             90 | 268 => {
@@ -3940,6 +4088,9 @@ const NOFILE_MAX: u64 = 1 << 20;
 pub const USER_CS: u16 = 0x23;
 /// See [`USER_CS`].
 pub const USER_SS: u16 = 0x1b;
+
+/// Directory-descriptor path standing for the calling process's `/proc/self/fd` (listed from its fd table).
+const PROC_FD_DIR: &str = "/proc/self/fd";
 
 fn rlimit(res: u32) -> (u64, u64) {
     // A typical desktop Linux's defaults (`ulimit -a`); programs cast some of these to int.

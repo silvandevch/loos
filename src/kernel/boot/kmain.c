@@ -24,6 +24,7 @@ extern uint32_t loos_win_boot(const uint8_t *initrd, size_t len);
 extern int32_t loos_win_gui(const uint8_t *initrd, size_t len, const char *image, uint32_t *back, int32_t w, int32_t h, const char *keys, const char *open, const char *save);
 static struct video *gui_vid;
 void gui_present(void) { video_present(gui_vid, 0, 0, gui_vid->w, gui_vid->h); }
+void gui_present_rect(int x, int y, int w, int h) { video_present(gui_vid, x, y, w, h); }
 static void cmdline_word(const char *v, char *out, size_t cap)    /* copies the value up to the next space */
 {
     size_t i = 0; if (v) while (v[i] && v[i] != ' ' && i + 1 < cap) { out[i] = v[i]; i++; }

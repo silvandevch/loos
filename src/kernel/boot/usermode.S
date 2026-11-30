@@ -6,7 +6,8 @@
  *   0 kernel rsp left by run_user   8 user rsp scratch   16 spare   24 kernel CR3   32 struct uframe *   48 entry stack top
  *
  * struct uframe (layout shared with crates/kffi/src/lin.rs): gpr[16] in x86 encoding order (rax rcx rdx rbx rsp rbp rsi rdi
- * r8-r15), vector, error, rip, cs, rflags, rsp, ss, cr3 (24 qwords), 512-byte fxsave area at offset 192 (16-byte aligned). */
+ * r8-r15), vector, error, rip, cs, rflags, rsp, ss, cr3 (24 qwords), 1024-byte XSAVE (or FXSAVE) area at offset 192
+ * (64-byte aligned). */
 .text
 .global run_user
 run_user:                               /* uint64_t run_user(struct uframe *f): returns the trap vector (0x100 = syscall) */
@@ -15,7 +16,14 @@ run_user:                               /* uint64_t run_user(struct uframe *f): 
     movq %rdi, %gs:32
     movq %cr3, %rax
     movq %rax, %gs:24
-    fxrstor 192(%rdi)
+    cmpb $0, user_xsave(%rip)
+    je 1f
+    movl user_xfeatures(%rip), %eax
+    xorl %edx, %edx
+    xrstor 192(%rdi)                    /* x87/SSE/AVX (lin.rs sanitises the header first) */
+    jmp 2f
+1:  fxrstor 192(%rdi)
+2:
     pushq 8*22(%rdi)                    /* ss */
     pushq 8*21(%rdi)                    /* rsp */
     pushq 8*20(%rdi)                    /* rflags */
@@ -61,13 +69,43 @@ usave_gprs:
     movq %rsp, %rsi
     movl $23, %ecx
     rep movsq                           /* frame -> uframe */
-    fxsave 192(%r8)
+    cmpb $0, user_xsave(%rip)
+    je 1f
+    movl user_xfeatures(%rip), %eax
+    xorl %edx, %edx
+    xsave 192(%r8)
+    jmp 2f
+1:  fxsave 192(%r8)
+2:
     movq %gs:24, %rax
     movq %rax, %cr3                     /* back on the kernel address space */
     movq %gs:0, %rsp
     popq %r15; popq %r14; popq %r13; popq %r12; popq %rbx; popq %rbp
     movq 8*16(%r8), %rax                /* vector */
     ret
+
+/* Vector 0x20, the local-APIC timer that ends a user thread's slice: from ring 3 it leaves run_user like an exception
+ * (lin.rs acknowledges it). The kernel runs with interrupts off, so a delivery in ring 0 only comes from
+ * user_timer_arm draining a stale tick: acknowledge it and carry on. */
+.global ktimer_stub
+ktimer_stub:
+    pushq $0
+    pushq $0x20
+    testb $3, 24(%rsp)
+    jnz utrap_entry
+    pushq %rax
+    movq lapic_eoi(%rip), %rax
+    testq %rax, %rax
+    jz 1f
+    movl $0, (%rax)
+1:  popq %rax
+    addq $16, %rsp
+    iretq
+
+/* Every other vector >= 0x20: spurious APIC interrupts (0xff, no EOI) and masked 8259 lines. */
+.global kignore_stub
+kignore_stub:
+    iretq
 
 .section .bss
 .balign 16

@@ -7,12 +7,13 @@
 struct ktrap_frame { uint64_t gpr[16], vector, error, rip, cs, rflags; };
 
 extern const uint64_t ktrap_stubs[32];
+extern void ktimer_stub(void), kignore_stub(void);   /* usermode.S: user preemption tick, stray interrupts */
 extern char kstack_bottom[], kstack_top[], kstack_guard[];
 extern uint64_t kgdt_tss[2];
 uint64_t user_trap_stack_top(void);
 int64_t loos_kbugcheck_dump(uint8_t *out, size_t cap, uint32_t code, const uint64_t p[4], const struct ktrap_frame *f, uint64_t cr2, const uint64_t *frames, size_t n);
 
-static struct { uint16_t lo, sel; uint8_t ist, attr; uint16_t mid; uint32_t hi, zero; } __attribute__((packed)) idt[32];
+static struct { uint16_t lo, sel; uint8_t ist, attr; uint16_t mid; uint32_t hi, zero; } __attribute__((packed)) idt[256];
 static struct video *bug_video;
 static uint8_t dump_buf[16384];
 static int in_bugcheck, test_mode;
@@ -32,8 +33,8 @@ void trap_init(const struct loos_bootinfo *bi)
     kgdt_tss[0] = (lim & 0xffff) | (b & 0xffffff) << 16 | 0x89ull << 40 | (lim >> 16 & 0xf) << 48 | (b >> 24 & 0xff) << 56;
     kgdt_tss[1] = b >> 32;
     __asm__ volatile("ltr %w0" : : "r"(0x28));
-    for (int i = 0; i < 32; i++) {
-        uint64_t h = ktrap_stubs[i];
+    for (int i = 0; i < 256; i++) {
+        uint64_t h = i < 32 ? ktrap_stubs[i] : i == 0x20 ? (uint64_t)(uintptr_t)ktimer_stub : (uint64_t)(uintptr_t)kignore_stub;
         idt[i].lo = (uint16_t)h; idt[i].mid = (uint16_t)(h >> 16); idt[i].hi = (uint32_t)(h >> 32);
         /* int3 / into may be executed by user code (debug breaks, __fastfail checks): as on Linux their gates are
          * DPL 3, so they arrive as #BP/#OF (SIGTRAP/SIGSEGV with the right trap number) instead of #GP. */

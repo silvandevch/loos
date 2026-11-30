@@ -148,6 +148,9 @@ uint64_t vm_virt_to_phys(const struct loos_bootinfo *bi, const void *p);
 
 /* user.c + usermode.S + crates/kffi/src/lin.rs: ring 3 and the Linux subsystem */
 void user_init(void);
+int user_timer_ok(void);
+void user_timer_arm(uint32_t us), user_timer_stop(void), user_timer_eoi(void);
+uint32_t user_xstate_features(void), user_xstate_size(void);
 void shellhost_set_compat(const uint8_t *initrd, size_t len);
 struct video;
 void shellhost_open(struct video *v, const char *path);         /* loos.open=: open a file like a double-click */   /* compat runtime for programs started from Files */

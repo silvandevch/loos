@@ -1379,3 +1379,52 @@ fn resolv_conf_follows_the_network_unless_a_real_one_exists() {
     sys.fs.add_file("/etc/resolv.conf", b"nameserver 127.0.0.1\n", 0o644);
     assert_eq!(read_file(&mut sys, t, "/etc/resolv.conf").as_deref(), Some("nameserver 127.0.0.1\n"));
 }
+
+#[test]
+fn proc_self_fd_lists_open_descriptors() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let path = put(&mut sys, pid, "/proc/self/fd");
+    let dfd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0o200000]); // O_DIRECTORY
+    assert!(dfd >= 0, "open /proc/self/fd: {dfd}");
+    let buf = put(&mut sys, pid, &"\0".repeat(1024));
+    let n = sc(&mut sys, pid, 217, &[dfd as u64, buf, 1024]);
+    assert!(n > 0);
+    let mut raw = vec![0u8; n as usize];
+    sys.process_mut(pid).unwrap().mem.read(buf, &mut raw).unwrap();
+    let mut names = Vec::new();
+    let mut off = 0;
+    while off < raw.len() {
+        let reclen = u16::from_le_bytes([raw[off + 16], raw[off + 17]]) as usize;
+        let name: Vec<u8> = raw[off + 19..off + reclen].iter().take_while(|&&b| b != 0).copied().collect();
+        names.push(String::from_utf8(name).unwrap());
+        off += reclen;
+    }
+    assert!(names.contains(&dfd.to_string()), "the directory's own descriptor is listed: {names:?}");
+    assert!(!names.contains(&"9".to_string()));
+}
+
+#[test]
+fn page_cache_keeps_clean_files_but_never_serves_stale_bytes() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    sys.fs.add_file("/lib/libx.so", &[b'A'; 8192], 0o644);
+    let path = put(&mut sys, pid, "/lib/libx.so");
+    let map = |sys: &mut LinSystem<loos_lin::fs::MemFs>| {
+        let fd = sc(sys, pid, 257, &[(-100i64) as u64, path, 0]) as u64;
+        let m = sc(sys, pid, 9, &[0, 8192, 1, 2, fd, 0]) as u64; // PROT_READ, MAP_PRIVATE
+        sc(sys, pid, 3, &[fd]);
+        m
+    };
+    let m = map(&mut sys);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(m, 1).unwrap(), b"A");
+    assert_eq!(sc(&mut sys, pid, 11, &[m, 8192]), 0);
+    // Rewritten from scratch (O_WRONLY|O_TRUNC) while nothing maps it: the next mapping sees the new bytes.
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0o1001]) as u64;
+    let data = put(&mut sys, pid, "B");
+    assert_eq!(sc(&mut sys, pid, 1, &[fd, data, 1]), 1);
+    sc(&mut sys, pid, 3, &[fd]);
+    let m = map(&mut sys);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(m, 1).unwrap(), b"B");
+    assert_eq!(sys.fs.file("/lib/libx.so").unwrap(), b"B", "the file itself was never overwritten from the cache");
+}

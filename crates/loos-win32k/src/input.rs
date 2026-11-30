@@ -199,6 +199,33 @@ impl Win32k {
         self.draw_menus(fb, &self.tops.clone());
     }
 
+    /// Fast path for a new frame of a window's content: when `h` is the topmost visible top-level window and no
+    /// menu is open, nothing covers its client area, so copying just that area into `fb` (holding the last full
+    /// [`compose`](Self::compose)) gives the same image. Returns the screen rectangle written, or `None` when a full
+    /// compose is needed.
+    pub fn compose_client(&self, fb: &mut [u32], h: Hwnd) -> Option<Rect> {
+        let (sw, sh) = self.screen;
+        if fb.len() < (sw * sh) as usize || self.tops.last() != Some(&h) || self.open_menu.is_some() || !self.is_window_visible(h) {
+            return None;
+        }
+        let w = self.wins.get(&h)?;
+        if !w.menu.is_empty() || w.bmp.len() < (w.cw * w.ch) as usize {
+            return None;
+        }
+        let o = self.client_origin(h);
+        let cr = Rect::new(o.x, o.y, o.x + w.cw, o.y + w.ch).intersect(&Rect::new(0, 0, sw, sh));
+        if cr.is_empty() {
+            return Some(cr);
+        }
+        for y in cr.top..cr.bottom {
+            let src = ((y - o.y) * w.cw + (cr.left - o.x)) as usize;
+            let dst = (y * sw + cr.left) as usize;
+            let n = cr.width() as usize;
+            fb[dst..dst + n].copy_from_slice(&w.bmp[src..src + n]);
+        }
+        Some(cr)
+    }
+
     fn draw_window(&mut self, fb: &mut [u32], h: Hwnd, active: bool) {
         let (sw, sh) = self.screen;
         let Some(w) = self.wins.get(&h) else { return };
