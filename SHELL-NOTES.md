@@ -2,7 +2,10 @@
 
 Read before building the LoOS Shell. Facts come from the code; file references are relative to the repo root.
 
-## The headline: there are two desktops
+## The headline: there were two desktops (merged in slice 2)
+
+Since slice 2, Wayland windows of compat programs (Linux, Wine, Prism) are shell windows (`crates/loos-shell/src/hosted.rs`):
+the compat session draws the shell desktop and routes input through it. The table below describes the state before that.
 
 | | **Native desktop** (`crates/loos-shell`) | **Compat session** (`crates/kffi/src/lin.rs` + `crates/loos-win32k`) |
 |---|---|---|

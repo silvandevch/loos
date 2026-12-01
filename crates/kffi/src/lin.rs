@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use loos_lin::fs::{LinFs, MemFs};
 use loos_lin::mem::{UserMem, PROT_EXEC, PROT_WRITE};
-use loos_lin::sys::{Delivery, LinSystem, Pid, Sys, TState};
-use loos_win32k::adjust_window_rect;
-use loos_win32k::{Hwnd, Point, Rect, SC_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE};
+use loos_lin::sys::{Delivery, LinSystem, Pid, Sys};
+use loos_shell::desktop::Desktop;
+use loos_shell::hosted::HostEvent;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
@@ -329,27 +329,6 @@ pub(crate) fn map_page(pml4: *mut u64, va: u64, pa: u64, prot: u32) -> bool {
     }
 }
 
-/// A plain arrow pointer (1 = black outline, 2 = white fill).
-fn draw_cursor(fb: &mut [u32], screen: (i32, i32), at: (i32, i32)) {
-    const ARROW: [&str; 16] = [
-        "1", "11", "121", "1221", "12221", "122221", "1222221", "12222221", "122222221", "1222222221", "12222211111", "1221221",
-        "121 1221", "11  1221", "1    1221", "     111",
-    ];
-    for (dy, row) in ARROW.iter().enumerate() {
-        for (dx, c) in row.bytes().enumerate() {
-            let (x, y) = (at.0 + dx as i32, at.1 + dy as i32);
-            if x < 0 || y < 0 || x >= screen.0 || y >= screen.1 {
-                continue;
-            }
-            let i = (y * screen.0 + x) as usize;
-            match c {
-                b'1' => fb[i] = 0xff00_0000,
-                b'2' => fb[i] = 0xffff_ffff,
-                _ => {}
-            }
-        }
-    }
-}
 
 /// The Linux layer's view of the kernel network: the NIC-backed stack and its pump.
 struct KLinNet;
@@ -372,9 +351,17 @@ struct Lin {
     prism: loos_prism::Prism,
     pml4: BTreeMap<Pid, (u64, u64)>,
     last: Pid,
+    /// Win32k desktop of the `liblooswin` bridge (LoOS API test programs); drawn over the shell while it has windows.
     desk: alloc::rc::Rc<core::cell::RefCell<loos_win32k::Win32k>>,
-    /// LoOS windows showing Wayland surfaces, keyed by (connection, wl_surface id).
-    wayland_windows: BTreeMap<(usize, u32), Hwnd>,
+    /// The LoOS shell: Wayland windows become its windows (taskbar, Alt+Tab, snap). Null when headless.
+    shell: *mut Desktop,
+    /// Shell windows showing Wayland surfaces, keyed by (connection, wl_surface id), with the title last shown.
+    wayland_windows: BTreeMap<(usize, u32), (i32, Vec<u8>)>,
+    /// Window ids handed out when headless (no shell to own them).
+    next_virtual: i32,
+    /// When the clock was last read, and the hour and minute it said (the taskbar clock).
+    clock_us: u64,
+    hm: (i32, i32),
     /// Kernel video backbuffer (`screen.0 * screen.1` pixels) or null when headless.
     back: *mut u32,
     screen: (i32, i32),
@@ -382,8 +369,6 @@ struct Lin {
     last_present_us: u64,
     /// PS/2 input is routed to Linux windows (only with a screen).
     input: bool,
-    cursor: (i32, i32),
-    buttons: u32,
     /// Held modifiers as XKB masks (Shift 1, Ctrl 4, Alt 8, Super 64) and Caps Lock (2).
     mods: u32,
     caps: bool,
@@ -414,12 +399,6 @@ struct Lin {
     lprof: [u64; 4],
     /// When the oldest key not yet followed by a new frame went to a Wayland client (input latency).
     key_at: Option<u64>,
-    /// Since the last present only this window's content changed (see `show`).
-    content_only: Option<Hwnd>,
-    /// Window being dragged by its client-drawn titlebar: (window, pointer offset x, y).
-    drag: Option<(Hwnd, i32, i32)>,
-    /// A full compose is on screen (the fast path builds on it).
-    composed: bool,
 }
 
 impl Lin {
@@ -472,58 +451,53 @@ impl Lin {
         self.sys.next_runnable(self.last)
     }
 
+    fn shell(&mut self) -> Option<&mut Desktop> {
+        // SAFETY: the shell is the kernel's single desktop object; the session is the only code using it meanwhile.
+        unsafe { self.shell.as_mut() }
+    }
+
     fn present_wayland(&mut self) {
         for (conn, frame) in self.sys.take_wayland_frames(self.back.is_null()) {
             let key = (conn, frame.surface);
-            let hwnd = if let Some(&h) = self.wayland_windows.get(&key) {
-                h
+            let title = if frame.title.is_empty() { frame.app_id.clone() } else { frame.title.clone() };
+            let win = if let Some((w, shown)) = self.wayland_windows.get_mut(&key) {
+                if *shown != title && !title.is_empty() {
+                    *shown = title.clone();
+                    let w = *w;
+                    if let Some(d) = self.shell() {
+                        d.host_title(w, &title);
+                    }
+                    w
+                } else {
+                    *w
+                }
             } else {
-                let title = core::str::from_utf8(if frame.title.is_empty() { &frame.app_id } else { &frame.title }).unwrap_or("").to_string();
-                // Toolkits draw their own titlebar and borders (we answer xdg-decoration with client-side), so the
-                // window gets no LoOS frame, as on a native Linux desktop; xdg_toplevel.move drags it.
-                let style = WS_POPUP | WS_VISIBLE;
-                let n = self.wayland_windows.len() as i32;
-                let outer = adjust_window_rect(style, false, Rect { left: 0, top: 0, right: frame.width as i32, bottom: frame.height as i32 });
-                let Ok(h) = self.desk.borrow_mut().create_window_ex(0, "LooSLinux", if title.is_empty() { "Linux application" } else { &title }, style, (40 + 24 * n).min(self.screen.0 - (outer.right - outer.left)).max(0), (40 + 24 * n).min(self.screen.1 - (outer.bottom - outer.top)).max(0), outer.right - outer.left, outer.bottom - outer.top, 0, 0, 0) else { continue };
-                if self.wayland_windows.is_empty() {
-                    self.show_console = false; // the app is up: give it the screen (F12 brings the log back)
+                let name = if title.is_empty() { &b"Linux application"[..] } else { &title[..] };
+                let (fw, fh) = (frame.width as i32, frame.height as i32);
+                let win = match self.shell() {
+                    Some(d) => d.host_open(name, fw, fh, frame.toplevel, None),
+                    None => {
+                        self.next_virtual += 1;
+                        self.next_virtual
+                    }
+                };
+                if win == 0 {
+                    continue;
                 }
-                self.wayland_windows.insert(key, h);
-                self.composed = false; // new frame and title: full compose
+                self.wayland_windows.insert(key, (win, title.clone()));
                 if frame.toplevel {
-                    // A new top-level window gets the focus, like on any desktop.
-                    self.desk.borrow_mut().set_active_window(h);
                     let surface = frame.surface;
-                    self.sys.wayland_input(conn, |w| w.keyboard_focus(surface));
+                    self.sys.wayland_input(conn, |w| w.keyboard_focus(surface)); // a new top-level window has the focus
                 }
-                let o = self.desk.borrow().client_to_screen(h, Point { x: 0, y: 0 }).unwrap_or_default();
+                let at = self.shell().and_then(|d| d.comp.get(win).map(|w| (w.rect.x, w.rect.y))).unwrap_or((0, 0));
                 // SAFETY: monotonic clock.
                 let ms = (unsafe { time_us() } - self.started_us) / 1000;
-                say(&alloc::format!("lin: wayland window \"{title}\" {}x{} client at {},{} after {ms} ms\n", frame.width, frame.height, o.x, o.y));
-                h
+                say(&alloc::format!("lin: wayland window \"{}\" {}x{} client at {},{} after {ms} ms\n", String::from_utf8_lossy(name), fw, fh, at.0, at.1));
+                win
             };
-            {
-                // Follow client-side resizes: keep the client area equal to the buffer.
-                let mut d = self.desk.borrow_mut();
-                if let (Ok(c), Ok(w)) = (d.get_client_rect(hwnd), d.get_window_rect(hwnd)) {
-                    let (dw, dh) = (frame.width as i32 - (c.right - c.left), frame.height as i32 - (c.bottom - c.top));
-                    if dw != 0 || dh != 0 {
-                        let (nw, nh) = (w.right - w.left + dw, w.bottom - w.top + dh);
-                        // Keep the grown window on screen (a maximized client fills the work area).
-                        let (x, y) = (w.left.min(self.screen.0 - nw).max(0), w.top.min(self.screen.1 - nh).max(0));
-                        d.move_window(hwnd, x, y, nw, nh).ok();
-                        self.composed = false;
-                    }
-                }
-                d.import_window_pixels(hwnd, frame.width as i32, frame.height as i32, &frame.pixels);
+            if let Some(d) = self.shell() {
+                d.host_frame(win, frame.width as i32, frame.height as i32, &frame.pixels);
             }
-            // Only this window's content changed (the common case: an app animating or typing): show() can copy
-            // just its client area. Anything else that set `dirty` needs the full desktop.
-            self.content_only = match (self.dirty, self.content_only) {
-                (false, _) => Some(hwnd),
-                (true, Some(h)) if h == hwnd => Some(hwnd),
-                _ => None,
-            };
             self.dirty = true;
             self.frames_shown += 1;
             if let Some(t) = self.key_at.take() {
@@ -532,37 +506,37 @@ impl Lin {
             }
         }
         for key in self.sys.take_wayland_moves() {
-            if let Some(&h) = self.wayland_windows.get(&key) {
-                if self.buttons & 1 != 0 {
-                    let r = self.desk.borrow().get_window_rect(h).unwrap_or_default();
-                    self.drag = Some((h, self.cursor.0 - r.left, self.cursor.1 - r.top));
+            if let Some(&(w, _)) = self.wayland_windows.get(&key) {
+                if let Some(d) = self.shell() {
+                    d.host_begin_move(w);
                 }
             }
         }
         for (conn, surface) in self.sys.take_wayland_activations() {
-            // Activation names the wl_surface; our windows are keyed by the window's root surface, and that is
-            // what xdg toplevels pass. Raise and focus it.
-            if let Some(&h) = self.wayland_windows.get(&(conn, surface)) {
-                self.desk.borrow_mut().set_active_window(h);
-                self.sys.wayland_input(conn, |w| w.keyboard_focus(surface));
+            // Activation names the window's root surface (what xdg toplevels pass): raise and focus it.
+            if let Some(&(w, _)) = self.wayland_windows.get(&(conn, surface)) {
+                if let Some(d) = self.shell() {
+                    d.host_activate(w);
+                }
+                self.sys.wayland_input(conn, |s| s.keyboard_focus(surface));
                 self.dirty = true;
-                self.composed = false;
             }
         }
         let mut gone = self.sys.take_wayland_closed();
         gone.extend(self.wayland_windows.keys().filter(|k| !self.sys.wayland_alive(k.0)).copied());
         for key in gone {
-            if let Some(h) = self.wayland_windows.remove(&key) {
-                self.desk.borrow_mut().destroy_window(h).ok();
+            if let Some((w, _)) = self.wayland_windows.remove(&key) {
+                if let Some(d) = self.shell() {
+                    d.host_close(w);
+                }
                 self.dirty = true;
-                self.composed = false;
             }
         }
         self.show();
     }
 
-    /// Route PS/2 input: the mouse drives the window manager (activation, dragging, close
-    /// buttons) and becomes Wayland pointer events on Linux windows; keys go to the active one.
+    /// PS/2 input goes to the shell, which applies its shortcuts and hands the rest to the focused window;
+    /// what reached a Wayland window becomes Wayland events.
     fn poll_input(&mut self) {
         if !self.input {
             return;
@@ -574,39 +548,17 @@ impl Lin {
             any = true;
             if ev.ty == 2 {
                 self.input_stats[0] += 1;
-                self.cursor = ((self.cursor.0 + ev.dx).clamp(0, self.screen.0 - 1), (self.cursor.1 + ev.dy).clamp(0, self.screen.1 - 1));
-                if let Some((h, ox, oy)) = self.drag {
-                    // Interactive move: the window follows the pointer until the button goes up.
-                    if ev.buttons & 1 == 0 {
-                        self.drag = None;
-                    } else {
-                        let mut d = self.desk.borrow_mut();
-                        if let Ok(r) = d.get_window_rect(h) {
-                            d.move_window(h, self.cursor.0 - ox, self.cursor.1 - oy, r.right - r.left, r.bottom - r.top).ok();
-                        }
-                    }
-                    self.buttons = ev.buttons;
-                    self.dirty = true;
-                    self.composed = false;
-                    continue;
+                if let Some(d) = self.shell() {
+                    d.pointer(ev.dx, ev.dy, ev.buttons);
                 }
-                let mut d = self.desk.borrow_mut();
-                d.inject_mouse_move(self.cursor.0, self.cursor.1);
-                for (bit, b) in [(1u32, 0u32), (2, 1), (4, 2)] {
-                    if (ev.buttons ^ self.buttons) & bit != 0 {
-                        d.inject_mouse_button(b, ev.buttons & bit != 0);
-                    }
-                }
-                self.buttons = ev.buttons;
-                self.dirty = true;
-                self.composed = false;
             } else {
                 self.input_stats[1] += 1;
                 self.key(ev.key, ev.down != 0);
             }
+            self.dirty = true;
         }
         if any {
-            self.route_window_messages();
+            self.route_host_events();
         }
     }
 
@@ -615,7 +567,6 @@ impl Lin {
             if down {
                 self.show_console = !self.show_console; // F12: console panel on/off
                 self.dirty = true;
-                self.composed = false;
             }
             return;
         }
@@ -634,54 +585,47 @@ impl Lin {
         if code == 58 && down {
             self.caps = !self.caps;
         }
-        let active = self.desk.borrow().get_active_window();
-        let Some(&(conn, surface)) = self.wayland_windows.iter().find(|(_, &h)| h == active).map(|(k, _)| k) else { return };
+        if let Some(d) = self.shell() {
+            d.key_evdev(code, down);
+        }
+    }
+
+    /// What the user did to Wayland windows (through the shell) becomes Wayland events.
+    fn route_host_events(&mut self) {
+        let Some(d) = (unsafe { self.shell.as_mut() }) else { return };
         // SAFETY: monotonic clock.
         let ms = (unsafe { time_us() } / 1000) as u32;
         let (mods, lock) = (self.mods, if self.caps { 2 } else { 0 });
-        self.input_stats[3] += 1;
-        if self.key_at.is_none() {
-            // SAFETY: monotonic clock.
-            self.key_at = Some(unsafe { time_us() });
-        }
-        self.sys.wayland_input(conn, |w| {
-            w.keyboard_focus(surface);
-            w.key(code, down, (mods, 0, lock), ms);
-        });
-    }
-
-    /// Turn window-manager messages queued for Linux windows into Wayland events.
-    fn route_window_messages(&mut self) {
-        // SAFETY: monotonic clock.
-        let ms = (unsafe { time_us() } / 1000) as u32;
-        let wins: Vec<((usize, u32), Hwnd)> = self.wayland_windows.iter().map(|(k, h)| (*k, *h)).collect();
-        for ((conn, surface), h) in wins {
-            loop {
-                let Some(m) = self.desk.borrow_mut().peek_message(h, 0, 0, true) else { break };
-                let (x, y) = ((m.lparam & 0xffff) as i16 as i32, ((m.lparam >> 16) & 0xffff) as i16 as i32);
-                let button = match m.message {
-                    WM_LBUTTONDOWN | WM_LBUTTONUP => Some(0x110),
-                    WM_RBUTTONDOWN | WM_RBUTTONUP => Some(0x111),
-                    WM_MBUTTONDOWN | WM_MBUTTONUP => Some(0x112),
-                    _ => None,
-                };
-                let pressed = matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
-                if m.message != WM_PAINT {
-                    self.input_stats[2] += 1;
-                }
-                match m.message {
-                    WM_MOUSEMOVE => self.sys.wayland_input(conn, |w| w.pointer_motion(surface, x, y, ms)),
-                    _ if button.is_some() => self.sys.wayland_input(conn, |w| {
-                        w.pointer_motion(surface, x, y, ms);
-                        w.pointer_button(button.unwrap(), pressed, ms);
-                    }),
-                    // The pixels come from the client's buffer: nothing to repaint, and an unvalidated
-                    // window would get WM_PAINT forever.
-                    WM_PAINT => {
-                        self.desk.borrow_mut().validate_rect(h).ok();
+        let wins: Vec<((usize, u32), i32)> = self.wayland_windows.iter().map(|(k, (w, _))| (*k, *w)).collect();
+        for ((conn, surface), win) in wins {
+            while let Some(e) = d.host_event(win) {
+                match e {
+                    HostEvent::Motion { x, y } => self.sys.wayland_input(conn, |w| w.pointer_motion(surface, x, y, ms)),
+                    HostEvent::Button { x, y, code, down } => {
+                        self.input_stats[2] += 1;
+                        self.sys.wayland_input(conn, |w| {
+                            w.pointer_motion(surface, x, y, ms);
+                            w.pointer_button(code, down, ms);
+                        });
                     }
-                    WM_SYSCOMMAND if m.wparam & 0xfff0 == SC_CLOSE => self.sys.wayland_input(conn, |w| w.close(surface)),
-                    _ => {}
+                    HostEvent::Key { code, down } => {
+                        self.input_stats[3] += 1;
+                        if self.key_at.is_none() {
+                            // SAFETY: monotonic clock.
+                            self.key_at = Some(unsafe { time_us() });
+                        }
+                        self.sys.wayland_input(conn, |w| {
+                            w.keyboard_focus(surface);
+                            w.key(code, down, (mods, 0, lock), ms);
+                        });
+                    }
+                    HostEvent::Focus(true) => self.sys.wayland_input(conn, |w| w.keyboard_focus(surface)),
+                    HostEvent::Focus(false) => {}
+                    HostEvent::Resize { w, h } => {
+                        let max = d.comp.get(win).is_some_and(|wd| wd.flags & loos_shell::compositor::WF_MAXIMIZED != 0);
+                        self.sys.wayland_input(conn, |s| s.resize(surface, w.max(1) as u32, h.max(1) as u32, max));
+                    }
+                    HostEvent::Close => self.sys.wayland_input(conn, |w| w.close(surface)),
                 }
             }
         }
@@ -818,42 +762,53 @@ impl Lin {
         }
     }
 
-    /// Compose the desktop onto the screen (at most ~60 times a second).
+    /// Draw the shell (with the program windows in it) onto the screen, at most ~60 times a second.
     fn show(&mut self) {
         // SAFETY: monotonic clock.
         let now = unsafe { time_us() };
-        // A console-only change redraws at most 4 times a second (window changes still get ~60).
         if self.show_console && console_changed() && now.saturating_sub(self.last_present_us) >= 250_000 {
-            self.dirty = true;
+            self.dirty = true; // a console-only change redraws at most 4 times a second
         }
-        if !self.dirty || self.back.is_null() || now.saturating_sub(self.last_present_us) < 16_000 {
+        if self.back.is_null() || self.shell.is_null() || now.saturating_sub(self.last_present_us) < 16_000 {
             return;
         }
-        // SAFETY: the kernel owns a writable `w * h` backbuffer for the whole run.
-        let frame = unsafe { core::slice::from_raw_parts_mut(self.back, (self.screen.0 * self.screen.1) as usize) };
-        let only = self.content_only.take();
-        if let Some(r) = only.filter(|_| !self.show_console && self.composed).and_then(|h| self.desk.borrow().compose_client(frame, h)) {
-            if self.input {
-                draw_cursor(frame, self.screen, self.cursor);
+        if now.saturating_sub(self.clock_us) >= 1_000_000 {
+            self.clock_us = now;
+            // SAFETY: plain C accessor (CMOS clock as Unix seconds).
+            let t = unsafe { rtc_unix() } % 86_400;
+            self.hm = ((t / 3600) as i32, (t / 60 % 60) as i32);
+        }
+        let (h, m) = self.hm;
+        let bridge = !self.desk.borrow().top_levels().is_empty();
+        let overlay = self.show_console || bridge;
+        let Some(d) = (unsafe { self.shell.as_mut() }) else { return };
+        d.tick((now / 1000) as u32, h, m); // the same clock the desktop host uses
+        self.route_host_events(); // the tick may have moved or resized windows
+        let Some(d) = (unsafe { self.shell.as_mut() }) else { return };
+        if overlay {
+            if !self.dirty {
+                return;
+            }
+            d.render_all();
+            // SAFETY: the kernel owns a writable `w * h` backbuffer for the whole run.
+            let frame = unsafe { core::slice::from_raw_parts_mut(self.back, (self.screen.0 * self.screen.1) as usize) };
+            if bridge {
+                self.desk.borrow_mut().compose(frame);
+            }
+            if self.show_console {
+                draw_console(frame, self.screen);
+            }
+            // SAFETY: plain kernel call; gui_vid was set before the session.
+            unsafe { gui_present() };
+        } else {
+            let r = d.render();
+            if r.w <= 0 || r.h <= 0 {
+                self.dirty = false;
+                return;
             }
             // SAFETY: plain kernel call; the rectangle lies on screen.
-            unsafe { gui_present_rect(r.left, r.top, r.right - r.left, r.bottom - r.top) };
-            self.presents += 1;
-            self.sys.wayland_presented();
-            self.dirty = false;
-            self.last_present_us = now;
-            return;
+            unsafe { gui_present_rect(r.x, r.y, r.w, r.h) };
         }
-        self.composed = true;
-        self.desk.borrow_mut().compose(frame);
-        if self.show_console {
-            draw_console(frame, self.screen);
-        }
-        if self.input {
-            draw_cursor(frame, self.screen, self.cursor);
-        }
-        // SAFETY: plain kernel call; gui_vid was set before loos_lin_boot.
-        unsafe { gui_present() };
         self.presents += 1;
         // The frames are on screen now: Wayland clients may draw their next one.
         self.sys.wayland_presented();
@@ -1182,6 +1137,20 @@ pub unsafe extern "C" fn loos_lin_boot(
     session(fs, argv, back, width, height).0
 }
 
+/// Memory for the desktop when the session brings it up (lives as long as the kernel).
+unsafe extern "C" fn shell_alloc(bytes: usize, _: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    match core::alloc::Layout::from_size_align(bytes.max(1), 64) {
+        // SAFETY: non-zero-sized layout.
+        Ok(l) => unsafe { alloc::alloc::alloc_zeroed(l) as *mut core::ffi::c_void },
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// What a maximized Wayland window may fill: the shell's work area (the screen minus the taskbar).
+fn lin_set_work_area(sys: &mut LinSystem<MemFs>, w: i32, h: i32) {
+    sys.wayland_work_area = (w.max(1) as u32, h.max(1) as u32);
+}
+
 /// The compat runtime's root file system from the boot module (`initrd`): the Linux root, Wine's prefix in
 /// /home/.wine and macOS bundles in /Applications. Contents stay borrowed from the module until written.
 pub(crate) fn rootfs(tar: &'static [u8]) -> MemFs {
@@ -1229,9 +1198,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     sys.trace_proc = trace_proc;
     if !back.is_null() {
         sys.wayland_screen = (width.max(1) as u32, height.max(1) as u32);
-        // A maximized window's client area: the screen minus the frame the window manager adds.
-        let f = adjust_window_rect(WS_OVERLAPPEDWINDOW | WS_VISIBLE, false, Rect { left: 0, top: 0, right: 0, bottom: 0 });
-        sys.wayland_work_area = ((width - (f.right - f.left)).max(1) as u32, (height - (f.bottom - f.top)).max(1) as u32);
+        sys.wayland_work_area = sys.wayland_screen; // until the shell says (below)
     }
     sys.stdin_eof = true;
     // SAFETY: plain C accessor (CMOS clock as Unix seconds).
@@ -1291,12 +1258,41 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
             return (-1, core::mem::take(&mut sys.fs));
         }
     };
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), wayland_windows: BTreeMap::new(), back, screen: (screen_w, screen_h), dirty: false, last_present_us: 0, input: !back.is_null(), cursor: (screen_w / 2, screen_h / 2), buttons: 0, mods: 0, caps: false, show_console: true, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, content_only: None, drag: None, composed: false };
+    // The program's windows live on the LoOS desktop. Started from the desktop, the shell is already up; booted
+    // straight into a program (`loos.lin=`), the session brings the desktop up itself.
+    let (shell, from_desktop) = if back.is_null() {
+        (core::ptr::null_mut(), false)
+    } else {
+        let d = loos_shell::desktop::desktop_instance();
+        // SAFETY: the kernel's single desktop object; nothing else runs while the session does.
+        let dr = unsafe { &mut *d };
+        if dr.back_buffer() == back {
+            (d, true)
+        } else if dr.init(back, screen_w, screen_h, 0, shell_alloc, core::ptr::null_mut()) {
+            (d, false)
+        } else {
+            say("lin: cannot start the desktop at this screen size: windows are not shown\n");
+            (core::ptr::null_mut(), false)
+        }
+    };
+    if let Some(d) = unsafe { shell.as_ref() } {
+        let wa = d.comp.work_area;
+        lin_set_work_area(&mut sys, wa.w, wa.h);
+    }
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None };
     if lin.input {
         // SAFETY: polled i8042 setup, as the desktop does.
         unsafe { ps2_init() };
     }
     let st = lin.run(pid);
+    // The program is gone: so are its windows.
+    let wins: Vec<i32> = lin.wayland_windows.values().map(|(w, _)| *w).collect();
+    if let Some(d) = lin.shell() {
+        for w in wins {
+            d.host_close(w);
+        }
+    }
+    lin.wayland_windows.clear();
     if !lin.sys.missing.is_empty() {
         say("lin: unimplemented syscalls:");
         for (nr, n) in &lin.sys.missing {

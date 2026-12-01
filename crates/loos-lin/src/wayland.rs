@@ -285,6 +285,15 @@ impl Server {
         }
     }
 
+    /// The window manager gave the toplevel showing `surface` this size (snap, maximize, restore): send a configure so
+    /// the client draws at it. `maximized` adds the maximized state (toolkits then drop their resize margins).
+    pub fn resize(&mut self, surface: u32, w: u32, h: u32, maximized: bool) {
+        let Some(top) = self.objects.get(&surface).and_then(|o| o.surf.as_ref()).and_then(|s| s.role_top) else { return };
+        if let Some(xdg) = self.objects.get(&top).and_then(|o| o.surface) {
+            self.configure_toplevel_as(xdg, top, (w, h), maximized.then_some(1));
+        }
+    }
+
     /// Ask the toplevel showing `surface` to close (the user clicked the window's close button).
     pub fn close(&mut self, surface: u32) {
         if let Some(top) = self.objects.get(&surface).and_then(|o| o.surf.as_ref()).and_then(|s| s.role_top) {

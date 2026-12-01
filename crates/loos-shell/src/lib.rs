@@ -22,6 +22,7 @@ pub mod font;
 pub mod filemgr;
 /// Generated Inter outline tables and the `loos_font_*` C statics.
 pub mod font_data;
+pub mod hosted;
 pub mod installer;
 pub mod inventory;
 pub mod launcher;

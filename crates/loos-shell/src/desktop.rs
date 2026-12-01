@@ -7,7 +7,7 @@
 use crate::apphost::{AppWindow, FrameFn};
 use crate::backend::{cfg_set_bool, cfg_set_int, ShellBackend};
 use crate::backend_mem::MemBackend;
-use crate::compositor::{Compositor, MOD_ALT, MOD_CTRL, MOD_SUPER, WF_NOCHROME, WF_NORESIZE, WF_NOTASKBAR};
+use crate::compositor::{Compositor, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, WF_NOCHROME, WF_NORESIZE, WF_NOTASKBAR};
 use crate::draw::Rect;
 use crate::ffi::{c_bytes, Fb};
 use crate::filemgr::ShellFilemgr;
@@ -77,6 +77,12 @@ pub struct Desktop {
     pub night: i32,
     /// Where the compat runtime's file system is mounted ("/programs"); programs run from there.
     pub compat_prefix: [u8; 32],
+    /// Windows of programs outside the shell ([`crate::hosted`]). Boxed so all-zero is `None`.
+    pub hosted: Option<Box<alloc::vec::Vec<crate::hosted::Hosted>>>,
+    /// Modifiers held on the evdev keyboard path ([`Desktop::key_evdev`]): `MOD_*` bits.
+    pub evdev_mods: u32,
+    /// Super is held and no other key was pressed since: releasing it opens Start (Super+arrow must not).
+    pub super_alone: bool,
     /// The `[shell]` text last handed to the host by [`Desktop::take_config`]. Boxed so all-zero is `None`
     /// (guaranteed for `Option<Box<_>>`; a zeroed `Option<Vec<_>>` is not `None`: Vec keeps its niche in the capacity).
     pub cfg_saved: Option<Box<alloc::vec::Vec<u8>>>,
@@ -230,6 +236,11 @@ impl Desktop {
         unsafe { Box::new_zeroed().assume_init() }
     }
 
+    /// The back buffer the desktop draws into (null before `init`).
+    pub fn back_buffer(&self) -> *mut u32 {
+        if self.mode == MODE_NORMAL { self.fb.px } else { core::ptr::null_mut() }
+    }
+
     /// One line to the host log (serial on the kernel).
     fn say(&self, msg: &str) {
         if let Some(log) = self.log {
@@ -261,6 +272,7 @@ impl Desktop {
     fn reset(&mut self) {
         drop(self.mem.take());
         drop(self.cfg_saved.take());
+        drop(self.hosted.take());
         let (log, aux) = (self.log, self.aux);
         // SAFETY: all-zero is a valid Desktop; `mem` was just taken.
         unsafe { core::ptr::write_bytes(self as *mut Desktop, 0, 1) };
@@ -651,29 +663,78 @@ impl Desktop {
     }
 
     pub fn key(&mut self, key: u32, ch: u32, mods: u32, down: bool) {
+        if self.shortcut(key, ch, mods, down) {
+            return;
+        }
+        self.comp.key(key, down, mods);
+        if down && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
+            self.comp.char_event(ch);
+        }
+    }
+
+    /// A key as a Linux evdev code (what the compat session reads from the keyboard): shell shortcuts first, then
+    /// the focused window. Hosted windows get the evdev code itself; shell windows get the shell key and character.
+    pub fn key_evdev(&mut self, code: u32, down: bool) {
+        let bit = match code {
+            42 | 54 => MOD_SHIFT,
+            29 | 97 => MOD_CTRL,
+            56 | 100 => MOD_ALT,
+            125 | 126 => MOD_SUPER,
+            _ => 0,
+        };
+        if down { self.evdev_mods |= bit } else { self.evdev_mods &= !bit }
+        let mods = self.evdev_mods;
+        let (key, ch) = crate::hosted::evdev_to_shell(code, mods & MOD_SHIFT != 0);
+        if key != 0 && self.shortcut(key, ch, mods, down) {
+            return;
+        }
+        if self.host_key(code, down) {
+            self.comp.kbd_mods = mods;
+            return;
+        }
+        if key != 0 {
+            self.key(key, ch, mods, down);
+        } else {
+            self.comp.kbd_mods = mods;
+        }
+    }
+
+    /// Taskbar, Start and window-manager keys. True when the shell used the key.
+    fn shortcut(&mut self, key: u32, ch: u32, mods: u32, down: bool) -> bool {
+        if self.mode != MODE_NORMAL {
+            return false;
+        }
+        if key == crate::compositor::KEY_SUPER {
+            // Start opens when Super is released on its own, so Super+arrow and friends never flash it open
+            let open = !down && self.super_alone;
+            self.super_alone = down;
+            if !open {
+                return true;
+            }
+        } else if down {
+            self.super_alone = false;
+        }
+        if !down && key != crate::compositor::KEY_SUPER {
+            return false;
+        }
         let (c, tb, wm) = (&mut self.comp as *mut Compositor, &mut self.taskbar as *mut ShellTaskbar, &mut self.wm as *mut ShellWm);
         // SAFETY: as in `pointer`.
         unsafe {
-            if down && self.mode == MODE_NORMAL {
-                let was_open = self.launcher.open;
-                if crate::taskbar::taskbar_key(tb, c, key, true, mods) {
-                    // modal while the launcher is open: it also gets the typed character
-                    if was_open && self.launcher.open && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
-                        crate::launcher::launcher_char(&mut self.launcher, ch);
-                        (*c).damage_all();
-                    }
-                    return;
+            let was_open = self.launcher.open;
+            if crate::taskbar::taskbar_key(tb, c, key, true, mods) {
+                // modal while the launcher is open: it also gets the typed character
+                if was_open && self.launcher.open && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
+                    crate::launcher::launcher_char(&mut self.launcher, ch);
+                    (*c).damage_all();
                 }
-                if crate::wm::wm_key(wm, key, true, mods) {
-                    cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling); // Super+T flips it: keep the key in step
-                    return;
-                }
+                return true;
             }
-            (*c).key(key, down, mods);
-            if down && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
-                (*c).char_event(ch);
+            if crate::wm::wm_key(wm, key, true, mods) {
+                cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling); // Super+T flips it: keep the key in step
+                return true;
             }
         }
+        false
     }
 
     pub fn tick(&mut self, now_ms: u32, hour: i32, minute: i32) {
