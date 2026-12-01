@@ -17,7 +17,7 @@ M_EDGEDIM, EM_EDGEDIM = mat_emit("PanelEdge", srgb("#2F7BFF"), 1.9)
 M_PED, _ = mat_pbr("Pedestal", srgb("#101725"), metal=0.85, rough=0.24)
 
 
-def mat_seq(name, first, count, offset, strength=1.25):
+def mat_seq(name, first, count, start, strength=1.25):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -33,16 +33,16 @@ def mat_seq(name, first, count, offset, strength=1.25):
     tex.extension = "CLIP"
     tex.interpolation = "Linear"
     iu = tex.image_user
-    iu.frame_start = 1
-    iu.frame_offset = offset
+    iu.frame_start = start
+    iu.frame_offset = 0
     iu.frame_duration = count
     iu.use_auto_refresh = True
     iu.use_cyclic = False
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Base Color"].default_value = (0, 0, 0, 1)
     nt.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
     nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
     bsdf.inputs["Emission Strength"].default_value = strength
-    bsdf.inputs["Roughness"].default_value = 0.55
+    bsdf.inputs["Roughness"].default_value = 0.85
     bsdf.inputs["Metallic"].default_value = 0.0
     nt.links.new(bsdf.outputs[0], out.inputs[0])
     m.blend_method = "BLEND"
@@ -108,8 +108,8 @@ def screen_plate(name, mat, yoff=-0.0052, w=0.317, h=0.1975):
     return p
 
 
-M_SYNC, _ = mat_seq("SyncUI", os.path.join(CLIP_DIR, "sync", "f0001.png"), 168, 0, 1.3)
-M_BOOT, _ = mat_seq("BootUI", os.path.join(CLIP_DIR, "boot", "f0001.png"), 50, 1 - 239, 1.25)
+M_SYNC, _ = mat_seq("SyncUI", os.path.join(CLIP_DIR, "sync", "f0001.png"), 168, 1, 1.3)
+M_BOOT, _ = mat_seq("BootUI", os.path.join(CLIP_DIR, "boot", "f0001.png"), 50, 239, 1.25)
 M_HERO, _t, _b = mat_tex("HeroDesktop", os.path.join(CLIP_DIR, "desktop.png"), strength=1.2)
 SYNC_P = screen_plate("ScreenSync", M_SYNC)
 BOOT_P = screen_plate("ScreenBoot", M_BOOT, yoff=-0.0053)
@@ -144,7 +144,7 @@ for k, (clip, label) in enumerate(PANEL_SPECS):
     rig.location = (0, 0, 1.45)
     slab = cube(f"PanelSlab{k}", (1.19, 0.058, 1.455), (0, 0, 0), M_SLAB, bevel=0.030, parent=rig)
     mat, bsdf = mat_seq(f"PanelUI{k}", os.path.join(CLIP_DIR, clip, "f0001.png"),
-                        P_LEN, 1 - start, 1.22)
+                        P_LEN, start, 1.10)
     scr = plane(f"PanelScreen{k}", PANEL_W, PANEL_H, (0, -0.0345, 0), mat,
                 rot=(math.radians(90), 0, 0))
     scr.parent = rig
@@ -177,18 +177,19 @@ core_ring = torus("CoreRing", 0.34, 0.010, (0, -2.55, 0.55), M_BLUE,
 core_light = point_light("CoreLight", (0, -2.5, 0.55), 26, (0.45, 0.7, 1.0), radius=0.5)
 REVEAL_DUST = build_dust("DustReveal", 90, (0, 0, 0.8), (2.6, 2.0, 1.6), size=0.0045)
 
-pedestal = cube("Pedestal", (1.5, 1.5, 0.10), (0, 0, -0.06), M_PED, bevel=0.02)
+pedestal = cube("Pedestal", (1.15, 1.15, 0.10), (0, 0, -0.06), M_PED, bevel=0.02)
 ped_ring = torus("PedRing", 0.82, 0.008, (0, 0, -0.005), M_BLUE, rot=(0, 0, 0), maj=96, mnr=6)
 
 mini_rig = link(bpy.data.objects.new("MiniRig", None))
-mini_rig.location = (0, 0, 0.5)
+mini_rig.location = (0, 0, 0.27)
 MINIS = []
 for k, (clip, label) in enumerate(PANEL_SPECS):
-    m, _t, _b = mat_tex(f"MiniMat{k}", os.path.join(CLIP_DIR, f"mini_{clip}.png"), strength=1.15)
-    a = -0.62 + k * 0.31
-    p = plane(f"Mini{k}", 0.34, 0.425,
-              (math.sin(a) * 1.55, 0.92 - abs(a) * 0.18, (k % 2) * 0.34 - 0.10),
-              m, rot=(math.radians(90), 0, a * 0.55))
+    m, _t, _b = mat_tex(f"MiniMat{k}", os.path.join(CLIP_DIR, f"mini_{clip}.png"), strength=1.1)
+    a = -0.92 + k * 0.46
+    p = plane(f"Mini{k}", 0.355, 0.444,
+              (math.sin(a) * 0.82, 0.62 + math.cos(a) * 0.12,
+               0.30 + math.cos(a) * 0.30 - 0.06),
+              m, rot=(math.radians(90), 0, a * 0.5))
     p.parent = mini_rig
     MINIS.append((p, k))
 
@@ -247,14 +248,21 @@ def vis(objs, intervals):
             ob.keyframe_insert("hide_render", frame=f)
 
 
-stage_objs = with_children([laptop, beam, beam_glow, cloud, cloud_core, ring_rig,
+for _o in bpy.data.objects:
+    if _o.name.startswith("Cage"):
+        _o.hide_render = True
+beam_glow.hide_render = True
+stage_objs = with_children([laptop, beam, cloud, cloud_core,
                             shock, shock2, dust, key, rim, top, front, flash])
 stage_objs += [stage_floor, backdrop]
 vis(stage_objs, [(1, 280)])
-vis([laptop, stage_floor, backdrop, pedestal, ped_ring], [(1, 280), (REV_A, REV_B)])
+vis(with_children([laptop]), [(1, 280), (REV_A, REV_B)])
+vis([stage_floor, backdrop, pedestal, ped_ring], [(1, 280), (REV_A, REV_B)])
+vis(with_children([ring_rig]), [(1, 280)])
 vis(with_children([vault_floor]), [(REV_A, REV_B)])
 vis(with_children([pedestal, ped_ring]), [(REV_A, REV_B)])
-vis([core, core_ring, core_light], [(REV_A, REV_B)])
+for _o in (core, core_ring, core_light):
+    _o.hide_render = True
 vis([REVEAL_DUST], [(REV_A, REV_B)])
 vis([TOUR_DUST], [(281, TOUR_END)])
 vis(with_children([tour]), [(281, TOUR_END)])
@@ -293,12 +301,12 @@ bake_socket(EM_EDGE.inputs[1], range(1, 14),
 # beam ignition + cut
 bake_scale(beam, range(1, 20), lambda f: (1, 1, lerp(0.02, 2.56, ease_out((f - 1) / 15))))
 bake_scale(beam_glow, range(1, 20), lambda f: (5.0, 5.0, lerp(0.02, 2.56, ease_out((f - 1) / 15))))
-bake_socket(EM_BEAM.inputs[1], range(1, 20), lambda f: lerp(0, 9, smooth((f - 1) / 11)))
-bake_socket(BEAMG_STR, range(1, 20), lambda f: lerp(0, 2.0, smooth((f - 1) / 11)))
+bake_socket(EM_BEAM.inputs[1], range(1, 20), lambda f: lerp(0, 2.6, smooth((f - 1) / 11)))
+bake_socket(BEAMG_STR, range(1, 20), lambda f: lerp(0, 1.05, smooth((f - 1) / 11)))
 bake_scale(beam, range(221, 248), lambda f: (1, 1, lerp(2.56, 0.06, ease_in((f - 221) / 27))))
 bake_scale(beam_glow, range(221, 248), lambda f: (5.0, 5.0, lerp(2.56, 0.06, ease_in((f - 221) / 27))))
-bake_socket(EM_BEAM.inputs[1], range(221, 248), lambda f: lerp(9, 0, smooth((f - 221) / 27)))
-bake_socket(BEAMG_STR, range(221, 248), lambda f: lerp(2.0, 0, smooth((f - 221) / 27)))
+bake_socket(EM_BEAM.inputs[1], range(221, 248), lambda f: lerp(2.6, 0, smooth((f - 221) / 27)))
+bake_socket(BEAMG_STR, range(221, 248), lambda f: lerp(1.05, 0, smooth((f - 221) / 27)))
 
 # cloud breathing then collapse
 bake_socket(CLOUD_BSDF.inputs["Emission Strength"], range(1, 281),
@@ -319,7 +327,7 @@ for o in PACKETS:
         z = 0.12 + (t % 1.0) * 2.50
         ang = t * 2.0 + ph * 6.28
         x = rad * math.cos(ang)
-        y = rad * math.sin(ang) - 0.06
+        y = rad * math.sin(ang) - 0.06 + 0.22
         if f > FREEZE:
             z -= 0.0024 * (f - FREEZE) ** 2
         return (x, y, z)
@@ -345,22 +353,27 @@ def ring_z(f):
         return lerp(0.03, 0.22, ease_out((f - 206) / 6, 2))
     if f < 220:
         return lerp(0.22, 0.03, ease_in((f - 212) / 8, 2))
-    if f < 248:
-        return lerp(0.03, 1.45, smooth((f - 220) / 28))
+    if f < 244:
+        return lerp(0.03, 1.45, smooth((f - 220) / 24))
     return 1.45
 
 
 bake_loc(ring_rig, range(1, 281), lambda f: (0, 0, ring_z(f)))
 bake_rot(ring_rig, range(1, 281), lambda f: (
-    math.radians(88) * smooth((f - 244) / 22) if f >= 244 else 0.0,
+    math.radians(90) * smooth((f - 222) / 20) if f >= 222 else 0.0,
     0,
-    math.radians(14) * smooth((f - 220) / 28) if f >= 220 else 0.0,
+    math.radians(10) * smooth((f - 224) / 24) if f >= 224 else 0.0,
 ))
-bake_scale(ring_rig, range(1, 281), lambda f: (
-    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
-    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
-    lerp(1.0, 1.28, smooth((f - 244) / 26)) if f >= 244 else 1.0,
-))
+def portal_s(f):
+    if f < 236:
+        return 0.60
+    if f < 250:
+        return lerp(0.60, 0.20, ease_in((f - 236) / 14, 2))
+    return lerp(0.20, 0.34, smooth((f - 250) / 30))
+
+bake_scale(ring_rig, range(1, 281), lambda f: (portal_s(f), portal_s(f), portal_s(f)))
+bake_scale(ring_slash, range(1, 281),
+           lambda f: 0.001 if f < 246 else lerp(0.001, 1.0, smooth((f - 246) / 8)))
 
 # blade sweep
 bake_rot(blade, range(216, 232),
@@ -378,7 +391,9 @@ bake_scale(shock, range(200, 252),
 bake_scale(shock2, range(210, 252),
            lambda f: max(0.001, lerp(0.2, 3.2, ease_out((f - 216) / 24))) if f >= 216 else 0.001)
 bake_socket(EM_SHOCK.inputs[1], range(200, 252),
-            lambda f: 5 * (1 - smooth((f - 206) / 38)) if f >= 206 else 5)
+            lambda f: 3 * (1 - smooth((f - 206) / 38)) if f >= 206 else 3)
+bake_scale(shock, range(236, 281), lambda f: max(0.001, 4.8 * (1 - smooth((f - 236) / 8))))
+bake_scale(shock2, range(232, 281), lambda f: max(0.001, 3.2 * (1 - smooth((f - 232) / 8))))
 
 # tunnel scroll
 bake_loc(tour, range(281, TOUR_END + 1),
@@ -403,7 +418,9 @@ for k, (rig, start, clip) in enumerate(PANELS):
         rig.rotation_euler = (pitch, roll, yaw)
         rig.keyframe_insert("rotation_euler", frame=f)
 
-# reveal: cards + core + pedestal
+# reveal: laptop grows, ring becomes a halo, cards + pedestal
+bake_scale(laptop, list(range(REV_A - 1, REV_B + 1)),
+           lambda f: 1.0 if f < REV_A else lerp(1.0, 1.5, ease_out((f - REV_A) / 16)))
 bake_rot(mini_rig, range(REV_A, REV_B + 1), lambda f: (0, 0, math.radians(3) * math.sin((f - REV_A) * 0.012)))
 for p, k in MINIS:
     base = p.scale.copy()
@@ -419,48 +436,59 @@ bake_rot(REVEAL_DUST, range(REV_A, REV_B + 1), lambda f: (0, 0, math.radians(6) 
 # logo reveal
 bake_loc(logo, range(LOGO_A, F_END + 1), lambda f: (0, 0, 2.55 + 0.010 * math.sin((f - LOGO_A) * 0.06)))
 bake_rot(logo, range(LOGO_A, F_END + 1), lambda f: (0, math.radians(7) * math.sin((f - LOGO_A) * 0.035), 0))
-for ob, d in [(logo_ring, 0), (ld, 3), (slash, 7)]:
+ld.scale = (0.001, 0.001, 0.001)
+for ob, d in [(logo_ring, 0), (slash, 6)]:
     bake_scale(ob, range(LOGO_A, F_END + 1),
                lambda f, d=d: max(0.001, ease_out(clamp((f - LOGO_A - d) / 14), 2)))
 bake_scale(word, range(LOGO_A, F_END + 1),
            lambda f: max(0.001, ease_out(clamp((f - LOGO_A - 12) / 16), 2)))
 bake_loc(word, range(LOGO_A, F_END + 1),
-         lambda f: (0, 0.06, -0.98 + 0.012 * math.sin((f - LOGO_A) * 0.05)))
+         lambda f: (0, 0.06, -0.82 + 0.012 * math.sin((f - LOGO_A) * 0.05)))
 for (t, em, i) in bg_rings:
-    bake_rot(t, range(LOGO_A, F_END + 1), lambda f, i=i: (math.radians(90), 0, f * 0.004 * (i + 1)))
+    bake_rot(t, range(LOGO_A, F_END + 1),
+             lambda f, i=i: (math.radians(90), math.radians(16 + i * 5), f * 0.004 * (i + 1)))
 bake_rot(logo_dust, range(LOGO_A, F_END + 1), lambda f: (0, 0, f * 0.0008))
 bake_rot(dust, range(1, 281), lambda f: (0, 0, f * 0.0006))
 bake_rot(TOUR_DUST, range(281, TOUR_END + 1), lambda f: (0, 0, math.radians(6) * math.sin((f - 281) * 0.01)))
 
 # ---------------------------------------------------------------- camera moves
+HOLD_END = 58
 for f in range(1, 169):
-    t = smooth((f - 1) / 167)
-    loc = vlerp((0.30, -0.62, 0.36), (1.02, -2.40, 1.26), ease_in(t, 1.5))
-    loc = Vector(loc) + Vector(shake(f, 0.004, 1.0)) * (1 - t * 0.5)
+    if f <= HOLD_END:
+        t = smooth((f - 1) / (HOLD_END - 1))
+        loc = vlerp((0.090, -0.395, 0.185), (0.062, -0.360, 0.172), t)
+        tgt = vlerp((-0.050, 0.128, 0.140), (-0.058, 0.128, 0.138), t)
+        lens = lerp(54, 57, t)
+    else:
+        t = ease_in((f - HOLD_END) / (168 - HOLD_END), 1.7)
+        loc = vlerp((0.062, -0.360, 0.172), (1.04, -2.46, 1.30), t)
+        tgt = vlerp((-0.058, 0.128, 0.138), (0, -0.02, 1.46), smooth(t * 1.25))
+        lens = lerp(57, 32, t)
+    loc = Vector(loc) + Vector(shake(f, 0.0035, 1.0)) * (1 - t * 0.6)
     cam1.location = loc
-    look_at(cam1, vlerp((0, -0.02, 0.26), (0, -0.05, 1.50), t))
-    cam1.data.lens = lerp(50, 34, t)
+    look_at(cam1, tgt)
+    cam1.data.lens = lens
     cam1.keyframe_insert("location", frame=f)
     cam1.keyframe_insert("rotation_euler", frame=f)
     cam1.data.keyframe_insert("lens", frame=f)
 
 for f in range(169, 281):
     t = smooth((f - 169) / 111)
-    loc = vlerp((2.05, -3.3, 1.10), (0.85, -2.25, 1.50), ease_out(t, 2))
+    loc = vlerp((2.05, -3.3, 1.10), (0.42, -1.95, 1.46), ease_out(t, 2))
     loc = Vector(loc) + Vector(shake(f, 0.010, 2.3)) * (1 - t)
     cam2.location = loc
     look_at(cam2, vlerp((0, 0, 1.05), (0, 0, 1.45), smooth(t * 1.3)))
-    cam2.data.lens = lerp(32, 38, t)
+    cam2.data.lens = lerp(32, 36, t)
     cam2.keyframe_insert("location", frame=f)
     cam2.keyframe_insert("rotation_euler", frame=f)
     cam2.data.keyframe_insert("lens", frame=f)
 
 CAM_MOVES = [
-    (cam3, 281, (1.05, -3.7, 1.10), (0.18, -2.72, 1.52), (0, 0, 1.45), 44, 40),
-    (cam4, 450, (1.75, -3.5, 1.80), (-0.62, -2.85, 1.34), (0, 0, 1.45), 45, 41),
-    (cam5, 619, (0.45, -3.45, 0.58), (0.16, -2.62, 1.60), (0, 0, 1.45), 43, 40),
-    (cam6, 788, (0.02, -3.3, 2.28), (0.22, -2.68, 1.36), (0, 0, 1.45), 44, 42),
-    (cam7, 956, (0.02, -2.62, 1.45), (0.02, -4.35, 1.48), (0, 0, 1.45), 40, 37),
+    (cam3, 281, (0.85, -2.95, 1.15), (0.12, -2.32, 1.50), (0, 0, 1.45), 43, 40),
+    (cam4, 450, (1.35, -2.95, 1.78), (-0.42, -2.34, 1.36), (0, 0, 1.45), 44, 40),
+    (cam5, 619, (0.40, -2.92, 0.62), (0.10, -2.40, 1.58), (0, 0, 1.45), 42, 40),
+    (cam6, 788, (0.02, -2.85, 2.10), (0.16, -2.42, 1.40), (0, 0, 1.45), 43, 41),
+    (cam7, 956, (0.02, -2.25, 1.45), (0.02, -3.45, 1.48), (0, 0, 1.45), 39, 36),
 ]
 for cam, start, a, b, tgt, l0, l1 in CAM_MOVES:
     for f in range(start, start + P_LEN):
@@ -475,15 +503,17 @@ for cam, start, a, b, tgt, l0, l1 in CAM_MOVES:
 
 for f in range(REV_A, REV_B + 1):
     t = smooth((f - REV_A) / (REV_B - REV_A))
-    cam8.location = (0, lerp(-4.9, -4.35, t), lerp(0.26, 1.55, ease_out(t, 1.6)))
-    look_at(cam8, (0, 0, lerp(0.70, 0.95, t)))
+    cam8.location = (0, lerp(-1.90, -1.48, t), lerp(0.46, 0.86, ease_out(t, 1.5)))
+    look_at(cam8, (0, 0, lerp(0.38, 0.54, t)))
+    cam8.data.lens = lerp(44, 50, t)
     cam8.keyframe_insert("location", frame=f)
     cam8.keyframe_insert("rotation_euler", frame=f)
+    cam8.data.keyframe_insert("lens", frame=f)
 
 for f in range(LOGO_A, F_END + 1):
     t = smooth((f - LOGO_A) / (F_END - LOGO_A))
-    cam9.location = (0, lerp(-4.35, -3.95, t), 2.50)
-    look_at(cam9, (0, 0, 2.50))
+    cam9.location = (0, lerp(-4.70, -4.42, t), 2.30)
+    look_at(cam9, (0, 0, 2.30))
     cam9.keyframe_insert("location", frame=f)
     cam9.keyframe_insert("rotation_euler", frame=f)
 
@@ -514,9 +544,9 @@ try:
     glare = ng.nodes.new("CompositorNodeGlare")
     glare.inputs["Type"].default_value = "Fog Glow"
     glare.inputs["Quality"].default_value = "High"
-    glare.inputs["Threshold"].default_value = 1.05
-    glare.inputs["Strength"].default_value = 0.80
-    glare.inputs["Size"].default_value = 0.70
+    glare.inputs["Threshold"].default_value = 1.25
+    glare.inputs["Strength"].default_value = 0.55
+    glare.inputs["Size"].default_value = 0.55
     lens = ng.nodes.new("CompositorNodeLensdist")
     lens.inputs["Distortion"].default_value = 0.0
     lens.inputs["Dispersion"].default_value = 0.005

@@ -136,23 +136,23 @@ def mat_tex(name, path, strength=1.0):
     return m, tex, bsdf
 
 
-M_BLUE, EM_BLUE = mat_emit("BlueEmit", srgb("#2F7BFF"), 2.0)
-M_EDGE, EM_EDGE = mat_emit("EdgeEmit", srgb(BLUE), 9.0)
-M_WHITE, EM_WHITE = mat_emit("WhiteEmit", srgb("#DCEBFF"), 7.0)
-M_IRIS, EM_IRIS = mat_emit("Iris", srgb("#BFE0FF"), 8.0)
+M_BLUE, EM_BLUE = mat_emit("BlueEmit", srgb("#3B82F6"), 1.4)
+M_EDGE, EM_EDGE = mat_emit("EdgeEmit", srgb(BLUE), 3.4)
+M_WHITE, EM_WHITE = mat_emit("WhiteEmit", srgb("#DCEBFF"), 3.4)
+M_IRIS, EM_IRIS = mat_emit("Iris", srgb("#BFE0FF"), 3.2)
 M_DARK, _ = mat_pbr("DarkMetal", srgb("#0A0E16"), metal=0.75, rough=0.32)
 M_DARKER, _ = mat_pbr("Black", srgb("#05070C"), metal=0.4, rough=0.42)
 M_ALUM, _ = mat_pbr("Aluminium", srgb("#171D2A"), metal=0.9, rough=0.26)
 M_KEY, _ = mat_pbr("KeyDark", srgb("#11151E"), metal=0.2, rough=0.55)
-M_CLOUD, CLOUD_BSDF = mat_pbr("Cloud", srgb("#93AAC9"), 0.0, 0.62,
-                              emit=srgb("#2C5C9E"), estr=0.6)
+M_CLOUD, CLOUD_BSDF = mat_pbr("Cloud", srgb("#7186A3"), 0.0, 0.62,
+                              emit=srgb("#2C5C9E"), estr=0.5)
 M_PUPIL, _ = mat_pbr("Pupil", srgb("#03060C"), metal=0.6, rough=0.08)
 M_DISC, _ = mat_pbr("LogoDisc", srgb("#86AEDF"), metal=0.35, rough=0.32,
                     emit=srgb("#2E6DBE"), estr=0.9)
-M_WORD, _ = mat_pbr("Wordmark", srgb("#F5F8FF"), metal=0.2, rough=0.24,
-                    emit=srgb("#2A3650"), estr=0.45)
+M_WORD, _ = mat_pbr("Wordmark", srgb("#F2F6FF"), metal=0.12, rough=0.3,
+                    emit=srgb("#DCE9FF"), estr=1.05)
 M_TILE, _ = mat_pbr("Tile", srgb("#0B1018"), metal=0.5, rough=0.3)
-M_BEAM, EM_BEAM = mat_emit("BeamCore", srgb("#EAF4FF"), 9.0)
+M_BEAM, EM_BEAM = mat_emit("BeamCore", srgb("#D8E9FF"), 1.8)
 
 
 def mat_glow(name, color, strength, alpha):
@@ -174,10 +174,10 @@ def mat_glow(name, color, strength, alpha):
 
 
 M_BEAMG, BEAMG_STR = mat_glow("BeamGlow", srgb("#3B82F6"), 2.0, 0.16)
-M_SHOCK, EM_SHOCK = mat_emit("Shock", srgb("#3B82F6"), 3.0)
-M_BLADEH, EM_BLADEH = mat_emit("BladeHalo", srgb("#2F7BFF"), 2.2)
-M_PW, _ = mat_emit("PacketW", srgb("#E8F3FF"), 7.0)
-M_PB, _ = mat_emit("PacketB", srgb("#4B93FF"), 7.0)
+M_SHOCK, EM_SHOCK = mat_emit("Shock", srgb("#3B82F6"), 2.2)
+M_BLADEH, EM_BLADEH = mat_emit("BladeHalo", srgb("#2F7BFF"), 1.6)
+M_PW, _ = mat_emit("PacketW", srgb("#E8F3FF"), 2.8)
+M_PB, _ = mat_emit("PacketB", srgb("#4B93FF"), 2.8)
 
 
 def make_grid_mat(name, line_strength=0.55):
@@ -471,26 +471,26 @@ cloud_core = sphere("CloudCore", 0.30, (0, -0.18, CLOUD_C.z - 0.08), M_COREG, se
 cloud_core.visible_shadow = False
 
 # ----------------------------------------------------------------- beam
-bpy.ops.mesh.primitive_cylinder_add(radius=0.013, depth=1.0, location=(0, 0, 0))
+bpy.ops.mesh.primitive_cylinder_add(radius=0.016, depth=1.0, location=(0, 0, 0))
 beam = bpy.context.object
 beam.name = "Beam"
 for v in beam.data.vertices:
     v.co.z += 0.5
 bpy.ops.object.shade_smooth()
 beam.data.materials.append(M_BEAM)
-beam.location = (0, 0, 0.055)
+beam.location = (0, 0.22, 0.055)
 beam.rotation_euler = (math.radians(1.5), 0, 0)
 beam.scale = (1, 1, 2.56)
 beam.visible_shadow = False
 
-bpy.ops.mesh.primitive_cylinder_add(radius=0.013, depth=1.0, location=(0, 0, 0))
+bpy.ops.mesh.primitive_cylinder_add(radius=0.016, depth=1.0, location=(0, 0, 0))
 beam_glow = bpy.context.object
 for v in beam_glow.data.vertices:
     v.co.z += 0.5
 bpy.ops.object.shade_smooth()
 beam_glow.data.materials.append(M_BEAMG)
 beam_glow.name = "BeamGlow"
-beam_glow.location = (0, 0, 0.055)
+beam_glow.location = (0, 0.22, 0.055)
 beam_glow.rotation_euler = (math.radians(1.5), 0, 0)
 beam_glow.scale = (5.0, 5.0, 2.56)
 beam_glow.visible_shadow = False
@@ -515,7 +515,8 @@ ring_rig = link(bpy.data.objects.new("RingRig", None))
 RING_R = 2.45
 ring = torus("Ring", RING_R, 0.05, (0, 0, 0), M_BLUE, maj=160, mnr=10)
 ring.parent = ring_rig
-ring_slash = cube("RingSlash", (0.075, 2.0, 0.075), (1.55, 0, 0), M_WHITE, bevel=0.03)
+ring_slash = cube("RingSlash", (0.045, RING_R * 1.92, 0.045), (0, 0, 0), M_BLUE, bevel=0.02)
+ring_slash.rotation_euler = (0, 0, math.radians(-45))
 ring_slash.parent = ring_rig
 
 blade = cube("Blade", (0.032, 3.2, 0.032), (0, 0, 2.38), M_WHITE, bevel=0.022)
@@ -600,12 +601,13 @@ ld.data.materials.append(M_DISC)
 bpy.ops.object.shade_smooth()
 ld.parent = logo
 
-p1 = Vector((0.218 * LOGO_R * 2.0, 0, 0.667 * LOGO_R * 2.0))
-p2 = Vector((0.641 * LOGO_R * 2.0, 0, -0.385 * LOGO_R * 2.0))
+p1 = Vector((-0.285 * LOGO_R * 2.0, 0, -0.315 * LOGO_R * 2.0))
+p2 = Vector((0.285 * LOGO_R * 2.0, 0, 0.315 * LOGO_R * 2.0))
 mid = (p1 + p2) / 2
 ln = (p2 - p1).length
 ang = math.atan2(p2.x - p1.x, p2.z - p1.z)
-slash = cube("LogoSlash", (0.09, 0.055, ln + 0.055), (mid.x, -0.028, mid.z), M_WHITE, bevel=0.026)
+M_SLASH, _EM_SLASH = mat_emit("LogoSlashMat", srgb("#9CC8FF"), 1.9)
+slash = cube("LogoSlash", (0.075, 0.05, ln + 0.05), (mid.x, -0.028, mid.z), M_SLASH, bevel=0.026)
 slash.rotation_euler = (0, ang, 0)
 slash.parent = logo
 
