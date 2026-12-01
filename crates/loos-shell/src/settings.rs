@@ -87,6 +87,7 @@ pub struct ShellSettings {
     pub mirror: [u8; 96],
     pub mirror_caret: i32,
     pub theme: i32,
+    /// Effective UI scale (%), what the Scale radios show.
     pub scale: i32,
     pub accent: i32,
     pub conns: [NetConn; 32],
@@ -101,6 +102,8 @@ pub struct ShellSettings {
     pub p_io: [u8; 480],
     pub p_io_caret: i32,
     pub changes: i32,
+    /// Scale chosen at boot (command line or automatic from the resolution): what `ui.scale=0` means. 0: keep the current scale.
+    pub boot_scale: i32,
 }
 
 pub(crate) fn bytes0(a: &[u8]) -> &[u8] {
@@ -154,18 +157,20 @@ pub fn page_by_id(id: &[u8]) -> Option<i32> {
 
 pub fn apply(s: &mut ShellSettings) {
     let b = be(s);
-    s.theme = crate::backend::cfg_int(b, b"ui.theme\0", 0);
-    s.accent = crate::backend::cfg_int(b, b"ui.accent\0", 0);
-    s.scale = crate::backend::cfg_int(b, b"ui.scale\0", 100);
+    s.theme = crate::config::int(b, "ui.theme");
+    s.accent = crate::config::int(b, "ui.accent");
+    let want = crate::config::int(b, "ui.scale");
     if !(0..=5).contains(&s.accent) { s.accent = 0; }
-    if crate::backend::cfg_bool(b, b"ui.high_contrast\0", false) { s.theme = 2; }
+    if crate::config::boolean(b, "ui.high_contrast") { s.theme = 2; }
     let accent = settings_accents[s.accent as usize];
     theme::spec_load(&mut s.spec, b, accent);
-    if crate::backend::cfg_bool(b, b"ui.high_contrast\0", false) { s.spec.base = TB_HC; }
+    if crate::config::boolean(b, "ui.high_contrast") { s.spec.base = TB_HC; }
     if let Some(c) = comp(s) {
         theme::apply(&s.spec, c);
-        if c.scale_pct != s.scale as u32 { c.set_scale(s.scale as u32); }
-        c.reduce_motion = crate::backend::cfg_bool(b, b"ui.reduce_motion\0", false);
+        let target = if want > 0 { want } else if s.boot_scale > 0 { s.boot_scale } else { c.scale_pct as i32 };
+        if c.scale_pct != target as u32 { c.set_scale(target as u32); }
+        s.scale = target;
+        c.reduce_motion = crate::config::boolean(b, "ui.reduce_motion");
         c.high_contrast = s.spec.base == TB_HC;
         c.damage_all();
     }
@@ -227,11 +232,11 @@ pub(crate) fn changed(s: &mut ShellSettings) {
     apply(s);
 }
 
-pub(crate) fn cfg_toggle(s: &mut ShellSettings, u: &mut UiCtx, r: Rect, label: &[u8], key: &[u8], def: bool) {
+pub(crate) fn cfg_toggle(s: &mut ShellSettings, u: &mut UiCtx, r: Rect, label: &[u8], key: &str) {
     let b = be(s);
-    let mut v = crate::backend::cfg_bool(b, key, def);
+    let mut v = crate::config::boolean(b, key);
     if ui::toggle(u, r, label, &mut v) {
-        crate::backend::cfg_set_bool(b, key, v);
+        crate::config::set(b, key, if v { "1" } else { "0" });
         changed(s);
     }
 }
@@ -421,8 +426,8 @@ fn page_permissions(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
 fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Updates");
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 50, 420, 28), b"Check for updates (opt-in)", b"updates.enabled\0", false);
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 90, 420, 28), b"Offline mode (never contact a mirror)", b"updates.offline\0", false);
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 50, 420, 28), b"Check for updates (opt-in)", "updates.enabled");
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 90, 420, 28), b"Offline mode (never contact a mirror)", "updates.offline");
     ui::label(u, c.x, c.y + 136, b"Update mirror (self-hostable):", t.text);
     if ui::textfield(u, Rect::new(c.x, c.y + 160, 420, 30), &mut s.mirror, &mut s.mirror_caret, b"https://mirror.example/loos") {
         let mirror = s.mirror;
@@ -431,8 +436,8 @@ fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
     ui::label(u, c.x, c.y + 204, b"Press Enter to save. The default mirror is empty: no address is built in.", t.text_dim);
     let b = be(s);
-    let en = crate::backend::cfg_bool(b, b"updates.enabled\0", false);
-    let off = crate::backend::cfg_bool(b, b"updates.offline\0", false);
+    let en = crate::config::boolean(b, "updates.enabled");
+    let off = crate::config::boolean(b, "updates.offline");
     let st: &[u8] = if !en {
         b"Status: updates are off."
     } else if off {
@@ -449,7 +454,7 @@ fn page_appearance(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Appearance");
     ui::label(u, c.x, c.y + 48, b"Theme", t.text_dim);
-    let hc = crate::backend::cfg_bool(be(s), b"ui.high_contrast\0", false);
+    let hc = crate::config::boolean(be(s), "ui.high_contrast");
     let mut th = if s.theme == 2 && !hc { 2 } else { s.theme };
     const NAMES: [&[u8]; 3] = [b"Dark\0", b"Light\0", b"High contrast\0"];
     for i in 0..3 {
@@ -486,21 +491,21 @@ fn page_appearance(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
             changed(s);
         }
     }
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 262, 380, 28), b"Reduce motion", b"ui.reduce_motion\0", false);
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 262, 380, 28), b"Reduce motion", "ui.reduce_motion");
 }
 
 fn page_access(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Accessibility");
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 50, 420, 28), b"High contrast", b"ui.high_contrast\0", false);
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 90, 420, 28), b"Reduce motion", b"ui.reduce_motion\0", false);
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 50, 420, 28), b"High contrast", "ui.high_contrast");
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 90, 420, 28), b"Reduce motion", "ui.reduce_motion");
     let mut large = s.scale >= 150;
     if ui::toggle(u, Rect::new(c.x, c.y + 130, 420, 28), b"Large text and controls (150%)", &mut large) {
         crate::backend::cfg_set_int(be(s), b"ui.scale\0", if large { 150 } else { 100 });
         changed(s);
     }
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 170, 420, 28), b"Sticky keys", b"access.sticky_keys\0", false);
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 210, 420, 28), b"Screen reader bridge (UI Automation)", b"access.uia\0", false);
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 170, 420, 28), b"Sticky keys", "access.sticky_keys");
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 210, 420, 28), b"Screen reader bridge (UI Automation)", "access.uia");
     ui::label(u, c.x, c.y + 256, b"Full keyboard navigation is always on. Ctrl+Space opens the command palette.", t.text_dim);
 }
 
@@ -531,12 +536,12 @@ pub fn quick(s: &mut ShellSettings, action: i32, value: u32) {
             pers_commit(s);
         }
         QS_LARGE => {
-            let v = if crate::backend::cfg_int(b, b"ui.scale\0", 100) >= 150 { 100 } else { 150 };
+            let v = if crate::config::int(b, "ui.scale") >= 150 { 100 } else { 150 };
             crate::backend::cfg_set_int(b, b"ui.scale\0", v);
             changed(s);
         }
         QS_MOTION => {
-            let v = !crate::backend::cfg_bool(b, b"ui.reduce_motion\0", false);
+            let v = !crate::config::boolean(b, "ui.reduce_motion");
             crate::backend::cfg_set_bool(b, b"ui.reduce_motion\0", v);
             changed(s);
         }
@@ -545,8 +550,8 @@ pub fn quick(s: &mut ShellSettings, action: i32, value: u32) {
             let tb = unsafe { &mut *t };
             let v = if action == QS_CENTER { !tb.centered } else { !tb.labels };
             crate::backend::cfg_set_bool(b, if action == QS_CENTER { b"ui.taskbar.center\0" } else { b"ui.taskbar.labels\0" }, v);
-            let c = crate::backend::cfg_bool(b, b"ui.taskbar.center\0", true);
-            let l = crate::backend::cfg_bool(b, b"ui.taskbar.labels\0", false);
+            let c = crate::config::boolean(b, "ui.taskbar.center");
+            let l = crate::config::boolean(b, "ui.taskbar.labels");
             crate::taskbar::configure(tb, c, l, tb.top, tb.size);
             s.changes += 1;
         }
@@ -744,7 +749,7 @@ fn page_accounts(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
     ui::label(u, c.x, c.y + 48, b"Local accounts only. There is no cloud account and no PIN sync.", t.text_dim);
     ui::list(u, Rect::new(c.x, c.y + 76, 280, 130), b"accounts", n as i32, 26, Some(row_text), names.as_mut_ptr() as *mut c_void, &mut s.account_sel, &mut s.account_scroll);
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 224, 420, 28), b"Sign in automatically", b"login.auto\0", false);
+    cfg_toggle(s, u, Rect::new(c.x, c.y + 224, 420, 28), b"Sign in automatically", "login.auto");
 }
 
 pub fn frame(s: &mut ShellSettings, u: &mut UiCtx, w: i32, h: i32) {
@@ -838,7 +843,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 4872);
+        assert_eq!(size_of::<ShellSettings>(), 4880); // + boot_scale (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);

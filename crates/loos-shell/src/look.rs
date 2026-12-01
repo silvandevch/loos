@@ -3,7 +3,7 @@
 //! keys and anything a Look sets can be changed afterwards one by one.
 #![allow(missing_docs)]
 
-use crate::backend::{cfg_bool, cfg_int, cfg_set_bool, cfg_set_int, ShellBackend};
+use crate::backend::{cfg_set_bool, cfg_set_int, ShellBackend};
 use crate::compositor::Compositor;
 use crate::draw::Rect;
 use crate::ffi::Fb;
@@ -183,22 +183,22 @@ pub fn look_index(id: &str) -> Option<usize> {
 /// Pushes the `wm.*`, taskbar and display keys onto the live window manager, taskbar and compositor.
 /// Returns the night-light strength (0 = off) for the final blit.
 pub fn apply_behavior(be: &ShellBackend, wm: &mut ShellWm, c: &mut Compositor, tb: &mut ShellTaskbar) -> i32 {
-    wm.gap = cfg_int(be, b"wm.gap\0", 6).clamp(0, 24);
-    wm.master_pct = cfg_int(be, b"wm.master\0", 55).clamp(30, 70);
-    wm.focus_mode = if cfg_int(be, b"wm.focus\0", 0) == 1 { FOCUS_FOLLOWS_MOUSE } else { FOCUS_CLICK };
-    let want = cfg_bool(be, b"wm.tiling\0", false);
+    wm.gap = crate::config::int(be, "wm.gap").clamp(0, 24);
+    wm.master_pct = crate::config::int(be, "wm.master").clamp(30, 70);
+    wm.focus_mode = if crate::config::int(be, "wm.focus") == 1 { FOCUS_FOLLOWS_MOUSE } else { FOCUS_CLICK };
+    let want = crate::config::boolean(be, "wm.tiling");
     if want || wm.tiling {
         wm::set_tiling(wm, want); // also re-tiles with the new gap / master width
     }
     crate::taskbar::configure(
         tb,
-        cfg_bool(be, b"ui.taskbar.center\0", true),
-        cfg_bool(be, b"ui.taskbar.labels\0", false),
-        cfg_bool(be, b"ui.taskbar.top\0", false),
-        cfg_int(be, b"ui.taskbar.size\0", 1),
+        crate::config::boolean(be, "ui.taskbar.center"),
+        crate::config::boolean(be, "ui.taskbar.labels"),
+        crate::config::boolean(be, "ui.taskbar.top"),
+        crate::config::int(be, "ui.taskbar.size"),
     );
     c.damage_all();
-    cfg_int(be, b"ui.night\0", 0).clamp(0, 100)
+    crate::config::int(be, "ui.night").clamp(0, 100)
 }
 
 /// Stores the three tiling keys; kept here so Settings and the quick actions agree on names and ranges.
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(v[0], 0, "override emptied");
         assert!(be.cfg_get(b"ui.base\0", &mut v));
         assert_eq!(&v[..8], b"gruvbox\0");
-        assert!(cfg_bool(&be, b"wm.tiling\0", false));
+        assert!(crate::config::boolean(&be, "wm.tiling"));
     }
 
     #[test]

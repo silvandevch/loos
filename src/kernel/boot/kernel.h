@@ -91,6 +91,8 @@ int ata_write(const struct ata_dev *d, uint64_t lba, uint32_t count, const void 
 /* install.c */
 struct shell_inst_backend;
 void install_set_bootinfo(const struct loos_bootinfo *bi);       /* modules (media image, config) come from the boot protocol */
+int install_read_settings(char *out, size_t cap);              /* the [shell] settings slot of the config area, 0 if none */
+int install_write_settings(const char *text, size_t len);      /* 0 ok; <0: live system, too large, or area not found */
 int install_read_config(char *out, size_t cap);                 /* installed-system configuration text, 0 if none */
 const struct shell_inst_backend *install_backend(void);
 int install_unattended(int disk, const char *user, const char *pass, const char *host);

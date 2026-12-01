@@ -37,7 +37,6 @@ struct File {
 pub struct MemBackend {
     conn: Vec<NetConn>,
     rule: Vec<FwRule>,
-    hard_off: bool,
     app: Vec<[u8; 32]>,
     perm: Vec<u8>,
     decided: Vec<u8>,
@@ -91,7 +90,6 @@ impl MemBackend {
         Self {
             conn: Vec::new(),
             rule: Vec::new(),
-            hard_off: false,
             app: Vec::new(),
             perm: Vec::new(),
             decided: Vec::new(),
@@ -168,6 +166,11 @@ impl MemBackend {
         };
         copy_str(&mut self.cfg[i].1, v);
         true
+    }
+    /// The hard network switch lives in the config store (`net.hard_off`), so the installer's choice, Settings and the
+    /// taskbar switch all read and write one value.
+    fn hard_off(&self) -> bool {
+        self.get_cfg(b"net.hard_off") == Some(b"1")
     }
     pub fn get_cfg(&self, k: &[u8]) -> Option<&[u8]> {
         self.cfg_find(k).map(|i| nul(&self.cfg[i].1))
@@ -441,17 +444,17 @@ unsafe extern "C" fn fw_set(u: *mut c_void, proc_: *const c_char, a: i32) -> boo
 }
 unsafe extern "C" fn fw_check(u: *mut c_void, proc_: *const c_char) -> i32 {
     let m = unsafe { m(u) };
-    if m.hard_off {
+    if m.hard_off() {
         return 2;
     }
     let p = unsafe { c_bytes(proc_) };
     m.rule.iter().find(|r| nul(&r.proc) == p).map_or(0, |r| r.action)
 }
 unsafe extern "C" fn hard_get(u: *mut c_void) -> bool {
-    unsafe { m(u) }.hard_off
+    unsafe { m(u) }.hard_off()
 }
 unsafe extern "C" fn hard_set(u: *mut c_void, off: bool) {
-    unsafe { m(u) }.hard_off = off;
+    unsafe { m(u) }.set_cfg(b"net.hard_off", if off { b"1" } else { b"0" });
 }
 unsafe extern "C" fn perm_apps(u: *mut c_void, names: *mut u8, max: i32) -> i32 {
     let m = unsafe { m(u) };

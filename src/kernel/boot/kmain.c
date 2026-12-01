@@ -359,7 +359,8 @@ void kmain(const struct loos_bootinfo *bi)
                     while (pw[m] && pw[m] != ' ' && m < 63) { p[m] = pw[m]; m++; } p[m] = 0;
                     shellhost_login_selftest(u, p);
                 }
-                go_desktop = 0;
+                go_desktop = cmdline_get(bi, "loos.settest") != 0;    /* settings boot test: continue into the desktop */
+                if (go_desktop) shellhost_set_config(cfg_text);
             } else if (rc == 0) {
                 serial_puts("login: signed in as "); serial_puts(user); serial_puts("\n");
                 if (saved) video_fade(&vid, saved, 300);

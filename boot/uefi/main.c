@@ -291,6 +291,11 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         memcpy(f->name, "kernel.elf", 11); f->addr = (uint64_t)(uintptr_t)k2; f->size = kz;
         f = &env.files[env.nfiles++];
         memcpy(f->name, "boot.cfg", 9); f->addr = (uint64_t)(uintptr_t)cfg_copy; f->size = cfg_size;
+    }
+
+    /* which partition we booted from (installer: never offer that disk as a target; installed system: where the
+     * shell writes its settings back) */
+    {
         static const EFI_GUID gpi = EFI_PARTITION_INFO_GUID;
         EFI_PARTITION_INFO_PROTOCOL *pi;
         if (!EFI_ERROR(BS->HandleProtocol(li->DeviceHandle, &gpi, (void **)&pi)) && pi->Type == 2) {

@@ -1,0 +1,78 @@
+<!-- Generated from crates/loos-shell/src/config.rs (config::markdown). Do not edit: change the schema and run
+     LOOS_BLESS=1 cargo +1.97.1 test -p loos-shell docs_match_schema   (from crates/) -->
+# LoOS shell configuration
+
+Every setting the shell reads is one line `key=value`. This page lists all of them; nothing else is read.
+
+## Where settings live
+
+| Source | Wins over | Written by |
+|---|---|---|
+| Defaults (the table below) | | the shell source (`crates/loos-shell/src/config.rs`) |
+| Machine config (first 2 KiB of the installed config area) | defaults | the installer |
+| `[shell]` slot (last 2 KiB of the config area) | machine config | the shell, whenever a setting changes (GUI, Quick Settings, shortcuts) |
+| Kernel command line (`loos.look=<id>`, `loos.night=<0-100>`, `scale=<pct>`) | everything, for this boot only | you, at boot |
+
+The Settings app is a view over these keys: changing a toggle writes the key, and the shell saves the `[shell]` slot
+about a second later. The slot holds only values that differ from the defaults. Account data (password hashes) is never
+in the slot, so a settings write cannot damage it. Live systems (not installed) keep settings for the session only.
+
+## Format
+
+```
+# Lines starting with '#' are comments.
+[shell]
+ui.base=nord
+ui.accent_hex=#88C0D0
+wm.tiling=1
+```
+
+- One `key=value` per line; everything after the first `=` is the value. No quoting, no spaces around `=`.
+- Lines before any `[section]` and inside `[shell]` are settings. Other sections (`[accounts]`) are not settings.
+- A line with an unknown key or an invalid value is skipped and reported on the serial log
+  (`config: line 4: ui.radius=99: expected a whole number -1..24`); the other lines still apply.
+- Applying a **Look** (Settings > Looks, or `loos.look=<id>`) writes the Look's keys; each stays editable afterwards.
+
+## Keys
+
+| Key | Type | Default | GUI | Meaning |
+|---|---|---|---|---|
+| `ui.base` | dark \| light \| hc \| amoled \| nord \| dracula \| solarized \| gruvbox \| paper | `dark` | Personalize | Base palette. |
+| `ui.accent_hex` | `#RRGGBB` or empty | `(empty)` | Personalize, Quick Settings | Accent colour. Empty: the legacy `ui.accent` swatch. |
+| `ui.accent` | int 0..5 | `0` | Appearance | Legacy accent swatch (0-5), used when `ui.accent_hex` is empty. |
+| `ui.theme` | int 0..2 | `0` | Appearance | Legacy theme: 0 dark, 1 light, 2 high contrast. `ui.base` wins when set. |
+| `ui.high_contrast` | bool (0/1) | `0` | Accessibility | High-contrast palette. Overrides every theme. |
+| `ui.tint` | int 0..100 | `0` | Personalize | Lean surfaces and borders toward the accent hue (%). |
+| `ui.radius` | int -1..24 | `-1` | Personalize | Window corner radius in px. -1: default (8). |
+| `ui.title_h` | 0 or int 20..48 | `0` | Personalize | Title bar height in px. 0: default. |
+| `ui.border` | 0 or int 1..4 | `0` | Personalize | Window border width in px. 0: default. |
+| `ui.shadow` | int 0..150 | `100` | Personalize | Window drop shadow strength (%). |
+| `ui.glow` | int 0..150 | `100` | Personalize | Wallpaper glow strength (%). 0: flat gradient, cheapest to draw. |
+| `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Taskbar and flyout opacity (%). |
+| `ui.icons` | int 0..2 | `0` | Personalize | App tile shape: 0 rounded, 1 circle, 2 square. |
+| `ui.wallpaper` | int 0..3 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour. |
+| `ui.guard` | bool (0/1) | `1` | Personalize | Contrast guard: keep text at least 4.5:1 against its background. |
+| `ui.c.<token>` | `#RRGGBB` or empty | `(empty)` | Personalize | Override one theme colour token. Empty: from the palette. |
+| `ui.look` | (empty) \| loos \| classic \| dock \| tiler \| paper \| midnight \| lean \| large | `(empty)` | Looks | Last applied Look (informational: applying a Look writes its keys). |
+| `ui.scale` | 0 or int 100..300 | `0` | Appearance, Accessibility | UI scale (%). 0: automatic from the screen resolution. |
+| `ui.reduce_motion` | bool (0/1) | `0` | Appearance, Accessibility, Quick Settings | No animations. |
+| `ui.night` | int 0..100 | `0` | Behavior | Night light strength (%). 0: off. |
+| `ui.taskbar.center` | bool (0/1) | `1` | Personalize, Quick Settings | Center the taskbar icons. |
+| `ui.taskbar.labels` | bool (0/1) | `0` | Personalize, Quick Settings | Show window titles next to taskbar icons. |
+| `ui.taskbar.top` | bool (0/1) | `0` | Personalize | Taskbar at the top of the screen. |
+| `ui.taskbar.size` | int 0..2 | `1` | Personalize | Taskbar size: 0 small, 1 medium, 2 large. |
+| `wm.tiling` | bool (0/1) | `0` | Behavior, Super+T | Master/stack tiling. |
+| `wm.gap` | int 0..24 | `6` | Behavior | Gap between tiles in px. |
+| `wm.master` | int 30..70 | `55` | Behavior | Main tile width (%). |
+| `wm.focus` | int 0..1 | `0` | Behavior | 0: click to focus. 1: focus follows the mouse. |
+| `access.sticky_keys` | bool (0/1) | `0` | Accessibility | Sticky keys (stored only: not acted on yet, see DEFERRED.md). |
+| `access.uia` | bool (0/1) | `0` | Accessibility | Screen reader bridge (stored only: not acted on yet, see DEFERRED.md). |
+| `login.auto` | bool (0/1) | `0` | Accounts | Sign in automatically (stored only: not acted on yet, see DEFERRED.md). |
+| `net.hard_off` | bool (0/1) | `0` | Privacy, taskbar network switch | Hard network switch: 1 blocks all traffic. |
+| `updates.enabled` | bool (0/1) | `0` | Updates | Check for updates (opt-in). |
+| `updates.offline` | bool (0/1) | `0` | Updates | Only take updates from local media. |
+| `updates.mirror` | text ≤95 bytes | `(empty)` | Updates | Update mirror address. Empty: none (no address is built in). |
+| `hostname` | text ≤63 bytes | `(empty)` | config only | Machine name, set by the installer. Not written back by the shell. |
+| `display` | text ≤31 bytes | `(empty)` | config only | Display mode, set by the installer. Not written back by the shell. |
+
+`<token>` is one of: desktop, surface, surface_hi, border, text, text_dim, accent, accent_text, danger, title_inactive.

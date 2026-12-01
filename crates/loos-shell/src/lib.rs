@@ -14,6 +14,7 @@ pub mod backend;
 pub mod backend_mem;
 pub mod center;
 pub mod compositor;
+pub mod config;
 pub mod desktop;
 pub mod draw;
 pub mod ffi;

@@ -56,6 +56,8 @@ int install_read_config(char *out, size_t cap)
 }
 
 /* ---------------------------------------------------------------------------------------------- helpers */
+
+
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
@@ -109,6 +111,112 @@ static int is_boot_media(struct blkdev *d)
     static uint8_t ents[512 * 4];
     if (d->sectors < 64 || d->read(d, 2, 4, ents) != 0) return 0;
     for (int i = 0; i < 16; i++) if (memcmp(ents + 128 * i + 16, want, 16) == 0) return 1;
+    return 0;
+}
+
+/* The config area is CONFIG_BYTES: the machine text (installer: header, machine keys, [accounts]) in the first half,
+ * the shell's "[shell]" settings slot in the second. The shell only ever rewrites the slot's sectors, so a settings
+ * write (even a torn one) can never touch the account hashes. */
+#define SLOT_OFF (CONFIG_BYTES / 2)
+
+int install_read_settings(char *out, size_t cap)
+{
+    const struct loos_boot_module *m = find_module("config");
+    if (!m || m->size < CONFIG_BYTES || cap == 0) return 0;
+    const char *c = (const char *)(uintptr_t)m->phys;
+    if (memcmp(c, "LOOSCFG1\n", 9) != 0 || memcmp(c + SLOT_OFF, "[shell]\n", 8) != 0) return 0;
+    size_t n = 0;
+    while (n < SLOT_OFF - 1 && n < cap - 1 && c[SLOT_OFF + n]) n++;
+    memcpy(out, c + SLOT_OFF, n); out[n] = 0;
+    return (int)n;
+}
+
+static uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+
+/* UEFI: LBA of \LOOS\CONFIG.BIN on the ESP (FAT32, 512-byte sectors, file stored contiguously), 0 if not found. */
+static uint64_t esp_config_lba(struct blkdev *d, uint64_t part)
+{
+    static uint8_t sec[512];
+    if (d->read(d, part, 1, sec) != 0 || le16(sec + 11) != 512 || sec[13] == 0) return 0;
+    uint32_t spc = sec[13], rsvd = le16(sec + 14), nfats = sec[16], fatsz = le32(sec + 36), root = le32(sec + 44);
+    uint64_t fat = part + rsvd, data = fat + (uint64_t)nfats * fatsz;
+    #define CLUS_LBA(c) (data + (uint64_t)((c) - 2) * spc)
+    #define FAT_NEXT(c, out) do { if (d->read(d, fat + (c) * 4 / 512, 1, sec) != 0) return 0; out = le32(sec + (c) * 4 % 512) & 0x0FFFFFFF; } while (0)
+    const char *names[2] = { "LOOS       ", "CONFIG  BIN" };
+    uint32_t dir = root;
+    for (int level = 0; level < 2; level++) {
+        uint32_t found = 0, size = 0;
+        for (uint32_t c = dir, hops = 0; c >= 2 && c < 0x0FFFFFF8 && !found && hops < 4096; hops++) {
+            for (uint32_t s = 0; s < spc && !found; s++) {
+                if (d->read(d, CLUS_LBA(c) + s, 1, sec) != 0) return 0;
+                for (int e = 0; e < 16; e++) {
+                    const uint8_t *de = sec + 32 * e;
+                    if (de[0] == 0) { hops = 4096; break; }
+                    if (de[0] != 0xE5 && de[11] != 0x0F && !memcmp(de, names[level], 11)) { found = le16(de + 20) << 16 | le16(de + 26); size = le32(de + 28); break; }
+                }
+            }
+            if (!found) { uint32_t n; FAT_NEXT(c, n); c = n; }
+        }
+        if (!found) return 0;
+        if (level == 1) {                                       /* the whole file must be one run of clusters */
+            if (size != CONFIG_BYTES) return 0;
+            uint32_t need = (CONFIG_BYTES / 512 + spc - 1) / spc;
+            for (uint32_t i = 0; i + 1 < need; i++) { uint32_t n; FAT_NEXT(found + i, n); if (n != found + i + 1) return 0; }
+            return CLUS_LBA(found);
+        }
+        dir = found;
+    }
+    #undef CLUS_LBA
+    #undef FAT_NEXT
+    return 0;
+}
+
+/* Where the running system's config area is: the disk whose area starts with exactly the machine half we booted with
+ * (BIOS: raw sectors at CONFIG_LBA; UEFI: CONFIG.BIN on the ESP the loader names). Ambiguous or missing: -1. */
+static int config_location(uint64_t *lba)
+{
+    const struct loos_boot_module *m = find_module("config");
+    if (!m || m->size < CONFIG_BYTES) return -1;
+    static uint8_t head[SLOT_OFF];
+    int found = -1;
+    for (int i = 0; i < blk_count(); i++) {
+        struct blkdev *d = blk_get(i);
+        uint64_t at = CONFIG_LBA;
+        if (is_uefi()) {
+            if (!is_boot_media(d)) continue;                       /* here: the disk holding the loader's ESP */
+            static uint8_t ents[512 * 4];
+            const char *tok = 0;
+            for (const char *p = g_bi->cmdline; *p; p++) if ((p == g_bi->cmdline || p[-1] == ' ') && !memcmp(p, "loos.espguid=", 13)) { tok = p + 13; break; }
+            uint8_t want[16]; guid_to_bytes(tok, want);
+            if (d->read(d, 2, 4, ents) != 0) continue;
+            at = 0;
+            for (int e = 0; e < 16; e++) if (!memcmp(ents + 128 * e + 16, want, 16)) at = esp_config_lba(d, (uint64_t)le32(ents + 128 * e + 32) | (uint64_t)le32(ents + 128 * e + 36) << 32);
+            if (!at) continue;
+        }
+        if (d->sectors < at + CONFIG_SECTORS || d->read(d, at, SLOT_OFF / 512, head) != 0) continue;
+        if (memcmp(head, (const void *)(uintptr_t)m->phys, SLOT_OFF) != 0) continue;
+        if (found >= 0) return -1;                                  /* two identical areas: refuse to guess */
+        found = i; *lba = at;
+    }
+    return found;
+}
+
+int install_write_settings(const char *text, size_t len)
+{
+    const struct loos_boot_module *m = find_module("config");
+    if (!m || m->size < CONFIG_BYTES) return -1;                    /* live system: settings stay in memory */
+    if (len >= SLOT_OFF || memcmp(text, "[shell]\n", 8) != 0) return -2;
+    uint8_t *mod = (uint8_t *)(uintptr_t)m->phys;
+    size_t head = 0; while (head < SLOT_OFF && mod[head]) head++;
+    if (head >= SLOT_OFF) return -3;                                /* machine text overlaps the slot (old, huge config) */
+    uint64_t lba; int disk = config_location(&lba);
+    if (disk < 0) return -4;
+    static uint8_t slot[SLOT_OFF], back[SLOT_OFF];
+    memset(slot, 0, sizeof slot); memcpy(slot, text, len);
+    struct blkdev *d = blk_get(disk);
+    uint64_t at = lba + SLOT_OFF / 512;
+    if (d->write(d, at, SLOT_OFF / 512, slot) != 0 || d->read(d, at, SLOT_OFF / 512, back) != 0 || memcmp(back, slot, SLOT_OFF) != 0) return -5;
+    memcpy(mod + SLOT_OFF, slot, SLOT_OFF);                         /* a later read this boot sees the same */
     return 0;
 }
 

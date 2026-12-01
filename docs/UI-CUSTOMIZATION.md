@@ -1,5 +1,7 @@
 # Shell customization, performance, KVM, display class
 
+The authoritative list of every config key (type, range, default, GUI location) is [shell-config.md](shell-config.md), generated from `crates/loos-shell/src/config.rs`. Settings changes persist to the `[shell]` slot of the installed config area.
+
 ## Theme engine (`crates/loos-shell/src/theme.rs`, Settings → Personalize)
 A theme is a `theme_spec`: base palette (`dark light hc amoled nord dracula solarized gruvbox paper`) + accent + surface **tint** + shape/effects + per-token color overrides. It resolves in order base → tint → overrides → **contrast guard**, then `theme_apply()` pushes palette and metrics to the compositor live.
 

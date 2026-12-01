@@ -59,6 +59,16 @@ static void settle(struct video *v)
     (void)v;
 }
 
+/* Settings changed (GUI, Quick Settings, shortcuts): write the [shell] slot of the config area. */
+static void save_settings(void)
+{
+    static char text[2048];
+    int64_t n = desktop_take_config(DESK, text, sizeof text);
+    if (n <= 0) return;
+    int st = install_write_settings(text, (size_t)n);
+    serial_puts(st == 0 ? "config: settings saved\n" : st == -1 ? "config: live system, settings kept for this session\n" : "config: settings NOT saved, status "); if (st < -1) { serial_dec((uint64_t)-st); serial_puts(" (2 too large, 3 machine text too long, 4 config area not found, 5 write failed)\n"); }
+}
+
 static int system_volume(uint64_t *total, uint64_t *used);
 int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode, int scale_pct)
 {
@@ -66,6 +76,12 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
     if (!desktop_init(DESK, v->back, v->w, v->h, scale_pct, host_alloc, 0)) return -1;
     time_init();
     if (g_accounts_text) desktop_apply_config(DESK, g_accounts_text);
+    { static char slot[2048]; if (install_read_settings(slot, sizeof slot) > 0) { serial_puts("config: settings slot:\n"); serial_puts(slot); desktop_apply_config(DESK, slot); } }   /* the user's [shell] settings win */
+    save_settings();                                  /* records the boot baseline: nothing applied so far is rewritten */
+    { const char *t = 0; for (const char *q = bi->cmdline; *q; q++) if ((q == bi->cmdline || q[-1] == ' ') && !strncmp(q, "loos.settest=", 13)) { t = q + 13; break; }
+      if (t) {   /* boot test: change one setting as Settings would, then save */
+        char kv[96]; int n = 0; while (t[n] && t[n] != ' ' && n < 94) { kv[n] = t[n]; n++; } kv[n++] = '\n'; kv[n] = 0;
+        desktop_apply_config(DESK, kv); save_settings(); } }
     { uint64_t total, used; if (system_volume(&total, &used)) desktop_set_system_volume(DESK, total, used); }
     for (const char *p = bi->cmdline; *p; p++) {                /* loos.look=<id> and loos.night=<0-100> (./loos qemu --look tiler) */
         if (p != bi->cmdline && p[-1] != ' ') continue;
@@ -150,7 +166,12 @@ void shellhost_loop(struct video *v)
     uint32_t last_clock = 0;
     int h = 0, m = 0, s = 0;
     rtc_time(&h, &m, &s);
-    for (;;) { host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms()); __asm__ volatile("pause"); }
+    uint32_t last_save = time_ms();
+    for (;;) {
+        host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms());
+        if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); }   /* at most one write a second */
+        __asm__ volatile("pause");
+    }
 }
 
 /* installer: returns 1 if the user asked to try LoOS live, 0 never (the installer ends by rebooting) */

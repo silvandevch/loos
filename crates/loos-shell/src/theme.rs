@@ -1,7 +1,7 @@
 //! Theme engine (C `theme.c`): specs, presets, HSL, contrast guard, persistence and the text format.
 #![allow(missing_docs)]
 
-use crate::backend::{cfg_bool, cfg_int, cfg_set_bool, cfg_set_int, ShellBackend};
+use crate::backend::{cfg_set_bool, cfg_set_int, ShellBackend};
 use crate::compositor::{Compositor, Style};
 use crate::draw::{mix, Theme};
 use core::ffi::c_char;
@@ -381,7 +381,7 @@ pub(crate) fn key_for(prefix: &[u8], name: &[u8]) -> [u8; 48] {
 pub fn spec_load(s: &mut ThemeSpec, be: &ShellBackend, legacy_accent: u32) {
     *s = spec_default(legacy_accent);
     let mut v = [0u8; 96];
-    let legacy = cfg_int(be, b"ui.theme\0", 0);
+    let legacy = crate::config::int(be, "ui.theme");
     s.base = if legacy == 1 { TB_LIGHT } else if legacy == 2 { TB_HC } else { TB_DARK };
     if be.cfg_get(b"ui.base\0", &mut v) {
         let n = v.iter().position(|&b| b == 0).unwrap_or(v.len());
@@ -397,16 +397,16 @@ pub fn spec_load(s: &mut ThemeSpec, be: &ShellBackend, legacy_accent: u32) {
             s.accent = a;
         }
     }
-    s.tint = cfg_int(be, b"ui.tint\0", 0);
-    s.radius = cfg_int(be, b"ui.radius\0", -1);
-    s.title_h = cfg_int(be, b"ui.title_h\0", 0);
-    s.border = cfg_int(be, b"ui.border\0", 0);
-    s.shadow = cfg_int(be, b"ui.shadow\0", 100);
-    s.glow = cfg_int(be, b"ui.glow\0", 100);
-    s.opacity = cfg_int(be, b"ui.opacity\0", 92);
-    s.icons = cfg_int(be, b"ui.icons\0", 0);
-    s.wallpaper = cfg_int(be, b"ui.wallpaper\0", 0);
-    s.guard = cfg_bool(be, b"ui.guard\0", true);
+    s.tint = crate::config::int(be, "ui.tint");
+    s.radius = crate::config::int(be, "ui.radius");
+    s.title_h = crate::config::int(be, "ui.title_h");
+    s.border = crate::config::int(be, "ui.border");
+    s.shadow = crate::config::int(be, "ui.shadow");
+    s.glow = crate::config::int(be, "ui.glow");
+    s.opacity = crate::config::int(be, "ui.opacity");
+    s.icons = crate::config::int(be, "ui.icons");
+    s.wallpaper = crate::config::int(be, "ui.wallpaper");
+    s.guard = crate::config::boolean(be, "ui.guard");
     for i in 0..TK_COUNT {
         let k = key_for(b"ui.c.", TOKEN_NAMES[i]);
         if be.cfg_get(&k, &mut v) {

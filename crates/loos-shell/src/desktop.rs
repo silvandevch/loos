@@ -5,7 +5,7 @@
 #![allow(missing_docs, clippy::missing_safety_doc)]
 
 use crate::apphost::{AppWindow, FrameFn};
-use crate::backend::{cfg_bool, cfg_int, cfg_set_bool, cfg_set_int, ShellBackend};
+use crate::backend::{cfg_set_bool, cfg_set_int, ShellBackend};
 use crate::backend_mem::MemBackend;
 use crate::compositor::{Compositor, MOD_ALT, MOD_CTRL, MOD_SUPER, WF_NOCHROME, WF_NORESIZE, WF_NOTASKBAR};
 use crate::draw::Rect;
@@ -77,6 +77,9 @@ pub struct Desktop {
     pub night: i32,
     /// Where the compat runtime's file system is mounted ("/programs"); programs run from there.
     pub compat_prefix: [u8; 32],
+    /// The `[shell]` text last handed to the host by [`Desktop::take_config`]. Boxed so all-zero is `None`
+    /// (guaranteed for `Option<Box<_>>`; a zeroed `Option<Vec<_>>` is not `None`: Vec keeps its niche in the capacity).
+    pub cfg_saved: Option<Box<alloc::vec::Vec<u8>>>,
     /// A program the kernel should start (`openwith::request_text`), taken by `desktop_take_launch`.
     /// All-zero is `None` (Vec's pointer is non-null).
     pub launch: Option<alloc::vec::Vec<u8>>,
@@ -227,12 +230,37 @@ impl Desktop {
         unsafe { Box::new_zeroed().assume_init() }
     }
 
+    /// One line to the host log (serial on the kernel).
+    fn say(&self, msg: &str) {
+        if let Some(log) = self.log {
+            let mut line = alloc::vec::Vec::with_capacity(msg.len() + 1);
+            line.extend(msg.bytes().filter(|&b| b != 0));
+            line.push(0);
+            // SAFETY: line is NUL-terminated.
+            unsafe { log(line.as_ptr() as *const c_char, self.aux) };
+        }
+    }
+
+    /// The `[shell]` settings text when it changed since the last call (`None` otherwise). The first call only records
+    /// the baseline, so what the host applied at boot (including command-line overrides) is not written back.
+    pub fn take_config(&mut self) -> Option<alloc::vec::Vec<u8>> {
+        if self.mode != MODE_NORMAL {
+            return None;
+        }
+        let now = crate::config::save_text(&self.be);
+        let changed = self.cfg_saved.as_ref().is_some_and(|old| **old != now);
+        let out = if changed { Some(now.clone()) } else { None };
+        self.cfg_saved = Some(Box::new(now));
+        out
+    }
+
     fn be_ref(&self) -> &ShellBackend {
         &self.be
     }
 
     fn reset(&mut self) {
         drop(self.mem.take());
+        drop(self.cfg_saved.take());
         let (log, aux) = (self.log, self.aux);
         // SAFETY: all-zero is a valid Desktop; `mem` was just taken.
         unsafe { core::ptr::write_bytes(self as *mut Desktop, 0, 1) };
@@ -290,10 +318,10 @@ impl Desktop {
             }
         } else {
             match target {
-                b"act:tiling" => cfg_set_bool(b, b"wm.tiling\0", !cfg_bool(b, b"wm.tiling\0", false)),
-                b"act:focus" => cfg_set_int(b, b"wm.focus\0", 1 - cfg_int(b, b"wm.focus\0", 0).clamp(0, 1)),
-                b"act:night" => cfg_set_int(b, b"ui.night\0", if cfg_int(b, b"ui.night\0", 0) > 0 { 0 } else { 60 }),
-                b"act:motion" => cfg_set_bool(b, b"ui.reduce_motion\0", !cfg_bool(b, b"ui.reduce_motion\0", false)),
+                b"act:tiling" => cfg_set_bool(b, b"wm.tiling\0", !crate::config::boolean(b, "wm.tiling")),
+                b"act:focus" => cfg_set_int(b, b"wm.focus\0", 1 - crate::config::int(b, "wm.focus").clamp(0, 1)),
+                b"act:night" => cfg_set_int(b, b"ui.night\0", if crate::config::int(b, "ui.night") > 0 { 0 } else { 60 }),
+                b"act:motion" => cfg_set_bool(b, b"ui.reduce_motion\0", !crate::config::boolean(b, "ui.reduce_motion")),
                 b"act:network" => b.net_off_set(!b.net_off_get()),
                 _ => return,
             }
@@ -483,7 +511,6 @@ impl Desktop {
         crate::wm::init(&mut self.wm, &mut self.comp);
         unsafe { crate::wm::wm_install(&mut self.wm) };
         self.seed_backend();
-        cfg_set_int(&self.be, b"ui.scale\0", self.comp.scale_pct as i32); // Settings reads the scale back
         unsafe {
             crate::inventory::inventory_defaults(&mut self.inv);
             self.seed_palette();
@@ -494,10 +521,10 @@ impl Desktop {
         unsafe {
             crate::taskbar::taskbar_configure(
                 &mut self.taskbar,
-                cfg_bool(b, b"ui.taskbar.center\0", true),
-                cfg_bool(b, b"ui.taskbar.labels\0", false),
-                cfg_bool(b, b"ui.taskbar.top\0", false),
-                cfg_int(b, b"ui.taskbar.size\0", 1),
+                crate::config::boolean(b, "ui.taskbar.center"),
+                crate::config::boolean(b, "ui.taskbar.labels"),
+                crate::config::boolean(b, "ui.taskbar.top"),
+                crate::config::int(b, "ui.taskbar.size"),
             );
         }
         self.taskbar.on_quick = Some(on_quick);
@@ -505,6 +532,7 @@ impl Desktop {
         self.taskbar.user = me;
         let wall = unsafe { self.alloc_px(surf) };
         self.comp.set_wallpaper_cache(wall); // null is fine: the wallpaper is then drawn live
+        self.settings.boot_scale = self.comp.scale_pct as i32; // what `ui.scale=0` (automatic) restores
         crate::settings::init(&mut self.settings, &self.be, &mut self.comp, &mut self.taskbar);
         unsafe {
             crate::filemgr::fm_init(&mut self.files, &self.be, c"/home/user".as_ptr());
@@ -573,26 +601,15 @@ impl Desktop {
         unsafe { self.aw_login.open(c, b"Sign in", Rect::new(0, 0, w, h), WF_NOCHROME | WF_NOTASKBAR | WF_NORESIZE, 201, px, w, h, login_cb, app) }
     }
 
-    /// Applies machine configuration lines (`key=value`, up to an optional `[accounts]` section).
+    /// Applies configuration text (see [`crate::config`]): the machine config, then the user's `[shell]` slot.
+    /// Rejected lines are reported on the log and skipped.
     pub fn apply_config(&mut self, text: &[u8]) {
         if self.mode != MODE_NORMAL {
             return;
         }
-        for line in text.split(|&c| c == b'\n') {
-            if line.first() == Some(&b'[') {
-                break; // section headers start the account list
-            }
-            let Some(eq) = line.iter().position(|&c| c == b'=') else { continue };
-            let (k, v) = (&line[..eq], &line[eq + 1..]);
-            if eq == 0 || k.len() >= 48 || v.len() >= 64 {
-                continue;
-            }
-            if matches!(k, b"net.hard_off" | b"updates.enabled" | b"hostname" | b"display") || k.starts_with(b"ui.") || k.starts_with(b"wm.") {
-                let (mut kz, mut vz) = ([0u8; 49], [0u8; 65]);
-                kz[..k.len()].copy_from_slice(k);
-                vz[..v.len()].copy_from_slice(v);
-                self.be.cfg_set(&kz, &vz);
-            }
+        let (_, errs) = crate::config::load(&self.be, text);
+        for e in errs {
+            self.say(&alloc::format!("config: line {}: {}", e.line, e.msg));
         }
         self.settings.changes += 1;
         crate::settings::apply(&mut self.settings);
@@ -821,6 +838,23 @@ pub unsafe extern "C" fn desktop_open_path(d: *mut Desktop, path: *const c_char)
 }
 /// The pending program start, if any: its command (one entry per line) is copied to `out` (NUL-terminated) and the
 /// request is cleared. Returns the text length, 0 when nothing waits, -1 when `out` is too small (request dropped).
+/// Settings to persist: copies the `[shell]` text (NUL-terminated) into `out` and returns its length when it changed
+/// since the last call, 0 when it did not, -1 when it does not fit `cap` (the change is then not retried).
+#[no_mangle]
+pub unsafe extern "C" fn desktop_take_config(d: *mut Desktop, out: *mut c_char, cap: usize) -> i64 {
+    let d = unsafe { &mut *d };
+    let Some(text) = d.take_config() else { return 0 };
+    if text.len() + 1 > cap {
+        d.say("config: settings too large for the config area, not saved");
+        return -1;
+    }
+    // SAFETY: out has cap bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), out as *mut u8, text.len());
+        *out.add(text.len()) = 0;
+    }
+    text.len() as i64
+}
 #[no_mangle]
 pub unsafe extern "C" fn desktop_take_launch(d: *mut Desktop, out: *mut c_char, cap: usize) -> i64 {
     let d = unsafe { &mut *d };
@@ -1069,6 +1103,59 @@ pub(crate) mod tests {
         assert!(d.launch.is_none());
         unsafe { desktop_launch_finished(dp, 0) };
         core::mem::forget(inner);
+    }
+
+    /// Clicks the centre of the Settings control the accessibility registry names `label` (window must be on top).
+    fn click_settings_control(d: &mut Desktop, label: &[u8]) {
+        d.aw[A_SETTINGS].dirty = true;
+        d.tick(3000, 9, 42);
+        let ui = &d.aw[A_SETTINGS].ui;
+        let item = ui.a11y[..ui.na11y as usize].iter().find(|a| nul(&a.name) == label).expect("control is on the page");
+        let win = d.comp.get_mut(d.aw[A_SETTINGS].win).map(|w| *w).unwrap();
+        let cr = d.comp.client_rect(&win);
+        let (x, y) = (cr.x + item.rect.x + item.rect.w / 2, cr.y + item.rect.y + item.rect.h / 2);
+        d.pointer(x - d.mx, y - d.my, 0);
+        d.pointer(0, 0, 1);
+        d.pointer(0, 0, 0);
+        d.tick(3100, 9, 42);
+    }
+
+    #[test]
+    fn a_settings_toggle_reaches_the_saved_config_text_once() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        d.apply_config(b"LOOSCFG1\nhostname=box\nnet.hard_off=1\n[accounts]\naccount x\n");
+        assert!(d.be.net_off_get(), "the installer's network choice reaches the hard switch");
+        assert!(d.take_config().is_none(), "the first call records the boot baseline");
+        assert!(!crate::config::boolean(&d.be, "ui.reduce_motion"));
+        d.settings.page = crate::settings::PG_ACCESS;
+        click_settings_control(&mut d, b"Reduce motion");
+        assert!(crate::config::boolean(&d.be, "ui.reduce_motion"), "the GUI toggle wrote the key");
+        assert!(d.comp.reduce_motion, "and it applied live");
+        let text = d.take_config().expect("a change is reported");
+        let text = core::str::from_utf8(&text).unwrap();
+        assert!(text.starts_with("[shell]\n") && text.contains("\nui.reduce_motion=1\n"), "{text}");
+        assert!(!text.contains("hostname"), "installer-owned keys are not copied: {text}");
+        assert!(d.take_config().is_none(), "reported once");
+
+        // a fresh desktop given the machine config plus the saved slot comes back the same
+        let (mut d2, _b2) = desk(1280, 720);
+        d2.apply_config(b"LOOSCFG1\nhostname=box\n");
+        d2.apply_config(text.as_bytes());
+        assert!(d2.comp.reduce_motion);
+        assert_eq!(crate::config::save_text(&d2.be), text.as_bytes());
+    }
+
+    #[test]
+    fn ui_scale_zero_means_the_boot_scale() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        let boot = d.comp.scale_pct;
+        d.apply_config(b"ui.scale=150\n");
+        assert_eq!(d.comp.scale_pct, 150);
+        d.apply_config(b"ui.scale=0\n");
+        assert_eq!(d.comp.scale_pct, boot);
+        assert!(!core::str::from_utf8(&crate::config::save_text(&d.be)).unwrap().contains("ui.scale"), "automatic is the default: not saved");
     }
 
     #[test]

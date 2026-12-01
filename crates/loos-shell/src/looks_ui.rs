@@ -2,7 +2,7 @@
 //! display and a shortcut reference). Both are thin: they only read and write the `ui.*` / `wm.*` config keys.
 #![allow(missing_docs)]
 
-use crate::backend::{cfg_bool, cfg_int, cfg_set_bool, cfg_set_int};
+use crate::backend::{cfg_set_bool, cfg_set_int};
 use crate::draw::{mix, Rect};
 use crate::ffi;
 use crate::look::{self, LOOKS};
@@ -90,34 +90,34 @@ pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     ui::heading(u, c.x, oy, b"Behavior");
 
     ui::label(u, c.x, oy + 40, b"Windows", t.text_dim);
-    let mut tile = cfg_bool(be(s), b"wm.tiling\0", false);
+    let mut tile = crate::config::boolean(be(s), "wm.tiling");
     if ui::toggle(u, Rect::new(c.x, oy + 62, half, 26), b"Tile windows automatically", &mut tile) {
         cfg_set_bool(be(s), b"wm.tiling\0", tile);
         changed(s);
     }
-    let mut follow = cfg_int(be(s), b"wm.focus\0", 0) == 1;
+    let mut follow = crate::config::int(be(s), "wm.focus") == 1;
     if ui::toggle(u, Rect::new(x2, oy + 62, half, 26), b"Focus follows the mouse", &mut follow) {
         cfg_set_int(be(s), b"wm.focus\0", follow as i32);
         changed(s);
     }
-    let mut gap = cfg_int(be(s), b"wm.gap\0", 6);
+    let mut gap = crate::config::int(be(s), "wm.gap");
     if pers_slider(u, c.x, oy + 100, half - 8, b"Gap between windows", &mut gap, 0, 24) {
         cfg_set_int(be(s), b"wm.gap\0", gap);
         changed(s);
     }
-    let mut master = cfg_int(be(s), b"wm.master\0", 55);
+    let mut master = crate::config::int(be(s), "wm.master");
     if pers_slider(u, x2, oy + 100, half - 8, b"Main window width %", &mut master, 30, 70) {
         cfg_set_int(be(s), b"wm.master\0", master);
         changed(s);
     }
 
     ui::label(u, c.x, oy + 160, b"Display", t.text_dim);
-    let mut night = cfg_int(be(s), b"ui.night\0", 0);
+    let mut night = crate::config::int(be(s), "ui.night");
     if pers_slider(u, c.x, oy + 182, half - 8, b"Night light %", &mut night, 0, 100) {
         cfg_set_int(be(s), b"ui.night\0", night);
         changed(s);
     }
-    crate::settings::cfg_toggle(s, u, Rect::new(x2, oy + 204, half, 26), b"Reduce motion", b"ui.reduce_motion\0", false);
+    crate::settings::cfg_toggle(s, u, Rect::new(x2, oy + 204, half, 26), b"Reduce motion", "ui.reduce_motion");
 
     ui::label(u, c.x, oy + 252, b"Keyboard shortcuts", t.text_dim);
     for (i, (k, d)) in SHORTCUTS.iter().enumerate() {
