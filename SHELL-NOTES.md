@@ -33,7 +33,7 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
 - **WM** (`wm.rs`): snap left/right/max, quarters, thirds, edge preview (`SNAP_EDGE 6px`, `SNAP_CORNER 48px`),
   Super+arrow keys, 8 virtual desktops, multi-monitor + work areas, focus-follows-mouse, master/stack tiling.
 - **Taskbar / Start / tray** (`taskbar.rs`, `launcher.rs`, `inventory.rs`): centered or left, top or bottom, sizes,
-  labels; Alt+Tab (no previews); fuzzy local search over apps, settings, Looks and `act:` toggles; network LED + hard switch,
+  labels; Alt+Tab (since slice 3: `switcher.rs`, most recent first, thumbnails, switches on Alt release); fuzzy local search over apps, settings, Looks and `act:` toggles; network LED + hard switch,
   clock, Quick Settings and calendar flyouts.
 - **Notifications** (`notify.rs`): toasts, center, DND (urgent bypasses), permission gate.
 - **Toolkit** (`ui.rs`): immediate-mode widgets, focus ring, an accessibility registry (role/name/value/rect) not yet
@@ -59,7 +59,7 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
 ## Missing (relative to the brief)
 
 Context menus (none anywhere: right-click is ignored by the shell), clipboard (shell has none; win32k and the Wayland
-data-device are stubs), drag & drop, Alt+Tab previews, jump lists, pinned apps editing, keyboard shortcut registry
+data-device are stubs), drag & drop, jump lists, pinned apps editing, keyboard shortcut registry
 (shortcuts are hard-coded in `taskbar.rs`/`wm.rs`; Behavior page only *lists* them), per-app notification rules,
 calc in launcher, lock/sleep/shutdown flow from the desktop, screen-reader export, user-editable file associations
 (`openwith.rs` already sniffs program bytes and picks Wine/Lin/Prism; documents open in built-in apps; no user override), theme bridge to GTK/Qt, config schema + docs,

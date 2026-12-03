@@ -67,14 +67,15 @@ pub fn page_looks(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     ui::clip_pop(u, saved);
 }
 
-const SHORTCUTS: [(&str, &str); 9] = [
+const SHORTCUTS: [(&str, &str); 10] = [
     ("Super", "Start and search"),
     ("Ctrl+Space", "Command palette"),
-    ("Alt+Tab", "Switch windows"),
+    ("Alt+Tab", "Switch windows, most recent first (Shift: back)"),
     ("Super+Left / Right", "Snap to a half (again to release)"),
-    ("Super+Up / Down", "Maximize / restore or minimize"),
+    ("Super+Up / Down", "Maximize / restore or minimize; on a half: quarters"),
     ("Super+1 .. 8", "Go to desktop (add Shift to send the window)"),
     ("Super+T", "Tile windows on or off"),
+    ("Ctrl+Super+T", "Keep the window on top (again to release)"),
     ("Drag to an edge", "Snap preview (corners give quarters)"),
     ("Double-click title", "Maximize or restore"),
 ];

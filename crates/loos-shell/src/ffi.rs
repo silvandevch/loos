@@ -61,6 +61,16 @@ macro_rules! with {
 unsafe fn src<'a>(p: *const u32, sh: i32, sstride: i32) -> &'a [u32] {
     if p.is_null() || sh <= 0 || sstride <= 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, (sstride * sh) as usize) } }
 }
+/// Thumbnail of a whole source buffer scaled into the logical rect `dst`.
+pub unsafe fn fb_blit_scaled(fb: *mut Fb, clip: Rect, dst: Rect, s: *const u32, sw: i32, sh: i32, sstride: i32) {
+    if s.is_null() || sw <= 0 || sh <= 0 || sstride < sw {
+        return;
+    }
+    // SAFETY: shell_fb contract: `s` holds sstride * sh pixels.
+    let src = unsafe { core::slice::from_raw_parts(s, (sstride * sh) as usize) };
+    with!(fb, k => k.blit_scaled(clip, dst, src, sw, sh, sstride))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fb_blit(fb: *mut Fb, clip: Rect, dx: i32, dy: i32, s: *const u32, sw: i32, sh: i32, sstride: i32, sr: Rect) {
     let s = unsafe { src(s, sh, sstride) };

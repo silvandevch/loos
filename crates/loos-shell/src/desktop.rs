@@ -689,6 +689,9 @@ impl Desktop {
         };
         if down { self.evdev_mods |= bit } else { self.evdev_mods &= !bit }
         let mods = self.evdev_mods;
+        if bit == MOD_ALT {
+            self.shortcut(crate::compositor::KEY_ALT, 0, mods, down); // the switcher; the program gets Alt too
+        }
         let (key, ch) = crate::hosted::evdev_to_shell(code, mods & MOD_SHIFT != 0);
         if key != 0 && self.shortcut(key, ch, mods, down) {
             return;
@@ -718,6 +721,11 @@ impl Desktop {
             }
         } else if down {
             self.super_alone = false;
+        }
+        if key == crate::compositor::KEY_ALT {
+            // only the switcher cares (it switches on release); windows read Alt from the modifiers
+            unsafe { crate::taskbar::taskbar_key(&mut self.taskbar, &mut self.comp, key, down, mods) };
+            return true;
         }
         if !down && key != crate::compositor::KEY_SUPER {
             return false;

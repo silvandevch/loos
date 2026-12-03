@@ -89,6 +89,8 @@ pub const KEY_F1: u32 = 0x120;
 pub const KEY_F4: u32 = 0x123;
 pub const KEY_F12: u32 = 0x12b;
 pub const KEY_SUPER: u32 = 0x140;
+/// Either Alt key, sent on press and release (the switcher commits on release); windows see it as a modifier only.
+pub const KEY_ALT: u32 = 0x141;
 pub const KEY_SPACE: u32 = 32;
 
 /// C `shell_event`.
@@ -128,6 +130,8 @@ pub struct Window {
     pub q_head: i32,
     pub q_count: i32,
     pub dpi: u32,
+    /// [`Compositor::use_seq`] when the window last got the focus: Alt+Tab lists windows by it, most recent first.
+    pub used: u32,
 }
 
 impl Window {
@@ -149,6 +153,7 @@ impl Window {
         q_head: 0,
         q_count: 0,
         dpi: 0,
+        used: 0,
     };
 }
 
@@ -238,6 +243,8 @@ pub struct Compositor {
     pub last_click_win: i32,
     pub last_click_ms: u32,
     pub now_ms: u32,
+    /// Focus counter stamped into [`Window::used`].
+    pub use_seq: u32,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -680,7 +687,10 @@ impl Compositor {
         self.focus = id;
         if let Some(n) = nw {
             let nid = n.id;
+            self.use_seq = self.use_seq.wrapping_add(1);
+            let seq = self.use_seq;
             if let Some(w) = self.get_mut(nid) {
+                w.used = seq;
                 Self::push_event(w, event(ev::FOCUS, 0, 0, 0, 0, 0));
             }
             self.damage_window(&n);
@@ -1902,36 +1912,36 @@ mod tests {
     #[test]
     fn layout_matches_c() {
         assert_eq!(size_of::<ShellEvent>(), 24);
-        assert_eq!(size_of::<Window>(), 1720);
+        assert_eq!(size_of::<Window>(), 1728);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 221272);
+        assert_eq!(size_of::<Compositor>(), 222304);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);
         assert_eq!(offset_of!(Window, q), 172);
         assert_eq!(offset_of!(Window, dpi), 1716);
         assert_eq!(offset_of!(Compositor, win), 8);
-        assert_eq!(offset_of!(Compositor, order), 220168);
-        assert_eq!(offset_of!(Compositor, nwin), 220680);
-        assert_eq!(offset_of!(Compositor, theme), 220696);
-        assert_eq!(offset_of!(Compositor, m), 220736);
-        assert_eq!(offset_of!(Compositor, style), 220756);
-        assert_eq!(offset_of!(Compositor, work_area), 220788);
-        assert_eq!(offset_of!(Compositor, taskbar), 220816);
-        assert_eq!(offset_of!(Compositor, wall_cache), 220824);
-        assert_eq!(offset_of!(Compositor, damage), 220836);
-        assert_eq!(offset_of!(Compositor, mouse_x), 221096);
-        assert_eq!(offset_of!(Compositor, hover), 221108);
-        assert_eq!(offset_of!(Compositor, grab_win), 221112);
-        assert_eq!(offset_of!(Compositor, capture), 221144);
-        assert_eq!(offset_of!(Compositor, on_change), 221152);
-        assert_eq!(offset_of!(Compositor, overlay), 221168);
-        assert_eq!(offset_of!(Compositor, scale_pct), 221232);
-        assert_eq!(offset_of!(Compositor, reduce_motion), 221236);
-        assert_eq!(offset_of!(Compositor, kbd_mods), 221240);
-        assert_eq!(offset_of!(Compositor, no_cull), 221252);
-        assert_eq!(offset_of!(Compositor, now_ms), 221268);
+        assert_eq!(offset_of!(Compositor, order), 221192);
+        assert_eq!(offset_of!(Compositor, nwin), 221704);
+        assert_eq!(offset_of!(Compositor, theme), 221720);
+        assert_eq!(offset_of!(Compositor, m), 221760);
+        assert_eq!(offset_of!(Compositor, style), 221780);
+        assert_eq!(offset_of!(Compositor, work_area), 221812);
+        assert_eq!(offset_of!(Compositor, taskbar), 221840);
+        assert_eq!(offset_of!(Compositor, wall_cache), 221848);
+        assert_eq!(offset_of!(Compositor, damage), 221860);
+        assert_eq!(offset_of!(Compositor, mouse_x), 222120);
+        assert_eq!(offset_of!(Compositor, hover), 222132);
+        assert_eq!(offset_of!(Compositor, grab_win), 222136);
+        assert_eq!(offset_of!(Compositor, capture), 222168);
+        assert_eq!(offset_of!(Compositor, on_change), 222176);
+        assert_eq!(offset_of!(Compositor, overlay), 222192);
+        assert_eq!(offset_of!(Compositor, scale_pct), 222256);
+        assert_eq!(offset_of!(Compositor, reduce_motion), 222260);
+        assert_eq!(offset_of!(Compositor, kbd_mods), 222264);
+        assert_eq!(offset_of!(Compositor, no_cull), 222276);
+        assert_eq!(offset_of!(Compositor, now_ms), 222292);
     }
 
     #[test]

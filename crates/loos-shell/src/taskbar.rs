@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 
 use crate::compositor::{
-    Compositor, KEY_ESC, KEY_F4, KEY_SPACE, KEY_SUPER, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, SHELL_MAX_WINDOWS, WF_MINIMIZED,
+    Compositor, KEY_ALT, KEY_ESC, KEY_F4, KEY_SPACE, KEY_SUPER, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, SHELL_MAX_WINDOWS, WF_MINIMIZED,
     WF_NOTASKBAR, WF_STICKY, WF_VISIBLE,
 };
 use crate::draw::{mix, Rect};
@@ -76,6 +76,8 @@ pub struct ShellTaskbar {
     pub top: bool,
     pub on_net_toggle: Option<NetToggleFn>,
     pub user: *mut c_void,
+    /// Alt+Tab ([`crate::switcher`]).
+    pub sw: crate::switcher::Switcher,
 }
 
 impl ShellTaskbar {
@@ -98,6 +100,7 @@ impl ShellTaskbar {
         top: false,
         on_net_toggle: None,
         user: core::ptr::null_mut(),
+        sw: crate::switcher::Switcher::EMPTY,
     };
 }
 
@@ -171,7 +174,7 @@ pub fn net_state(t: &ShellTaskbar) -> i32 {
     if t.net_sockets > 0 { NET_ACTIVE } else { NET_IDLE }
 }
 
-fn collect(c: &Compositor) -> [i32; SHELL_MAX_WINDOWS] {
+pub(crate) fn collect(c: &Compositor) -> [i32; SHELL_MAX_WINDOWS] {
     let mut ids = [0i32; SHELL_MAX_WINDOWS];
     let mut n = 0usize;
     for i in 0..SHELL_MAX_WINDOWS {
@@ -366,7 +369,7 @@ pub fn weekday(y: i32, m: i32, d: i32) -> i32 {
     (y + y / 4 - y / 100 + y / 400 + k[((m - 1) % 12) as usize] + d + 6) % 7
 }
 
-fn text(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32) {
+pub(crate) fn text(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32) {
     unsafe { ffi::fb_text(fb, clip, x, y, s.as_ptr() as *const c_char, col) };
 }
 fn text_ex(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32, f: ShellFont) {
@@ -555,8 +558,18 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
 }
 
 pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods: u32) -> bool {
+    if t.sw.open && (key == KEY_ALT && !down || down && (mods & MOD_ALT) == 0 && key != KEY_ESC) {
+        crate::switcher::commit(&mut t.sw, c); // Alt released (or a key arrived without it: the release was missed)
+        if key == KEY_ALT {
+            return true;
+        }
+    }
     if !down {
         return false;
+    }
+    if t.sw.open && key == KEY_ESC {
+        crate::switcher::cancel(&mut t.sw, c);
+        return true;
     }
     if t.flyout != 0 && key == KEY_ESC {
         t.flyout = 0;
@@ -576,29 +589,7 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
         return true;
     }
     if key == KEY_TAB && (mods & MOD_ALT) != 0 {
-        let ids = collect(c);
-        let n = ids.iter().filter(|&&id| id != 0).count() as i32;
-        if n == 0 {
-            return true;
-        }
-        let mut cur = -1;
-        for i in 0..n as usize {
-            if ids[i] == c.focus {
-                cur = i as i32;
-            }
-        }
-        let step = if (mods & MOD_SHIFT) != 0 { n - 1 } else { 1 };
-        let mut next = ids[((cur + step + n) % n) as usize];
-        if cur < 0 {
-            next = ids[0];
-        }
-        let Some(w) = c.get(next).copied() else { return true };
-        if (w.flags & WF_MINIMIZED) != 0 {
-            c.restore(next);
-        } else {
-            c.raise(next);
-            c.focus(next);
-        }
+        crate::switcher::step(&mut t.sw, c, (mods & MOD_SHIFT) != 0);
         return true;
     }
     if key == KEY_F4 && (mods & MOD_ALT) != 0 {
@@ -610,7 +601,7 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
     false
 }
 
-fn ellipsize(out: &mut [u8], s: &[u8], max_px: i32) {
+pub(crate) fn ellipsize(out: &mut [u8], s: &[u8], max_px: i32) {
     if max_px < 24 {
         if !out.is_empty() {
             out[0] = 0;
@@ -756,7 +747,7 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     }
 }
 
-fn title(w: &crate::compositor::Window) -> &[u8] {
+pub(crate) fn title(w: &crate::compositor::Window) -> &[u8] {
     let n = w.title.iter().position(|&b| b == 0).unwrap_or(w.title.len());
     &w.title[..n]
 }
@@ -771,6 +762,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     if !t.launcher.is_null() {
         launcher::draw(unsafe { &*t.launcher }, c, &mut view, lc);
     }
+    crate::switcher::draw(&t.sw, c, &mut view, lc);
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -882,7 +874,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 88);
+        assert_eq!(size_of::<ShellTaskbar>(), 168);
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);

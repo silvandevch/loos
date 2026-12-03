@@ -9,4 +9,5 @@ What is knowingly not done, one line each with the reason. Remove a line when it
 - Wayland popups (menus, tooltips) open at cascade positions: the server ignores `xdg_positioner`, so menus are not placed under their anchor yet (slice 7, compat bridges).
 - Hosted windows are 1:1 device pixels: at 200% scale Linux apps are not scaled up (no `wl_output.scale`/HiDPI yet, slice 7).
 - `liblooswin` bridge windows (LoOS API test programs) are still drawn by win32k over the whole shell while they exist, not as shell windows.
-- Alt+Tab cycles in window-creation order, not most-recently-used, and has no previews (slice 3).
+- Snap groups (restoring a set of snapped windows together) and a hover layout picker on the maximize button: slice 3 shipped keyboard quarter layouts only.
+- Always-on-top has no visual marker on the window; Alt+Tab thumbnails are nearest-neighbour scaled.

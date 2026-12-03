@@ -34,6 +34,7 @@ pub mod perms;
 pub mod raster;
 pub mod session;
 pub mod settings;
+pub mod switcher;
 pub mod taskbar;
 pub mod taskmon;
 pub mod text;

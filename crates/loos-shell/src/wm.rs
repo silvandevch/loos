@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 
 use crate::compositor::{
-    comp_add_overlay, ev, zone, Compositor, ShellEvent, Window, MOD_SHIFT, MOD_SUPER, WF_MAXIMIZED, WF_NOCHROME, WF_NOFOCUS,
+    comp_add_overlay, ev, zone, Compositor, ShellEvent, Window, MOD_CTRL, MOD_SHIFT, MOD_SUPER, WF_MAXIMIZED, WF_NOCHROME, WF_NOFOCUS,
     WF_NORESIZE, WF_SNAPPED, WF_STICKY, WF_TOPMOST,
 };
 use crate::draw::Rect;
@@ -471,6 +471,24 @@ pub fn install(wm: &mut ShellWm) {
     }
 }
 
+/// The snap layout a snapped window fills on `mon` (`snap::NONE` when it fills none).
+pub fn current_snap(wm: &ShellWm, w: &Window, mon: i32) -> Snap {
+    if (w.flags & WF_SNAPPED) == 0 {
+        return snap::NONE;
+    }
+    (snap::LEFT..=snap::TWO_THIRDS_R).find(|&s| s != snap::MAXIMIZE && snap_rect(wm, mon, s) == w.rect).unwrap_or(snap::NONE)
+}
+
+/// Always on top: topmost windows stay above all others (the compositor keeps them at the top of the z-order).
+pub fn toggle_topmost(c: &mut Compositor, id: i32) {
+    let Some(w) = c.get_mut(id) else { return };
+    w.flags ^= WF_TOPMOST;
+    c.lower(id); // re-insert at the top of the band the window now belongs to
+    c.raise(id);
+    c.focus(id);
+    c.damage_all();
+}
+
 pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
     let c = comp(wm);
     if (mods & MOD_SUPER) == 0 {
@@ -489,6 +507,12 @@ pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
             }
         } else {
             switch_desktop(wm, n);
+        }
+        return true;
+    }
+    if (key == b't' as u32 || key == b'T' as u32) && (mods & MOD_CTRL) != 0 {
+        if let Some(w) = w {
+            toggle_topmost(c, w.id);
         }
         return true;
     }
@@ -534,12 +558,29 @@ pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
             }
             true
         }
+        // snap layouts: a half goes to its top or bottom quarter, a quarter back to its half
         crate::compositor::KEY_UP => {
-            snap_window(wm, f, snap::MAXIMIZE, mon);
+            let to = match current_snap(wm, &w, mon) {
+                snap::LEFT => snap::TL,
+                snap::RIGHT => snap::TR,
+                snap::BL => snap::LEFT,
+                snap::BR => snap::RIGHT,
+                _ => snap::MAXIMIZE,
+            };
+            snap_window(wm, f, to, mon);
             true
         }
         crate::compositor::KEY_DOWN => {
-            if (w.flags & (WF_MAXIMIZED | WF_SNAPPED)) != 0 {
+            let to = match current_snap(wm, &w, mon) {
+                snap::LEFT => snap::BL,
+                snap::RIGHT => snap::BR,
+                snap::TL => snap::LEFT,
+                snap::TR => snap::RIGHT,
+                _ => snap::NONE,
+            };
+            if to != snap::NONE {
+                snap_window(wm, f, to, mon);
+            } else if (w.flags & (WF_MAXIMIZED | WF_SNAPPED)) != 0 {
                 unsnap(wm, f);
             } else {
                 c.minimize(f);
@@ -757,5 +798,45 @@ mod tests {
         assert!(!c.is_shown(c.get(id).unwrap()));
         assert!(key(wm, b'1' as u32, true, MOD_SUPER));
         assert_eq!(c.cur_desktop, 0);
+    }
+
+    #[test]
+    fn super_up_and_down_move_a_half_through_its_quarters() {
+        let (wm, c) = setup();
+        let id = c.create(b"Q", Rect::new(300, 200, 400, 300), 0, 1);
+        c.focus(id);
+        let up = crate::compositor::KEY_UP;
+        let down = crate::compositor::KEY_DOWN;
+        key(wm, crate::compositor::KEY_LEFT, true, MOD_SUPER);
+        assert_eq!(current_snap(wm, c.get(id).unwrap(), 0), snap::LEFT);
+        key(wm, up, true, MOD_SUPER);
+        assert_eq!(c.get(id).unwrap().rect, snap_rect(wm, 0, snap::TL));
+        key(wm, down, true, MOD_SUPER);
+        assert_eq!(current_snap(wm, c.get(id).unwrap(), 0), snap::LEFT);
+        key(wm, down, true, MOD_SUPER);
+        assert_eq!(c.get(id).unwrap().rect, snap_rect(wm, 0, snap::BL));
+        key(wm, up, true, MOD_SUPER);
+        assert_eq!(current_snap(wm, c.get(id).unwrap(), 0), snap::LEFT);
+        key(wm, crate::compositor::KEY_RIGHT, true, MOD_SUPER); // back to where it was
+        assert_eq!(c.get(id).unwrap().rect, Rect::new(300, 200, 400, 300));
+    }
+
+    #[test]
+    fn ctrl_super_t_keeps_a_window_on_top() {
+        let (wm, c) = setup();
+        let a = c.create(b"A", Rect::new(0, 0, 200, 200), 0, 1);
+        let b = c.create(b"B", Rect::new(0, 0, 200, 200), 0, 1);
+        c.focus(a);
+        key(wm, b't' as u32, true, MOD_SUPER | MOD_CTRL);
+        assert!(c.get(a).unwrap().flags & WF_TOPMOST != 0);
+        assert!(!wm.tiling, "Ctrl+Super+T is not the tiling toggle");
+        c.raise(b);
+        c.focus(b);
+        assert_eq!(c.order[c.nwin as usize - 1], a, "b raised still stays under the pinned window");
+        c.focus(a);
+        key(wm, b't' as u32, true, MOD_SUPER | MOD_CTRL);
+        assert!(c.get(a).unwrap().flags & WF_TOPMOST == 0);
+        c.raise(b);
+        assert_eq!(c.order[c.nwin as usize - 1], b);
     }
 }

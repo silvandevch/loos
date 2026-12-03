@@ -71,8 +71,8 @@ int ps2_poll(struct kin *out)
         uint32_t key = 0, ch = 0;
         if (!e && (code == 0x2a || code == 0x36)) { shift = down; continue; }
         if (code == 0x1d) { ctrl = down; continue; }          /* both ctrl keys (right one is E0 1D) */
-        if (code == 0x38) { alt = down; continue; }
-        if (e) {
+        if (code == 0x38) { alt = down; key = 0x141; }        /* Alt is reported too: the window switcher acts on its release */
+        else if (e) {
             switch (code) {
             case 0x48: key = 0x100; break; case 0x50: key = 0x101; break; case 0x4b: key = 0x102; break; case 0x4d: key = 0x103; break;
             case 0x47: key = 0x104; break; case 0x4f: key = 0x105; break; case 0x49: key = 0x106; break; case 0x51: key = 0x107; break;

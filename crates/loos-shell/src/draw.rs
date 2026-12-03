@@ -404,6 +404,24 @@ impl Canvas<'_> {
         }
     }
 
+    /// Scales all of `src` (device pixels) into the logical rect `dst`, nearest neighbour, opaque: window thumbnails.
+    pub fn blit_scaled(&mut self, clip: Rect, dst: Rect, src: &[u32], sw: i32, sh: i32, sstride: i32) {
+        let d = self.drect(dst);
+        let vis = d.intersect(self.clip_dev(clip));
+        if vis.is_empty() || sw <= 0 || sh <= 0 {
+            return;
+        }
+        for y in vis.y..vis.y + vis.h {
+            let sy = ((y - d.y) as i64 * sh as i64 / d.h as i64) as i32;
+            let srow = (sy * sstride) as usize;
+            let row = &mut self.row(y)[vis.x as usize..(vis.x + vis.w) as usize];
+            for (i, p) in row.iter_mut().enumerate() {
+                let sx = ((vis.x + i as i32 - d.x) as i64 * sw as i64 / d.w as i64) as usize;
+                *p = src[srow + sx] | 0xFF00_0000;
+            }
+        }
+    }
+
     /// Radial glow fading quadratically to nothing at `radius`, ordered-dithered against banding.
     pub fn radial_glow(&mut self, clip: Rect, cx: i32, cy: i32, radius: i32, c: u32, strength: i32) {
         const BAYER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];

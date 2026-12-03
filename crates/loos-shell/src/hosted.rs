@@ -306,12 +306,10 @@ mod tests {
         let full = alloc::vec![0u32; (wa.w * wa.h) as usize];
         d.host_frame(b, wa.w, wa.h, &full);
         assert!(!drain(&mut d, b).iter().any(|e| matches!(e, HostEvent::Resize { .. })));
-        // Alt+Shift+Tab moves the focus between program windows (switcher order is window order: slice 3 makes it MRU)
+        // Alt+Tab moves the focus between program windows (most recent first: the one before b is a)
         d.key_evdev(56, true);
-        d.key_evdev(42, true);
         d.key_evdev(15, true);
         d.key_evdev(15, false);
-        d.key_evdev(42, false);
         d.key_evdev(56, false);
         assert_eq!(d.comp.focus, a);
         assert!(drain(&mut d, b).contains(&HostEvent::Focus(false)));
