@@ -30,7 +30,7 @@ A **Look** is a named bundle of config keys: theme (`ui.base`, accent, tint, rad
 | `ui.night` | 0-100 | night light: scales green and blue down on the final image, once, for the dirty rectangle only (no per-window cost, 0 = no work at all) |
 | `ui.reduce_motion` | bool | no animations |
 
-The page also lists every keyboard shortcut. All `ui.*` and `wm.*` keys can be pre-seeded from the machine config (`desktop_apply_config`). Not done: user-defined key bindings, per-app Looks, clock format, auto-hide taskbar, icon packs, wallpaper images.
+The page also lists every keyboard shortcut as currently bound; rebind one with `keys.<action>` in the config (see `shell-config.md`). All `ui.*` and `wm.*` keys can be pre-seeded from the machine config (`desktop_apply_config`). Not done: a key-capture editor in Settings, per-app Looks, clock format, auto-hide taskbar, icon packs, wallpaper images.
 
 ## Compositor performance
 `paint()` now does **occlusion culling**: it starts at the topmost opaque window that fully covers the damaged rect (excluding rounded corners and NOCHROME windows), skipping the wallpaper gradient and every window below. Repainting inside a maximized window measured 38 ms → 2.7 ms (optimized build; 72 → 9 ms unoptimized) for a 1280x720 full repaint. The `no_cull` comparison tests in `compositor.rs` prove output is pixel-identical to the uncached path (`comp->no_cull`) across overlap, maximize, corner, minimize and taskbar cases. `ui.glow=0`/`Performance` preset drops the per-pixel glow math entirely.

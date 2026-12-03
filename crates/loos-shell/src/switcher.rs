@@ -16,10 +16,12 @@ pub struct Switcher {
     pub sel: i32,
     pub n: i32,
     pub ids: [i32; MAX],
+    /// The modifiers of the chord that opened it (Alt and/or Super): releasing them switches.
+    pub hold: u32,
 }
 
 impl Switcher {
-    pub const EMPTY: Self = Self { open: false, sel: 0, n: 0, ids: [0; MAX] };
+    pub const EMPTY: Self = Self { open: false, sel: 0, n: 0, ids: [0; MAX], hold: 0 };
 }
 
 /// Taskbar windows (current desktop) by focus recency, most recent first; never-focused windows newest first.
@@ -42,7 +44,7 @@ pub fn step(s: &mut Switcher, c: &mut Compositor, back: bool) {
         if n == 0 {
             return;
         }
-        *s = Switcher { open: true, sel: 0, n, ids };
+        *s = Switcher { open: true, sel: 0, n, ids, hold: s.hold };
         let first = if ids[0] == c.focus { 1 } else { 0 };
         s.sel = if back { n - 1 } else { first.min(n - 1) };
     } else {

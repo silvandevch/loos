@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 
 use crate::compositor::{
-    Compositor, KEY_ALT, KEY_ESC, KEY_F4, KEY_SPACE, KEY_SUPER, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, SHELL_MAX_WINDOWS, WF_MINIMIZED,
+    Compositor, KEY_ALT, KEY_ESC, KEY_SUPER, MOD_ALT, SHELL_MAX_WINDOWS, WF_MINIMIZED,
     WF_NOTASKBAR, WF_STICKY, WF_VISIBLE,
 };
 use crate::draw::{mix, Rect};
@@ -16,9 +16,6 @@ use core::ffi::{c_char, c_void};
 const START_W: i32 = 40;
 const BTN_ICON: i32 = 44;
 const TRAY_W: i32 = 170;
-const LED_AMBER: u32 = 0xFFF5_9E0B;
-const LED_RED: u32 = 0xFFEF_4444;
-const LED_GREY: u32 = 0xFF4B_5563;
 
 const QS_W: i32 = 360;
 const QS_H: i32 = 300;
@@ -756,11 +753,15 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
     true
 }
 
+/// Keys while something of the taskbar is modal (menu, switcher, flyout, Start), and the switcher's end when its
+/// modifier is released. Shortcuts themselves are the desktop's ([`crate::shortcuts`]).
 pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods: u32) -> bool {
-    if t.sw.open && (key == KEY_ALT && !down || down && (mods & MOD_ALT) == 0 && key != KEY_ESC) {
-        crate::switcher::commit(&mut t.sw, c); // Alt released (or a key arrived without it: the release was missed)
-        if key == KEY_ALT {
-            return true;
+    if t.sw.open {
+        let released = !down && ((key == KEY_ALT && t.sw.hold & MOD_ALT != 0) || (key == KEY_SUPER && t.sw.hold & crate::compositor::MOD_SUPER != 0));
+        // a key without the held modifier: its release was missed
+        if released || (down && mods & t.sw.hold == 0 && key != KEY_ESC && key != KEY_ALT && key != KEY_SUPER) {
+            crate::switcher::commit(&mut t.sw, c);
+            return released;
         }
     }
     if !down {
@@ -779,27 +780,10 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
         c.damage_all();
         return true;
     }
-    if !t.launcher.is_null() && unsafe { (*t.launcher).open } {
+    if !t.launcher.is_null() && unsafe { (*t.launcher).open } && key != KEY_SUPER {
         let r = launcher::key(unsafe { &mut *t.launcher }, key, mods);
         c.damage_all();
         return r;
-    }
-    if key == KEY_SUPER || (key == KEY_SPACE && (mods & MOD_CTRL) != 0) {
-        if !t.launcher.is_null() {
-            launcher::open(unsafe { &mut *t.launcher });
-            c.damage_all();
-        }
-        return true;
-    }
-    if key == KEY_TAB && (mods & MOD_ALT) != 0 {
-        crate::switcher::step(&mut t.sw, c, (mods & MOD_SHIFT) != 0);
-        return true;
-    }
-    if key == KEY_F4 && (mods & MOD_ALT) != 0 {
-        if c.focus != 0 {
-            c.request_close(c.focus);
-        }
-        return true;
     }
     false
 }
@@ -906,7 +890,7 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         }
     }
     let ns = net_state(t);
-    let led = if ns == NET_BLOCKED { LED_RED } else if ns == NET_ACTIVE { LED_AMBER } else { LED_GREY };
+    let led = if ns == NET_BLOCKED { th.danger } else if ns == NET_ACTIVE { th.warning } else { th.text_dim };
     let lr = led_rect(c);
     if ns == NET_ACTIVE {
         unsafe { ffi::fb_fill_round(fb, clip, Rect::new(lr.x - 2, lr.y - 2, lr.w + 4, lr.h + 4), 7, (led & 0x00FF_FFFF) | 0x5000_0000) };
@@ -1092,7 +1076,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 2624);
+        assert_eq!(size_of::<ShellTaskbar>(), 2632);
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);

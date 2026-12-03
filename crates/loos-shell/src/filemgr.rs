@@ -564,7 +564,7 @@ unsafe extern "C" fn row_entry(u: *mut UiCtx, row: Rect, i: i32, cursor: bool, u
     }
     let tc = if cursor { t.accent_text } else { t.text };
     let icon = Rect::new(row.x + 8, row.y + 4, 14, 14);
-    unsafe { ffi::fb_fill_round(u.fb, u.clip, icon, if e.is_dir { 3 } else { 2 }, if e.is_dir { 0xFFF5_9E0B } else { t.text_dim }) };
+    unsafe { ffi::fb_fill_round(u.fb, u.clip, icon, if e.is_dir { 3 } else { 2 }, if e.is_dir { t.warning } else { t.text_dim }) };
     let mut name = [0u8; 80];
     crate::text::ellipsize(&mut name, bytes0(&e.name), row.w - 330, &crate::font_data::regular(), 14);
     let hidden = (e.attrs & FSA_HIDDEN) != 0 || e.name[0] == b'.';

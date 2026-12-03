@@ -489,77 +489,59 @@ pub fn toggle_topmost(c: &mut Compositor, id: i32) {
     c.damage_all();
 }
 
-pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
+/// Window-manager commands (the actions behind the shortcuts in [`crate::shortcuts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    SnapLeft,
+    SnapRight,
+    /// Maximize; on a half: its top quarter; on a bottom quarter: the half.
+    Up,
+    /// Restore or minimize; on a half: its bottom quarter; on a top quarter: the half.
+    Down,
+    MonitorLeft,
+    MonitorRight,
+    Tile,
+    OnTop,
+    Desktop(i32),
+    SendToDesktop(i32),
+}
+
+/// Runs a command on the focused window (or the desktop). True when it applied.
+pub fn command(wm: &mut ShellWm, cmd: Cmd) -> bool {
     let c = comp(wm);
-    if (mods & MOD_SUPER) == 0 {
-        return false;
-    }
-    if !down {
-        return true;
-    }
     let f = c.focus;
-    let w = c.get(f).copied();
-    if key >= b'1' as u32 && key < b'1' as u32 + wm.ndesktops as u32 {
-        let n = (key - b'1' as u32) as i32;
-        if (mods & MOD_SHIFT) != 0 {
-            if f != 0 {
-                move_to_desktop(wm, f, n);
-            }
-        } else {
+    match cmd {
+        Cmd::Desktop(n) => {
             switch_desktop(wm, n);
+            return true;
         }
-        return true;
-    }
-    if (key == b't' as u32 || key == b'T' as u32) && (mods & MOD_CTRL) != 0 {
-        if let Some(w) = w {
-            toggle_topmost(c, w.id);
+        Cmd::SendToDesktop(n) => return f != 0 && move_to_desktop(wm, f, n),
+        Cmd::Tile => {
+            set_tiling(wm, !wm.tiling);
+            return true;
         }
-        return true;
+        _ => {}
     }
-    if key == b't' as u32 || key == b'T' as u32 {
-        set_tiling(wm, !wm.tiling);
-        return true;
-    }
-    let Some(w) = w else {
-        return key == crate::compositor::KEY_LEFT
-            || key == crate::compositor::KEY_RIGHT
-            || key == crate::compositor::KEY_UP
-            || key == crate::compositor::KEY_DOWN;
-    };
+    let Some(w) = c.get(f).copied() else { return false };
     let mon = monitor_at(wm, w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
     let wa = monitor_work_area(wm, mon);
     let left_half = (w.flags & WF_SNAPPED) != 0 && w.rect.x < wa.x + 4;
     let right_half = (w.flags & WF_SNAPPED) != 0 && w.rect.x > wa.x + 4;
-    if (mods & MOD_SHIFT) != 0 {
-        if key == crate::compositor::KEY_LEFT && mon > 0 {
-            move_to_monitor(wm, f, mon - 1);
-            return true;
+    match cmd {
+        Cmd::OnTop => toggle_topmost(c, f),
+        Cmd::MonitorLeft if mon > 0 => move_to_monitor(wm, f, mon - 1),
+        Cmd::MonitorRight if mon + 1 < wm.nmon => move_to_monitor(wm, f, mon + 1),
+        Cmd::MonitorLeft | Cmd::MonitorRight => return false,
+        Cmd::SnapLeft if right_half => unsnap(wm, f),
+        Cmd::SnapLeft => {
+            snap_window(wm, f, snap::LEFT, mon);
         }
-        if key == crate::compositor::KEY_RIGHT && mon + 1 < wm.nmon {
-            move_to_monitor(wm, f, mon + 1);
-            return true;
-        }
-        return key == crate::compositor::KEY_LEFT || key == crate::compositor::KEY_RIGHT;
-    }
-    match key {
-        crate::compositor::KEY_LEFT => {
-            if right_half {
-                unsnap(wm, f);
-            } else {
-                snap_window(wm, f, snap::LEFT, mon);
-            }
-            true
-        }
-        crate::compositor::KEY_RIGHT => {
-            if left_half {
-                unsnap(wm, f);
-            } else {
-                snap_window(wm, f, snap::RIGHT, mon);
-            }
-            true
+        Cmd::SnapRight if left_half => unsnap(wm, f),
+        Cmd::SnapRight => {
+            snap_window(wm, f, snap::RIGHT, mon);
         }
         // snap layouts: a half goes to its top or bottom quarter, a quarter back to its half
-        crate::compositor::KEY_UP => {
+        Cmd::Up => {
             let to = match current_snap(wm, &w, mon) {
                 snap::LEFT => snap::TL,
                 snap::RIGHT => snap::TR,
@@ -568,9 +550,8 @@ pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
                 _ => snap::MAXIMIZE,
             };
             snap_window(wm, f, to, mon);
-            true
         }
-        crate::compositor::KEY_DOWN => {
+        Cmd::Down => {
             let to = match current_snap(wm, &w, mon) {
                 snap::LEFT => snap::BL,
                 snap::RIGHT => snap::BR,
@@ -585,10 +566,40 @@ pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
             } else {
                 c.minimize(f);
             }
-            true
         }
-        _ => false,
+        _ => {}
     }
+    true
+}
+
+/// The built-in window-manager chords (C ABI `wm_key`, tests). The desktop uses [`crate::shortcuts`] instead, so
+/// rebinding works there.
+pub fn key(wm: &mut ShellWm, key: u32, down: bool, mods: u32) -> bool {
+    if (mods & MOD_SUPER) == 0 {
+        return false;
+    }
+    if !down {
+        return true;
+    }
+    use crate::compositor::{KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
+    let shift = (mods & MOD_SHIFT) != 0;
+    if key >= b'1' as u32 && key < b'1' as u32 + wm.ndesktops as u32 {
+        let n = (key - b'1' as u32) as i32;
+        command(wm, if shift { Cmd::SendToDesktop(n) } else { Cmd::Desktop(n) });
+        return true;
+    }
+    let cmd = match key {
+        k if k == b't' as u32 || k == b'T' as u32 => if (mods & MOD_CTRL) != 0 { Cmd::OnTop } else { Cmd::Tile },
+        KEY_LEFT if shift => Cmd::MonitorLeft,
+        KEY_RIGHT if shift => Cmd::MonitorRight,
+        KEY_LEFT => Cmd::SnapLeft,
+        KEY_RIGHT => Cmd::SnapRight,
+        KEY_UP => Cmd::Up,
+        KEY_DOWN => Cmd::Down,
+        _ => return false,
+    };
+    command(wm, cmd);
+    true
 }
 
 // ---------------------------------------------------------------- C ABI

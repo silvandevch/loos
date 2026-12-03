@@ -33,6 +33,8 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     /// `#RRGGBB`, or empty for "not set".
     Color,
+    /// A key chord ("Ctrl+Alt+T", "Super+Left"), "none", or empty for the built-in one ([`crate::shortcuts`]).
+    Chord,
     /// Free text up to this many bytes (no `=`-splitting issues: everything after the first `=` is the value).
     Text(usize),
 }
@@ -78,6 +80,8 @@ pub const KEYS: &[Key] = &[
     k("ui.wallpaper", Kind::Int(0, 3), "0", "Personalize", "Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour."),
     k("ui.guard", Kind::Bool, "1", "Personalize", "Contrast guard: keep text at least 4.5:1 against its background."),
     k("ui.c.<token>", Kind::Color, "", "Personalize", "Override one theme colour token. Empty: from the palette."),
+    // ---- keyboard shortcuts
+    k("keys.<action>", Kind::Chord, "", "Behavior (listed)", "Shortcut for one shell action. Empty: the built-in one (table below); `none`: off."),
     k("ui.look", Kind::Choice(LOOK_IDS), "", "Looks", "Last applied Look (informational: applying a Look writes its keys)."),
     // ---- display and motion
     k("ui.scale", Kind::Auto(100, 300), "0", "Appearance, Accessibility", "UI scale (%). 0: automatic from the screen resolution."),
@@ -114,6 +118,10 @@ pub fn find(name: &str) -> Option<&'static Key> {
         let known = crate::theme::TOKEN_NAMES.iter().any(|t| &t[..t.len() - 1] == tok.as_bytes());
         return if known { KEYS.iter().find(|k| k.name == "ui.c.<token>") } else { None };
     }
+    if let Some(id) = name.strip_prefix("keys.") {
+        let known = crate::shortcuts::ACTIONS.iter().any(|a| a.id == id);
+        return if known { KEYS.iter().find(|k| k.name == "keys.<action>") } else { None };
+    }
     KEYS.iter().find(|k| k.name == name)
 }
 
@@ -144,6 +152,8 @@ pub fn check(key: &Key, value: &str) -> Result<(), String> {
             let ok = value.is_empty() || (value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit()));
             if ok { Ok(()) } else { Err("expected #RRGGBB or nothing".into()) }
         }
+        Kind::Chord if crate::shortcuts::check(value) => Ok(()),
+        Kind::Chord => Err("expected a shortcut like Ctrl+Alt+T or Super+Left, or none".into()),
         Kind::Text(max) if value.len() <= max && !value.bytes().any(|b| b < 0x20) => Ok(()),
         Kind::Text(max) => Err(format!("expected text up to {max} bytes")),
     }
@@ -240,6 +250,8 @@ pub fn names() -> Vec<String> {
             for t in crate::theme::TOKEN_NAMES.iter() {
                 out.push(format!("ui.c.{}", core::str::from_utf8(&t[..t.len() - 1]).unwrap_or("")));
             }
+        } else if key.name == "keys.<action>" {
+            out.extend(crate::shortcuts::ACTIONS.iter().map(|a| format!("keys.{}", a.id)));
         } else {
             out.push(key.name.into());
         }
@@ -270,6 +282,7 @@ fn type_text(k: &Key) -> String {
         Kind::Auto(lo, hi) => format!("0 or int {lo}..{hi}"),
         Kind::Choice(w) => w.iter().map(|s| if s.is_empty() { "(empty)" } else { s }).collect::<Vec<_>>().join(" \\| "),
         Kind::Color => "`#RRGGBB` or empty".into(),
+        Kind::Chord => "shortcut, `none` or empty".into(),
         Kind::Text(n) => format!("text ≤{n} bytes"),
     }
 }
@@ -286,6 +299,13 @@ pub fn markdown() -> String {
     }
     let toks: Vec<&str> = crate::theme::TOKEN_NAMES.iter().map(|t| core::str::from_utf8(&t[..t.len() - 1]).unwrap_or("")).collect();
     o.push_str(&format!("\n`<token>` is one of: {}.\n", toks.join(", ")));
+    o.push_str("\n`<action>` and its built-in shortcut:\n\n| Action | Default | Does |\n|---|---|---|\n");
+    for a in crate::shortcuts::ACTIONS.iter() {
+        o.push_str(&format!("| `{}` | {} | {} |\n", a.id, a.default, a.label));
+    }
+    for (k, d) in crate::shortcuts::FIXED {
+        o.push_str(&format!("| (fixed) | {k} | {d} |\n"));
+    }
     o
 }
 

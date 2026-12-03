@@ -2,6 +2,8 @@
 //! display and a shortcut reference). Both are thin: they only read and write the `ui.*` / `wm.*` config keys.
 #![allow(missing_docs)]
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::backend::{cfg_set_bool, cfg_set_int};
 use crate::draw::{mix, Rect};
 use crate::ffi;
@@ -67,24 +69,13 @@ pub fn page_looks(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     ui::clip_pop(u, saved);
 }
 
-const SHORTCUTS: [(&str, &str); 11] = [
-    ("Super", "Start and search"),
-    ("Ctrl+Space", "Command palette"),
-    ("Alt+Tab", "Switch windows, most recent first (Shift: back)"),
-    ("Super+Left / Right", "Snap to a half (again to release)"),
-    ("Super+Up / Down", "Maximize / restore or minimize; on a half: quarters"),
-    ("Super+1 .. 8", "Go to desktop (add Shift to send the window)"),
-    ("Super+T", "Tile windows on or off"),
-    ("Ctrl+Super+T", "Keep the window on top (again to release)"),
-    ("Alt+Space", "Window menu (right-click a title bar too)"),
-    ("Drag to an edge", "Snap preview (corners give quarters)"),
-    ("Double-click title", "Maximize or restore"),
-];
+/// Mouse gestures and fixed keys shown under the rebindable shortcuts.
+const GESTURES: [(&str, &str); 2] = [("Drag to an edge", "Snap preview (corners give quarters)"), ("Double-click title", "Maximize or restore")];
 
 pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     let saved = ui::clip_push(u, c);
-    let total = 470;
+    let total = 274 + (crate::shortcuts::ACTIONS.len() + crate::shortcuts::FIXED.len() + GESTURES.len()) as i32 * 20 + 60;
     s.p_scroll = s.p_scroll.clamp(0, (total - c.h).max(0));
     let oy = c.y - s.p_scroll;
     let half = (c.w - 16) / 2;
@@ -121,13 +112,25 @@ pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
     crate::settings::cfg_toggle(s, u, Rect::new(x2, oy + 204, half, 26), b"Reduce motion", "ui.reduce_motion");
 
-    ui::label(u, c.x, oy + 252, b"Keyboard shortcuts", t.text_dim);
-    for (i, (k, d)) in SHORTCUTS.iter().enumerate() {
+    ui::label(u, c.x, oy + 252, b"Keyboard shortcuts (change them with keys.<action> in the config file)", t.text_dim);
+    // live bindings from the registry; a chord an earlier action already uses never runs: say so
+    let clash = crate::shortcuts::conflicts(be(s));
+    let mut rows: Vec<(String, String, bool)> = crate::shortcuts::ACTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let k = crate::shortcuts::binding(be(s), i).map_or_else(|| String::from("(off)"), crate::shortcuts::format);
+            (k, String::from(a.label), clash.contains(&i))
+        })
+        .collect();
+    rows.extend(crate::shortcuts::FIXED.iter().chain(GESTURES.iter()).map(|(k, d)| (String::from(*k), String::from(*d), false)));
+    for (i, (k, d, bad)) in rows.iter().enumerate() {
         let y = oy + 274 + i as i32 * 20;
-        ui::label(u, c.x + 4, y, k.as_bytes(), t.text);
+        ui::label(u, c.x + 4, y, k.as_bytes(), if *bad { t.danger } else { t.text });
+        let d = if *bad { alloc::format!("{d} (taken by another shortcut)") } else { d.clone() };
         ui::label(u, c.x + 190, y, d.as_bytes(), t.text_dim);
     }
-    if ui::button(u, Rect::new(c.x, oy + 274 + SHORTCUTS.len() as i32 * 20 + 14, 220, 28), b"Back to the LoOS look") {
+    if ui::button(u, Rect::new(c.x, oy + 274 + rows.len() as i32 * 20 + 14, 220, 28), b"Back to the LoOS look") {
         apply_look(s, 0);
     }
     ui::vscroll(u, b"behavior_scroll", c, total, &mut s.p_scroll);

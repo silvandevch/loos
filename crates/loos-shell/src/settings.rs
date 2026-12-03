@@ -347,7 +347,7 @@ fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Network firewall");
     let ns = net_state(s);
-    let led = if ns == NET_BLOCKED { 0xFFEF_4444u32 } else if ns == NET_ACTIVE { 0xFFF5_9E0B } else { 0xFF4B_5563 };
+    let led = if ns == NET_BLOCKED { t.danger } else if ns == NET_ACTIVE { t.warning } else { t.text_dim };
     unsafe { ffi::fb_fill_round(u.fb, u.clip, Rect::new(c.x + c.w - 150, c.y + 8, 12, 12), 6, led) };
     ui::label(u, c.x + c.w - 130, c.y + 6, if ns == NET_BLOCKED { b"blocked" } else if ns == NET_ACTIVE { b"active" } else { b"idle" }, t.text_dim);
     let be = be(s);
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 4880); // + boot_scale (no C code uses this struct any more)
+        assert_eq!(size_of::<ShellSettings>(), 4888); // + boot_scale (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);
@@ -856,10 +856,10 @@ mod tests {
         assert_eq!(offset_of!(ShellSettings, conns), 164);
         assert_eq!(offset_of!(ShellSettings, apps), 3240);
         assert_eq!(offset_of!(ShellSettings, spec), 4268);
-        assert_eq!(offset_of!(ShellSettings, p_scroll), 4360);
-        assert_eq!(offset_of!(ShellSettings, p_hex), 4368);
-        assert_eq!(offset_of!(ShellSettings, p_io), 4384);
-        assert_eq!(offset_of!(ShellSettings, changes), 4868);
+        assert_eq!(offset_of!(ShellSettings, p_scroll), 4368);
+        assert_eq!(offset_of!(ShellSettings, p_hex), 4376);
+        assert_eq!(offset_of!(ShellSettings, p_io), 4392);
+        assert_eq!(offset_of!(ShellSettings, changes), 4876);
     }
 
     #[test]

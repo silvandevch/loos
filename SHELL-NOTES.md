@@ -40,7 +40,7 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
   exported to anything. `apphost.rs` hosts a frame function in a window.
 - **Theme** (`theme.rs`, `look.rs`): 9 base palettes, HSL accent, tint, radius/title/border/shadow/glow metrics,
   per-token overrides (`ui.c.<token>`), WCAG contrast guard, high contrast, 8 Looks (bundles of keys), night light,
-  reduced motion (24 call sites). Colours are mostly tokenised: 12 hex literals remain outside font/browser/tests.
+  reduced motion (24 call sites). Since slice 6 the desktop's colours are all tokens (`warning` and `success` added); fixed literals remain only in the pre-session screens (installer, sign-in) and categorical palettes (app tiles, accent swatches).
 - **Session** (`session.rs`, `installer.rs`): PBKDF2 accounts with lockout, login + lock screen, setup wizard.
 
 ## Configuration today
@@ -59,8 +59,7 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
 ## Missing (relative to the brief)
 
 Context menus (since slice 5: `menu.rs`, on the desktop, title bars, taskbar buttons and Files entries), clipboard (shell has none; win32k and the Wayland
-data-device are stubs), drag & drop, keyboard shortcut registry
-(shortcuts are hard-coded in `taskbar.rs`/`wm.rs`; Behavior page only *lists* them), per-app notification rules,
+data-device are stubs), drag & drop, per-app notification rules,
 lock/sign-out from the desktop (Restart and Shut down shipped in slice 4), screen-reader export, user-editable file associations
 (`openwith.rs` already sniffs program bytes and picks Wine/Lin/Prism; documents open in built-in apps; no user override), theme bridge to GTK/Qt, config schema + docs,
 persistence of settings, per-user config.

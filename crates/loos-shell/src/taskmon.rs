@@ -353,7 +353,7 @@ unsafe extern "C" fn row_proc(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user:
     num_str(&mut b, p.threads);
     ui::label_right(u, row.x + row.w - 130, row.y + 3, bytes0(&b), dc);
     num_str(&mut b, p.sockets);
-    ui::label_right(u, row.x + row.w - 20, row.y + 3, bytes0(&b), if p.sockets != 0 { 0xFFF5_9E0B } else { dc });
+    ui::label_right(u, row.x + row.w - 20, row.y + 3, bytes0(&b), if p.sockets != 0 { th.warning } else { dc });
 }
 
 fn user_of(u: &UiCtx) -> *mut Fb {
@@ -481,7 +481,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
             let mut t2 = [0u8; 12]; num_str(&mut t2, sk[i].port as u32); push(bytes0(&t2), &mut s, &mut n);
             push(b"  ", &mut s, &mut n);
             push(bytes0(&sk[i].state), &mut s, &mut n);
-            ui::label(u, 12, dy + 24 + i as i32 * 18, bytes0(&s), 0xFFF5_9E0B);
+            ui::label(u, 12, dy + 24 + i as i32 * 18, bytes0(&s), unsafe { (*u.theme).warning });
         }
         if ui::button_accent(u, Rect::new(w - 140, dy + 4, 128, 30), b"End task") {
             t.confirm_kill = true;

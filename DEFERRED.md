@@ -15,3 +15,5 @@ What is knowingly not done, one line each with the reason. Remove a line when it
 - The power menu has Restart and Shut down; Lock and Sign out need the login screen to run inside a desktop session (session work).
 - Start's sum answer cannot be copied yet: there is no clipboard (slice 7).
 - Context menus: no "Open with" choice in Files (file associations are slice 7) and no Shift+F10 / Menu key yet (keyboard opens the window menu with Alt+Space only). Program windows (Linux, Wine, macOS) show their own menus.
+- Shortcuts are rebound in the config file only: Settings lists them (conflicts in red) but has no key-capture editor yet. The switcher must be held with Alt or Super (only those report their release).
+- Pre-session screens (installer, sign-in) keep the fixed LoOS look rather than theme tokens: no user theme exists before sign-in.

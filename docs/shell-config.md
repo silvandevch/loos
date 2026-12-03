@@ -53,6 +53,7 @@ wm.tiling=1
 | `ui.wallpaper` | int 0..3 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour. |
 | `ui.guard` | bool (0/1) | `1` | Personalize | Contrast guard: keep text at least 4.5:1 against its background. |
 | `ui.c.<token>` | `#RRGGBB` or empty | `(empty)` | Personalize | Override one theme colour token. Empty: from the palette. |
+| `keys.<action>` | shortcut, `none` or empty | `(empty)` | Behavior (listed) | Shortcut for one shell action. Empty: the built-in one (table below); `none`: off. |
 | `ui.look` | (empty) \| loos \| classic \| dock \| tiler \| paper \| midnight \| lean \| large | `(empty)` | Looks | Last applied Look (informational: applying a Look writes its keys). |
 | `ui.scale` | 0 or int 100..300 | `0` | Appearance, Accessibility | UI scale (%). 0: automatic from the screen resolution. |
 | `ui.reduce_motion` | bool (0/1) | `0` | Appearance, Accessibility, Quick Settings | No animations. |
@@ -76,4 +77,25 @@ wm.tiling=1
 | `hostname` | text ≤63 bytes | `(empty)` | config only | Machine name, set by the installer. Not written back by the shell. |
 | `display` | text ≤31 bytes | `(empty)` | config only | Display mode, set by the installer. Not written back by the shell. |
 
-`<token>` is one of: desktop, surface, surface_hi, border, text, text_dim, accent, accent_text, danger, title_inactive.
+`<token>` is one of: desktop, surface, surface_hi, border, text, text_dim, accent, accent_text, danger, title_inactive, warning, success.
+
+`<action>` and its built-in shortcut:
+
+| Action | Default | Does |
+|---|---|---|
+| `start` | Super | Open or close Start |
+| `palette` | Ctrl+Space | Search apps, files and settings |
+| `switch` | Alt+Tab | Switch windows, most recent first |
+| `switch_back` | Alt+Shift+Tab | Switch windows, backwards |
+| `close` | Alt+F4 | Close the window |
+| `window_menu` | Alt+Space | Window menu |
+| `snap_left` | Super+Left | Snap left |
+| `snap_right` | Super+Right | Snap right |
+| `maximize` | Super+Up | Maximize; on a half: top quarter |
+| `minimize` | Super+Down | Restore or minimize; on a half: bottom quarter |
+| `monitor_left` | Super+Shift+Left | Move the window to the monitor on the left |
+| `monitor_right` | Super+Shift+Right | Move the window to the monitor on the right |
+| `tile` | Super+T | Tile windows on or off |
+| `on_top` | Ctrl+Super+T | Keep the window on top (again to release) |
+| (fixed) | Super+1 .. 8 | Go to desktop 1 .. 8 |
+| (fixed) | Super+Shift+1 .. 8 | Send the window to desktop 1 .. 8 |

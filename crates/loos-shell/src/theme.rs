@@ -27,7 +27,9 @@ pub const TK_ACCENT: usize = 6;
 pub const TK_ACCENT_TEXT: usize = 7;
 pub const TK_DANGER: usize = 8;
 pub const TK_TITLE_INACTIVE: usize = 9;
-pub const TK_COUNT: usize = 10;
+pub const TK_WARNING: usize = 10;
+pub const TK_SUCCESS: usize = 11;
+pub const TK_COUNT: usize = 12;
 
 /// C `theme_spec`.
 #[repr(C)]
@@ -85,6 +87,8 @@ pub const TOKEN_NAMES: [&[u8]; TK_COUNT] = [
     b"accent_text\0",
     b"danger\0",
     b"title_inactive\0",
+    b"warning\0",
+    b"success\0",
 ];
 
 #[no_mangle]
@@ -111,6 +115,8 @@ pub static theme_token_name: [CStrPtr; TK_COUNT] = [
     CStrPtr(b"accent_text\0".as_ptr() as *const c_char),
     CStrPtr(b"danger\0".as_ptr() as *const c_char),
     CStrPtr(b"title_inactive\0".as_ptr() as *const c_char),
+    CStrPtr(b"warning\0".as_ptr() as *const c_char),
+    CStrPtr(b"success\0".as_ptr() as *const c_char),
 ];
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -118,7 +124,9 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 
 fn pal(d: u32, s: u32, h: u32, b: u32, t: u32, td: u32, dg: u32, ti: u32) -> Theme {
-    Theme { desktop: d, surface: s, surface_hi: h, border: b, text: t, text_dim: td, accent: 0, accent_text: 0xFFFF_FFFF, danger: dg, title_inactive: ti }
+    // warning / success: the dark defaults, kept readable on this surface
+    let (warning, success) = (fix_contrast(rgb(0xF5, 0x9E, 0x0B), s, 300), fix_contrast(rgb(0x10, 0xB9, 0x81), s, 300));
+    Theme { desktop: d, surface: s, surface_hi: h, border: b, text: t, text_dim: td, accent: 0, accent_text: 0xFFFF_FFFF, danger: dg, title_inactive: ti, warning, success }
 }
 
 fn base_palette(b: i32) -> Theme {
@@ -300,6 +308,8 @@ fn slot(t: &mut Theme, k: usize) -> &mut u32 {
         TK_ACCENT => &mut t.accent,
         TK_ACCENT_TEXT => &mut t.accent_text,
         TK_DANGER => &mut t.danger,
+        TK_WARNING => &mut t.warning,
+        TK_SUCCESS => &mut t.success,
         _ => &mut t.title_inactive,
     }
 }
@@ -825,12 +835,12 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ThemeSpec>(), 92);
+        assert_eq!(size_of::<ThemeSpec>(), 100);
         assert_eq!(offset_of!(ThemeSpec, accent), 4);
         assert_eq!(offset_of!(ThemeSpec, guard), 32);
         assert_eq!(offset_of!(ThemeSpec, opacity), 36);
         assert_eq!(offset_of!(ThemeSpec, ovr), 48);
-        assert_eq!(offset_of!(ThemeSpec, ovr_mask), 88);
+        assert_eq!(offset_of!(ThemeSpec, ovr_mask), 96);
     }
 
     #[test]

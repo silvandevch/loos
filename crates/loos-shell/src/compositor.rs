@@ -1522,10 +1522,10 @@ fn draw_window(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window, hover_zone: 
         if hover_zone == z {
             unsafe {
                 if z == zone::CLOSE && rad > 0 {
-                    ffi::fb_fill_round(fb, clip, Rect::new(br.x, br.y, br.w, br.h + rad), if rad > b { rad - b } else { 0 }, 0xFFC4_2B1C);
+                    ffi::fb_fill_round(fb, clip, Rect::new(br.x, br.y, br.w, br.h + rad), if rad > b { rad - b } else { 0 }, t.danger);
                     ffi::fb_fill(fb, clip, Rect::new(br.x, br.y + br.h - 1, br.w, rad + 1), t.surface);
                 } else {
-                    ffi::fb_fill(fb, clip, br, if z == zone::CLOSE { 0xFFC4_2B1C } else { (t.text & 0x00FF_FFFF) | 0x1A00_0000 });
+                    ffi::fb_fill(fb, clip, br, if z == zone::CLOSE { t.danger } else { (t.text & 0x00FF_FFFF) | 0x1A00_0000 });
                 }
             }
         }
@@ -1915,7 +1915,7 @@ mod tests {
         assert_eq!(size_of::<Window>(), 1728);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 222304);
+        assert_eq!(size_of::<Compositor>(), 222312);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);
@@ -1925,23 +1925,23 @@ mod tests {
         assert_eq!(offset_of!(Compositor, order), 221192);
         assert_eq!(offset_of!(Compositor, nwin), 221704);
         assert_eq!(offset_of!(Compositor, theme), 221720);
-        assert_eq!(offset_of!(Compositor, m), 221760);
-        assert_eq!(offset_of!(Compositor, style), 221780);
-        assert_eq!(offset_of!(Compositor, work_area), 221812);
-        assert_eq!(offset_of!(Compositor, taskbar), 221840);
-        assert_eq!(offset_of!(Compositor, wall_cache), 221848);
-        assert_eq!(offset_of!(Compositor, damage), 221860);
-        assert_eq!(offset_of!(Compositor, mouse_x), 222120);
-        assert_eq!(offset_of!(Compositor, hover), 222132);
-        assert_eq!(offset_of!(Compositor, grab_win), 222136);
-        assert_eq!(offset_of!(Compositor, capture), 222168);
-        assert_eq!(offset_of!(Compositor, on_change), 222176);
-        assert_eq!(offset_of!(Compositor, overlay), 222192);
-        assert_eq!(offset_of!(Compositor, scale_pct), 222256);
-        assert_eq!(offset_of!(Compositor, reduce_motion), 222260);
-        assert_eq!(offset_of!(Compositor, kbd_mods), 222264);
-        assert_eq!(offset_of!(Compositor, no_cull), 222276);
-        assert_eq!(offset_of!(Compositor, now_ms), 222292);
+        assert_eq!(offset_of!(Compositor, m), 221768);
+        assert_eq!(offset_of!(Compositor, style), 221788);
+        assert_eq!(offset_of!(Compositor, work_area), 221820);
+        assert_eq!(offset_of!(Compositor, taskbar), 221848);
+        assert_eq!(offset_of!(Compositor, wall_cache), 221856);
+        assert_eq!(offset_of!(Compositor, damage), 221868);
+        assert_eq!(offset_of!(Compositor, mouse_x), 222128);
+        assert_eq!(offset_of!(Compositor, hover), 222140);
+        assert_eq!(offset_of!(Compositor, grab_win), 222144);
+        assert_eq!(offset_of!(Compositor, capture), 222176);
+        assert_eq!(offset_of!(Compositor, on_change), 222184);
+        assert_eq!(offset_of!(Compositor, overlay), 222200);
+        assert_eq!(offset_of!(Compositor, scale_pct), 222264);
+        assert_eq!(offset_of!(Compositor, reduce_motion), 222268);
+        assert_eq!(offset_of!(Compositor, kbd_mods), 222272);
+        assert_eq!(offset_of!(Compositor, no_cull), 222284);
+        assert_eq!(offset_of!(Compositor, now_ms), 222300);
     }
 
     #[test]

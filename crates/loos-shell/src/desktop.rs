@@ -948,39 +948,36 @@ impl Desktop {
 
     /// Taskbar, Start and window-manager keys. True when the shell used the key.
     fn shortcut(&mut self, key: u32, ch: u32, mods: u32, down: bool) -> bool {
+        use crate::compositor::{KEY_ALT, KEY_SUPER};
+        use crate::shortcuts as sc;
         if self.mode != MODE_NORMAL {
             return false;
         }
-        if key == crate::compositor::KEY_SUPER {
-            // Start opens when Super is released on its own, so Super+arrow and friends never flash it open
-            let open = !down && self.super_alone;
-            self.super_alone = down;
-            if !open {
-                return true;
-            }
-        } else if down {
-            self.super_alone = false;
+        let (c, tb) = (&mut self.comp as *mut Compositor, &mut self.taskbar as *mut ShellTaskbar);
+        if key == KEY_ALT || key == KEY_SUPER {
+            // modifier presses and releases: the switcher switches when its modifier is let go
+            unsafe { crate::taskbar::taskbar_key(tb, c, key, down, mods) };
         }
-        if key == crate::compositor::KEY_ALT {
-            // only the switcher cares (it switches on release); windows read Alt from the modifiers
-            unsafe { crate::taskbar::taskbar_key(&mut self.taskbar, &mut self.comp, key, down, mods) };
+        if key == KEY_ALT {
+            return true; // windows read Alt from the modifiers
+        }
+        if key == KEY_SUPER {
+            // Start opens when Super is released on its own, so Super+arrow and friends never flash it open
+            let alone = !down && self.super_alone;
+            self.super_alone = down;
+            if alone && sc::binding(&self.be, sc::START) == Some(sc::Chord { key: KEY_SUPER, mods: 0 }) {
+                self.run_shortcut(sc::START, mods);
+            }
             return true;
         }
-        if !down && key != crate::compositor::KEY_SUPER {
+        if down {
+            self.super_alone = false;
+        } else {
             return false;
         }
-        let (c, tb, wm) = (&mut self.comp as *mut Compositor, &mut self.taskbar as *mut ShellTaskbar, &mut self.wm as *mut ShellWm);
         // SAFETY: as in `pointer`.
         unsafe {
             let was_open = self.launcher.open;
-            if key == crate::compositor::KEY_SPACE && mods & MOD_ALT != 0 && !self.taskbar.menu.open && (*c).focus != 0 {
-                // Alt+Space: the focused window's menu, at its top-left corner
-                let f = (*c).focus;
-                let r = (*c).get(f).map_or(Rect::new(0, 0, 0, 0), |w| w.rect);
-                let (x, y) = ((*c).logical(r.x) + 8, (*c).logical(r.y) + 8);
-                self.open_window_menu(f, x, y);
-                return true;
-            }
             if crate::taskbar::taskbar_key(tb, c, key, true, mods) {
                 self.take_pick();
                 // modal while the launcher is open: it also gets the typed character
@@ -990,12 +987,67 @@ impl Desktop {
                 }
                 return true;
             }
-            if crate::wm::wm_key(wm, key, true, mods) {
-                cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling); // Super+T flips it: keep the key in step
-                return true;
-            }
+        }
+        if let Some(a) = sc::lookup(&self.be, key, mods) {
+            self.run_shortcut(a, mods);
+            return true;
+        }
+        // fixed: Super+digit goes to a desktop, with Shift sends the window there
+        if mods & MOD_SUPER != 0 && mods & (MOD_CTRL | MOD_ALT) == 0 && (b'1' as u32..b'1' as u32 + self.wm.ndesktops as u32).contains(&key) {
+            let n = (key - b'1' as u32) as i32;
+            crate::wm::command(&mut self.wm, if mods & MOD_SHIFT != 0 { crate::wm::Cmd::SendToDesktop(n) } else { crate::wm::Cmd::Desktop(n) });
+            return true;
         }
         false
+    }
+
+    /// Runs a registry action ([`crate::shortcuts`]).
+    pub fn run_shortcut(&mut self, a: usize, mods: u32) {
+        use crate::shortcuts as sc;
+        use crate::wm::{command, Cmd};
+        let c = &mut self.comp;
+        match a {
+            sc::START | sc::PALETTE => {
+                if self.launcher.open && a == sc::START {
+                    crate::launcher::close(&mut self.launcher);
+                } else {
+                    crate::launcher::open(&mut self.launcher);
+                }
+                c.damage_all();
+            }
+            sc::SWITCH | sc::SWITCH_BACK => {
+                self.taskbar.sw.hold = mods & (MOD_ALT | MOD_SUPER);
+                crate::switcher::step(&mut self.taskbar.sw, c, a == sc::SWITCH_BACK);
+            }
+            sc::CLOSE => {
+                if c.focus != 0 {
+                    c.request_close(c.focus);
+                }
+            }
+            sc::WINDOW_MENU => {
+                let f = c.focus;
+                if let Some(w) = c.get(f).copied() {
+                    let (x, y) = (c.logical(w.rect.x) + 8, c.logical(w.rect.y) + 8);
+                    self.open_window_menu(f, x, y);
+                }
+            }
+            _ => {
+                let cmd = match a {
+                    sc::SNAP_LEFT => Cmd::SnapLeft,
+                    sc::SNAP_RIGHT => Cmd::SnapRight,
+                    sc::MAXIMIZE => Cmd::Up,
+                    sc::MINIMIZE => Cmd::Down,
+                    sc::MONITOR_LEFT => Cmd::MonitorLeft,
+                    sc::MONITOR_RIGHT => Cmd::MonitorRight,
+                    sc::TILE => Cmd::Tile,
+                    _ => Cmd::OnTop,
+                };
+                command(&mut self.wm, cmd);
+                if cmd == Cmd::Tile {
+                    cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling); // keep the key in step
+                }
+            }
+        }
     }
 
     pub fn tick(&mut self, now_ms: u32, hour: i32, minute: i32) {

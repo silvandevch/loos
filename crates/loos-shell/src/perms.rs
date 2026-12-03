@@ -358,7 +358,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     view.scale = c.scale_pct as i32;
     let lclip = c.clip_logical(clip);
     let t = &c.theme;
-    let ind = [(0i32, 0xFFEF_4444u32, b"CAM\0".as_slice()), (1, 0xFFF5_9E0B, b"MIC\0".as_slice()), (4, 0xFF10_B981, b"LOC\0".as_slice())];
+    let ind = [(0i32, t.danger, b"CAM\0".as_slice()), (1, t.warning, b"MIC\0".as_slice()), (4, t.success, b"LOC\0".as_slice())];
     let mut x = c.lw() - 150 - 12;
     for (r, col, tag) in ind {
         if !in_use(p, r, core::ptr::null_mut(), 0) {
