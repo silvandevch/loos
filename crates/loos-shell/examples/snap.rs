@@ -21,6 +21,33 @@ fn main() {
     let mut back = vec![0u32; (w * h) as usize];
     let mut d = Desktop::boxed();
     assert!(d.init(back.as_mut_ptr(), w, h, 0, alloc, std::ptr::null_mut()));
+    let save = |back: &[u32], path: &str| {
+        let mut f = std::fs::File::create(path).unwrap();
+        write!(f, "P6\n{w} {h}\n255\n").unwrap();
+        let rgb: Vec<u8> = back.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        f.write_all(&rgb).unwrap();
+        println!("{path}");
+    };
+    if a.iter().any(|x| x == "--taskbar") {
+        // start.ppm: Start with a sum typed and the power menu open; menu.ppm: a taskbar button's menu
+        let r = loos_shell::launcher::rect(&d.comp);
+        loos_shell::launcher::open(&mut d.launcher);
+        for c in "12*7".chars() {
+            loos_shell::launcher::char_event(&mut d.launcher, c as u32);
+        }
+        loos_shell::launcher::mouse(&mut d.launcher, &d.comp, r.x + r.w - 42, r.y + r.h - 28, true);
+        d.comp.damage_all();
+        d.tick(1000, 9, 41);
+        d.render_all();
+        save(&back, &format!("{out}/start.ppm"));
+        loos_shell::launcher::close(&mut d.launcher);
+        d.taskbar.menu_btn = 2;
+        d.comp.damage_all();
+        d.tick(1100, 9, 41);
+        d.render_all();
+        save(&back, &format!("{out}/menu.ppm"));
+        return;
+    }
     if a.iter().any(|x| x == "--pages") {
         // Settings maximized on each new page, other apps closed.
         d.aw[0].close();

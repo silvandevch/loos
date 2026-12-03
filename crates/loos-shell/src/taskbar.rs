@@ -78,6 +78,191 @@ pub struct ShellTaskbar {
     pub user: *mut c_void,
     /// Alt+Tab ([`crate::switcher`]).
     pub sw: crate::switcher::Switcher,
+    /// Pinned apps, in taskbar order (filled by the host from `taskbar.pins`).
+    pub pins: [Pin; MAX_PINS],
+    pub npins: i32,
+    /// 1 + the button whose menu (right click) is open; 0 = none.
+    pub menu_btn: i32,
+    /// Pin (true) or unpin the app with this window owner (host callback; it rewrites `taskbar.pins`).
+    pub on_pin: Option<PinFn>,
+}
+
+pub const MAX_PINS: usize = 10;
+pub type PinFn = unsafe extern "C" fn(owner: u32, pin: bool, user: *mut c_void);
+
+/// A pinned app: what Start would open (`target`) and the window owner its windows carry.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pin {
+    pub name: [u8; 48],
+    pub target: [u8; 128],
+    pub owner: u32,
+}
+
+impl Pin {
+    pub const EMPTY: Self = Self { name: [0; 48], target: [0; 128], owner: 0 };
+}
+
+/// Window owners from here up are app identities shared by all windows of one program (built-in apps use 100..):
+/// their windows share one taskbar button. Below it every window has its own.
+pub const OWNER_APP_MIN: u32 = 100;
+const OWNER_SOLO: u32 = 0x8000_0000;
+
+/// One taskbar button: a pinned app and/or a group of windows of one app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Btn {
+    /// Index in `pins`, or -1.
+    pub pin: i32,
+    pub owner: u32,
+    /// The group's most recently used window (0: a pinned app that is not running).
+    pub win: i32,
+    pub count: i32,
+}
+
+fn group_key(w: &crate::compositor::Window) -> u32 {
+    if w.owner >= OWNER_APP_MIN && w.owner < OWNER_SOLO { w.owner } else { OWNER_SOLO | w.id as u32 }
+}
+
+/// Pins first (in pin order), then the other running apps in the order they started.
+pub fn buttons(t: &ShellTaskbar, c: &Compositor) -> alloc::vec::Vec<Btn> {
+    let mut v: alloc::vec::Vec<Btn> =
+        (0..t.npins.clamp(0, MAX_PINS as i32)).map(|i| Btn { pin: i, owner: t.pins[i as usize].owner, win: 0, count: 0 }).collect();
+    for &id in collect(c).iter().filter(|&&id| id != 0) {
+        let Some(w) = c.get(id) else { continue };
+        let key = group_key(w);
+        match v.iter_mut().find(|b| b.owner == key) {
+            Some(b) => {
+                b.count += 1;
+                if b.win == 0 || c.get(b.win).map_or(true, |o| o.used < w.used) {
+                    b.win = id;
+                }
+            }
+            None => v.push(Btn { pin: -1, owner: key, win: id, count: 1 }),
+        }
+    }
+    v
+}
+
+fn group_windows(c: &Compositor, owner: u32) -> alloc::vec::Vec<i32> {
+    collect(c).iter().copied().filter(|&id| id != 0 && c.get(id).is_some_and(|w| group_key(w) == owner)).collect()
+}
+
+fn launch_pin(t: &ShellTaskbar, pin: i32) {
+    if t.launcher.is_null() || pin < 0 {
+        return;
+    }
+    let l = unsafe { &*t.launcher };
+    let p = &t.pins[pin as usize];
+    let mut it = crate::inventory::ShellItem::EMPTY;
+    it.name = p.name;
+    it.target = p.target;
+    it.kind = crate::inventory::ITEM_APP;
+    if let Some(f) = l.launch {
+        // SAFETY: the launcher's host callback with its own user pointer.
+        unsafe { f(&it, l.user) };
+    }
+}
+
+/// Left click: start a pinned app, switch to (or minimize) a single window, cycle through a group.
+pub fn click_button(t: &mut ShellTaskbar, c: &mut Compositor, b: Btn) {
+    if b.count == 0 {
+        launch_pin(t, b.pin);
+    } else if b.count == 1 {
+        activate_window(c, b.win);
+    } else {
+        let ws = group_windows(c, b.owner);
+        match ws.iter().position(|&id| id == c.focus) {
+            Some(i) => {
+                let next = ws[(i + 1) % ws.len()];
+                c.restore(next);
+                c.raise(next);
+            }
+            None => {
+                c.restore(b.win);
+                c.raise(b.win);
+            }
+        }
+    }
+    c.damage_all();
+}
+
+pub const MI_OPEN: u8 = 1;
+pub const MI_CLOSE: u8 = 2;
+pub const MI_PIN: u8 = 3;
+pub const MI_UNPIN: u8 = 4;
+
+/// The button's menu (jump list): its actions, top to bottom.
+pub fn menu_items(b: &Btn) -> alloc::vec::Vec<(u8, &'static [u8])> {
+    let mut v = alloc::vec::Vec::new();
+    v.push((MI_OPEN, if b.count == 0 { &b"Open\0"[..] } else { b"New window\0" }));
+    if b.pin >= 0 {
+        v.push((MI_UNPIN, &b"Unpin from taskbar\0"[..]));
+    } else if b.owner < OWNER_SOLO {
+        v.push((MI_PIN, &b"Pin to taskbar\0"[..]));
+    }
+    if b.count == 1 {
+        v.push((MI_CLOSE, &b"Close window\0"[..]));
+    } else if b.count > 1 {
+        v.push((MI_CLOSE, &b"Close all windows\0"[..]));
+    }
+    if b.pin < 0 {
+        v.remove(0); // only pinned apps know how to start another copy
+    }
+    v
+}
+
+const MENU_ROW: i32 = 32;
+const MENU_W: i32 = 200;
+
+fn menu_row(t: &ShellTaskbar, c: &Compositor, btn: i32, n: i32, i: i32) -> Rect {
+    let br = button_rect(t, c, btn);
+    let x = (br.x + br.w / 2 - MENU_W / 2).clamp(4, c.lw() - MENU_W - 4);
+    let h = n * MENU_ROW;
+    let y = if t.top { br.y + br.h + 8 } else { br.y - 8 - h };
+    Rect::new(x, y + i * MENU_ROW, MENU_W, MENU_ROW)
+}
+
+fn menu_pick(t: &mut ShellTaskbar, c: &mut Compositor, b: Btn, item: u8) {
+    t.menu_btn = 0;
+    match item {
+        MI_OPEN => launch_pin(t, b.pin),
+        MI_CLOSE => {
+            for id in group_windows(c, b.owner) {
+                c.request_close(id);
+            }
+        }
+        MI_PIN | MI_UNPIN => {
+            if let Some(f) = t.on_pin {
+                // SAFETY: host callback installed with a matching user pointer.
+                unsafe { f(b.owner, item == MI_PIN, t.user) };
+            }
+        }
+        _ => {}
+    }
+    c.damage_all();
+}
+
+fn draw_menu(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
+    let bs = buttons(t, c);
+    let Some(b) = bs.get((t.menu_btn - 1) as usize) else { return };
+    let items = menu_items(b);
+    let n = items.len() as i32;
+    let first = menu_row(t, c, t.menu_btn - 1, n, 0);
+    let box_ = Rect::new(first.x - 4, first.y - 4, MENU_W + 8, n * MENU_ROW + 8);
+    let th = &c.theme;
+    unsafe {
+        ffi::fb_shadow(fb, clip, box_, 8, 16, 4, 0x5000_0000);
+        ffi::fb_fill_round(fb, clip, box_, 8, th.surface_hi);
+        ffi::fb_stroke_round(fb, clip, box_, 8, 1, th.border);
+    }
+    let (mx, my) = (c.logical(c.mouse_x), c.logical(c.mouse_y));
+    for (i, (_, label)) in items.iter().enumerate() {
+        let r = menu_row(t, c, t.menu_btn - 1, n, i as i32);
+        if contains(r, mx, my) {
+            unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | 0x1600_0000) };
+        }
+        text(fb, clip, r.x + 14, r.y + (r.h - 16) / 2, label, th.text);
+    }
 }
 
 impl ShellTaskbar {
@@ -101,6 +286,10 @@ impl ShellTaskbar {
         on_net_toggle: None,
         user: core::ptr::null_mut(),
         sw: crate::switcher::Switcher::EMPTY,
+        pins: [Pin::EMPTY; MAX_PINS],
+        npins: 0,
+        menu_btn: 0,
+        on_pin: None,
     };
 }
 
@@ -199,16 +388,12 @@ pub(crate) fn collect(c: &Compositor) -> [i32; SHELL_MAX_WINDOWS] {
     ids
 }
 
-pub fn button_count(_t: &ShellTaskbar, c: &Compositor) -> i32 {
-    collect(c).iter().filter(|&&id| id != 0).count() as i32
+pub fn button_count(t: &ShellTaskbar, c: &Compositor) -> i32 {
+    buttons(t, c).len() as i32
 }
-pub fn button_window(_t: &ShellTaskbar, c: &Compositor, index: i32) -> i32 {
-    let ids = collect(c);
-    if index >= 0 && (index as usize) < SHELL_MAX_WINDOWS {
-        ids[index as usize]
-    } else {
-        0
-    }
+/// The window a button stands for (its group's most recent one; 0 for a pinned app that is not running).
+pub fn button_window(t: &ShellTaskbar, c: &Compositor, index: i32) -> i32 {
+    buttons(t, c).get(index as usize).map_or(0, |b| b.win)
 }
 
 fn button_w(t: &ShellTaskbar, c: &Compositor, n: i32) -> i32 {
@@ -521,6 +706,26 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
             return true;
         }
     }
+    if t.menu_btn != 0 {
+        let bs = buttons(t, c);
+        if let Some(&bt) = bs.get((t.menu_btn - 1) as usize) {
+            let items = menu_items(&bt);
+            for (i, &(code, _)) in items.iter().enumerate() {
+                if contains(menu_row(t, c, t.menu_btn - 1, items.len() as i32, i as i32), x, y) {
+                    if down && button == 1 {
+                        menu_pick(t, c, bt, code);
+                    } else if !down {
+                        c.damage_all(); // hover highlight
+                    }
+                    return true;
+                }
+            }
+        }
+        if down {
+            t.menu_btn = 0; // a click anywhere else closes the menu
+            c.damage_all();
+        }
+    }
     let b = if in_bar { hit_button(t, c, x, y) } else { -1 };
     if b != t.hover_btn {
         t.hover_btn = b;
@@ -528,6 +733,11 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
     }
     if !in_bar {
         return false;
+    }
+    if down && button == 2 && b >= 1 {
+        t.menu_btn = b;
+        c.damage_all();
+        return true;
     }
     if !down || button != 1 {
         return true;
@@ -551,8 +761,9 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
         }
         c.damage_all();
     } else if b >= 1 {
-        let id = button_window(t, c, b - 1);
-        activate_window(c, id);
+        if let Some(&bt) = buttons(t, c).get((b - 1) as usize) {
+            click_button(t, c, bt);
+        }
     }
     true
 }
@@ -566,6 +777,11 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
     }
     if !down {
         return false;
+    }
+    if t.menu_btn != 0 && key == KEY_ESC {
+        t.menu_btn = 0;
+        c.damage_all();
+        return true;
     }
     if t.sw.open && key == KEY_ESC {
         crate::switcher::cancel(&mut t.sw, c);
@@ -672,25 +888,34 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         unsafe { ffi::fb_fill_round(fb, clip, sb, 6, (th.text & 0x00FF_FFFF) | 0x1800_0000) };
     }
     draw_logo(fb, clip, sb.x + sb.w / 2, sb.y + sb.h / 2, th.accent, open || t.hover_btn == 0);
-    let n = button_count(t, c);
-    for i in 0..n {
-        let Some(w) = c.get(button_window(t, c, i)).copied() else { continue };
+    for (i, b) in buttons(t, c).iter().enumerate() {
+        let i = i as i32;
+        let w = c.get(b.win).copied();
         let r = button_rect(t, c, i);
-        let focused = c.focus == w.id && (w.flags & WF_MINIMIZED) == 0;
-        let hov = t.hover_btn == 1 + i;
+        let focused = b.count > 0 && c.get(c.focus).is_some_and(|f| group_key(f) == b.owner && (f.flags & WF_MINIMIZED) == 0);
+        let hov = t.hover_btn == 1 + i || t.menu_btn == 1 + i;
         if focused || hov {
             unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | (if focused { 0x2000_0000 } else { 0x1400_0000 })) };
         }
+        // the pin's name names the app; a window title would change with every document
+        let name: &[u8] = if b.pin >= 0 { pin_name(&t.pins[b.pin as usize]) } else { w.as_ref().map_or(&b""[..], |w| title(w)) };
         let ic = Rect::new(r.x + if t.labels { 8 } else { (r.w - 24) / 2 }, r.y + (r.h - 24) / 2 - 1, 24, 24);
-        draw_app_tile(fb, clip, ic, title(&w), c.tile_radius(24));
+        draw_app_tile(fb, clip, ic, name, c.tile_radius(24));
         if t.labels {
             let mut label = [0u8; 96];
-            ellipsize(&mut label, title(&w), r.w - 44);
-            text(fb, clip, ic.x + 32, r.y + (r.h - 16) / 2, &label, if (w.flags & WF_MINIMIZED) != 0 { th.text_dim } else { th.text });
+            let shown = w.as_ref().map_or(name, |w| title(w));
+            ellipsize(&mut label, shown, r.w - 44);
+            let dim = w.map_or(true, |w| (w.flags & WF_MINIMIZED) != 0);
+            text(fb, clip, ic.x + 32, r.y + (r.h - 16) / 2, &label, if dim { th.text_dim } else { th.text });
         }
-        if (w.flags & WF_MINIMIZED) == 0 {
+        if b.count > 0 {
+            // running: a bar under the icon (long when focused); a second, offset bar for a group of several windows
             let pw = if focused { 16 } else { 6 };
-            unsafe { ffi::fb_fill_round(fb, clip, Rect::new(r.x + r.w / 2 - pw / 2, r.y + r.h - 3, pw, 3), 1, if focused { th.accent } else { th.text_dim }) };
+            let col = if focused { th.accent } else { th.text_dim };
+            unsafe { ffi::fb_fill_round(fb, clip, Rect::new(r.x + r.w / 2 - pw / 2, r.y + r.h - 3, pw, 3), 1, col) };
+            if b.count > 1 {
+                unsafe { ffi::fb_fill_round(fb, clip, Rect::new(r.x + r.w / 2 + pw / 2 + 3, r.y + r.h - 3, 3, 3), 1, col) };
+            }
         }
     }
     let ns = net_state(t);
@@ -747,6 +972,11 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     }
 }
 
+fn pin_name(p: &Pin) -> &[u8] {
+    let n = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
+    &p.name[..n]
+}
+
 pub(crate) fn title(w: &crate::compositor::Window) -> &[u8] {
     let n = w.title.iter().position(|&b| b == 0).unwrap_or(w.title.len());
     &w.title[..n]
@@ -762,6 +992,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     if !t.launcher.is_null() {
         launcher::draw(unsafe { &*t.launcher }, c, &mut view, lc);
     }
+    draw_menu(t, c, &mut view, lc);
     crate::switcher::draw(&t.sw, c, &mut view, lc);
 }
 
@@ -874,7 +1105,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 168);
+        assert_eq!(size_of::<ShellTaskbar>(), 1984);
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);
@@ -921,5 +1152,113 @@ mod tests {
     fn app_tile_colors_are_stable() {
         assert_eq!(app_color(b"Calculator"), app_color(b"Calculator"));
         assert_ne!(app_color(b"Calc"), app_color(b"Notepad") | 0);
+    }
+
+    mod pins {
+        use super::super::*;
+        use crate::desktop::tests::desk;
+        use crate::desktop::Desktop;
+
+        fn press(d: &mut Desktop, r: Rect, bit: u32) {
+            let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+            d.pointer(x - d.mx, y - d.my, 0);
+            d.pointer(0, 0, bit);
+            d.pointer(0, 0, 0);
+        }
+        fn btns(d: &Desktop) -> alloc::vec::Vec<Btn> {
+            buttons(&d.taskbar, &d.comp)
+        }
+        fn pins(d: &Desktop) -> alloc::string::String {
+            crate::config::get(&d.be, "taskbar.pins")
+        }
+        fn menu(d: &mut Desktop, i: usize, item: u8) {
+            let r = button_rect(&d.taskbar, &d.comp, i as i32);
+            press(d, r, 2);
+            let b = btns(d)[i];
+            let items = menu_items(&b);
+            let k = items.iter().position(|&(c, _)| c == item).expect("menu has the item");
+            let r = menu_row(&d.taskbar, &d.comp, i as i32, items.len() as i32, k as i32);
+            press(d, r, 1);
+            assert_eq!(d.taskbar.menu_btn, 0);
+        }
+
+        #[test]
+        fn pinned_apps_start_from_the_taskbar_and_pin_unpin_rewrites_the_key() {
+            let _g = crate::test_lock();
+            let (mut d, _b) = desk(1280, 720);
+            d.take_config(); // the baseline: later changes are what gets saved
+            let b = btns(&d);
+            assert_eq!(pins(&d), "files,loos-browser.exe");
+            assert_eq!((b[0].pin, b[0].count), (0, 1), "Files is pinned and running");
+            assert_eq!((b[1].pin, b[1].count, b[1].win), (1, 0, 0), "the Browser is pinned, not running");
+            assert!(b[2..].iter().all(|b| b.pin < 0 && b.count == 1), "Task Manager and Settings: running, not pinned");
+            // a click on a pin that is not running starts it, on the same button
+            let r = button_rect(&d.taskbar, &d.comp, 1);
+            press(&mut d, r, 1);
+            let b = btns(&d);
+            assert_eq!(b.len(), 4);
+            assert_eq!(b[1].count, 1);
+            assert_eq!(d.comp.focus, b[1].win);
+            assert_eq!(&d.comp.get(b[1].win).unwrap().title[..12], b"LoOS Browser");
+            // pin Task Manager from its button menu; unpin the Browser
+            let tm = btns(&d).iter().position(|b| d.comp.get(b.win).is_some_and(|w| w.title.starts_with(b"Task Manager"))).unwrap();
+            menu(&mut d, tm, MI_PIN);
+            assert_eq!(pins(&d), "files,loos-browser.exe,loos-taskmgr.exe");
+            assert!(btns(&d)[2].pin == 2, "the new pin goes last among the pins");
+            menu(&mut d, 1, MI_UNPIN);
+            assert_eq!(pins(&d), "files,loos-taskmgr.exe");
+            let saved = d.take_config().unwrap();
+            assert!(saved.windows(35).any(|w| w == b"taskbar.pins=files,loos-taskmgr.exe"), "saved like any setting");
+            // close from the menu
+            let n = d.comp.nwin;
+            let br = btns(&d).iter().position(|b| b.pin < 0 && d.comp.get(b.win).is_some_and(|w| w.title.starts_with(b"LoOS Browser"))).unwrap();
+            menu(&mut d, br, MI_CLOSE);
+            d.tick(100, 9, 0);
+            assert!(d.comp.nwin < n, "the window closed");
+        }
+
+        #[test]
+        fn a_programs_windows_share_one_button_that_cycles_them() {
+            let _g = crate::test_lock();
+            let (mut d, _b) = desk(1280, 720);
+            d.running = Some(alloc::boxed::Box::new(b"/programs/usr/bin/kcalc".to_vec()));
+            let a = d.host_open(b"KCalc", 300, 200, true, None);
+            let b = d.host_open(b"KCalc - History", 300, 200, true, None);
+            let bs = btns(&d);
+            let g = bs.iter().position(|x| x.count == 2).expect("one button for both windows");
+            assert_eq!(bs.len(), 5, "Files, Browser pin, Tasks, Settings, KCalc");
+            assert_eq!(bs[g].win, b, "the button stands for the most recent window");
+            let r = button_rect(&d.taskbar, &d.comp, g as i32);
+            press(&mut d, r, 1);
+            assert_eq!(d.comp.focus, a, "a click on the focused group moves to its next window");
+            let r = button_rect(&d.taskbar, &d.comp, g as i32);
+            press(&mut d, r, 1);
+            assert_eq!(d.comp.focus, b);
+            // pin the running program by its path
+            menu(&mut d, g, MI_PIN);
+            assert_eq!(pins(&d), "files,loos-browser.exe,/programs/usr/bin/kcalc");
+            let bs = btns(&d);
+            assert_eq!((bs[2].pin, bs[2].count), (2, 2), "the pin and the running windows are one button");
+            assert_eq!(&d.taskbar.pins[2].name[..5], b"kcalc");
+        }
+
+        #[test]
+        fn start_does_sums_and_power() {
+            let _g = crate::test_lock();
+            let (mut d, _b) = desk(1280, 720);
+            let l = &mut d.launcher;
+            for (q, want) in [("12*7", Some("84")), ("(1+2)/4", Some("0.75")), ("firefox", None), ("2024", None), ("-3", None)] {
+                l.query.fill(0);
+                l.query[..q.len()].copy_from_slice(q.as_bytes());
+                l.nq = q.len() as i32;
+                assert_eq!(crate::launcher::answer(l).as_deref(), want, "{q}");
+            }
+            unsafe { crate::desktop::desktop_run_target(&mut *d, c"power:off".as_ptr()) };
+            assert_eq!(unsafe { crate::desktop::desktop_take_power(&mut *d) }, crate::desktop::POWER_OFF);
+            assert_eq!(unsafe { crate::desktop::desktop_take_power(&mut *d) }, 0, "taken once");
+            // the power button in Start's footer opens Restart / Shut down
+            crate::launcher::open(&mut d.launcher);
+            assert!(d.inv.item[..d.inv.n as usize].iter().any(|it| it.target.starts_with(b"power:restart")), "searchable");
+        }
     }
 }

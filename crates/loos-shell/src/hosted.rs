@@ -71,7 +71,9 @@ impl Desktop {
             ((x.min(wa.x + wa.w - w)).max(wa.x), (y.min(wa.y + wa.h - h)).max(wa.y))
         });
         let flags = WF_NOCHROME | if toplevel { 0 } else { WF_NOTASKBAR | WF_NOFOCUS };
-        let win = self.comp.create(title, Rect::new(x, y, w, h), flags, OWNER_HOSTED);
+        // one program runs at a time: its windows share one owner (one taskbar button, pinnable by its path)
+        let owner = self.running.as_ref().map_or(OWNER_HOSTED, |p| crate::desktop::program_owner(p));
+        let win = self.comp.create(title, Rect::new(x, y, w, h), flags, owner);
         if win == 0 {
             return 0;
         }

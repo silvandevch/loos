@@ -158,6 +158,31 @@ void shellhost_open(struct video *v, const char *path)
     run_launch(v);
 }
 
+/* Restart / Shut down from Start: settings are written first. Returns only if the machine did not turn off. */
+static void power(int what)
+{
+    if (!what) return;
+    save_settings();
+    if (what == 1) {
+        serial_puts("power: restarting\n");
+        for (int i = 0; i < 100000 && (inb(0x64) & 2); i++) { }
+        outb(0x64, 0xfe);                                          /* keyboard controller reset line */
+        for (volatile int i = 0; i < 10000000; i++) { }
+        struct { uint16_t l; uint64_t b; } __attribute__((packed)) z = { 0, 0 };
+        __asm__ volatile("lidt %0; int3" : : "m"(z));                /* fallback: triple fault */
+    }
+    serial_puts("power: shutting down\n");
+    acpi_poweroff();
+    serial_puts("power: ACPI shutdown failed, still running\n");
+}
+
+/* boot test: run a Start target ("power:off") on the running desktop */
+void shellhost_power_test(const char *target)
+{
+    desktop_run_target(DESK, target);
+    power(desktop_take_power(DESK));
+}
+
 void shellhost_loop(struct video *v)
 {
     if (!g_compat_mounted) mount_compat();
@@ -169,6 +194,7 @@ void shellhost_loop(struct video *v)
     uint32_t last_save = time_ms();
     for (;;) {
         host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms());
+        power(desktop_take_power(DESK));
         if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); }   /* at most one write a second */
         __asm__ volatile("pause");
     }

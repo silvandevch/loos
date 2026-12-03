@@ -11,6 +11,8 @@ void serial_puts(const char *s);
 void serial_hex(uint64_t v);
 void serial_dec(uint64_t v);
 static inline void outb(uint16_t p, uint8_t v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(p)); }
+static inline uint16_t inw(uint16_t p) { uint16_t v; __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(p)); return v; }
+static inline void outw(uint16_t p, uint16_t v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(p)); }
 static inline uint8_t inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(p)); return v; }
 static inline void outl(uint16_t p, uint32_t v) { __asm__ volatile("outl %0,%1" : : "a"(v), "Nd"(p)); }
 static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1,%0" : "=a"(v) : "Nd"(p)); return v; }
@@ -120,6 +122,7 @@ void video_fade(const struct video *v, const uint32_t *from, uint32_t ms);   /* 
 
 /* shellhost.c: the LoOS shell on the boot framebuffer. test_mode renders one frame and returns. */
 int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode, int scale_pct);   /* 0 done (test), 1 ready, <0 error */
+void shellhost_power_test(const char *target);   /* loos.power=<restart|off>: Start's power action, for boot tests */
 void shellhost_loop(struct video *v);
 int shellhost_login_selftest(const char *user, const char *password);      /* exercises the stored account: wrong password refused, right one accepted */
 void shellhost_set_config(const char *text);                                                      /* machine configuration to apply to the desktop */
@@ -139,6 +142,7 @@ struct acpi_cpus {
     int ok;
 };
 int acpi_parse_madt(uint64_t rsdp_phys, struct acpi_cpus *out);
+int acpi_poweroff(void);   /* S5 via FADT + DSDT _S5_; returns only if the machine did not turn off */
 
 /* smp.c */
 uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c);   /* returns CPUs online incl. BSP */

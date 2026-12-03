@@ -81,6 +81,8 @@ uint32_t desktop_scale_pct(const shell_desktop *d);
 typedef struct shell_backend shell_backend;
 bool desktop_mount_compat(shell_desktop *d, const char *prefix, const char *label, const shell_backend *be, uint64_t total, uint64_t avail);
 int64_t desktop_take_config(shell_desktop *d, char *out, size_t cap);   /* changed [shell] settings text; 0 = none, -1 = too large */
+int32_t desktop_take_power(shell_desktop *d);                         /* 1 restart, 2 shut down, 0 none */
+void desktop_run_target(shell_desktop *d, const char *target);        /* a Start target, e.g. "power:off" (tests) */
 int64_t desktop_take_launch(shell_desktop *d, char *out, size_t cap);   /* command, one entry per line; 0 = none */
 void desktop_launch_finished(shell_desktop *d, int status);
 void desktop_open_path(shell_desktop *d, const char *path);            /* as a double-click in Files */

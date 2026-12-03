@@ -58,10 +58,10 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
 
 ## Missing (relative to the brief)
 
-Context menus (none anywhere: right-click is ignored by the shell), clipboard (shell has none; win32k and the Wayland
-data-device are stubs), drag & drop, jump lists, pinned apps editing, keyboard shortcut registry
+Context menus (only the taskbar button menu since slice 4), clipboard (shell has none; win32k and the Wayland
+data-device are stubs), drag & drop, keyboard shortcut registry
 (shortcuts are hard-coded in `taskbar.rs`/`wm.rs`; Behavior page only *lists* them), per-app notification rules,
-calc in launcher, lock/sleep/shutdown flow from the desktop, screen-reader export, user-editable file associations
+lock/sign-out from the desktop (Restart and Shut down shipped in slice 4), screen-reader export, user-editable file associations
 (`openwith.rs` already sniffs program bytes and picks Wine/Lin/Prism; documents open in built-in apps; no user override), theme bridge to GTK/Qt, config schema + docs,
 persistence of settings, per-user config.
 

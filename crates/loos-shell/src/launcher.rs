@@ -29,6 +29,8 @@ pub struct ShellLauncher {
     pub open: bool,
     pub launch: Option<LaunchFn>,
     pub user: *mut c_void,
+    /// The power menu (Restart, Shut down) above the footer button is open.
+    pub power_open: bool,
 }
 
 impl ShellLauncher {
@@ -42,6 +44,7 @@ impl ShellLauncher {
         open: false,
         launch: None,
         user: core::ptr::null_mut(),
+        power_open: false,
     };
 }
 
@@ -228,6 +231,40 @@ pub fn open(l: &mut ShellLauncher) {
 }
 pub fn close(l: &mut ShellLauncher) {
     l.open = false;
+    l.power_open = false;
+}
+
+/// The query as arithmetic ("12*7", "(1+2)/3"): its value, shown in the search box. Plain numbers and words are not
+/// sums, so they search as usual.
+pub fn answer(l: &ShellLauncher) -> Option<alloc::string::String> {
+    let q = core::str::from_utf8(&l.query[..l.nq as usize]).ok()?;
+    let ops = q.bytes().skip(1).any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'x' | b'X'));
+    if !ops || !q.bytes().any(|c| c.is_ascii_digit()) || q.bytes().any(|c| c.is_ascii_alphabetic() && c != b'x' && c != b'X') {
+        return None;
+    }
+    crate::apps::calc::eval(q).ok().map(crate::apps::calc::format)
+}
+
+/// Power actions, also searchable from Start (`power:` targets, run by the host's launch callback).
+pub const POWER: [(&[u8], &[u8]); 2] = [(b"Restart\0", b"power:restart"), (b"Shut down\0", b"power:off")];
+
+fn fire(l: &mut ShellLauncher, target: &[u8]) {
+    let mut it = ShellItem::EMPTY;
+    it.target[..target.len()].copy_from_slice(target);
+    it.kind = ITEM_SETTING;
+    if let Some(f) = l.launch {
+        // SAFETY: host callback with its own user pointer; the item lives for the call.
+        unsafe { f(&it, l.user) };
+    }
+    close(l);
+}
+
+fn power_button(r: Rect) -> Rect {
+    Rect::new(r.x + r.w - 60, r.y + r.h - 46, 36, 36)
+}
+fn power_row(r: Rect, i: i32) -> Rect {
+    let b = power_button(r);
+    Rect::new(b.x + b.w - 160, b.y - 8 - (POWER.len() as i32 - i) * 36, 160, 34)
 }
 
 fn launch_selected(l: &mut ShellLauncher) {
@@ -346,6 +383,26 @@ pub fn mouse(l: &mut ShellLauncher, c: &Compositor, x: i32, y: i32, down: bool) 
         return false;
     }
     let r = rect(c);
+    let inside = |q: Rect| x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h;
+    if l.power_open {
+        for (i, (_, target)) in POWER.iter().enumerate() {
+            if inside(power_row(r, i as i32)) {
+                if down {
+                    fire(l, target);
+                }
+                return true;
+            }
+        }
+    }
+    if inside(power_button(r)) {
+        if down {
+            l.power_open = !l.power_open;
+        }
+        return true;
+    }
+    if down {
+        l.power_open = false;
+    }
     if !(x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h) {
         if down {
             close(l);
@@ -409,6 +466,12 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
     } else {
         text(fb, clip, input.x + 16, ty, b"Type to search apps, files and settings\0", t.text_dim);
     }
+    if let Some(v) = answer(l) {
+        let mut a = alloc::vec::Vec::from(&b"= "[..]);
+        a.extend_from_slice(v.as_bytes());
+        a.push(0);
+        text_ex(fb, clip, input.x + input.w - 16 - width(head(), &a), ty, &a, t.accent, head());
+    }
     let caret_x = input.x + 16 + if l.nq != 0 { width(body(), &l.query[..l.nq as usize]) } else { 0 };
     unsafe { ffi::fb_fill(fb, clip, Rect::new(caret_x, ty, 2, 16), t.accent) };
     let name_f = small();
@@ -458,7 +521,7 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
             };
             text_ex(fb, clip, row.x + row.w - width(name_f, tag) - 10, row.y + (row.h - 12) / 2, tag, t.text_dim, name_f);
         }
-        if l.nhit == 0 {
+        if l.nhit == 0 && answer(l).is_none() {
             text(fb, clip, r.x + 32, r.y + L_INPUT + 16, b"No local results\0", t.text_dim);
         }
     }
@@ -468,7 +531,30 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
         ffi::fb_fill_round(fb, clip, Rect::new(r.x + 28, ft.y + 14, 28, 28), 14, mix(t.accent, t.surface, 80));
     }
     text(fb, clip, r.x + 66, ft.y + 20, b"Local account\0", t.text);
-    text_ex(fb, clip, r.x + r.w - 220, ft.y + 22, b"Enter to open, Esc to close\0", t.text_dim, name_f);
+    text_ex(fb, clip, r.x + r.w - 260, ft.y + 22, b"Enter to open, Esc to close\0", t.text_dim, name_f);
+    let pb = power_button(r);
+    unsafe {
+        if l.power_open {
+            ffi::fb_fill_round(fb, clip, pb, 18, (t.text & 0x00FF_FFFF) | 0x1800_0000);
+        }
+        // power symbol: a ring open at the top and a bar through the gap
+        ffi::fb_stroke_round(fb, clip, Rect::new(pb.x + 10, pb.y + 11, 16, 16), 8, 2, t.text);
+        ffi::fb_fill(fb, clip, Rect::new(pb.x + 15, pb.y + 8, 6, 6), if l.power_open { mix(t.text, c.panel_color(), 220) } else { c.panel_color() });
+        ffi::fb_fill(fb, clip, Rect::new(pb.x + 17, pb.y + 7, 2, 10), t.text);
+    }
+    if l.power_open {
+        let first = power_row(r, 0);
+        let menu = Rect::new(first.x - 4, first.y - 4, first.w + 8, POWER.len() as i32 * 36 + 6);
+        unsafe {
+            ffi::fb_shadow(fb, clip, menu, 8, 16, 4, 0x5000_0000);
+            ffi::fb_fill_round(fb, clip, menu, 8, t.surface_hi);
+            ffi::fb_stroke_round(fb, clip, menu, 8, 1, t.border);
+        }
+        for (i, (name, _)) in POWER.iter().enumerate() {
+            let row = power_row(r, i as i32);
+            text(fb, clip, row.x + 14, row.y + (row.h - 16) / 2, name, t.text);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -554,7 +640,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellLauncher>(), 136);
+        assert_eq!(size_of::<ShellLauncher>(), 144);
         assert_eq!(offset_of!(ShellLauncher, query), 8);
         assert_eq!(offset_of!(ShellLauncher, nq), 72);
         assert_eq!(offset_of!(ShellLauncher, hit), 76);

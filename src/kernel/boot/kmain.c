@@ -373,6 +373,7 @@ void kmain(const struct loos_bootinfo *bi)
                 if (!strncmp(bi->modules[i].name, "initrd", 6)) shellhost_set_compat((const uint8_t *)(uintptr_t)bi->modules[i].phys, bi->modules[i].size);
             rc = shellhost_run(bi, &vid, test_mode, scale);
             { const char *op = cmdline_get(bi, "loos.open"); if (op && *op && rc >= 0) { char path[256]; cmdline_word(op, path, sizeof path); shellhost_open(&vid, path); } }
+            { const char *pw = cmdline_get(bi, "loos.power"); if (pw && rc >= 0) { char t[32] = "power:"; cmdline_word(pw, t + 6, sizeof t - 6); shellhost_power_test(t); } }
             if (rc == 1) {
                 if (saved) video_fade(&vid, saved, 500);
                 else video_present(&vid, 0, 0, vid.w, vid.h);

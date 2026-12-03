@@ -24,6 +24,10 @@ use alloc::boxed::Box;
 use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 
+/// `desktop_take_power` values.
+pub const POWER_RESTART: i32 = 1;
+pub const POWER_OFF: i32 = 2;
+
 pub const MODE_NORMAL: i32 = 0;
 pub const MODE_INSTALLER: i32 = 1;
 pub const MODE_LOGIN: i32 = 2;
@@ -89,6 +93,34 @@ pub struct Desktop {
     /// A program the kernel should start (`openwith::request_text`), taken by `desktop_take_launch`.
     /// All-zero is `None` (Vec's pointer is non-null).
     pub launch: Option<alloc::vec::Vec<u8>>,
+    /// Restart or Shut down asked for from Start ([`POWER_RESTART`], [`POWER_OFF`]), taken by `desktop_take_power`.
+    pub power: i32,
+    /// The program the compat layer is running (its path), for grouping and pinning its windows. All-zero is `None`.
+    pub running: Option<Box<alloc::vec::Vec<u8>>>,
+}
+
+/// Built-in apps: Start target and the window owner their window carries.
+const APP_OWNERS: [(&[u8], u32); 7] = [
+    (b"files", 100),
+    (b"settings", 101),
+    (b"loos-taskmgr.exe", 102),
+    (b"loos-notepad.exe", 103),
+    (b"loos-cmd.exe", 104),
+    (b"calc.exe", 105),
+    (b"loos-browser.exe", 106),
+];
+
+/// The window owner of a program started from `path`: all its windows share it (one taskbar button).
+pub fn program_owner(path: &[u8]) -> u32 {
+    let mut h = 2_166_136_261u32;
+    for &b in path {
+        h = (h ^ b as u32).wrapping_mul(16_777_619);
+    }
+    0x4000_0000 | (h & 0x3FFF_FFFF)
+}
+
+fn target_owner(target: &[u8]) -> u32 {
+    APP_OWNERS.iter().find(|(t, _)| *t == target).map_or_else(|| program_owner(target), |&(_, o)| o)
 }
 
 fn clampi(v: i32, lo: i32, hi: i32) -> i32 {
@@ -126,6 +158,10 @@ unsafe extern "C" fn on_quick(action: i32, value: u32, user: *mut c_void) {
         d.sync_look();
     }
 }
+unsafe extern "C" fn on_pin(owner: u32, pin: bool, user: *mut c_void) {
+    let d = unsafe { &mut *(user as *mut Desktop) };
+    d.set_pinned(owner, pin);
+}
 unsafe extern "C" fn on_net_toggle(off: bool, user: *mut c_void) {
     let d = unsafe { &mut *(user as *mut Desktop) };
     d.be_ref().net_off_set(off);
@@ -141,7 +177,7 @@ unsafe extern "C" fn launch(it: *const ShellItem, user: *mut c_void) {
             return;
         }
     }
-    if target.starts_with(b"look:") || target.starts_with(b"act:") {
+    if target.starts_with(b"look:") || target.starts_with(b"act:") || target.starts_with(b"power:") {
         d.run_action(target);
         return;
     }
@@ -152,6 +188,11 @@ unsafe extern "C" fn launch(it: *const ShellItem, user: *mut c_void) {
         b"calc.exe" => A_CALC,
         b"loos-browser.exe" => A_BROWSER,
         b"files" => A_FILES,
+        b"settings" => A_SETTINGS,
+        p if p.starts_with(b"/") => {
+            d.open_file(p);
+            return;
+        }
         _ => {
             if let Some(log) = d.log {
                 let mut line = [0u8; 160];
@@ -232,6 +273,7 @@ impl Desktop {
         let inner = core::str::from_utf8(if inner.is_empty() { b"/" } else { inner }).unwrap_or("/");
         let cmd = openwith::command(op, inner);
         self.launch = Some(openwith::request_text(&cmd).into_bytes());
+        self.running = Some(Box::new(path.to_vec()));
         say(self, &[b"Starting ", name, b" (", openwith::layer_name(op).as_bytes(), b")"]);
     }
 
@@ -278,6 +320,7 @@ impl Desktop {
         drop(self.mem.take());
         drop(self.cfg_saved.take());
         drop(self.hosted.take());
+        drop(self.running.take());
         let (log, aux) = (self.log, self.aux);
         // SAFETY: all-zero is a valid Desktop; `mem` was just taken.
         unsafe { core::ptr::write_bytes(self as *mut Desktop, 0, 1) };
@@ -329,6 +372,14 @@ impl Desktop {
     /// Command-palette actions: `look:<id>` applies a Look, `act:<name>` flips one behaviour key.
     pub fn run_action(&mut self, target: &[u8]) {
         let b = &self.be;
+        if let Some(p) = target.strip_prefix(b"power:") {
+            self.power = match p {
+                b"restart" => POWER_RESTART,
+                b"off" => POWER_OFF,
+                _ => return,
+            };
+            return;
+        }
         if let Some(id) = target.strip_prefix(b"look:") {
             if let Some(i) = core::str::from_utf8(id).ok().and_then(crate::look::look_index) {
                 crate::look::store_look(b, &crate::look::LOOKS[i]);
@@ -346,6 +397,64 @@ impl Desktop {
         self.settings.changes += 1;
         crate::settings::apply(&mut self.settings);
         self.sync_look();
+    }
+
+    /// Fills the taskbar's pins from `taskbar.pins`: names from Start's inventory, program paths by file name.
+    pub fn refresh_pins(&mut self) {
+        let list = crate::config::get(&self.be, "taskbar.pins");
+        let t = &mut self.taskbar;
+        t.npins = 0;
+        for target in list.as_bytes().split(|&b| b == b',').map(|s| s.trim_ascii()).filter(|s| !s.is_empty()) {
+            if t.npins as usize >= crate::taskbar::MAX_PINS {
+                break;
+            }
+            let mut p = crate::taskbar::Pin::EMPTY;
+            let inv = &self.inv.item[..self.inv.n as usize];
+            let name = match inv.iter().find(|it| nul(&it.target) == target || (target == b"settings" && nul(&it.target).starts_with(b"settings:"))) {
+                Some(it) if target != b"settings" => nul(&it.name),
+                _ if target == b"settings" => &b"Settings"[..],
+                _ => &target[target.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1)..],
+            };
+            let n = name.len().min(47);
+            p.name[..n].copy_from_slice(&name[..n]);
+            let n = target.len().min(127);
+            p.target[..n].copy_from_slice(&target[..n]);
+            p.owner = target_owner(target);
+            t.pins[t.npins as usize] = p;
+            t.npins += 1;
+        }
+        self.comp.damage_all();
+    }
+
+    /// Pins or unpins the app whose windows carry `owner` (taskbar button menu); rewrites `taskbar.pins`.
+    pub fn set_pinned(&mut self, owner: u32, pin: bool) -> bool {
+        let target: alloc::vec::Vec<u8> = match APP_OWNERS.iter().find(|&&(_, o)| o == owner) {
+            Some((t, _)) => t.to_vec(),
+            None => match self.running.as_deref() {
+                Some(p) if program_owner(p) == owner => p.clone(),
+                _ => match self.taskbar.pins[..self.taskbar.npins as usize].iter().find(|p| p.owner == owner) {
+                    Some(p) => nul(&p.target).to_vec(),
+                    None => return false,
+                },
+            },
+        };
+        let cur = crate::config::get(&self.be, "taskbar.pins");
+        let mut items: alloc::vec::Vec<&[u8]> = cur.as_bytes().split(|&b| b == b',').map(|s| s.trim_ascii()).filter(|s| !s.is_empty()).collect();
+        items.retain(|&t| target_owner(t) != owner);
+        if pin {
+            items.push(&target);
+        }
+        let joined = items.join(&b',');
+        let Ok(text) = core::str::from_utf8(&joined) else { return false };
+        let key = crate::config::find("taskbar.pins").expect("taskbar.pins is in the schema");
+        if crate::config::check(key, text).is_err() {
+            self.say("Too many pinned apps: unpin one first");
+            return false;
+        }
+        crate::config::set(&self.be, "taskbar.pins", text);
+        self.settings.changes += 1;
+        self.sync_look();
+        true
     }
 
     /// Applies a Look by id (kernel command line `loos.look=<id>`).
@@ -383,6 +492,8 @@ impl Desktop {
         ] {
             add(inv, n, t, k, ITEM_SETTING);
         }
+        add(inv, b"Restart", b"power:restart", b"reboot power", ITEM_SETTING);
+        add(inv, b"Shut down", b"power:off", b"power off turn off halt", ITEM_SETTING);
     }
 
     /// Opens (or focuses) one of the built-in apps.
@@ -546,6 +657,7 @@ impl Desktop {
         }
         self.taskbar.on_quick = Some(on_quick);
         self.taskbar.on_net_toggle = Some(on_net_toggle);
+        self.taskbar.on_pin = Some(on_pin);
         self.taskbar.user = me;
         let wall = unsafe { self.alloc_px(surf) };
         self.comp.set_wallpaper_cache(wall); // null is fine: the wallpaper is then drawn live
@@ -812,6 +924,7 @@ impl Desktop {
             return;
         }
         self.seen_changes = self.settings.changes;
+        self.refresh_pins();
         let night = crate::look::apply_behavior(&self.be, &mut self.wm, &mut self.comp, &mut self.taskbar);
         if night != self.night {
             self.night = night;
@@ -929,6 +1042,26 @@ pub unsafe extern "C" fn desktop_take_config(d: *mut Desktop, out: *mut c_char, 
 }
 /// The pending program start, if any: its command (one entry per line) is copied to `out` (NUL-terminated) and the
 /// request is cleared. Returns the text length, 0 when nothing waits, -1 when `out` is too small (request dropped).
+/// Restart or Shut down asked for from Start: [`POWER_RESTART`], [`POWER_OFF`], 0 = none. Settings are saved by the
+/// host before it acts.
+#[no_mangle]
+pub unsafe extern "C" fn desktop_take_power(d: *mut Desktop) -> i32 {
+    unsafe { d.as_mut() }.map_or(0, |d| core::mem::take(&mut d.power))
+}
+
+/// Runs a Start target as if picked there (`power:off`, `act:night`, ...): boot tests.
+#[no_mangle]
+pub unsafe extern "C" fn desktop_run_target(d: *mut Desktop, target: *const c_char) {
+    if let Some(d) = unsafe { d.as_mut() } {
+        let t = unsafe { c_bytes(target) };
+        let mut it = ShellItem::EMPTY;
+        let n = t.len().min(it.target.len() - 1);
+        it.target[..n].copy_from_slice(&t[..n]);
+        it.kind = ITEM_SETTING;
+        unsafe { launch(&it, d as *mut Desktop as *mut c_void) };
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn desktop_take_launch(d: *mut Desktop, out: *mut c_char, cap: usize) -> i64 {
     let d = unsafe { &mut *d };
@@ -951,6 +1084,7 @@ pub unsafe extern "C" fn desktop_launch_finished(d: *mut Desktop, status: i32) {
     let msg: &[u8] = if status < 0 { b"The program could not start\0" } else if status == 0 { b"The program finished\0" } else { b"The program ended with an error\0" };
     crate::filemgr::set_status(&mut d.files, msg);
     crate::filemgr::refresh(&mut d.files);
+    d.running = None;
     d.render_all();
 }
 
