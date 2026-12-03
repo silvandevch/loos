@@ -63,6 +63,70 @@ pub struct ShellFilemgr {
     pub user: *mut c_void,
     /// The program waiting for the "make executable?" answer.
     pub pending: [u8; FM_PATH],
+    /// A right click asked for the item menu at (menu_x, menu_y) in window coordinates; the shell opens it.
+    pub menu_req: bool,
+    pub menu_x: i32,
+    pub menu_y: i32,
+    /// The right click was on an entry (it is now the cursor and selected), not on empty space.
+    pub menu_on_entry: bool,
+}
+
+// item menu codes (`menu_pick`)
+pub const FMM_OPEN: u16 = 1;
+pub const FMM_CUT: u16 = 2;
+pub const FMM_COPY: u16 = 3;
+pub const FMM_PASTE: u16 = 4;
+pub const FMM_RENAME: u16 = 5;
+pub const FMM_DELETE: u16 = 6;
+pub const FMM_NEWDIR: u16 = 7;
+pub const FMM_REFRESH: u16 = 8;
+
+/// The item menu for the last right click: (code, label, flags) for [`crate::menu::open`].
+pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)> {
+    use crate::menu::{DISABLED, SEP};
+    let paste = if f.nclip > 0 { 0 } else { DISABLED };
+    if f.menu_on_entry {
+        alloc::vec![
+            (FMM_OPEN, &b"Open"[..], 0),
+            (FMM_CUT, b"Cut", SEP),
+            (FMM_COPY, b"Copy", 0),
+            (FMM_PASTE, b"Paste", paste),
+            (FMM_RENAME, b"Rename", SEP),
+            (FMM_DELETE, b"Delete", 0),
+            (FMM_NEWDIR, b"New folder", SEP),
+        ]
+    } else {
+        alloc::vec![(FMM_PASTE, &b"Paste"[..], paste), (FMM_NEWDIR, b"New folder", 0), (FMM_REFRESH, b"Refresh", SEP)]
+    }
+}
+
+/// Runs an item-menu action, the same ones as the buttons and keys.
+pub fn menu_pick(f: &mut ShellFilemgr, code: u16) {
+    match code {
+        FMM_OPEN => open_cursor(f),
+        FMM_CUT => copy(f, true),
+        FMM_COPY => copy(f, false),
+        FMM_PASTE => { paste(f); }
+        FMM_RENAME => begin_rename(f),
+        FMM_DELETE => if selected_count(f) != 0 { f.mode = FM_MODE_CONFIRM_DELETE; },
+        FMM_NEWDIR => begin_new_folder(f),
+        FMM_REFRESH => refresh(f),
+        _ => {}
+    }
+}
+
+fn begin_rename(f: &mut ShellFilemgr) {
+    if f.nview != 0 && f.cursor < f.nview {
+        f.mode = FM_MODE_RENAME;
+        f.edit = f.ent[f.view[f.cursor as usize] as usize].name;
+        f.edit_caret = bytes0(&f.edit).len() as i32;
+    }
+}
+
+fn begin_new_folder(f: &mut ShellFilemgr) {
+    f.mode = FM_MODE_NEWDIR;
+    put(&mut f.edit, b"New folder");
+    f.edit_caret = bytes0(&f.edit).len() as i32;
 }
 
 pub fn bytes0(a: &[u8]) -> &[u8] {
@@ -689,6 +753,22 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
     if opened >= 0 && browsing {
         open_cursor(f);
     }
+    if u.context && browsing && ui::hovered(u, lr) {
+        // right click: the entry under the pointer becomes the cursor (and the selection, unless it is already selected)
+        let row = f.scroll + (u.my - (lr.y)) / 22;
+        f.menu_on_entry = row >= 0 && row < f.nview;
+        if f.menu_on_entry {
+            f.cursor = row;
+            let idx = f.view[row as usize] as usize;
+            if f.selected[idx] == 0 {
+                f.selected = [0; FM_MAX_ENTRIES];
+                f.selected[idx] = 1;
+            }
+        }
+        f.menu_req = true;
+        f.menu_x = u.mx;
+        f.menu_y = u.my;
+    }
     if f.nview == 0 {
         ui::label(u, lx + 14, top + 40, if f.filter[0] != 0 { b"No matches." } else { b"This folder is empty." }, t.text_dim);
     }
@@ -699,18 +779,8 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         let bw = unsafe { ffi::shell_text_width(LABELS[i].as_ptr() as *const c_char) } + 24;
         if browsing && ui::button(u, Rect::new(bx, by, bw, 28), LABELS[i]) {
             match i {
-                0 => {
-                    f.mode = FM_MODE_NEWDIR;
-                    put(&mut f.edit, b"New folder");
-                    f.edit_caret = bytes0(&f.edit).len() as i32;
-                }
-                1 => {
-                    if f.nview != 0 {
-                        f.mode = FM_MODE_RENAME;
-                        f.edit = f.ent[f.view[f.cursor as usize] as usize].name;
-                        f.edit_caret = bytes0(&f.edit).len() as i32;
-                    }
-                }
+                0 => begin_new_folder(f),
+                1 => begin_rename(f),
                 2 => if selected_count(f) != 0 { f.mode = FM_MODE_CONFIRM_DELETE; },
                 3 => copy(f, false),
                 4 => copy(f, true),
@@ -882,7 +952,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellFilemgr>(), 34704);
+        assert_eq!(size_of::<ShellFilemgr>(), 34720);
         assert_eq!(offset_of!(ShellFilemgr, cwd), 8);
         assert_eq!(offset_of!(ShellFilemgr, ent), 168);
         assert_eq!(offset_of!(ShellFilemgr, n), 24744);

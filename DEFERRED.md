@@ -14,3 +14,4 @@ What is knowingly not done, one line each with the reason. Remove a line when it
 - Jump lists are actions only (Open / New window, Pin, Close): no recent documents per app yet (needs a per-app recent-files record).
 - The power menu has Restart and Shut down; Lock and Sign out need the login screen to run inside a desktop session (session work).
 - Start's sum answer cannot be copied yet: there is no clipboard (slice 7).
+- Context menus: no "Open with" choice in Files (file associations are slice 7) and no Shift+F10 / Menu key yet (keyboard opens the window menu with Alt+Space only). Program windows (Linux, Wine, macOS) show their own menus.

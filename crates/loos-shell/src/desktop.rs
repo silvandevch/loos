@@ -24,6 +24,22 @@ use alloc::boxed::Box;
 use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 
+// desktop menu codes
+const DM_PERSONALIZE: u16 = 1;
+const DM_LOOKS: u16 = 2;
+const DM_FILES: u16 = 3;
+const DM_TASKS: u16 = 4;
+const DM_TILE: u16 = 5;
+const DM_SHOW_DESKTOP: u16 = 6;
+// window menu codes
+const WM_MAXIMIZE: u16 = 1;
+const WM_MINIMIZE: u16 = 2;
+const WM_SNAP_L: u16 = 3;
+const WM_SNAP_R: u16 = 4;
+const WM_TOP: u16 = 5;
+const WM_NEXT_DESKTOP: u16 = 6;
+const WM_CLOSE: u16 = 7;
+
 /// `desktop_take_power` values.
 pub const POWER_RESTART: i32 = 1;
 pub const POWER_OFF: i32 = 2;
@@ -33,8 +49,8 @@ pub const MODE_INSTALLER: i32 = 1;
 pub const MODE_LOGIN: i32 = 2;
 
 /// App slots: index into [`Desktop::aw`], [`Desktop::surf`] and [`Desktop::app`].
-const A_FILES: usize = 0;
-const A_SETTINGS: usize = 1;
+pub(crate) const A_FILES: usize = 0;
+pub(crate) const A_SETTINGS: usize = 1;
 const A_TASKS: usize = 2;
 const A_NOTEPAD: usize = 3;
 const A_TERM: usize = 4;
@@ -769,6 +785,9 @@ impl Desktop {
                 }
                 let down = buttons & b != 0;
                 if !shell_ui || !crate::taskbar::taskbar_mouse(tb, c, self.mx, self.my, b as i32, down) {
+                    if b == 2 && down && shell_ui && self.context_menu() {
+                        continue;
+                    }
                     (*c).mouse_button(b as i32, down);
                     if shell_ui {
                         crate::wm::wm_after_mouse(wm);
@@ -777,6 +796,114 @@ impl Desktop {
             }
         }
         self.buttons = buttons;
+        self.take_pick();
+    }
+
+    /// Right click on the wallpaper or a title bar opens the shell's menu for it. True when one opened.
+    fn context_menu(&mut self) -> bool {
+        let (zone, win) = self.comp.hit_test(self.mx, self.my);
+        let (x, y) = (self.comp.logical(self.mx), self.comp.logical(self.my));
+        match zone {
+            crate::compositor::zone::NONE => self.open_desktop_menu(x, y),
+            crate::compositor::zone::CLIENT => return false, // the window's own (Files asks for one itself)
+            _ => self.open_window_menu(win, x, y),
+        }
+        true
+    }
+
+    /// Opens the shell menu, repainting only where the old and the new menu are.
+    fn show_menu(&mut self, kind: u8, target: i32, x: i32, y: i32, items: &[(u16, &[u8], u8)]) {
+        let screen = self.screen();
+        let m = &mut self.taskbar.menu;
+        let old = if m.open { Some(crate::menu::rect(m)) } else { None };
+        crate::menu::open(m, kind, target, x, y, items, screen);
+        let new = crate::menu::rect(m);
+        if let Some(o) = old {
+            self.comp.damage_logical(crate::menu::grown(o));
+        }
+        self.comp.damage_logical(crate::menu::grown(new));
+    }
+
+    fn screen(&self) -> Rect {
+        Rect::new(0, 0, self.comp.lw(), self.comp.lh())
+    }
+
+    pub fn open_desktop_menu(&mut self, x: i32, y: i32) {
+        use crate::menu::{CHECKED, SEP};
+        let tiling = if self.wm.tiling { CHECKED } else { 0 };
+        let items: [(u16, &[u8], u8); 6] = [
+            (DM_PERSONALIZE, b"Personalize", 0),
+            (DM_LOOKS, b"Change the Look", 0),
+            (DM_FILES, b"Open Files", SEP),
+            (DM_TASKS, b"Task Manager", 0),
+            (DM_TILE, b"Tile windows", SEP | tiling),
+            (DM_SHOW_DESKTOP, b"Show the desktop", 0),
+        ];
+        self.show_menu(crate::menu::KIND_DESKTOP, 0, x, y, &items);
+    }
+
+    /// The window menu (right click on the title bar, or Alt+Space for the focused window).
+    pub fn open_window_menu(&mut self, win: i32, x: i32, y: i32) {
+        use crate::compositor::{WF_MAXIMIZED, WF_NORESIZE, WF_TOPMOST};
+        use crate::menu::{CHECKED, DISABLED, SEP};
+        let Some(w) = self.comp.get(win).copied() else { return };
+        let fixed = if w.flags & WF_NORESIZE != 0 { DISABLED } else { 0 };
+        let more = if self.wm.ndesktops > 1 { 0 } else { DISABLED };
+        let items: [(u16, &[u8], u8); 7] = [
+            (WM_MAXIMIZE, if w.flags & WF_MAXIMIZED != 0 { b"Restore" } else { b"Maximize" }, fixed),
+            (WM_MINIMIZE, b"Minimize", 0),
+            (WM_SNAP_L, b"Snap left", fixed | SEP),
+            (WM_SNAP_R, b"Snap right", fixed),
+            (WM_TOP, b"Always on top", if w.flags & WF_TOPMOST != 0 { CHECKED } else { 0 }),
+            (WM_NEXT_DESKTOP, b"Move to next desktop", more),
+            (WM_CLOSE, b"Close", SEP),
+        ];
+        self.show_menu(crate::menu::KIND_WINDOW, win, x, y, &items);
+    }
+
+    /// Acts on what was picked in a desktop, window or Files menu.
+    fn take_pick(&mut self) {
+        let (kind, target, code) = core::mem::take(&mut self.taskbar.picked);
+        match kind {
+            crate::menu::KIND_DESKTOP => match code {
+                DM_PERSONALIZE | DM_LOOKS => {
+                    self.settings.page = if code == DM_LOOKS { crate::settings::PG_LOOKS } else { crate::settings::PG_PERSONALIZE };
+                    self.aw[A_SETTINGS].dirty = true;
+                    self.open(A_SETTINGS);
+                }
+                DM_FILES => self.open(A_FILES),
+                DM_TASKS => self.open(A_TASKS),
+                DM_TILE => self.run_action(b"act:tiling"),
+                DM_SHOW_DESKTOP => {
+                    let ids: alloc::vec::Vec<i32> = crate::taskbar::collect(&self.comp).iter().copied().filter(|&i| i != 0).collect();
+                    for id in ids {
+                        self.comp.minimize(id);
+                    }
+                }
+                _ => {}
+            },
+            crate::menu::KIND_WINDOW => {
+                let (c, wm) = (&mut self.comp, &mut self.wm);
+                let Some(w) = c.get(target).copied() else { return };
+                let mon = crate::wm::monitor_at(wm, w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
+                match code {
+                    WM_MAXIMIZE => c.toggle_maximize(target),
+                    WM_MINIMIZE => c.minimize(target),
+                    WM_SNAP_L => { crate::wm::snap_window(wm, target, crate::wm::snap::LEFT, mon); }
+                    WM_SNAP_R => { crate::wm::snap_window(wm, target, crate::wm::snap::RIGHT, mon); }
+                    WM_TOP => crate::wm::toggle_topmost(c, target),
+                    WM_NEXT_DESKTOP => { crate::wm::move_to_desktop(wm, target, (w.desktop + 1) % wm.ndesktops.max(1)); }
+                    WM_CLOSE => c.request_close(target),
+                    _ => {}
+                }
+            }
+            crate::menu::KIND_FILES => {
+                crate::filemgr::menu_pick(&mut self.files, code);
+                self.aw[A_FILES].dirty = true;
+            }
+            _ => return,
+        }
+        self.comp.damage_all();
     }
 
     pub fn key(&mut self, key: u32, ch: u32, mods: u32, down: bool) {
@@ -846,7 +973,16 @@ impl Desktop {
         // SAFETY: as in `pointer`.
         unsafe {
             let was_open = self.launcher.open;
+            if key == crate::compositor::KEY_SPACE && mods & MOD_ALT != 0 && !self.taskbar.menu.open && (*c).focus != 0 {
+                // Alt+Space: the focused window's menu, at its top-left corner
+                let f = (*c).focus;
+                let r = (*c).get(f).map_or(Rect::new(0, 0, 0, 0), |w| w.rect);
+                let (x, y) = ((*c).logical(r.x) + 8, (*c).logical(r.y) + 8);
+                self.open_window_menu(f, x, y);
+                return true;
+            }
             if crate::taskbar::taskbar_key(tb, c, key, true, mods) {
+                self.take_pick();
                 // modal while the launcher is open: it also gets the typed character
                 if was_open && self.launcher.open && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
                     crate::launcher::launcher_char(&mut self.launcher, ch);
@@ -896,6 +1032,16 @@ impl Desktop {
         }
         if self.aw[A_TERM].is_open() && !self.app[A_TERM].is_null() && unsafe { crate::apps::loos_term_take_exit(self.app[A_TERM]) } {
             self.aw[A_TERM].close();
+        }
+        if self.files.menu_req {
+            self.files.menu_req = false;
+            let win = self.aw[A_FILES].win;
+            if let Some(w) = self.comp.get(win).copied() {
+                let cr = self.comp.client_rect(&w);
+                let (x, y) = (self.comp.logical(cr.x) + self.files.menu_x, self.comp.logical(cr.y) + self.files.menu_y);
+                let items = crate::filemgr::menu_items(&self.files);
+                self.show_menu(crate::menu::KIND_FILES, win, x, y, &items);
+            }
         }
         unsafe { crate::taskbar::taskbar_set_time(&mut self.taskbar, hour, minute) };
         self.sync_look();

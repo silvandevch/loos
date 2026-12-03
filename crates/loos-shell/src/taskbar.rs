@@ -81,8 +81,10 @@ pub struct ShellTaskbar {
     /// Pinned apps, in taskbar order (filled by the host from `taskbar.pins`).
     pub pins: [Pin; MAX_PINS],
     pub npins: i32,
-    /// 1 + the button whose menu (right click) is open; 0 = none.
-    pub menu_btn: i32,
+    /// The shell's context menu ([`crate::menu`]): taskbar buttons, desktop, title bars, Files. Drawn by this overlay.
+    pub menu: crate::menu::Menu,
+    /// A pick from a menu the host opened (kind, target, code); kind 0 = none. Taken by the host.
+    pub picked: (u8, i32, u16),
     /// Pin (true) or unpin the app with this window owner (host callback; it rewrites `taskbar.pins`).
     pub on_pin: Option<PinFn>,
 }
@@ -211,19 +213,41 @@ pub fn menu_items(b: &Btn) -> alloc::vec::Vec<(u8, &'static [u8])> {
     v
 }
 
-const MENU_ROW: i32 = 32;
-const MENU_W: i32 = 200;
+fn open_button_menu(t: &mut ShellTaskbar, c: &Compositor, i: i32) {
+    let Some(b) = buttons(t, c).get(i as usize).copied() else { return };
+    let items: alloc::vec::Vec<(u16, &[u8], u8)> = menu_items(&b).iter().map(|&(code, l)| (code as u16, l, 0)).collect();
+    let br = button_rect(t, c, i);
+    let screen = Rect::new(0, 0, c.lw(), c.lh());
+    let x = br.x + br.w / 2 - crate::menu::W / 2;
+    if t.top {
+        crate::menu::open(&mut t.menu, crate::menu::KIND_TASKBAR, i, x, br.y + br.h + 8, &items, screen);
+    } else {
+        crate::menu::open_above(&mut t.menu, crate::menu::KIND_TASKBAR, i, x, br.y - 8, &items, screen);
+    }
+}
 
-fn menu_row(t: &ShellTaskbar, c: &Compositor, btn: i32, n: i32, i: i32) -> Rect {
-    let br = button_rect(t, c, btn);
-    let x = (br.x + br.w / 2 - MENU_W / 2).clamp(4, c.lw() - MENU_W - 4);
-    let h = n * MENU_ROW;
-    let y = if t.top { br.y + br.h + 8 } else { br.y - 8 - h };
-    Rect::new(x, y + i * MENU_ROW, MENU_W, MENU_ROW)
+/// A menu result: taskbar picks are handled here, others are left in `picked` for the host. Hover, keys and closing
+/// repaint only the menu's area; whatever a pick changes repaints itself.
+fn menu_result(t: &mut ShellTaskbar, c: &mut Compositor, hit: crate::menu::Hit) -> bool {
+    use crate::menu::Hit;
+    if hit == Hit::None {
+        return false;
+    }
+    c.damage_logical(crate::menu::grown(crate::menu::rect(&t.menu)));
+    match hit {
+        Hit::None => {}
+        Hit::Used => {}
+        Hit::Picked(crate::menu::KIND_TASKBAR, i, code) => {
+            if let Some(b) = buttons(t, c).get(i as usize).copied() {
+                menu_pick(t, c, b, code as u8);
+            }
+        }
+        Hit::Picked(k, target, code) => t.picked = (k, target, code),
+    }
+    true
 }
 
 fn menu_pick(t: &mut ShellTaskbar, c: &mut Compositor, b: Btn, item: u8) {
-    t.menu_btn = 0;
     match item {
         MI_OPEN => launch_pin(t, b.pin),
         MI_CLOSE => {
@@ -242,28 +266,6 @@ fn menu_pick(t: &mut ShellTaskbar, c: &mut Compositor, b: Btn, item: u8) {
     c.damage_all();
 }
 
-fn draw_menu(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
-    let bs = buttons(t, c);
-    let Some(b) = bs.get((t.menu_btn - 1) as usize) else { return };
-    let items = menu_items(b);
-    let n = items.len() as i32;
-    let first = menu_row(t, c, t.menu_btn - 1, n, 0);
-    let box_ = Rect::new(first.x - 4, first.y - 4, MENU_W + 8, n * MENU_ROW + 8);
-    let th = &c.theme;
-    unsafe {
-        ffi::fb_shadow(fb, clip, box_, 8, 16, 4, 0x5000_0000);
-        ffi::fb_fill_round(fb, clip, box_, 8, th.surface_hi);
-        ffi::fb_stroke_round(fb, clip, box_, 8, 1, th.border);
-    }
-    let (mx, my) = (c.logical(c.mouse_x), c.logical(c.mouse_y));
-    for (i, (_, label)) in items.iter().enumerate() {
-        let r = menu_row(t, c, t.menu_btn - 1, n, i as i32);
-        if contains(r, mx, my) {
-            unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | 0x1600_0000) };
-        }
-        text(fb, clip, r.x + 14, r.y + (r.h - 16) / 2, label, th.text);
-    }
-}
 
 impl ShellTaskbar {
     pub const EMPTY: Self = Self {
@@ -288,7 +290,8 @@ impl ShellTaskbar {
         sw: crate::switcher::Switcher::EMPTY,
         pins: [Pin::EMPTY; MAX_PINS],
         npins: 0,
-        menu_btn: 0,
+        menu: crate::menu::Menu::EMPTY,
+        picked: (0, 0, 0),
         on_pin: None,
     };
 }
@@ -677,6 +680,10 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
 pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i32, down: bool) -> bool {
     let x = c.logical(x);
     let y = c.logical(y);
+    let hit = crate::menu::mouse(&mut t.menu, x, y, down);
+    if menu_result(t, c, hit) {
+        return true;
+    }
     let in_bar = contains(rect(c), x, y);
     if t.flyout != 0 {
         let fr = flyout_rect(t, c);
@@ -706,26 +713,6 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
             return true;
         }
     }
-    if t.menu_btn != 0 {
-        let bs = buttons(t, c);
-        if let Some(&bt) = bs.get((t.menu_btn - 1) as usize) {
-            let items = menu_items(&bt);
-            for (i, &(code, _)) in items.iter().enumerate() {
-                if contains(menu_row(t, c, t.menu_btn - 1, items.len() as i32, i as i32), x, y) {
-                    if down && button == 1 {
-                        menu_pick(t, c, bt, code);
-                    } else if !down {
-                        c.damage_all(); // hover highlight
-                    }
-                    return true;
-                }
-            }
-        }
-        if down {
-            t.menu_btn = 0; // a click anywhere else closes the menu
-            c.damage_all();
-        }
-    }
     let b = if in_bar { hit_button(t, c, x, y) } else { -1 };
     if b != t.hover_btn {
         t.hover_btn = b;
@@ -735,8 +722,9 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
         return false;
     }
     if down && button == 2 && b >= 1 {
-        t.menu_btn = b;
-        c.damage_all();
+        open_button_menu(t, c, b - 1);
+        c.damage_logical(crate::menu::grown(crate::menu::rect(&t.menu)));
+        dirty(t);
         return true;
     }
     if !down || button != 1 {
@@ -778,10 +766,9 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
     if !down {
         return false;
     }
-    if t.menu_btn != 0 && key == KEY_ESC {
-        t.menu_btn = 0;
-        c.damage_all();
-        return true;
+    if t.menu.open {
+        let hit = crate::menu::key(&mut t.menu, key);
+        return menu_result(t, c, hit);
     }
     if t.sw.open && key == KEY_ESC {
         crate::switcher::cancel(&mut t.sw, c);
@@ -893,7 +880,7 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         let w = c.get(b.win).copied();
         let r = button_rect(t, c, i);
         let focused = b.count > 0 && c.get(c.focus).is_some_and(|f| group_key(f) == b.owner && (f.flags & WF_MINIMIZED) == 0);
-        let hov = t.hover_btn == 1 + i || t.menu_btn == 1 + i;
+        let hov = t.hover_btn == 1 + i || (t.menu.open && t.menu.kind == crate::menu::KIND_TASKBAR && t.menu.target == i);
         if focused || hov {
             unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | (if focused { 0x2000_0000 } else { 0x1400_0000 })) };
         }
@@ -992,7 +979,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     if !t.launcher.is_null() {
         launcher::draw(unsafe { &*t.launcher }, c, &mut view, lc);
     }
-    draw_menu(t, c, &mut view, lc);
+    crate::menu::draw(&t.menu, c, &mut view, lc);
     crate::switcher::draw(&t.sw, c, &mut view, lc);
 }
 
@@ -1105,7 +1092,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 1984);
+        assert_eq!(size_of::<ShellTaskbar>(), 2624);
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);
@@ -1177,9 +1164,10 @@ mod tests {
             let b = btns(d)[i];
             let items = menu_items(&b);
             let k = items.iter().position(|&(c, _)| c == item).expect("menu has the item");
-            let r = menu_row(&d.taskbar, &d.comp, i as i32, items.len() as i32, k as i32);
+            assert!(d.taskbar.menu.open);
+            let r = crate::menu::row(&d.taskbar.menu, k as i32);
             press(d, r, 1);
-            assert_eq!(d.taskbar.menu_btn, 0);
+            assert!(!d.taskbar.menu.open);
         }
 
         #[test]

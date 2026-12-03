@@ -28,6 +28,7 @@ pub mod inventory;
 pub mod launcher;
 pub mod look;
 pub mod looks_ui;
+pub mod menu;
 pub mod notify;
 pub mod openwith;
 pub mod perms;

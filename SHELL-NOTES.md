@@ -58,7 +58,7 @@ Doc: `docs/SHELL.md`, `docs/UI-CUSTOMIZATION.md`.
 
 ## Missing (relative to the brief)
 
-Context menus (only the taskbar button menu since slice 4), clipboard (shell has none; win32k and the Wayland
+Context menus (since slice 5: `menu.rs`, on the desktop, title bars, taskbar buttons and Files entries), clipboard (shell has none; win32k and the Wayland
 data-device are stubs), drag & drop, keyboard shortcut registry
 (shortcuts are hard-coded in `taskbar.rs`/`wm.rs`; Behavior page only *lists* them), per-app notification rules,
 lock/sign-out from the desktop (Restart and Shut down shipped in slice 4), screen-reader export, user-editable file associations

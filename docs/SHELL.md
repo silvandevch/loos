@@ -12,6 +12,7 @@ The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone;
 | Drawing | `draw.rs`, `ffi.rs`, `raster.rs`, `font.rs`, `text.rs`, `font_data.rs` | rects, rounded rects, alpha blend, outline-font text, damage list |
 | Compositor | `compositor.rs` | window stack, z-order, hit zones, drag/resize/maximize, focus, per-window event queue, damage-driven repaint, occlusion culling |
 | Window manager | `wm.rs` | snap layouts, drag-to-edge preview, Super+arrow/digit keys, 8 virtual desktops, multi-monitor + per-window DPI, focus-follows-mouse, tiling (gap / main width) |
+| Context menus | `menu.rs` | one shell menu at a time: desktop, title bar (and Alt+Space), taskbar buttons, Files entries; keyboard and mouse |
 | Taskbar + launcher | `taskbar.rs`, `launcher.rs`, `inventory.rs` | window buttons (pins from `taskbar.pins`, one button per app, right-click menu), network LED + hard "no network" switch, clock, Alt+Tab (`switcher.rs`: most recent first, thumbnails), Super / Ctrl+Space, fuzzy local search, sums (`12*7`), power menu (Restart, Shut down via ACPI) |
 | Toolkit | `ui.rs`, `apphost.rs` | immediate-mode widgets, focus ring, accessibility registry, `AppWindow` hosts a frame function in a compositor window |
 | Theme + Looks | `theme.rs`, `look.rs`, `looks_ui.rs`, `settings.rs` | base palettes, HSL accent, token overrides, 8 whole-desktop **Looks**, behaviour keys, night light (see [UI-CUSTOMIZATION.md](UI-CUSTOMIZATION.md)) |

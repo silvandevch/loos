@@ -84,6 +84,8 @@ pub struct UiCtx {
     pub reduce_motion: bool,
     pub high_contrast: bool,
     pub mask_next: bool,
+    /// The secondary (right) button went down this frame: a context menu request at (mx, my).
+    pub context: bool,
 }
 
 pub type RowFn = unsafe extern "C" fn(*mut UiCtx, Rect, i32, bool, *mut c_void);
@@ -186,6 +188,7 @@ pub fn end(u: &mut UiCtx) {
     u.released = false;
     u.wheel = 0;
     u.consumed_click = false;
+    u.context = false;
 }
 
 pub fn feed(u: &mut UiCtx, e: &crate::compositor::ShellEvent) {
@@ -203,6 +206,8 @@ pub fn feed(u: &mut UiCtx, e: &crate::compositor::ShellEvent) {
             if e.button == 1 {
                 u.down = true;
                 u.pressed = true;
+            } else if e.button == 2 {
+                u.context = true;
             }
         }
         ev::MOUSE_UP => {

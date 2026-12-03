@@ -41,11 +41,18 @@ fn main() {
         d.render_all();
         save(&back, &format!("{out}/start.ppm"));
         loos_shell::launcher::close(&mut d.launcher);
-        d.taskbar.menu_btn = 2;
-        d.comp.damage_all();
         d.tick(1100, 9, 41);
         d.render_all();
+        let t0 = std::time::Instant::now();
+        d.open_desktop_menu(700, 300);
+        d.render();
+        println!("desktop menu open + repaint: {} us", t0.elapsed().as_micros());
         save(&back, &format!("{out}/menu.ppm"));
+        let win = d.aw[1].win;
+        let r = d.comp.get(win).unwrap().rect;
+        d.open_window_menu(win, d.comp.logical(r.x) + 80, d.comp.logical(r.y) + 20);
+        d.render_all();
+        save(&back, &format!("{out}/window-menu.ppm"));
         return;
     }
     if a.iter().any(|x| x == "--pages") {
