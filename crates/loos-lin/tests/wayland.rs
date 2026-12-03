@@ -301,3 +301,43 @@ fn xdg_activation_issues_token_and_reports_activation() {
     assert_eq!(s.take_activations(), vec![11]);
     s.receive(&req(21, 4, vec![])).unwrap(); // token destroy
 }
+
+#[test]
+fn popups_are_configured_at_their_positioner_place_and_report_it_with_the_frame() {
+    let mut s = connected();
+    bind(&mut s, "wl_shm", 1, 10);
+    bind(&mut s, "wl_compositor", 5, 30);
+    bind(&mut s, "xdg_wm_base", 5, 40);
+    let buf = Rc::new(RefCell::new(PageBuf::default()));
+    s.receive_with_fds(&req(10, 0, u32s(&[20, 4 * 4])), &[SharedFd { buf }]).unwrap();
+    s.receive(&req(20, 0, u32s(&[21, 0, 2, 2, 8, 0]))).unwrap();
+    // parent toplevel on surface 31
+    s.receive(&req(30, 0, u32s(&[31]))).unwrap();
+    s.receive(&req(40, 2, u32s(&[41, 31]))).unwrap();
+    s.receive(&req(41, 1, u32s(&[42]))).unwrap();
+    // positioner: 120x80 menu under a button at (10, 0, 100, 30), anchor bottom-left, gravity bottom-right, flip_y
+    s.receive(&req(40, 1, u32s(&[50]))).unwrap();
+    s.receive(&req(50, 1, u32s(&[120, 80]))).unwrap();
+    s.receive(&req(50, 2, u32s(&[10, 0, 100, 30]))).unwrap();
+    s.receive(&req(50, 3, u32s(&[6]))).unwrap();
+    s.receive(&req(50, 4, u32s(&[8]))).unwrap();
+    s.receive(&req(50, 5, u32s(&[8]))).unwrap();
+    // popup surface 61 -> xdg_surface 62 -> popup 63 (parent 41)
+    s.receive(&req(30, 0, u32s(&[61]))).unwrap();
+    s.receive(&req(40, 2, u32s(&[62, 61]))).unwrap();
+    s.take_events();
+    s.receive(&req(62, 2, u32s(&[63, 41, 50]))).unwrap();
+    let ev = events(&mut s);
+    assert!(ev.contains(&(63, 0, u32s(&[10, 30, 120, 80]))), "xdg_popup.configure at the anchor: {ev:?}");
+    s.receive(&req(61, 1, u32s(&[21, 0, 0]))).unwrap();
+    s.receive(&req(61, 6, vec![])).unwrap();
+    let f = s.take_frames();
+    let p = f.iter().find(|f| f.surface == 61).unwrap().placed.expect("placement");
+    assert_eq!((p.parent, p.x, p.y, p.flip_y, p.adjust), (31, 10, 30, -80, 8));
+    // reposition: repositioned(token) then a new configure
+    s.receive(&req(50, 6, u32s(&[5, 5]))).unwrap();
+    s.receive(&req(63, 2, u32s(&[50, 77]))).unwrap();
+    let ev = events(&mut s);
+    assert!(ev.contains(&(63, 2, u32s(&[77]))));
+    assert!(ev.contains(&(63, 0, u32s(&[15, 35, 120, 80]))));
+}

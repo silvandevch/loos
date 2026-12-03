@@ -99,6 +99,62 @@ struct Obj {
     geometry: Option<(u32, u32, u32, u32)>,
     /// xdg_surface with a toplevel role whose first configure waits for the initial commit.
     awaiting_initial_commit: bool,
+    /// xdg_positioner: the rules it collected. xdg_popup: the rules it was placed with.
+    positioner: Option<Positioner>,
+    /// xdg_popup: the parent's wl_surface and the popup's place relative to the parent's window geometry.
+    placed: Option<Placement>,
+}
+
+/// `xdg_positioner` state: where a popup goes relative to an anchor rectangle on its parent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Positioner {
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    /// xdg_positioner.anchor / gravity: 0 none, 1 top, 2 bottom, 3 left, 4 right, 5 top_left, 6 bottom_left,
+    /// 7 top_right, 8 bottom_right.
+    pub anchor: u32,
+    pub gravity: u32,
+    /// constraint_adjustment bits: 1 slide_x, 2 slide_y, 4 flip_x, 8 flip_y, 16 resize_x, 32 resize_y.
+    pub adjust: u32,
+    pub offset: (i32, i32),
+}
+
+/// Where a popup sits: relative to its parent's window geometry (what the client is told), plus the place it
+/// takes when flipped, for the presenter to use when the first one runs off the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Placement {
+    /// The parent's wl_surface (a toplevel or another popup).
+    pub parent: u32,
+    pub x: i32,
+    pub y: i32,
+    pub flip_x: i32,
+    pub flip_y: i32,
+    /// constraint_adjustment of the positioner.
+    pub adjust: u32,
+}
+
+impl Positioner {
+    /// The popup rectangle's top-left for this anchor and gravity (xdg-shell rules).
+    pub fn place(&self, anchor: u32, gravity: u32) -> (i32, i32) {
+        let (ax, ay, aw, ah) = self.anchor_rect;
+        let (w, h) = self.size;
+        // the anchor point on the anchor rectangle
+        let px = match anchor { 3 | 5 | 6 => ax, 4 | 7 | 8 => ax + aw, _ => ax + aw / 2 };
+        let py = match anchor { 1 | 5 | 7 => ay, 2 | 6 | 8 => ay + ah, _ => ay + ah / 2 };
+        // gravity: the direction the popup extends from that point
+        let x = match gravity { 3 | 5 | 6 => px - w, 4 | 7 | 8 => px, _ => px - w / 2 };
+        let y = match gravity { 1 | 5 | 7 => py - h, 2 | 6 | 8 => py, _ => py - h / 2 };
+        (x + self.offset.0, y + self.offset.1)
+    }
+}
+
+/// The opposite edge for flipping: top<->bottom (`vertical`) or left<->right.
+fn flip(v: u32, vertical: bool) -> u32 {
+    if vertical {
+        match v { 1 => 2, 2 => 1, 5 => 6, 6 => 5, 7 => 8, 8 => 7, v => v }
+    } else {
+        match v { 3 => 4, 4 => 3, 5 => 7, 7 => 5, 6 => 8, 8 => 6, v => v }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +197,8 @@ pub struct Frame {
     pub app_id: Vec<u8>,
     /// False for popups/menus (no window decoration, no taskbar entry).
     pub toplevel: bool,
+    /// A popup's place next to its parent ([`Placement`]).
+    pub placed: Option<Placement>,
 }
 
 /// A global advertised by the registry.
@@ -599,7 +657,20 @@ impl Server {
                 self.surf(surface).xdg = Some(id);
             }
             (XdgWmBase, 3) => {}
-            (XdgPositioner, 1..=9) => {}
+            (XdgPositioner, 1..=6) => {
+                let v = |i: usize| get_u32(p.get(i * 4..).ok_or(Error::Malformed)?).map(|x| x as i32);
+                let mut pos = self.objects[&object].positioner.unwrap_or_default();
+                match op {
+                    1 => pos.size = (v(0)?, v(1)?),
+                    2 => pos.anchor_rect = (v(0)?, v(1)?, v(2)?, v(3)?),
+                    3 => pos.anchor = v(0)? as u32,
+                    4 => pos.gravity = v(0)? as u32,
+                    5 => pos.adjust = v(0)? as u32,
+                    _ => pos.offset = (v(0)?, v(1)?),
+                }
+                self.objects.get_mut(&object).unwrap().positioner = Some(pos);
+            }
+            (XdgPositioner, 7..=9) => {}
             (XdgSurface, 0) => self.destroy(object),
             (XdgSurface, 1) => {
                 let top = self.new_id(p, 0, XdgToplevel, object)?;
@@ -612,11 +683,11 @@ impl Server {
             (XdgSurface, 2) => {
                 let popup = self.new_id(p, 0, XdgPopup, object)?;
                 self.role(object, popup);
-                let mut b = words(&[0, 0, 200, 200]);
-                b.truncate(16);
-                self.event(popup, 0, &b);
-                let s = self.next_serial();
-                self.event(object, 0, &words(&[s]));
+                let parent_xdg = get_u32(p.get(4..).ok_or(Error::Malformed)?)?;
+                let positioner = get_u32(p.get(8..).ok_or(Error::Malformed)?)?;
+                let pos = self.objects.get(&positioner).and_then(|o| o.positioner).unwrap_or_default();
+                let parent = self.objects.get(&parent_xdg).and_then(|o| o.surface).unwrap_or(0);
+                self.place_popup(popup, object, parent, pos, None);
             }
             (XdgSurface, 3) => {
                 let v = |i: usize| get_u32(p.get(i * 4..).ok_or(Error::Malformed)?);
@@ -654,9 +725,13 @@ impl Server {
             (XdgToplevel, 1) | (XdgToplevel, 4) | (XdgToplevel, 6..=8) | (XdgToplevel, 13) => {}
             (XdgToplevel, 14) => {}
             (XdgPopup, 1) => {}
+            // reposition(positioner, token): repositioned, then a new configure with the new place
             (XdgPopup, 2) => {
+                let positioner = get_u32(p.get(0..).ok_or(Error::Malformed)?)?;
                 let token = get_u32(p.get(4..).ok_or(Error::Malformed)?)?;
-                self.event(object, 2, &words(&[token]));
+                let pos = self.objects.get(&positioner).and_then(|o| o.positioner).unwrap_or_default();
+                let (Some(xdg), Some(parent)) = (self.objects[&object].surface, self.objects[&object].placed.map(|pl| pl.parent)) else { return Ok(()) };
+                self.place_popup(object, xdg, parent, pos, Some(token));
             }
             (DataDeviceManager, 0) => {
                 self.new_id(p, 0, DataSource, object)?;
@@ -727,6 +802,23 @@ impl Server {
             _ => return Err(Error::Unsupported),
         }
         Ok(())
+    }
+
+    /// Places a popup by its positioner and sends `[repositioned,] configure(x, y, w, h)` and the xdg configure.
+    fn place_popup(&mut self, popup: u32, xdg: u32, parent: u32, pos: Positioner, token: Option<u32>) {
+        let (x, y) = pos.place(pos.anchor, pos.gravity);
+        let (fx, _) = pos.place(flip(pos.anchor, false), flip(pos.gravity, false));
+        let (_, fy) = pos.place(flip(pos.anchor, true), flip(pos.gravity, true));
+        let (w, h) = (pos.size.0.max(1), pos.size.1.max(1));
+        let o = self.objects.get_mut(&popup).unwrap();
+        o.positioner = Some(pos);
+        o.placed = Some(Placement { parent, x, y, flip_x: fx, flip_y: fy, adjust: pos.adjust });
+        if let Some(t) = token {
+            self.event(popup, 2, &words(&[t]));
+        }
+        self.event(popup, 0, &words(&[x as u32, y as u32, w as u32, h as u32]));
+        let s = self.next_serial();
+        self.event(xdg, 0, &words(&[s]));
     }
 
     fn role(&mut self, xdg: u32, role: u32) {
@@ -883,13 +975,13 @@ impl Server {
                 (width, height) = (gw, gh);
             }
         }
-        let (title, app_id, toplevel) = match top.and_then(|t| self.objects.get(&t)) {
-            Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel),
-            None => (Vec::new(), Vec::new(), xdg.is_none()),
+        let (title, app_id, toplevel, placed) = match top.and_then(|t| self.objects.get(&t)) {
+            Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel, o.placed),
+            None => (Vec::new(), Vec::new(), xdg.is_none(), None),
         };
         self.enter_tree(root, 0);
         self.frames.retain(|f| f.surface != root); // only the newest frame of a window matters
-        self.frames.push(Frame { surface: root, width, height, pixels, title, app_id, toplevel });
+        self.frames.push(Frame { surface: root, width, height, pixels, title, app_id, toplevel, placed });
         Ok(())
     }
 
@@ -1025,7 +1117,7 @@ impl Server {
 }
 
 fn new_obj(iface: Iface, version: u32) -> Obj {
-    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false }
+    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None }
 }
 
 /// Premultiplied-alpha "over": `src` drawn on top of `dst`.
@@ -1123,4 +1215,24 @@ fn apply_viewport(px: Vec<u32>, (w, h): (u32, u32), src: Option<(u32, u32, u32, 
         }
     }
     (out, (dw, dh))
+}
+
+#[cfg(test)]
+mod positioner_tests {
+    use super::*;
+
+    #[test]
+    fn popups_hang_off_their_anchor_and_flip() {
+        // a menu under a 100x30 menu-bar button at (10, 0): anchor bottom-left, gravity bottom-right
+        let p = Positioner { size: (200, 300), anchor_rect: (10, 0, 100, 30), anchor: 6, gravity: 8, adjust: 8 | 2, offset: (0, 0) };
+        assert_eq!(p.place(p.anchor, p.gravity), (10, 30));
+        assert_eq!(p.place(flip(p.anchor, true), flip(p.gravity, true)), (10, -300), "flipped: above the button");
+        // a tooltip centred under the pointer, with an offset
+        let t = Positioner { size: (80, 20), anchor_rect: (50, 50, 1, 1), anchor: 2, gravity: 2, adjust: 0, offset: (0, 12) };
+        assert_eq!(t.place(t.anchor, t.gravity), (10, 63));
+        // a submenu to the right of its item, flipping to the left
+        let s = Positioner { size: (150, 100), anchor_rect: (0, 40, 180, 24), anchor: 7, gravity: 8, adjust: 4, offset: (0, 0) };
+        assert_eq!(s.place(s.anchor, s.gravity), (180, 40));
+        assert_eq!(s.place(flip(s.anchor, false), flip(s.gravity, false)), (-150, 40));
+    }
 }

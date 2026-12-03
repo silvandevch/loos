@@ -456,6 +456,31 @@ impl Lin {
         unsafe { self.shell.as_mut() }
     }
 
+    /// Screen position of a popup: its place next to the parent window, flipped to the other side of its anchor when
+    /// it would leave the work area (if the program allows flipping), else slid back inside.
+    fn popup_at(&mut self, conn: usize, frame: &loos_lin::wayland::Frame) -> Option<(i32, i32)> {
+        let pl = frame.placed?;
+        let pw = self.wayland_windows.get(&(conn, pl.parent))?.0;
+        let d = self.shell()?;
+        let pr = d.comp.get(pw)?.rect;
+        let wa = d.comp.work_area;
+        let (w, h) = (frame.width as i32, frame.height as i32);
+        let mut x = pr.x + pl.x;
+        let mut y = pr.y + pl.y;
+        let out_x = |x: i32| x < wa.x || x + w > wa.x + wa.w;
+        let out_y = |y: i32| y < wa.y || y + h > wa.y + wa.h;
+        if out_x(x) && pl.adjust & 4 != 0 && !out_x(pr.x + pl.flip_x) {
+            x = pr.x + pl.flip_x;
+        }
+        if out_y(y) && pl.adjust & 8 != 0 && !out_y(pr.y + pl.flip_y) {
+            y = pr.y + pl.flip_y;
+        }
+        // slide (also when the program asked for nothing: a menu cut off by the screen edge is never useful)
+        x = x.min(wa.x + wa.w - w).max(wa.x);
+        y = y.min(wa.y + wa.h - h).max(wa.y);
+        Some((x, y))
+    }
+
     fn present_wayland(&mut self) {
         for (conn, frame) in self.sys.take_wayland_frames(self.back.is_null()) {
             let key = (conn, frame.surface);
@@ -474,8 +499,9 @@ impl Lin {
             } else {
                 let name = if title.is_empty() { &b"Linux application"[..] } else { &title[..] };
                 let (fw, fh) = (frame.width as i32, frame.height as i32);
+                let at = self.popup_at(conn, &frame);
                 let win = match self.shell() {
-                    Some(d) => d.host_open(name, fw, fh, frame.toplevel, None),
+                    Some(d) => d.host_open(name, fw, fh, frame.toplevel, at),
                     None => {
                         self.next_virtual += 1;
                         self.next_virtual
@@ -495,6 +521,16 @@ impl Lin {
                 say(&alloc::format!("lin: wayland window \"{}\" {}x{} client at {},{} after {ms} ms\n", String::from_utf8_lossy(name), fw, fh, at.0, at.1));
                 win
             };
+            // a repositioned popup (xdg_popup.reposition) moves with its new place
+            if let Some((x, y)) = self.popup_at(conn, &frame) {
+                if let Some(d) = self.shell() {
+                    if let Some(w) = d.comp.get(win).copied() {
+                        if (w.rect.x, w.rect.y) != (x, y) {
+                            d.comp.set_rect(win, loos_shell::draw::Rect::new(x, y, w.rect.w, w.rect.h));
+                        }
+                    }
+                }
+            }
             if let Some(d) = self.shell() {
                 d.host_frame(win, frame.width as i32, frame.height as i32, &frame.pixels);
             }
