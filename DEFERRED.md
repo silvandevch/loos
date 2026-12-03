@@ -10,4 +10,3 @@ What is knowingly not done, one line each with the reason. Remove a line when it
 - Hosted windows are 1:1 device pixels: at 200% scale Linux apps are not scaled up (no `wl_output.scale`/HiDPI yet, slice 7).
 - `liblooswin` bridge windows (LoOS API test programs) are still drawn by win32k over the whole shell while they exist, not as shell windows.
 - Alt+Tab cycles in window-creation order, not most-recently-used, and has no previews (slice 3).
-- `boot/open_test.sh /usr/bin/echo` fails (no launch is taken after `loos.open`); it already failed before slice 1 (checked at c158ba4) — needs its own investigation.

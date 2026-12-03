@@ -193,6 +193,11 @@ impl Desktop {
         cpath[..n].copy_from_slice(&path[..n]);
         let mut e = crate::backend::FsEntry::EMPTY;
         if !self.be.fs_stat(cpath.as_ptr() as *const c_char, &mut e) {
+            let mut m = alloc::format!("Cannot find {}", core::str::from_utf8(path).unwrap_or("that file")).into_bytes();
+            m.truncate(95);
+            m.push(0);
+            crate::filemgr::set_status(&mut self.files, &m);
+            self.say(core::str::from_utf8(&m[..m.len() - 1]).unwrap_or(""));
             return;
         }
         let op = crate::filemgr::opener_for(&self.files, &e, &cpath);
@@ -897,8 +902,6 @@ pub unsafe extern "C" fn desktop_mount_compat(d: *mut Desktop, prefix: *const c_
 pub unsafe extern "C" fn desktop_open_path(d: *mut Desktop, path: *const c_char) {
     unsafe { &mut *d }.open_file(unsafe { c_bytes(path) });
 }
-/// The pending program start, if any: its command (one entry per line) is copied to `out` (NUL-terminated) and the
-/// request is cleared. Returns the text length, 0 when nothing waits, -1 when `out` is too small (request dropped).
 /// Settings to persist: copies the `[shell]` text (NUL-terminated) into `out` and returns its length when it changed
 /// since the last call, 0 when it did not, -1 when it does not fit `cap` (the change is then not retried).
 #[no_mangle]
@@ -916,6 +919,8 @@ pub unsafe extern "C" fn desktop_take_config(d: *mut Desktop, out: *mut c_char, 
     }
     text.len() as i64
 }
+/// The pending program start, if any: its command (one entry per line) is copied to `out` (NUL-terminated) and the
+/// request is cleared. Returns the text length, 0 when nothing waits, -1 when `out` is too small (request dropped).
 #[no_mangle]
 pub unsafe extern "C" fn desktop_take_launch(d: *mut Desktop, out: *mut c_char, cap: usize) -> i64 {
     let d = unsafe { &mut *d };

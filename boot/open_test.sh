@@ -10,7 +10,8 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
 target=${1:?path inside the runtime}; shift
 out=${LOOS_BOOT_OUT:-$root/out/open-test}; mkdir -p "$out"
-"$root/tools/lin-rootfs.sh" "$out/rootfs.tar" "$@" >/dev/null || exit 1
+pack=("$@"); [ -e "$target" ] && pack=("$target" "$@")   # a host program is packed at its own path (Prism samples come from ROOTFS paths)
+"$root/tools/lin-rootfs.sh" "$out/rootfs.tar" "${pack[@]}" >/dev/null || exit 1
 img=$("$here/uefi/build.sh" "$out" --module initrd="$out/rootfs.tar" --cmdline "console=ttyS0 loos.test=1 loos.open=/programs$target") || exit 1
 log=$out/serial.log; rm -f "$log"
 timeout ${TIMEOUT:-120} qemu-system-x86_64 ${QEMU_ACCEL-$(LOOS_KVM=${LOOS_KVM:-auto} "$root/scripts/qemu-accel.sh" args)} -display ${QEMU_DISPLAY:-gtk} -vga std -smp 1 \
