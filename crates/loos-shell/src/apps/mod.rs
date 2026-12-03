@@ -305,8 +305,25 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
     }
     while let Some((k, mods, is_char)) = ui.input() {
         if n.focus_text { continue }
-        if mods & MOD_CTRL != 0 && (k == 's' as u32 || k == 'S' as u32) {
+        let ctrl = mods & MOD_CTRL != 0 && !is_char;
+        if ctrl && (k == 's' as u32 || k == 'S' as u32) {
             n.save();
+        } else if ctrl && k == 'c' as u32 {
+            // no selection yet: copy the line the caret is on (with its line break, like most editors)
+            let mut line = n.ed.lines[n.ed.row].clone().into_bytes();
+            line.push(b'\n');
+            crate::clipboard::set(&line);
+            n.status = "Line copied".into();
+        } else if ctrl && k == 'v' as u32 {
+            let text = crate::clipboard::get().unwrap_or_default();
+            for c in String::from_utf8_lossy(&text).chars() {
+                match c {
+                    '\n' => n.ed.key(editor::key::ENTER, page),
+                    '\r' => {}
+                    c if !c.is_control() || c == '\t' => n.ed.insert(c),
+                    _ => {}
+                }
+            }
         } else if is_char {
             if let Some(c) = char::from_u32(k).filter(|c| !c.is_control()) { n.ed.insert(c) }
         } else {

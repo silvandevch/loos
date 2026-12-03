@@ -975,6 +975,20 @@ impl Desktop {
         } else {
             return false;
         }
+        if self.launcher.open && mods & MOD_CTRL != 0 && (key == b'c' as u32 || key == b'v' as u32) {
+            // Start: Ctrl+C copies the sum's value, Ctrl+V types the clipboard into the search
+            if key == b'c' as u32 {
+                if let Some(v) = crate::launcher::answer(&self.launcher) {
+                    crate::clipboard::set(v.as_bytes());
+                }
+            } else {
+                for &ch in crate::clipboard::get().unwrap_or_default().iter().take_while(|&&ch| ch != b'\n') {
+                    crate::launcher::char_event(&mut self.launcher, ch as u32);
+                }
+            }
+            self.comp.damage_all();
+            return true;
+        }
         // SAFETY: as in `pointer`.
         unsafe {
             let was_open = self.launcher.open;

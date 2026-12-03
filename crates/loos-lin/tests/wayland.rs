@@ -341,3 +341,40 @@ fn popups_are_configured_at_their_positioner_place_and_report_it_with_the_frame(
     assert!(ev.contains(&(63, 2, u32s(&[77]))));
     assert!(ev.contains(&(63, 0, u32s(&[15, 35, 120, 80]))));
 }
+
+#[test]
+fn clipboard_text_flows_both_ways_through_pipes() {
+    use loos_lin::wayland::{InFd, OutFd};
+    let mut s = connected();
+    bind(&mut s, "wl_compositor", 5, 30);
+    bind(&mut s, "wl_seat", 7, 31);
+    bind(&mut s, "wl_data_device_manager", 3, 32);
+    s.receive(&req(31, 1, u32s(&[33]))).unwrap(); // keyboard
+    s.receive(&req(32, 1, u32s(&[34, 31]))).unwrap(); // data device
+    s.receive(&req(30, 0, u32s(&[40]))).unwrap(); // a surface
+    s.keyboard_focus(40);
+    s.take_events();
+    s.take_out_fds();
+    // paste: the desktop has text; the focused client gets an offer and asks for it through a pipe
+    s.set_clipboard(Some(b"hello".to_vec()), false);
+    let ev = events(&mut s);
+    let offer = ev.iter().find(|e| e.0 == 34 && e.1 == 0).map(|e| u32::from_ne_bytes(e.2[..4].try_into().unwrap())).expect("data_offer");
+    assert!(ev.iter().any(|e| e.0 == offer && e.1 == 0 && e.2.windows(24).any(|w| w == b"text/plain;charset=utf-8")));
+    assert!(ev.contains(&(34, 5, u32s(&[offer]))), "selection");
+    let mut b = string("text/plain;charset=utf-8");
+    let _ = &mut b;
+    s.receive_with(&req(offer, 1, b), vec![InFd::Pipe(9)]).unwrap();
+    assert_eq!(s.take_clip_writes(), vec![(9, b"hello".to_vec())]);
+    // copy: the client sets a selection; LoOS asks for the text with a pipe
+    s.receive(&req(32, 0, u32s(&[50]))).unwrap(); // data source
+    s.receive(&req(50, 0, string("text/html"))).unwrap();
+    s.receive(&req(50, 0, string("UTF8_STRING"))).unwrap();
+    s.take_events();
+    s.receive(&req(34, 1, u32s(&[50, 7]))).unwrap();
+    let ev = events(&mut s);
+    assert!(ev.iter().any(|e| e.0 == 50 && e.1 == 1 && e.2.windows(11).any(|w| w == b"UTF8_STRING")), "send(UTF8_STRING, fd)");
+    assert!(matches!(s.take_out_fds()[..], [OutFd::Pipe(_)]));
+    // another program's copy replaces it: this source is cancelled
+    s.set_clipboard(Some(b"other".to_vec()), false);
+    assert!(events(&mut s).iter().any(|e| e.0 == 50 && e.1 == 2), "cancelled");
+}

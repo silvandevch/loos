@@ -52,6 +52,7 @@ enum Iface {
     DataDeviceManager,
     DataSource,
     DataDevice,
+    DataOffer,
     DecorationManager,
     ToplevelDecoration,
     Viewporter,
@@ -103,6 +104,8 @@ struct Obj {
     positioner: Option<Positioner>,
     /// xdg_popup: the parent's wl_surface and the popup's place relative to the parent's window geometry.
     placed: Option<Placement>,
+    /// wl_data_source: the MIME types it offers.
+    mimes: Vec<String>,
 }
 
 /// `xdg_positioner` state: where a popup goes relative to an anchor rectangle on its parent.
@@ -173,6 +176,26 @@ struct Buffer {
     format: u32,
 }
 
+/// A descriptor passed with requests: a file's page cache, or a pipe the host keeps (named by a token).
+#[derive(Clone, Debug)]
+pub enum InFd {
+    File(SharedFd),
+    /// The write end of a client pipe (`wl_data_offer.receive`): the host writes [`Server::take_clip_writes`] into it.
+    Pipe(u32),
+}
+
+/// A descriptor to send with events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutFd {
+    /// Open this file for the client.
+    Path(String),
+    /// Make a pipe: the client gets the write end, the host reads the other (token from the event).
+    Pipe(u32),
+}
+
+/// Text MIME types LoOS exchanges through the clipboard, preferred first.
+pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+
 /// A file descriptor carried by `SCM_RIGHTS`: the file's live page cache.
 #[derive(Clone, Debug)]
 pub struct SharedFd {
@@ -236,8 +259,16 @@ pub struct Server {
     objects: BTreeMap<u32, Obj>,
     globals: Vec<Global>,
     events: Vec<u8>,
-    out_fds: Vec<String>,
-    in_fds: VecDeque<SharedFd>,
+    out_fds: Vec<OutFd>,
+    in_fds: VecDeque<InFd>,
+    /// Text the desktop's clipboard holds: offered to this client while it has the keyboard focus.
+    clip: Option<Vec<u8>>,
+    /// The client's current selection source (it owns the clipboard until another selection replaces it).
+    selection_source: Option<u32>,
+    /// (pipe token, bytes) the host must write and close for `wl_data_offer.receive`.
+    clip_writes: Vec<(u32, Vec<u8>)>,
+    next_token: u32,
+    next_server_id: u32,
     frames: Vec<Frame>,
     closed: Vec<u32>,
     /// Window surfaces whose client asked for an interactive move (`xdg_toplevel.move`).
@@ -268,7 +299,7 @@ impl Server {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
         let globals = GLOBALS.iter().take(GLOBALS.len() - 1).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, time_ms: 0 }
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, time_ms: 0 }
     }
 
     /// The globals `wl_registry.global` advertises.
@@ -283,7 +314,12 @@ impl Server {
 
     /// Feeds one `sendmsg` worth of requests plus its `SCM_RIGHTS` fds (consumed in order).
     pub fn receive_with_fds(&mut self, bytes: &[u8], fds: &[SharedFd]) -> Result<(), Error> {
-        self.in_fds.extend(fds.iter().cloned());
+        self.receive_with(bytes, fds.iter().cloned().map(InFd::File).collect())
+    }
+
+    /// Like [`Server::receive_with_fds`], with pipes among the descriptors.
+    pub fn receive_with(&mut self, bytes: &[u8], fds: Vec<InFd>) -> Result<(), Error> {
+        self.in_fds.extend(fds);
         let mut off = 0;
         while off < bytes.len() {
             if bytes.len() - off < 8 {
@@ -307,8 +343,53 @@ impl Server {
     }
 
     /// Paths of files whose fds must accompany the events just taken (in order).
-    pub fn take_out_fds(&mut self) -> Vec<String> {
+    pub fn take_out_fds(&mut self) -> Vec<OutFd> {
         core::mem::take(&mut self.out_fds)
+    }
+
+    /// The desktop clipboard changed (`None`: empty, or it now holds this client's own selection). The client with
+    /// the keyboard focus is offered the text; a selection this client owned is cancelled.
+    pub fn set_clipboard(&mut self, text: Option<Vec<u8>>, own: bool) {
+        if !own {
+            if let Some(src) = self.selection_source.take() {
+                if self.objects.contains_key(&src) {
+                    self.event(src, 2, &[]); // wl_data_source.cancelled
+                }
+            }
+        }
+        self.clip = text;
+        self.offer_selection();
+    }
+
+    /// (pipe token, text) the host writes into the client's pipe and then closes (`wl_data_offer.receive`).
+    pub fn take_clip_writes(&mut self) -> Vec<(u32, Vec<u8>)> {
+        core::mem::take(&mut self.clip_writes)
+    }
+
+    /// Tells every data device of this client what the selection is: a fresh offer of the desktop's text, or none.
+    fn offer_selection(&mut self) {
+        if self.key_focus.is_none() {
+            return;
+        }
+        for dev in self.with(Iface::DataDevice) {
+            let offer = match &self.clip {
+                Some(_) => {
+                    let id = self.next_server_id;
+                    self.next_server_id += 1;
+                    let version = self.objects[&dev].version;
+                    self.objects.insert(id, new_obj(Iface::DataOffer, version));
+                    self.event(dev, 0, &words(&[id])); // data_offer
+                    for m in TEXT_MIMES {
+                        let mut b = Vec::new();
+                        put_string(&mut b, m);
+                        self.event(id, 0, &b); // wl_data_offer.offer
+                    }
+                    id
+                }
+                None => 0,
+            };
+            self.event(dev, 5, &words(&[offer])); // selection
+        }
     }
 
     /// Takes committed frames for presentation.
@@ -434,6 +515,7 @@ impl Server {
             self.event(k, 4, &words(&[serial, 0, 0, 0, 0]));
         }
         self.key_focus = Some(surface);
+        self.offer_selection(); // the client with the keyboard learns what the clipboard holds
     }
 
     /// Key event (Linux evdev keycode) for the focused surface, plus the resulting modifier masks.
@@ -586,7 +668,7 @@ impl Server {
             (Shm, 0) => {
                 let id = get_u32(p)?;
                 let size = get_u32(p.get(4..).ok_or(Error::Malformed)?)? as usize;
-                let fd = self.in_fds.pop_front().ok_or(Error::InvalidState)?;
+                let Some(InFd::File(fd)) = self.in_fds.pop_front() else { return Err(Error::InvalidState) };
                 self.insert(id, ShmPool, 1)?;
                 fd.buf.borrow_mut().grow_to(size);
                 self.objects.get_mut(&id).unwrap().pool = Some(Pool { buf: fd.buf, size });
@@ -632,10 +714,10 @@ impl Server {
                 let k = self.new_id(p, 0, Keyboard, object)?;
                 if self.keymap_size > 0 {
                     self.event(k, 0, &words(&[1, self.keymap_size]));
-                    self.out_fds.push(KEYMAP_PATH.into());
+                    self.out_fds.push(OutFd::Path(KEYMAP_PATH.into()));
                 } else {
                     self.event(k, 0, &words(&[0, 0]));
-                    self.out_fds.push("/dev/null".into());
+                    self.out_fds.push(OutFd::Path("/dev/null".into()));
                 }
                 if self.objects[&k].version >= 4 {
                     self.event(k, 5, &words(&[25, 400]));
@@ -739,7 +821,36 @@ impl Server {
             (DataDeviceManager, 1) => {
                 self.new_id(p, 0, DataDevice, object)?;
             }
-            (DataSource, 0) | (DataSource, 2) | (DataDevice, 0) | (DataDevice, 1) => {}
+            // wl_data_source.offer(mime): remember the types it has
+            (DataSource, 0) => {
+                let (m, _) = get_string(p)?;
+                self.objects.get_mut(&object).unwrap().mimes.push(m.into());
+            }
+            (DataSource, 2) | (DataDevice, 0) => {}
+            // set_selection(source, serial): the client copied. Ask it for the text through a pipe.
+            (DataDevice, 1) => {
+                let src = get_u32(p)?;
+                if let Some(old) = self.selection_source.take().filter(|&o| o != src && self.objects.contains_key(&o)) {
+                    self.event(old, 2, &[]); // cancelled
+                }
+                let mimes = self.objects.get(&src).map(|o| o.mimes.clone()).unwrap_or_default();
+                if let Some(m) = TEXT_MIMES.iter().find(|m| mimes.iter().any(|l| l == **m)) {
+                    self.selection_source = Some(src);
+                    let token = self.next_token;
+                    self.next_token += 1;
+                    let mut b = Vec::new();
+                    put_string(&mut b, m);
+                    self.event(src, 1, &b); // wl_data_source.send(mime, fd)
+                    self.out_fds.push(OutFd::Pipe(token));
+                }
+            }
+            // wl_data_offer: accept, receive(mime, fd), destroy, finish, set_actions
+            (DataOffer, 1) => {
+                let Some(InFd::Pipe(token)) = self.in_fds.pop_front() else { return Err(Error::InvalidState) };
+                self.clip_writes.push((token, self.clip.clone().unwrap_or_default()));
+            }
+            (DataOffer, 2) => self.destroy(object),
+            (DataOffer, _) => {}
             (Activation, 0) | (ActivationToken, 4) => self.destroy(object),
             (Activation, 1) => {
                 self.new_id(p, 0, ActivationToken, object)?;
@@ -1117,7 +1228,7 @@ impl Server {
 }
 
 fn new_obj(iface: Iface, version: u32) -> Obj {
-    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None }
+    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new() }
 }
 
 /// Premultiplied-alpha "over": `src` drawn on top of `dst`.

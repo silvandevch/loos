@@ -362,6 +362,8 @@ struct Lin {
     /// When the clock was last read, and the hour and minute it said (the taskbar clock).
     clock_us: u64,
     hm: (i32, i32),
+    /// `loos_shell::clipboard::generation()` last exchanged with the programs.
+    clip_gen: u32,
     /// Kernel video backbuffer (`screen.0 * screen.1` pixels) or null when headless.
     back: *mut u32,
     screen: (i32, i32),
@@ -481,7 +483,22 @@ impl Lin {
         Some((x, y))
     }
 
+    /// Clipboard bridge: a program's copy goes on the desktop clipboard; a desktop change is offered to programs.
+    fn sync_clipboard(&mut self) {
+        if let Some((conn, text)) = self.sys.take_clipboard() {
+            let shown: String = String::from_utf8_lossy(&text[..text.len().min(40)]).chars().filter(|c| !c.is_control()).collect();
+            say(&alloc::format!("lin: clipboard: copy of {} bytes from a program: \"{shown}\"\n", text.len()));
+            loos_shell::clipboard::set(&text);
+            self.clip_gen = loos_shell::clipboard::generation();
+            self.sys.set_clipboard(Some(text), Some(conn));
+        } else if self.clip_gen != loos_shell::clipboard::generation() {
+            self.clip_gen = loos_shell::clipboard::generation();
+            self.sys.set_clipboard(loos_shell::clipboard::get(), None);
+        }
+    }
+
     fn present_wayland(&mut self) {
+        self.sync_clipboard();
         for (conn, frame) in self.sys.take_wayland_frames(self.back.is_null()) {
             let key = (conn, frame.surface);
             let title = if frame.title.is_empty() { frame.app_id.clone() } else { frame.title.clone() };
@@ -1315,7 +1332,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
         let wa = d.comp.work_area;
         lin_set_work_area(&mut sys, wa.w, wa.h);
     }
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None };
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None };
     if lin.input {
         // SAFETY: polled i8042 setup, as the desktop does.
         unsafe { ps2_init() };

@@ -13,6 +13,7 @@ pub mod apps;
 pub mod backend;
 pub mod backend_mem;
 pub mod center;
+pub mod clipboard;
 pub mod compositor;
 pub mod config;
 pub mod desktop;

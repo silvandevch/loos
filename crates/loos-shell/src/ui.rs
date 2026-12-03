@@ -538,10 +538,33 @@ pub fn textfield(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeh
                 ki += 1;
                 continue;
             }
+            let kmods = u.keys[ki].mods;
             let n = u.nkeys as usize - ki - 1;
             u.keys.copy_within(ki + 1..ki + 1 + n, ki);
             u.nkeys -= 1;
-            if ch {
+            let ctrl = !ch && kmods & crate::compositor::MOD_CTRL != 0;
+            if ctrl && (k == b'c' as u32 || k == b'x' as u32) {
+                // no selection in a field: copy (or cut) all of it; a password field gives nothing away
+                if !mask {
+                    crate::clipboard::set(bytes0(buf));
+                    if k == b'x' as u32 {
+                        buf.fill(0);
+                        *caret = 0;
+                        len = 0;
+                    }
+                }
+            } else if ctrl && k == b'v' as u32 {
+                for &c in crate::clipboard::get().unwrap_or_default().iter().filter(|&&c| (32..127).contains(&c)) {
+                    if (len as usize + 1) >= cap {
+                        break;
+                    }
+                    let p = *caret as usize;
+                    buf.copy_within(p..(len as usize + 1), p + 1);
+                    buf[p] = c;
+                    *caret += 1;
+                    len += 1;
+                }
+            } else if ch {
                 if (32..127).contains(&k) && (len as usize + 1) < cap {
                     let c = *caret as usize;
                     buf.copy_within(c..(len as usize + 1), c + 1);

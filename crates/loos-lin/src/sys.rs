@@ -15,7 +15,7 @@ const EDESTADDRREQ: i64 = 89;
 use crate::fs::{normalize, resolve, Kind, LinFs, Stat};
 use crate::loader;
 use crate::mem::*;
-use crate::wayland::{Frame as WaylandFrame, Server as WaylandServer, SharedFd, KEYMAP_PATH};
+use crate::wayland::{Frame as WaylandFrame, InFd, OutFd, Server as WaylandServer, SharedFd, KEYMAP_PATH};
 use core::cell::RefCell;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
@@ -404,6 +404,13 @@ pub struct LinSystem<F: LinFs> {
     /// Page cache of files mapped `MAP_SHARED` (or handed to the compositor): every mapping of a
     /// path aliases these pages, so a client's drawing into a memfd is live for the compositor.
     page_cache: BTreeMap<String, SharedBuf>,
+    /// Clipboard pipes a client writes its selection into: (connection, read end). See [`LinSystem::take_clipboard`].
+    clip_in: Vec<(usize, FileRef)>,
+    /// Pipe write ends clients passed with `wl_data_offer.receive`, by token, until the text is written.
+    clip_out: BTreeMap<u32, FileRef>,
+    next_clip_token: u32,
+    /// The desktop clipboard's text, for connections made after it was set.
+    clip_text: Option<Vec<u8>>,
     /// memfd seals by file (files without an entry are sealed against new seals).
     seals: BTreeMap<String, u32>,
     /// Unlinked files kept for open descriptors: hidden path -> open-file objects still referring to it.
@@ -486,6 +493,10 @@ impl<F: LinFs> LinSystem<F> {
             pipes: Vec::new(),
             socks: vec![Sock { key: Some("unix:/run/user/1000/wayland-0".into()), listening: true, ..Sock::default() }],
             page_cache: BTreeMap::new(),
+            clip_in: Vec::new(),
+            clip_out: BTreeMap::new(),
+            next_clip_token: 1,
+            clip_text: None,
             seals: BTreeMap::new(),
             unlinked_open: BTreeMap::new(),
             wayland_screen: (1024, 768),
@@ -793,6 +804,32 @@ impl<F: LinFs> LinSystem<F> {
         self.socks.get(conn).is_some_and(|s| s.wayland.is_some() && s.peer.is_some() && !s.peer_closed)
     }
 
+    /// Text a program put on the clipboard (copy), once it has written all of it: (connection, text).
+    pub fn take_clipboard(&mut self) -> Option<(usize, Vec<u8>)> {
+        let done = self.clip_in.iter().position(|(_, f)| matches!(f.borrow().kind, FKind::PipeR(i) if self.pipes[i].writers == 0))?;
+        let (conn, f) = self.clip_in.remove(done);
+        let FKind::PipeR(i) = f.borrow().kind else { unreachable!() };
+        let text: Vec<u8> = self.pipes[i].buf.drain(..).take(1 << 20).collect();
+        self.release(f);
+        Some((conn, text))
+    }
+
+    /// The desktop clipboard changed: every Wayland client is told (the one it came from, `from`, keeps its source).
+    pub fn set_clipboard(&mut self, text: Option<Vec<u8>>, from: Option<usize>) {
+        self.clip_text = text.clone();
+        for conn in 0..self.socks.len() {
+            if let Some(w) = self.socks[conn].wayland.as_mut() {
+                w.set_clipboard(text.clone(), from == Some(conn));
+                self.wayland_flush(conn);
+            }
+        }
+    }
+
+    fn wake_all_pipes(&mut self) {
+        self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Pipe(_), .. }));
+        self.wake_pollers();
+    }
+
     /// Deliver compositor input/requests to connection `conn` (pointer, keys, close).
     pub fn wayland_input(&mut self, conn: usize, f: impl FnOnce(&mut WaylandServer)) {
         if let Some(server) = self.socks.get_mut(conn).and_then(|s| s.wayland.as_mut()) {
@@ -811,9 +848,21 @@ impl<F: LinFs> LinSystem<F> {
             return;
         }
         let mut files = Vec::new();
-        for path in paths {
-            let kind = if path == "/dev/null" { FKind::Null } else { FKind::Reg(path) };
-            files.push(self.new_fd(kind, 0));
+        for out in paths {
+            match out {
+                OutFd::Path(path) => {
+                    let kind = if path == "/dev/null" { FKind::Null } else { FKind::Reg(path) };
+                    files.push(self.new_fd(kind, 0));
+                }
+                OutFd::Pipe(_) => {
+                    // wl_data_source.send: the client writes its selection into the pipe and closes it
+                    self.pipes.push(Pipe { buf: VecDeque::new(), readers: 0, writers: 0, gen: 0 });
+                    let i = self.pipes.len() - 1;
+                    let reader = self.new_fd(FKind::PipeR(i), 0);
+                    files.push(self.new_fd(FKind::PipeW(i), 1));
+                    self.clip_in.push((srv, reader));
+                }
+            }
         }
         self.sock_push(cli, &events, files);
         self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == cli));
@@ -824,13 +873,34 @@ impl<F: LinFs> LinSystem<F> {
     fn wayland_feed(&mut self, srv: usize, data: &[u8], rights: Vec<FileRef>) -> Result<(), i64> {
         let mut shared = Vec::new();
         for r in rights {
-            let path = match &r.borrow().kind {
-                FKind::Reg(path) => path.clone(),
-                _ => return err(EINVAL),
+            let (path, pipe_w) = match &r.borrow().kind {
+                FKind::Reg(path) => (Some(path.clone()), false),
+                FKind::PipeW(_) => (None, true),
+                _ => (None, false),
             };
-            shared.push(SharedFd { buf: self.cached_file(&path)? });
+            match (path, pipe_w) {
+                (Some(path), _) => shared.push(InFd::File(SharedFd { buf: self.cached_file(&path)? })),
+                (None, true) => {
+                    // wl_data_offer.receive: LoOS writes the clipboard text into this pipe
+                    let t = self.next_clip_token;
+                    self.next_clip_token += 1;
+                    self.clip_out.insert(t, r.clone());
+                    shared.push(InFd::Pipe(t));
+                }
+                _ => return err(EINVAL),
+            }
         }
-        let r = self.socks[srv].wayland.as_mut().unwrap().receive_with_fds(data, &shared);
+        let r = self.socks[srv].wayland.as_mut().unwrap().receive_with(data, shared);
+        let writes = self.socks[srv].wayland.as_mut().unwrap().take_clip_writes();
+        for (t, bytes) in writes {
+            let Some(f) = self.clip_out.remove(&t) else { continue };
+            if let FKind::PipeW(i) = f.borrow().kind {
+                self.pipes[i].buf.extend(bytes);
+                self.pipes[i].gen += 1;
+            }
+            self.release(f); // the reader sees the end of the text
+        }
+        self.wake_all_pipes();
         self.wayland_flush(srv);
         r.map_err(|_| EPROTO)
     }
@@ -3628,6 +3698,7 @@ impl<F: LinFs> LinSystem<F> {
                 self.socks[i].peer = Some(srv);
                 if key == "unix:/run/user/1000/wayland-0" {
                     let mut w = WaylandServer::new();
+                    w.set_clipboard(self.clip_text.clone(), true);
                     w.screen = self.wayland_screen;
                     w.work_area = self.wayland_work_area;
                     w.keymap_size = self.fs.lstat(KEYMAP_PATH).map_or(0, |st| st.size as u32);
@@ -4108,3 +4179,4 @@ fn rlimit(res: u32) -> (u64, u64) {
 }
 
 include!("syscalls_generated.rs");
+

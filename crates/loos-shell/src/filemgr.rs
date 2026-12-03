@@ -485,6 +485,15 @@ pub fn copy(f: &mut ShellFilemgr, cut: bool) {
         f.clip[0] = cstr_join(&f.cwd, &f.ent[f.view[f.cursor as usize] as usize].name);
         f.nclip = 1;
     }
+    // the paths also go on the text clipboard, one per line: pasting into a program or a field gives the names
+    let mut text = alloc::vec::Vec::new();
+    for p in &f.clip[..f.nclip as usize] {
+        if !text.is_empty() {
+            text.push(b'\n');
+        }
+        text.extend_from_slice(bytes0(p));
+    }
+    crate::clipboard::set(&text);
     let mut b = [0u8; 64];
     let mut k = fmt_num(&mut b, f.nclip as u32);
     for &c in if cut { &b" item(s) cut"[..] } else { &b" item(s) copied"[..] } { b[k] = c; k += 1; }

@@ -2,6 +2,7 @@
 # Runs a real host GUI application in the LoOS Linux layer (Wayland, software rendering) and proves it
 # draws and reacts: once its window is up, take a screenshot, type "loos", take another; the window must
 # change (apps that ignore letters list their own keys). Screenshots land in out/lin-app/<app>/.
+# CLIP=1 also presses Ctrl+C and checks the copied text reached the LoOS clipboard.
 #   lin_app_test.sh <app>          apps: see the table below (lin_app_test.sh list)
 #   STRACE=1 / STRACE=46,47 / STRACE=46,47@name   syscall tracing (@name: first process whose argv has name; @147: that pid)
 set -u
@@ -75,6 +76,10 @@ drive() {
         hmp "screendump $out/shot-typed.ppm"
         cmp -s "$out/shot-before.ppm" "$out/shot-typed.ppm" || { echo "window changed ${i}s after typing" >> "$out/latency.txt"; break; }
     done
+    if [ -n "${CLIP:-}" ]; then                    # CLIP=1: the program copies (Ctrl+C) and LoOS must receive the text
+        hmp "sendkey ctrl-a"; hmp "sendkey ctrl-c"
+        for i in $(seq 1 10); do grep -aq "^lin: clipboard: copy" "$log" && break; sleep 1; done
+    fi
     hmp "quit"
 }
 drive & driver=$!
@@ -87,4 +92,8 @@ cat "$out/latency.txt" 2>/dev/null
 ok=1
 for s in before typed; do [ -s "$out/shot-$s.ppm" ] || { echo "no screenshot $s (window never came up)"; ok=0; }; done
 [ $ok = 1 ] && ! cmp -s "$out/shot-before.ppm" "$out/shot-typed.ppm" || { [ $ok = 1 ] && echo "window did not change after typing"; ok=0; }
+if [ $ok = 1 ] && [ -n "${CLIP:-}" ]; then
+    if grep -aq "^lin: clipboard: copy of [1-9]" "$log"; then grep -a "^lin: clipboard: copy" "$log" | head -1
+    else echo "Ctrl+C in the program did not reach the LoOS clipboard as text"; ok=0; fi
+fi
 [ $ok = 1 ] && echo "lin app test ok: $app (screenshots in $out)" || { echo "lin app test FAILED: $app"; exit 1; }
