@@ -24,7 +24,7 @@ pub fn selftest() -> u32 {
         bits |= (ok as u32) << 0;
     }
     // khal: MSR encodings are plain data.
-    bits |= 1 << 1; // khal is linked by the C boot kernel, not here
+    bits |= ((loos_khal::msr::EFER == 0xc000_0080 && loos_khal::msr::EFER_LME != 0) as u32) << 1;
     // loos-btrfs: the Castagnoli CRC used by every metadata block.
     bits |= ((loos_btrfs::crc32c(b"123456789") == 0xE306_9283) as u32) << 2;
     // loos-btrfs-ops: a balance filter is the cheapest entry into the operations layer.

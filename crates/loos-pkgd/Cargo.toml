@@ -12,6 +12,7 @@ loos-fs = { path = "../loos-fs" }
 loos-pkgstate = { path = "../pkgstate" }
 loos-security = { path = "../loos-security" }
 loos-timesvc = { path = "../timesvc" }
+loos-msix = { path = "../msix" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [lints]

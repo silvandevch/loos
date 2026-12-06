@@ -1,0 +1,281 @@
+//! Live catalogues: the same Store views, backed by real remote indexes instead of a fixed list.
+//!
+//! * Snap Store search (`api.snapcraft.io`)
+//! * Flathub's AppStream id list + per-app metadata (`flathub.org/api/v2/appstream`)
+//! * Winget's own source index (`cdn.winget.microsoft.com/cache/source.msix` → SQLite)
+//! * Ubuntu's signed archive index (handled by [`crate::Service`])
+//!
+//! Nothing in this module hardcodes an app. Results are fetched when the user searches.
+
+use crate::json::{self, Value};
+use crate::wingetidx::Index as WingetIndex;
+use crate::{Error, Transport};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// Where an app comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Signed Ubuntu archive.
+    Ubuntu,
+    /// Snap Store.
+    Snap,
+    /// Flathub.
+    Flathub,
+    /// Winget source.
+    Winget,
+    /// Built for LoOS.
+    Loos,
+}
+
+impl Origin {
+    /// Stable id.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Origin::Ubuntu => "ubuntu",
+            Origin::Snap => "snap",
+            Origin::Flathub => "flathub",
+            Origin::Winget => "winget",
+            Origin::Loos => "loos",
+        }
+    }
+    /// Human label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Origin::Ubuntu => "Ubuntu",
+            Origin::Snap => "Snap",
+            Origin::Flathub => "Flathub",
+            Origin::Winget => "Winget",
+            Origin::Loos => "LoOS",
+        }
+    }
+}
+
+/// One app from a live source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteApp {
+    /// Source.
+    pub origin: Origin,
+    /// Source identifier (snap name, flatpak id, winget id, ubuntu package).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Publisher / developer.
+    pub publisher: String,
+    /// Version.
+    pub version: String,
+    /// One-line summary.
+    pub summary: String,
+    /// Longer description.
+    pub description: String,
+    /// Category (first one the source provides).
+    pub category: String,
+}
+
+impl RemoteApp {
+    fn new(origin: Origin, id: &str) -> Self {
+        Self {
+            origin,
+            id: id.to_string(),
+            name: id.to_string(),
+            publisher: String::new(),
+            version: String::new(),
+            summary: String::new(),
+            description: String::new(),
+            category: String::new(),
+        }
+    }
+}
+
+const SNAP_SEARCH: &str = "https://api.snapcraft.io/v2/snaps/find?q=";
+const SNAP_FIELDS: &str = "&fields=title,summary,publisher,version,media,categories,description";
+const SNAP_HEADERS: [(&str, &str); 2] = [("Snap-Device-Series", "16"), ("Accept", "application/json")];
+const FLATHUB_IDS: &str = "https://flathub.org/api/v2/appstream";
+const FLATHUB_APP: &str = "https://flathub.org/api/v2/appstream/";
+const WINGET_MSIX: &str = "https://cdn.winget.microsoft.com/cache/source.msix";
+
+/// Percent-encode a query for a URL.
+pub fn encode(q: &str) -> String {
+    let mut out = String::new();
+    for b in q.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Search the Snap Store. Returns up to `limit` apps.
+pub fn snap_search(t: &mut dyn Transport, query: &str, limit: usize) -> Result<Vec<RemoteApp>, Error> {
+    let url = format!("{SNAP_SEARCH}{}{SNAP_FIELDS}", encode(query));
+    let data = t.get_headers(&url, 8 << 20, &SNAP_HEADERS)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    Ok(parse_snap(text, limit))
+}
+
+/// Parse a Snap Store `find` response.
+pub fn parse_snap(text: &str, limit: usize) -> Vec<RemoteApp> {
+    let Some(v) = json::parse(text) else { return Vec::new() };
+    let Some(results) = v.get("results").and_then(Value::as_arr) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in results {
+        let Some(name) = item.get("name").and_then(Value::as_str) else { continue };
+        let snap = item.get("snap");
+        let mut app = RemoteApp::new(Origin::Snap, name);
+        if let Some(s) = snap {
+            app.name = s.get("title").and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or(name).to_string();
+            app.summary = s.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+            app.description = s.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(p) = s.get("publisher") {
+                app.publisher = p.get("display-name").and_then(Value::as_str).unwrap_or("").to_string();
+            }
+            if let Some(c) = s.get("categories").and_then(Value::as_arr).and_then(|a| a.first()) {
+                app.category = c.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            }
+        }
+        app.version = item
+            .get("revision")
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("version").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        out.push(app);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// The Flathub AppStream id list (all published apps).
+pub fn flathub_ids(t: &mut dyn Transport) -> Result<Vec<String>, Error> {
+    let data = t.get(FLATHUB_IDS, 1 << 20)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    let v = json::parse(text).ok_or(Error::Parse)?;
+    let arr = v.as_arr().ok_or(Error::Parse)?;
+    Ok(arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+}
+
+/// Search the Flathub id list and fetch details for the first matches.
+pub fn flathub_search(t: &mut dyn Transport, query: &str, limit: usize) -> Result<Vec<RemoteApp>, Error> {
+    let q = query.to_ascii_lowercase();
+    let ids = flathub_ids(t)?;
+    let matches: Vec<String> = ids.into_iter().filter(|id| id.to_ascii_lowercase().contains(&q)).take(limit).collect();
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if matches.len() == 1 {
+        return Ok(alloc::vec![flathub_app(t, &matches[0])?]);
+    }
+    let mut out = Vec::new();
+    // The list view only needs names; fetch details lazily for the first few so the grid is useful.
+    for id in matches {
+        let mut app = RemoteApp::new(Origin::Flathub, &id);
+        app.name = pretty_id(&id);
+        out.push(app);
+    }
+    for app in out.iter_mut().take(12) {
+        if let Ok(detail) = flathub_app(t, &app.id) {
+            *app = detail;
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch one Flathub app's metadata.
+pub fn flathub_app(t: &mut dyn Transport, id: &str) -> Result<RemoteApp, Error> {
+    let url = format!("{FLATHUB_APP}{}", encode(id));
+    let data = t.get(&url, 2 << 20)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    parse_flathub(text, id).ok_or(Error::Parse)
+}
+
+/// Parse one Flathub app document.
+pub fn parse_flathub(text: &str, id: &str) -> Option<RemoteApp> {
+    let v = json::parse(text)?;
+    let mut app = RemoteApp::new(Origin::Flathub, id);
+    app.name = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(id).to_string();
+    app.summary = v.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+    app.description = v.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+    app.publisher = v.get("developer_name").and_then(Value::as_str).unwrap_or("").to_string();
+    app.category = v
+        .get("categories")
+        .and_then(Value::as_arr)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    app.version = v
+        .get("releases")
+        .and_then(Value::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(app)
+}
+
+/// A human-ish name from a reverse-DNS id (`org.mozilla.firefox` → `Firefox`).
+fn pretty_id(id: &str) -> String {
+    id.rsplit('.').next().unwrap_or(id).to_string()
+}
+
+/// Download and parse Winget's source index. This is a 23 MiB MSIX containing a 47 MiB SQLite DB.
+pub fn winget_index(t: &mut dyn Transport) -> Result<WingetIndex, Error> {
+    let msix = t.get(WINGET_MSIX, 32 << 20)?;
+    let zip = loos_msix::zip::Archive::open(&msix).map_err(|_| Error::Archive)?;
+    let db = zip.read("Public/index.db").map_err(|_| Error::Archive)?;
+    WingetIndex::parse(&db).ok_or(Error::Parse)
+}
+
+/// Search a parsed Winget index.
+pub fn winget_search(index: &WingetIndex, query: &str, limit: usize) -> Vec<RemoteApp> {
+    index
+        .search(query, limit)
+        .into_iter()
+        .map(|a| {
+            let mut app = RemoteApp::new(Origin::Winget, &a.id);
+            app.name = if a.name.is_empty() { a.id.clone() } else { a.name.clone() };
+            app.version = a.version.clone();
+            app.publisher = a.id.split('.').next().unwrap_or("").to_string();
+            app
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_response_parses() {
+        let text = r#"{"results":[{"name":"firefox","revision":{"version":"161.0.1-1"},"snap":{"title":"Firefox","summary":"Web browser","publisher":{"display-name":"Mozilla"},"categories":[{"name":"productivity"}]}}]}"#;
+        let v = parse_snap(text, 10);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].origin, Origin::Snap);
+        assert_eq!(v[0].name, "Firefox");
+        assert_eq!(v[0].publisher, "Mozilla");
+        assert_eq!(v[0].version, "161.0.1-1");
+    }
+
+    #[test]
+    fn flathub_response_parses() {
+        let text = r#"{"id":"org.mozilla.firefox","name":"Firefox","summary":"Fast browser","developer_name":"Mozilla","categories":["Network"],"releases":[{"version":"128.0"}]}"#;
+        let v = parse_flathub(text, "org.mozilla.firefox").unwrap();
+        assert_eq!(v.origin, Origin::Flathub);
+        assert_eq!(v.name, "Firefox");
+        assert_eq!(v.publisher, "Mozilla");
+        assert_eq!(v.version, "128.0");
+    }
+
+    #[test]
+    fn query_is_url_encoded() {
+        assert_eq!(encode("web browser"), "web%20browser");
+        assert_eq!(encode("a+b&c"), "a%2Bb%26c");
+    }
+}

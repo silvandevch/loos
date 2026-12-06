@@ -54,12 +54,12 @@ pub unsafe fn load_idt(idt: &crate::idt::Idt) {
     unsafe { asm!("lidt [{}]", in(reg) &p, options(readonly, nostack, preserves_flags)) };
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "asm"))]
 core::arch::global_asm!(include_str!("isr.S"), options(att_syntax));
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "asm"))]
 core::arch::global_asm!(include_str!("syscall.S"), options(att_syntax));
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "asm"))]
 core::arch::global_asm!(include_str!("ap_tramp.S"), options(att_syntax));
 
 /// Programs EFER.SCE, STAR, LSTAR and FMASK so `syscall` enters `loos_syscall_entry` with IF cleared.
@@ -67,7 +67,7 @@ core::arch::global_asm!(include_str!("ap_tramp.S"), options(att_syntax));
 /// # Safety
 /// The per-CPU GS block (kernel stack at `gs:0`) must be installed in `IA32_KERNEL_GS_BASE`, and
 /// `loos_syscall_dispatch` must exist.
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "asm"))]
 pub unsafe fn enable_syscalls() {
     extern "C" {
         fn loos_syscall_entry();

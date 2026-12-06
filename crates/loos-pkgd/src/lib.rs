@@ -18,7 +18,10 @@
 extern crate alloc;
 
 pub mod index;
+pub mod catalog;
 pub mod json;
+pub mod sqlite;
+pub mod wingetidx;
 pub mod openpgp;
 pub mod release;
 pub mod service;

@@ -61,6 +61,11 @@ pub struct Archive<'a> {
 fn u16le(b: &[u8], o: usize) -> Result<u16, Error> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or(Error::Corrupt)
 }
+fn u64le(b: &[u8], o: usize) -> Result<u64, Error> {
+    let s = b.get(o..o + 8).ok_or(Error::Corrupt)?;
+    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
 fn u32le(b: &[u8], o: usize) -> Result<u32, Error> {
     b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(Error::Corrupt)
 }
@@ -97,9 +102,21 @@ impl<'a> Archive<'a> {
         }
         let lo = data.len().saturating_sub(22 + 65_535);
         let eocd = (lo..=data.len() - 22).rev().find(|&i| data[i..i + 4] == [0x50, 0x4b, 5, 6]).ok_or(Error::NoEocd)?;
-        let (n, cd_size, cd_off) = (u16le(data, eocd + 10)? as usize, u32le(data, eocd + 12)? as usize, u32le(data, eocd + 16)? as usize);
+        let (mut n, mut cd_size, mut cd_off) = (u16le(data, eocd + 10)? as usize, u32le(data, eocd + 12)? as usize, u32le(data, eocd + 16)? as usize);
         if n == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF {
-            return Err(Error::Unsupported);
+            // ZIP64: the real values live in the ZIP64 end-of-central-directory record, pointed
+            // to by a 20-byte locator immediately before the normal EOCD.
+            let loc = eocd.checked_sub(20).ok_or(Error::Corrupt)?;
+            if data.get(loc..loc + 4) != Some(&[0x50, 0x4b, 6, 7]) {
+                return Err(Error::Unsupported);
+            }
+            let z = u64le(data, loc + 8)? as usize;
+            if data.get(z..z + 4) != Some(&[0x50, 0x4b, 6, 6]) {
+                return Err(Error::Corrupt);
+            }
+            n = u64le(data, z + 32)? as usize;
+            cd_size = u64le(data, z + 40)? as usize;
+            cd_off = u64le(data, z + 48)? as usize;
         }
         if n > MAX_ENTRIES || cd_off.checked_add(cd_size).is_none_or(|e| e > eocd) {
             return Err(Error::Corrupt);

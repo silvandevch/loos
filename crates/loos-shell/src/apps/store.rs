@@ -13,7 +13,8 @@ use crate::draw::{mix, Rect, Theme};
 use crate::ffi::{self};
 use crate::font::ShellFont;
 use crate::font_data;
-use crate::pkgd::{now_unix, AptHit, Pkgd};
+use crate::pkgd::{now_unix, Pkgd, RemoteHit};
+use loos_pkgd::catalog::Origin;
 use crate::ui::{self, UiCtx};
 use alloc::boxed::Box;
 use alloc::format;
@@ -61,7 +62,15 @@ pub struct StoreUi {
     pkg_refresh: bool,
     pkg_refresh_at: u32,
     /// Dynamic Ubuntu package search and its install job.
-    apt_hits: Vec<AptHit>,
+    hits: Vec<RemoteHit>,
+    /// Source for the active live view.
+    live_source: Origin,
+    /// A remote search waiting to run (source, query).
+    remote_job: Option<(Origin, String)>,
+    remote_job_at: u32,
+    /// A Snap install waiting to run, by snap name.
+    snap_name_job: Option<String>,
+    snap_name_job_at: u32,
     apt_query: String,
     apt_sel: usize,
     apt_scroll: i32,
@@ -92,7 +101,12 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         pkg_job_at: 0,
         pkg_refresh: false,
         pkg_refresh_at: 0,
-        apt_hits: Vec::new(),
+        hits: Vec::new(),
+        live_source: Origin::Ubuntu,
+        remote_job: None,
+        remote_job_at: 0,
+        snap_name_job: None,
+        snap_name_job_at: 0,
         apt_query: String::new(),
         apt_sel: 0,
         apt_scroll: 0,
@@ -115,7 +129,7 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
 /// True while an install animation is running (the desktop keeps the window redrawing).
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_busy(app: *const c_void) -> bool {
-    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.model.installing.is_some() || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.pkg_refresh)
+    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.model.installing.is_some() || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.remote_job.is_some() || s.snap_name_job.is_some() || s.pkg_refresh)
 }
 
 /// Copies a pending built-in launch target and clears it. Returns false when nothing is pending.
@@ -154,20 +168,36 @@ impl StoreUi {
         self.status_until = now.wrapping_add(TOAST_MS);
     }
 
-    /// Re-runs the apt search for the current view and query.
-    fn refresh_apt(&mut self) {
+    /// Re-runs the live catalogue search for the active view.
+    fn refresh_live(&mut self, now: u32) {
         let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
-        if self.model.view != View::Ubuntu || q.len() < 2 {
-            self.apt_hits.clear();
+        let view = self.model.view;
+        if !view.is_live() || q.len() < 2 {
+            self.hits.clear();
             self.apt_query.clear();
+            self.remote_job = None;
             self.apt_sel = 0;
             self.apt_scroll = 0;
             return;
         }
+        self.live_source = match view {
+            View::Snap => Origin::Snap,
+            View::Flathub => Origin::Flathub,
+            View::Winget => Origin::Winget,
+            _ => Origin::Ubuntu,
+        };
         self.apt_query = q.clone();
-        self.apt_hits = self.pkg.as_ref().map(|p| p.search(&q, 200)).unwrap_or_default();
-        self.apt_sel = self.apt_sel.min(self.apt_hits.len().saturating_sub(1));
-        self.apt_scroll = 0;
+        if self.live_source == Origin::Ubuntu {
+            self.remote_job = None;
+            self.hits = self.pkg.as_mut().map(|p| p.search_remote(Origin::Ubuntu, &q, 200)).unwrap_or_default();
+            self.apt_sel = self.apt_sel.min(self.hits.len().saturating_sub(1));
+            self.apt_scroll = 0;
+        } else {
+            // Network sources run one step later, after the frame paints "Contacting...".
+            self.toast(alloc::format!("Contacting {}...", self.live_source.label()), now);
+            self.remote_job = Some((self.live_source, q));
+            self.remote_job_at = now.wrapping_add(250);
+        }
     }
 }
 
@@ -335,7 +365,7 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
             Ok(msg) => s.toast(msg, now),
             Err(msg) => s.toast(msg, now),
         }
-        s.refresh_apt();
+        s.refresh_live(now);
     }
     if let Some(idx) = s.pkg_job {
         if now >= s.pkg_job_at {
@@ -379,7 +409,34 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
                 Ok(msg) => s.toast(msg, now),
                 Err(msg) => s.toast(msg, now),
             }
-            s.refresh_apt();
+            s.refresh_live(now);
+        }
+    }
+    if let Some((origin, q)) = s.remote_job.clone() {
+        if now >= s.remote_job_at {
+            s.remote_job = None;
+            let be = s.be.0;
+            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
+            s.hits = pkg.search_remote(origin, &q, 120);
+            s.apt_sel = 0;
+            s.apt_scroll = 0;
+            if s.hits.is_empty() {
+                s.toast(format!("No {} results for \"{}\"", origin.label(), q), now);
+            }
+        }
+    }
+    if let Some(name) = s.snap_name_job.clone() {
+        if now >= s.snap_name_job_at {
+            s.snap_name_job = None;
+            let be = s.be.0;
+            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
+            match pkg.install_snap(&name, now_unix()) {
+                Ok(msg) => {
+                    s.toast(msg, now);
+                    s.refresh_live(now);
+                }
+                Err(msg) => s.toast(msg, now),
+            }
         }
     }
 
@@ -397,7 +454,11 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
     let grid_view = Rect::new(grid_x, head_h, grid_w, (h - head_h - PAD).max(40));
     let detail = if details_w > 0 { Some(Rect::new(w - PAD - details_w, 0, details_w, h)) } else { None };
 
-    let placeholder = if s.model.view == View::Ubuntu { "Search Ubuntu packages" } else { SEARCH_PLACEHOLDER };
+    let placeholder = if s.model.view.is_live() {
+        alloc::format!("Search {}", s.model.view.title())
+    } else {
+        SEARCH_PLACEHOLDER.to_string()
+    };
     let tf = ui::textfield_id(placeholder.as_bytes(), search);
     if ui::take_key(ui, b'f' as u32, MOD_CTRL) {
         ui.focus = tf;
@@ -409,14 +470,14 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
     unsafe { ffi::fb_gradient_v(ui.fb, ui.clip, Rect::new(0, 0, w, h), mix(t.surface, t.desktop, 42), t.desktop) };
 
     sidebar(s, ui, rail, h, now);
-    header(s, ui, t, grid_x, grid_w, head_h, search, tf, placeholder, now);
-    if s.model.view == View::Ubuntu {
+    header(s, ui, t, grid_x, grid_w, head_h, search, tf, &placeholder, now);
+    if s.model.view.is_live() {
         apt_grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
     } else {
         grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
     }
     if let Some(d) = detail {
-        if s.model.view == View::Ubuntu {
+        if s.model.view.is_live() {
             apt_details(s, ui, t, d);
         } else {
             details(s, ui, t, d);
@@ -449,7 +510,18 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
 
     // Views.
     let mut y = 96;
-    for (i, (v, label)) in [(View::Discover, "Discover"), (View::Installed, "Your library"), (View::Ubuntu, "Ubuntu packages"), (View::Updates, "Updates")].into_iter().enumerate() {
+    for (i, (v, label)) in [
+        (View::Discover, "Discover"),
+        (View::Installed, "Your library"),
+        (View::Ubuntu, "Ubuntu packages"),
+        (View::Snap, "Snap Store"),
+        (View::Flathub, "Flathub"),
+        (View::Winget, "Winget"),
+        (View::Updates, "Updates"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let r = Rect::new(12, y, rail - 24, 36);
         let sel = s.model.view == v;
         let hot = ui::hovered(ui, r);
@@ -466,6 +538,9 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
             View::Discover => CATALOG.len(),
             View::Installed => s.model.installed_count(),
             View::Ubuntu => s.pkg.as_ref().map_or(0, |p| p.packages()),
+            View::Snap | View::Flathub | View::Winget => {
+                if s.model.view == v { s.hits.len() } else { 0 }
+            }
             View::Updates => 0,
         };
         let cs_ = alloc::format!("{count}");
@@ -473,7 +548,7 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
         txt(ui, r.x + r.w - 10 - cw, r.y + 11, &cs_, t.text_dim, 11, false);
         if hot && ui.pressed && !ui.consumed_click {
             s.model.set_view(v);
-            s.refresh_apt();
+            s.refresh_live(now);
             ui.consumed_click = true;
         }
         y += 32;
@@ -563,6 +638,12 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
         } else {
             format!("{} signed packages. {} installed by pkgd. Search by name or description.", n, s.pkg.as_ref().map_or(0, |p| p.installed_count()))
         }
+    } else if s.model.view.is_live() {
+        if q_empty {
+            format!("Live {} search. Type a name to query the {} catalogue.", s.model.view.title(), s.live_source.label())
+        } else {
+            format!("{} results from {}. Nothing is installed until you ask.", s.hits.len(), s.live_source.label())
+        }
     } else if !q_empty {
         let qs = core::str::from_utf8(s.model.query_bytes()).unwrap_or("").to_string();
         format!("{} matches for \"{}\". Local catalog only.", s.model.visible_count(), ellipsize(&qs, 120, 12, false))
@@ -582,7 +663,7 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
         s.model.scroll = 0;
         s.grid_scroll = 0;
         s.model.refresh();
-        s.refresh_apt();
+        s.refresh_live(now);
     }
     // Magnifier: ring and handle.
     let (mx, my) = (search.x + 14, search.y + 17);
@@ -768,13 +849,11 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
         } else {
             "No package index yet"
         }
-    } else if s.model.view == View::Ubuntu {
-        if !s.pkg.as_ref().is_some_and(|p| p.ready()) {
-            "Package index not loaded"
-        } else if s.model.query_bytes().len() < 2 {
-            "Search the Ubuntu archive"
+    } else if s.model.view.is_live() {
+        if s.model.query_bytes().len() < 2 {
+            "Search the catalogue"
         } else {
-            "No packages found"
+            "No matches"
         }
     } else {
         "Nothing here yet"
@@ -785,13 +864,11 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
         "The local library matches the loaded index. Refresh on the right for newer metadata."
     } else if s.model.view == View::Updates {
         "Refresh the Ubuntu package index on the right to compare versions."
-    } else if s.model.view == View::Ubuntu {
-        if !s.pkg.as_ref().is_some_and(|p| p.ready()) {
-            "Open Updates and refresh the signed Ubuntu package index first."
-        } else if s.model.query_bytes().len() < 2 {
-            "Type at least two characters to search package names and descriptions."
+    } else if s.model.view.is_live() {
+        if s.model.query_bytes().len() < 2 {
+            "Type at least two characters to search the selected catalogue."
         } else {
-            "No package name or description matches that search."
+            "Nothing in this catalogue matches that search."
         }
     } else if !s.model.query_bytes().is_empty() {
         "No app matches that search. Try a publisher, a category or a source."
@@ -1092,13 +1169,35 @@ fn first_line(s: &str) -> &str {
     s.split('\n').next().unwrap_or(s)
 }
 
+fn origin_color(o: Origin) -> u32 {
+    match o {
+        Origin::Ubuntu => 0xFFE9_5420,
+        Origin::Snap => 0xFF6C_5CE7,
+        Origin::Flathub => 0xFF62_9EEF,
+        Origin::Winget => 0xFF4C_9AFF,
+        Origin::Loos => 0xFF5F_E3C0,
+    }
+}
+
+fn hit_title(h: &RemoteHit) -> &str {
+    if h.name.is_empty() { &h.id } else { &h.name }
+}
+
+fn hit_blurb(h: &RemoteHit) -> &str {
+    if !h.summary.is_empty() { &h.summary } else { first_line(&h.description) }
+}
+
+fn monogram_of(h: &RemoteHit) -> &str {
+    let t = hit_title(h);
+    &t[..1.min(t.len())]
+}
+
 fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, card_w: i32, tf: u32, now: u32) {
-    let n = s.apt_hits.len();
+    let n = s.hits.len();
     if n == 0 {
         empty(s, ui, t, view);
         return;
     }
-    let accent = 0xFFE9_5420;
     let rows = ((n as i32) + cols - 1) / cols;
     let content_h = rows * (CARD_H + CARD_GAP) - CARD_GAP;
     if ui::hovered(ui, view) && ui.wheel != 0 {
@@ -1119,8 +1218,8 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         if ui::take_key(ui, crate::compositor::KEY_HOME, 0) { s.apt_sel = 0; moved = true; }
         if ui::take_key(ui, crate::compositor::KEY_END, 0) { s.apt_sel = n - 1; moved = true; }
         if ui::take_key(ui, crate::compositor::KEY_ENTER, 0) {
-            if let Some(h) = s.apt_hits.get(s.apt_sel).cloned() {
-                apt_action(s, &h.package, now);
+            if let Some(h) = s.hits.get(s.apt_sel).cloned() {
+                live_action(s, &h, now);
             }
         }
         if moved {
@@ -1128,7 +1227,7 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
             let top = row * (CARD_H + CARD_GAP);
             if top < s.apt_scroll { s.apt_scroll = top; }
             if top + CARD_H > s.apt_scroll + view.h { s.apt_scroll = top + CARD_H - view.h; }
-            ui.focus = ui::id(s.apt_hits[s.apt_sel].package.as_bytes());
+            ui.focus = ui::id(s.hits[s.apt_sel].id.as_bytes());
         }
     }
     s.apt_scroll = s.apt_scroll.clamp(0, (content_h - view.h).max(0));
@@ -1138,7 +1237,8 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         let col = pos as i32 % cols;
         let r = Rect::new(view.x + col * (card_w + CARD_GAP), view.y + row * (CARD_H + CARD_GAP) - s.apt_scroll, card_w, CARD_H);
         if r.y + r.h < view.y - 2 || r.y > view.y + view.h + 2 { continue; }
-        let hit = s.apt_hits[pos].clone();
+        let hit = s.hits[pos].clone();
+        let accent = origin_color(hit.origin);
         let sel = pos == s.apt_sel;
         let hot = ui::hovered(ui, r);
         let bg = if sel { mix(t.surface_hi, accent, 34) } else if hot { mix(t.surface, t.surface_hi, 165) } else { mix(t.surface, t.surface_hi, 105) };
@@ -1147,15 +1247,15 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         // SAFETY: live framebuffer.
         unsafe { ffi::fb_hline(ui.fb, ui.clip, r.x + 16, r.y + 1, r.w - 32, mix(t.border, 0xFFFF_FFFF, 26)) };
         if sel { glow(ui, r.x + 42, r.y + 42, 70, accent, 32); }
-        tile(ui, Rect::new(r.x + 16, r.y + 18, 54, 54), &hit.package[..1.min(hit.package.len())], accent, 24, 15);
+        tile(ui, Rect::new(r.x + 16, r.y + 18, 54, 54), monogram_of(&hit), accent, 24, 15);
         let text_x = r.x + 86;
         let text_w = r.w - 86 - 14;
-        txt(ui, text_x, r.y + 16, &ellipsize(&hit.package, text_w - 18, 15, true), t.text, 15, true);
+        txt(ui, text_x, r.y + 16, &ellipsize(hit_title(&hit), text_w - 18, 15, true), t.text, 15, true);
         txt(ui, text_x, r.y + 38, &ellipsize(&hit.version, text_w, 11, false), t.text_dim, 11, false);
-        txt(ui, text_x, r.y + 58, &ellipsize(first_line(&hit.description), text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
-        badge(ui, text_x, r.y + 82, "Ubuntu", mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
-        txt(ui, text_x + 58, r.y + 84, &hit.section, t.text_dim, 10, false);
-        if s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.package)) {
+        txt(ui, text_x, r.y + 58, &ellipsize(hit_blurb(&hit), text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
+        badge(ui, text_x, r.y + 82, hit.origin.label(), mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
+        txt(ui, text_x + 58, r.y + 84, &hit.category, t.text_dim, 10, false);
+        if s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.id)) {
             let lw = tw("Installed", 10, false);
             let x = r.x + r.w - 14 - lw;
             dot(ui, x - 8, r.y + 92, 3, t.success);
@@ -1163,53 +1263,75 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         }
         if hot && ui.pressed && !ui.consumed_click {
             s.apt_sel = pos;
-            ui.focus = ui::id(hit.package.as_bytes());
+            ui.focus = ui::id(hit.id.as_bytes());
             ui.consumed_click = true;
             if s.last_click == pos as i32 + 100000 && now.wrapping_sub(s.last_click_ms) <= 420 {
-                apt_action(s, &hit.package, now);
+                live_action(s, &hit, now);
             }
             s.last_click = pos as i32 + 100000;
             s.last_click_ms = now;
         }
-        ui::a11y_register(ui, ui::id(hit.package.as_bytes()), ui::A11Y_BUTTON, hit.package.as_bytes(), b"", r, sel, true);
+        ui::a11y_register(ui, ui::id(hit.id.as_bytes()), ui::A11Y_BUTTON, hit_title(&hit).as_bytes(), b"", r, sel, true);
     }
     ui::clip_pop(ui, saved);
-    ui::vscroll(ui, b"store-apt-grid", view, content_h, &mut s.apt_scroll);
+    ui::vscroll(ui, b"store-live-grid", view, content_h, &mut s.apt_scroll);
 }
 
-fn apt_action(s: &mut StoreUi, name: &str, now: u32) {
-    if s.apt_job.is_some() || s.pkg_refresh || s.model.installing.is_some() {
+fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
+    if s.apt_job.is_some() || s.snap_name_job.is_some() || s.pkg_refresh || s.model.installing.is_some() {
         return;
     }
-    if let Some(p) = s.pkg.as_ref() {
-        if p.is_installed(name) {
-            if let Some(path) = p.launch(name) {
-                let n = path.len().min(s.launch.len() - 1);
-                s.launch[..n].copy_from_slice(path.as_bytes());
-                s.launch[n] = 0;
-            } else {
-                s.toast(format!("{} is installed but has no runnable binary", name), now);
+    match hit.origin {
+        Origin::Ubuntu => {
+            if let Some(p) = s.pkg.as_ref() {
+                if p.is_installed(&hit.id) {
+                    if let Some(path) = p.launch(&hit.id) {
+                        let n = path.len().min(s.launch.len() - 1);
+                        s.launch[..n].copy_from_slice(path.as_bytes());
+                        s.launch[n] = 0;
+                    } else {
+                        s.toast(format!("{} is installed but has no runnable binary", hit.id), now);
+                    }
+                    return;
+                }
             }
-            return;
+            s.apt_job = Some(hit.id.clone());
+            s.apt_job_at = now.wrapping_add(300);
+            s.toast(format!("Contacting archive.ubuntu.com for {}...", hit.id), now);
+        }
+        Origin::Snap => {
+            if let Some(p) = s.pkg.as_ref() {
+                if p.is_installed(&hit.id) {
+                    if let Some(path) = p.launch(&hit.id) {
+                        let n = path.len().min(s.launch.len() - 1);
+                        s.launch[..n].copy_from_slice(path.as_bytes());
+                        s.launch[n] = 0;
+                    }
+                    return;
+                }
+            }
+            s.snap_name_job = Some(hit.id.clone());
+            s.snap_name_job_at = now.wrapping_add(300);
+            s.toast(format!("Contacting api.snapcraft.io for {}...", hit.name), now);
+        }
+        Origin::Flathub | Origin::Winget | Origin::Loos => {
+            s.toast(format!("{} is browse-only here: the {} installer is not wired into the Store yet.", hit_title(hit), hit.origin.label()), now);
         }
     }
-    s.apt_job = Some(name.to_string());
-    s.apt_job_at = now.wrapping_add(300);
-    s.toast(format!("Contacting archive.ubuntu.com for {}...", name), now);
 }
 
 fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
-    let Some(hit) = s.apt_hits.get(s.apt_sel).cloned() else {
+    let Some(hit) = s.hits.get(s.apt_sel).cloned() else {
         let cx = panel.x + panel.w / 2;
-        let title = "Search the Ubuntu archive";
-        let w = tw(title, 18, true);
-        txt(ui, cx - w / 2, panel.h / 2 - 12, title, t.text, 18, true);
-        let body = "Type at least two characters to search the signed package index.";
+        let title = format!("Search the {}", s.live_source.label());
+        let w = tw(&title, 18, true);
+        txt(ui, cx - w / 2, panel.h / 2 - 12, &title, t.text, 18, true);
+        let body = "Type at least two characters to search the selected catalogue.";
         let bw = tw(body, 11, false);
         txt(ui, cx - bw / 2, panel.h / 2 + 18, &ellipsize(body, panel.w - 24, 11, false), t.text_dim, 11, false);
         return;
     };
-    let accent = 0xFFE9_5420;
+    let accent = origin_color(hit.origin);
     fill_rect(ui, panel, mix(t.surface, t.desktop, 34));
     // SAFETY: live framebuffer.
     unsafe { ffi::fb_vline(ui.fb, ui.clip, panel.x, 0, panel.h, mix(t.border, accent, 30)) };
@@ -1218,50 +1340,54 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     stroke(ui, Rect::new(rx - 150, ry - 150, 300, 300), 150, 1, ring);
     stroke(ui, Rect::new(rx - 104, ry - 104, 208, 208), 104, 1, mix(ring, t.surface, 70));
     if panel.h >= 780 {
-        let m = &hit.package[..1.min(hit.package.len())].to_ascii_uppercase();
+        let m = monogram_of(&hit);
         let w = tw(m, 154, true);
         let bg = mix(t.surface, t.desktop, 34);
         txt(ui, panel.x + (panel.w - w) / 2, panel.h / 2 + 34, m, mix(bg, accent, 26), 154, true);
     }
     glow(ui, panel.x + panel.w / 2, 96, 160, accent, 55);
-    tile(ui, Rect::new(panel.x + 24, 28, 84, 84), &hit.package[..1.min(hit.package.len())], accent, 38, 22);
-    txt(ui, panel.x + 24, 128, &ellipsize(&hit.package, panel.w - 48, 24, true), t.text, 24, true);
-    txt(ui, panel.x + 24, 160, &ellipsize(&format!("Ubuntu package · {}", hit.version), panel.w - 48, 12, false), t.text_dim, 12, false);
+    tile(ui, Rect::new(panel.x + 24, 28, 84, 84), monogram_of(&hit), accent, 38, 22);
+    txt(ui, panel.x + 24, 128, &ellipsize(hit_title(&hit), panel.w - 48, 24, true), t.text, 24, true);
+    txt(ui, panel.x + 24, 160, &ellipsize(&format!("{} · {}", hit.origin.label(), hit.version), panel.w - 48, 12, false), t.text_dim, 12, false);
     let mut bx = panel.x + 24;
-    bx += badge(ui, bx, 186, "Ubuntu", mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
+    bx += badge(ui, bx, 186, hit.origin.label(), mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
     bx += 6;
-    badge(ui, bx, 186, "amd64", mix(t.text_dim, t.text, 40), t.surface_hi);
+    if !hit.category.is_empty() {
+        badge(ui, bx, 186, &hit.category, mix(t.text_dim, t.text, 40), t.surface_hi);
+    }
     let action_y = panel.h - 154;
     let saved = ui::clip_push(ui, Rect::new(panel.x + 20, 216, panel.w - 40, (action_y - 228).max(40)));
     let dy = 218;
-    let ph = ui::paragraph(ui, panel.x + 24, dy, panel.w - 48, hit.description.as_bytes(), mix(t.text_dim, t.text, 35));
+    let body = if hit.description.is_empty() { hit_blurb(&hit) } else { &hit.description };
+    let ph = ui::paragraph(ui, panel.x + 24, dy, panel.w - 48, body.as_bytes(), mix(t.text_dim, t.text, 35));
     let mut y = dy + ph + 18;
     let label = |ui: &mut UiCtx, x: i32, y: i32, k: &str, v: &str| {
         txt(ui, x, y, k, t.text_dim, 10, false);
         txt(ui, x, y + 14, &ellipsize(v, panel.w / 2 - 30, 12, true), t.text, 12, true);
     };
-    label(ui, panel.x + 24, y, "Version", &hit.version);
-    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Download", &size_bytes(hit.size));
+    label(ui, panel.x + 24, y, "Version", if hit.version.is_empty() { "—" } else { &hit.version });
+    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Publisher", if hit.publisher.is_empty() { "—" } else { &hit.publisher });
     y += 38;
-    label(ui, panel.x + 24, y, "Section", if hit.section.is_empty() { "—" } else { hit.section.as_str() });
-    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Package", "apt");
+    label(ui, panel.x + 24, y, "Source", hit.origin.label());
+    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Identifier", &hit.id);
     y += 38;
-    txt(ui, panel.x + 24, y, "Signed index", t.text_dim, 10, false);
-    let src = s.pkg.as_ref().map_or("Ubuntu", |p| p.label()).to_string();
+    txt(ui, panel.x + 24, y, "Catalogue", t.text_dim, 10, false);
+    let src = s.pkg.as_ref().map_or_else(|| hit.origin.label().to_string(), |p| p.status().to_string());
     txt(ui, panel.x + 24, y + 14, &ellipsize(&src, panel.w - 48, 11, false), mix(t.text_dim, t.text, 45), 11, false);
     ui::clip_pop(ui, saved);
 
     fill(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), mix(t.surface_hi, t.surface, 45), 14);
     stroke(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), 14, 1, mix(t.border, accent, 26));
     let r = Rect::new(panel.x + 28, action_y + 14, panel.w - 56, 42);
-    let installed = s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.package));
-    let launch = s.pkg.as_ref().and_then(|p| p.launch(&hit.package));
-    let busy = s.apt_job.as_deref() == Some(hit.package.as_str()) || s.pkg_refresh;
+    let installed = s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.id));
+    let launch = s.pkg.as_ref().and_then(|p| p.launch(&hit.id));
+    let busy = s.apt_job.as_deref() == Some(hit.id.as_str()) || s.snap_name_job.as_deref() == Some(hit.id.as_str()) || s.pkg_refresh;
+    let installable = matches!(hit.origin, Origin::Ubuntu | Origin::Snap);
     if busy {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, "Contacting the mirror...", t.text, 12, true);
+        txt(ui, r.x + 30, r.y + 12, "Contacting the catalogue...", t.text, 12, true);
     } else if installed {
         if let Some(path) = launch {
             if ui::button(ui, r, b"Open") {
@@ -1276,20 +1402,32 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
             txt(ui, r.x + 30, r.y + 12, "Installed", t.text, 13, true);
             if ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
                 if let Some(p) = s.pkg.as_mut() {
-                    let _ = p.remove(&hit.package);
+                    let _ = p.remove(&hit.id);
                 }
-                s.refresh_apt();
-                s.toast(format!("{} removed", hit.package), ui.now_ms);
+                s.refresh_live(ui.now_ms);
+                s.toast(format!("{} removed", hit.id), ui.now_ms);
             }
         }
-    } else if ui::button_accent(ui, r, b"Install from Ubuntu") {
-        apt_action(s, &hit.package, ui.now_ms);
+    } else if installable {
+        let label: &[u8] = if hit.origin == Origin::Snap { b"Install from Snap Store" } else { b"Install from Ubuntu" };
+        if ui::button_accent(ui, r, label) {
+            live_action(s, &hit, ui.now_ms);
+        }
+    } else {
+        fill(ui, r, mix(t.surface_hi, accent, 20), 8);
+        stroke(ui, r, 8, 1, mix(t.border, accent, 40));
+        txt(ui, r.x + 18, r.y + 13, "Browse-only in this build", t.text, 12, true);
     }
+    let note: &[u8] = if installable {
+        b"Installs only when you press the button; every downloaded file is verified first."
+    } else {
+        b"The catalogue is live; this source's installer is the next step and is not claimed yet."
+    };
     let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
-    ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, b"Downloads the signed package and every non-base dependency, verifies each .deb, and writes it to the Programs volume.", t.text_dim);
+    ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, note, t.text_dim);
     ui::clip_pop(ui, saved);
     dot(ui, panel.x + 32, action_y + 118, 3, t.success);
-    let foot = s.pkg.as_ref().map_or("Ubuntu signed index".to_string(), |p| p.status().to_string());
+    let foot = s.pkg.as_ref().map_or_else(|| hit.origin.label().to_string(), |p| p.status().to_string());
     txt(ui, panel.x + 42, action_y + 112, &ellipsize(&foot, panel.w - 68, 10, false), mix(t.text_dim, t.text, 40), 10, false);
 }
 
@@ -1352,9 +1490,9 @@ mod tests {
         s.model.set_view(View::Ubuntu);
         s.model.set_query(b"hello");
         s.apt_query = "hello".into();
-        s.apt_hits = alloc::vec![
-            AptHit { package: "hello".into(), version: "2.10-3build1".into(), section: "devel".into(), description: "GNU hello prints a greeting.".into(), size: 26006 },
-            AptHit { package: "hello-traditional".into(), version: "2.10-1".into(), section: "devel".into(), description: "The traditional implementation.".into(), size: 30000 },
+        s.hits = alloc::vec![
+            RemoteHit { origin: Origin::Ubuntu, id: "hello".into(), name: "hello".into(), publisher: "Ubuntu".into(), version: "2.10-3build1".into(), summary: "GNU hello prints a greeting.".into(), description: "GNU hello prints a greeting.".into(), category: "devel".into() },
+            RemoteHit { origin: Origin::Ubuntu, id: "hello-traditional".into(), name: "hello-traditional".into(), publisher: "Ubuntu".into(), version: "2.10-1".into(), summary: "The traditional implementation.".into(), description: "The traditional implementation.".into(), category: "devel".into() },
         ];
         s.apt_sel = 0;
         d.aw[7].dirty = true;

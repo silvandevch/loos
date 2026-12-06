@@ -21,6 +21,12 @@ pub enum View {
     Installed,
     /// Search every package in the loaded apt index.
     Ubuntu,
+    /// Live Snap Store search.
+    Snap,
+    /// Live Flathub search.
+    Flathub,
+    /// Live Winget search.
+    Winget,
     /// Available updates (empty until the package service reports versions).
     Updates,
 }
@@ -32,8 +38,16 @@ impl View {
             View::Discover => "Discover",
             View::Installed => "Your library",
             View::Ubuntu => "Ubuntu packages",
+            View::Snap => "Snap Store",
+            View::Flathub => "Flathub",
+            View::Winget => "Winget",
             View::Updates => "Updates",
         }
+    }
+
+    /// True for views whose rows come from a live/loaded index rather than the static shelf.
+    pub const fn is_live(self) -> bool {
+        matches!(self, View::Ubuntu | View::Snap | View::Flathub | View::Winget)
     }
 
     /// Supporting sentence.
@@ -42,6 +56,9 @@ impl View {
             View::Discover => "Windows, Linux, macOS and LoOS apps, ready for this machine.",
             View::Installed => "Everything on this device. Nothing tied to an account.",
             View::Ubuntu => "Search every package in the signed Ubuntu index.",
+            View::Snap => "Search the Snap Store. Nothing is installed until you ask.",
+            View::Flathub => "Search Flathub, the Flatpak app catalogue.",
+            View::Winget => "Search Microsoft's Winget package index.",
             View::Updates => "Checked locally. Nothing is downloaded without your say-so.",
         }
     }
@@ -158,7 +175,7 @@ impl Store {
         let prev = self.selected_id();
         let mut v: Vec<usize> = Vec::with_capacity(CATALOG.len());
         for (i, a) in CATALOG.iter().enumerate() {
-            if matches!(self.view, View::Updates | View::Ubuntu) {
+            if matches!(self.view, View::Updates | View::Ubuntu | View::Snap | View::Flathub | View::Winget) {
                 // Updates has no version comparison yet; Ubuntu packages come from the apt
                 // index (the GUI asks pkgd directly) rather than this static shelf.
                 continue;
@@ -525,6 +542,11 @@ mod tests {
         s.set_view(View::Ubuntu);
         assert_eq!(s.visible_count(), 0);
         assert!(s.selected_app().is_none());
+        for v in [View::Snap, View::Flathub, View::Winget] {
+            s.set_view(v);
+            assert!(v.is_live());
+            assert_eq!(s.visible_count(), 0);
+        }
     }
 
     #[test]

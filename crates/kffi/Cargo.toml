@@ -21,6 +21,7 @@ loos-shell = { path = "../loos-shell" }
 loos-lin = { path = "../loos-lin" }
 loos-prism = { path = "../loos-prism" }
 loos-win32k = { path = "../loos-win32k" }
+loos-khal = { path = "../khal", default-features = false }
 loos-kmem = { path = "../kmem" }
 loos-btrfs = { path = "../loos-btrfs" }
 loos-btrfs-ops = { path = "../loos-btrfs-ops" }

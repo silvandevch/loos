@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
+use loos_pkgd::catalog::{self, Origin};
 use loos_pkgd::{parse_sources, Error, Service, Source, Transport};
 use loos_pkgstate::ownership::Db;
 
@@ -212,6 +213,8 @@ pub struct Pkgd {
     launch: Option<String>,
     /// (snap name, launch path) for the non-sandboxed Snap path.
     snap_launch: Option<(String, String)>,
+    /// Parsed Winget source index, fetched once from Microsoft's cache.
+    winget: Option<loos_pkgd::wingetidx::Index>,
 }
 
 impl Pkgd {
@@ -236,7 +239,7 @@ impl Pkgd {
         let n = unsafe { be_fs_read(be, cs(DB_FILE).as_ptr(), raw.as_mut_ptr().cast(), raw.len()) };
         let db = if n > 0 { Db::from_text(core::str::from_utf8(&raw[..n as usize]).unwrap_or("")).unwrap_or_default() } else { Db::default() };
         let status = if service.sources.iter().any(|s| s.enabled) { "Ubuntu mirror configured" } else { "No package source configured" }.to_string();
-        Self { be, service, status, root, db, launch: None, snap_launch: None }
+        Self { be, service, status, root, db, launch: None, snap_launch: None, winget: None }
     }
 
     /// Refreshes the signed Release and Packages indexes.
@@ -339,6 +342,42 @@ impl Pkgd {
         );
         let _ = conflicts;
         Ok(self.status.clone())
+    }
+
+    /// Queries one live catalogue. Ubuntu reads the loaded index; Snap and Flathub fetch over
+    /// HTTPS; Winget downloads and parses its own 23 MiB index once and caches it.
+    pub fn search_remote(&mut self, origin: Origin, query: &str, limit: usize) -> Vec<RemoteHit> {
+        match origin {
+            Origin::Ubuntu => self.search(query, limit).into_iter().map(|h| RemoteHit {
+                origin,
+                id: h.package.clone(),
+                name: h.package,
+                publisher: "Ubuntu".into(),
+                version: h.version,
+                summary: h.description.lines().next().unwrap_or("").into(),
+                description: h.description,
+                category: h.section,
+            }).collect(),
+            Origin::Snap => {
+                let mut t = WebTransport;
+                catalog::snap_search(&mut t, query, limit).unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
+            }
+            Origin::Flathub => {
+                let mut t = WebTransport;
+                catalog::flathub_search(&mut t, query, limit).unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
+            }
+            Origin::Winget => {
+                if self.winget.is_none() {
+                    let mut t = WebTransport;
+                    self.winget = catalog::winget_index(&mut t).ok();
+                }
+                match &self.winget {
+                    Some(idx) => catalog::winget_search(idx, query, limit).into_iter().map(RemoteHit::from_app).collect(),
+                    None => Vec::new(),
+                }
+            }
+            Origin::Loos => Vec::new(),
+        }
     }
 
     /// Installs a Snap Store package (non-sandboxed): downloads, verifies SHA3-384, extracts
@@ -524,6 +563,42 @@ impl Pkgd {
             }
         }
         out
+    }
+}
+
+/// One app from a live catalogue (Ubuntu, Snap, Flathub or Winget).
+#[derive(Clone, Debug)]
+pub struct RemoteHit {
+    /// Source.
+    pub origin: Origin,
+    /// Source identifier (package, snap name, flatpak id, winget id).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Publisher.
+    pub publisher: String,
+    /// Version.
+    pub version: String,
+    /// One-line summary.
+    pub summary: String,
+    /// Description.
+    pub description: String,
+    /// Category.
+    pub category: String,
+}
+
+impl RemoteHit {
+    fn from_app(a: catalog::RemoteApp) -> Self {
+        Self {
+            origin: a.origin,
+            id: a.id.clone(),
+            name: if a.name.is_empty() { a.id.clone() } else { a.name },
+            publisher: a.publisher,
+            version: a.version,
+            summary: a.summary,
+            description: a.description,
+            category: a.category,
+        }
     }
 }
 

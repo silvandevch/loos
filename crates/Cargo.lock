@@ -92,6 +92,7 @@ dependencies = [
  "loos-drivers",
  "loos-kdump",
  "loos-kernel",
+ "loos-khal",
  "loos-kmem",
  "loos-kms",
  "loos-ksync",
@@ -157,6 +158,7 @@ version = "0.1.0"
 dependencies = [
  "loos-dpkg",
  "loos-fs",
+ "loos-msix",
  "loos-pkgstate",
  "loos-security",
  "loos-timesvc",
