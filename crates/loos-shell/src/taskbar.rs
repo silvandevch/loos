@@ -578,7 +578,7 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     let th = &c.theme;
     unsafe {
         ffi::fb_shadow(fb, clip, r, 12, 24, 6, 0x6000_0000);
-        ffi::fb_fill_round(fb, clip, r, 12, c.panel_color());
+        ffi::fb_fill_round(fb, clip, r, 12, c.flyout_color());
         ffi::fb_stroke_round(fb, clip, r, 12, 1, th.border);
     }
     let sm = reg(12);

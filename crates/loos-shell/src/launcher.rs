@@ -283,6 +283,9 @@ fn launch_selected(l: &mut ShellLauncher) {
             // SAFETY: inventory index from the caller-owned inventory.
             unsafe { f(&(*l.inv).item[idx], l.user) };
         }
+    } else if let Some(v) = answer(l) {
+        // A sum with nothing to open: Enter copies its value.
+        crate::clipboard::set(v.as_bytes());
     }
     close(l);
 }
@@ -434,6 +437,9 @@ fn small() -> ShellFont {
 fn head() -> ShellFont {
     ShellFont { face: core::ptr::addr_of!(font_data::loos_font_semibold), size: 14 }
 }
+fn big() -> ShellFont {
+    ShellFont { face: core::ptr::addr_of!(font_data::loos_font_semibold), size: 32 }
+}
 fn text(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32) {
     unsafe { ffi::fb_text(fb, clip, x, y, s.as_ptr() as *const c_char, col) };
 }
@@ -452,7 +458,7 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
     let r = rect(c);
     unsafe {
         ffi::fb_shadow(fb, clip, r, 12, 28, 8, 0x6000_0000);
-        ffi::fb_fill_round(fb, clip, r, 12, c.panel_color());
+        ffi::fb_fill_round(fb, clip, r, 12, c.flyout_color());
         ffi::fb_stroke_round(fb, clip, r, 12, 1, t.border);
     }
     let input = Rect::new(r.x + 24, r.y + 20, r.w - 48, 36);
@@ -466,7 +472,8 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
     } else {
         text(fb, clip, input.x + 16, ty, b"Type to search apps, files and settings\0", t.text_dim);
     }
-    if let Some(v) = answer(l) {
+    // With no results the value gets its own card below; next to results it rides in the box.
+    if let Some(v) = answer(l).filter(|_| l.nhit != 0) {
         let mut a = alloc::vec::Vec::from(&b"= "[..]);
         a.extend_from_slice(v.as_bytes());
         a.push(0);
@@ -521,8 +528,22 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
             };
             text_ex(fb, clip, row.x + row.w - width(name_f, tag) - 10, row.y + (row.h - 12) / 2, tag, t.text_dim, name_f);
         }
-        if l.nhit == 0 && answer(l).is_none() {
-            text(fb, clip, r.x + 32, r.y + L_INPUT + 16, b"No local results\0", t.text_dim);
+        if l.nhit == 0 {
+            if let Some(v) = answer(l) {
+                // The sum as a result card: the value large, and what Enter does with it.
+                let card = Rect::new(r.x + 16, r.y + L_INPUT + 8, r.w - 32, 92);
+                unsafe { ffi::fb_fill_round(fb, clip, card, 10, (t.accent & 0x00FF_FFFF) | 0x2400_0000) };
+                let mut q = alloc::vec::Vec::from(&l.query[..l.nq as usize]);
+                q.extend_from_slice(b" =\0");
+                text_ex(fb, clip, card.x + 20, card.y + 14, &q, t.text_dim, name_f);
+                let mut a = alloc::vec::Vec::from(v.as_bytes());
+                a.push(0);
+                text_ex(fb, clip, card.x + 20, card.y + 34, &a, t.text, big());
+                let hint = b"Enter or Ctrl+C copies it\0";
+                text_ex(fb, clip, card.x + card.w - 20 - width(name_f, hint), card.y + 40, hint, t.text_dim, name_f);
+            } else {
+                text(fb, clip, r.x + 32, r.y + L_INPUT + 16, b"No local results\0", t.text_dim);
+            }
         }
     }
     let ft = Rect::new(r.x + 1, r.y + r.h - 56, r.w - 2, 55);
@@ -539,7 +560,7 @@ pub fn draw(l: &ShellLauncher, c: &Compositor, fb: *mut Fb, clip: Rect) {
         }
         // power symbol: a ring open at the top and a bar through the gap
         ffi::fb_stroke_round(fb, clip, Rect::new(pb.x + 10, pb.y + 11, 16, 16), 8, 2, t.text);
-        ffi::fb_fill(fb, clip, Rect::new(pb.x + 15, pb.y + 8, 6, 6), if l.power_open { mix(t.text, c.panel_color(), 220) } else { c.panel_color() });
+        ffi::fb_fill(fb, clip, Rect::new(pb.x + 15, pb.y + 8, 6, 6), if l.power_open { mix(t.text, c.flyout_color(), 220) } else { c.flyout_color() });
         ffi::fb_fill(fb, clip, Rect::new(pb.x + 17, pb.y + 7, 2, 10), t.text);
     }
     if l.power_open {
@@ -661,6 +682,21 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_a_sum_copies_its_value() {
+        let _g = crate::test_lock();
+        let (_inv, l) = setup();
+        open(l);
+        for &c in b"12*7" {
+            char_event(l, c as u32);
+        }
+        assert_eq!(l.nhit, 0);
+        assert_eq!(answer(l).as_deref(), Some("84"));
+        key(l, KEY_ENTER, 0);
+        assert!(!l.open);
+        assert_eq!(crate::clipboard::get().as_deref(), Some(&b"84"[..]));
+    }
+
+    #[test]
     fn search_ranks_settings_for_set() {
         let (_inv, l) = setup();
         open(l);
@@ -675,7 +711,9 @@ mod tests {
 
     #[test]
     fn keyboard_navigation_wraps() {
-        let (_inv, l) = setup();
+        let (inv, l) = setup();
+        // Seven apps means the pinned grid has a second row, so Up must wrap into it.
+        assert!(crate::inventory::add(inv, b"Extra", b"extra.exe", b"", crate::inventory::ITEM_APP));
         open(l);
         assert_eq!(l.sel, 0);
         key(l, KEY_RIGHT, 0);
@@ -683,7 +721,7 @@ mod tests {
         key(l, KEY_LEFT, 0);
         assert_eq!(l.sel, 0);
         key(l, KEY_UP, 0);
-        assert_eq!(l.sel, 4);
+        assert_eq!(l.sel, 1);
         key(l, KEY_ENTER, 0);
         assert!(!l.open);
     }

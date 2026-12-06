@@ -75,7 +75,7 @@ pub const KEYS: &[Key] = &[
     k("ui.border", Kind::Auto(1, 4), "0", "Personalize", "Window border width in px. 0: default."),
     k("ui.shadow", Kind::Int(0, 150), "100", "Personalize", "Window drop shadow strength (%)."),
     k("ui.glow", Kind::Int(0, 150), "100", "Personalize", "Wallpaper glow strength (%). 0: flat gradient, cheapest to draw."),
-    k("ui.opacity", Kind::Int(40, 100), "92", "Personalize, Quick Settings", "Taskbar and flyout opacity (%)."),
+    k("ui.opacity", Kind::Int(40, 100), "92", "Personalize, Quick Settings", "Taskbar opacity (%). Flyouts over windows stay opaque."),
     k("ui.icons", Kind::Int(0, 2), "0", "Personalize", "App tile shape: 0 rounded, 1 circle, 2 square."),
     k("ui.wallpaper", Kind::Int(0, 3), "0", "Personalize", "Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour."),
     k("ui.guard", Kind::Bool, "1", "Personalize", "Contrast guard: keep text at least 4.5:1 against its background."),
@@ -94,6 +94,7 @@ pub const KEYS: &[Key] = &[
     k("ui.taskbar.size", Kind::Int(0, 2), "1", "Personalize", "Taskbar size: 0 small, 1 medium, 2 large."),
     k("taskbar.pins", Kind::Text(95), "files,loos-browser.exe", "Taskbar button menu: Pin / Unpin", "Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`) or program paths (`/programs/usr/bin/kcalc`)."),
     // ---- window manager
+    k("files.open_with", Kind::Text(95), "txt=notepad,md=notepad,log=notepad,ini=notepad,conf=notepad,json=notepad,csv=notepad", "Files: Open with", "Document associations, comma separated `ext=handler`: `notepad` or a program path (`odt=/programs/usr/bin/kwrite`). Programs are recognised by their bytes and need no entry."),
     k("wm.tiling", Kind::Bool, "0", "Behavior, Super+T", "Master/stack tiling."),
     k("wm.gap", Kind::Int(0, 24), "6", "Behavior", "Gap between tiles in px."),
     k("wm.master", Kind::Int(30, 70), "55", "Behavior", "Main tile width (%)."),

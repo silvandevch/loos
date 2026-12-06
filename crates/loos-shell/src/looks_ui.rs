@@ -47,7 +47,9 @@ pub fn page_looks(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     ui::label(u, c.x, oy + 30, b"One click restyles the whole desktop. Everything it sets stays editable in Personalize and Behavior.", t.text_dim);
     let cur = look::current_look(be(s)).or(Some(0)); // never chosen = the stock LoOS look
     for (i, l) in LOOKS.iter().enumerate() {
-        let r = Rect::new(c.x, oy + 62 + i as i32 * (CARD_H + CARD_GAP), c.w, CARD_H);
+        // leave the scroll bar its own lane
+        let cw = if max_scroll > 0 { c.w - 16 } else { c.w };
+        let r = Rect::new(c.x, oy + 62 + i as i32 * (CARD_H + CARD_GAP), cw, CARD_H);
         let active = cur == Some(i);
         let hot = ui::hovered(u, r);
         let fill = if active { mix(t.surface_hi, t.accent, 60) } else if hot { mix(t.surface, t.surface_hi, 150) } else { mix(t.surface, t.desktop, 120) };
@@ -78,11 +80,12 @@ pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let total = 274 + (crate::shortcuts::ACTIONS.len() + crate::shortcuts::FIXED.len() + GESTURES.len()) as i32 * 20 + 60;
     s.p_scroll = s.p_scroll.clamp(0, (total - c.h).max(0));
     let oy = c.y - s.p_scroll;
-    let half = (c.w - 16) / 2;
+    let lane = if total > c.h { 16 } else { 0 };
+    let half = (c.w - 16 - lane) / 2;
     let x2 = c.x + half + 16;
     ui::heading(u, c.x, oy, b"Behavior");
 
-    ui::label(u, c.x, oy + 40, b"Windows", t.text_dim);
+    ui::subheading(u, c.x, oy + 38, b"Windows");
     let mut tile = crate::config::boolean(be(s), "wm.tiling");
     if ui::toggle(u, Rect::new(c.x, oy + 62, half, 26), b"Tile windows automatically", &mut tile) {
         cfg_set_bool(be(s), b"wm.tiling\0", tile);
@@ -104,7 +107,7 @@ pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         changed(s);
     }
 
-    ui::label(u, c.x, oy + 160, b"Display", t.text_dim);
+    ui::subheading(u, c.x, oy + 158, b"Display");
     let mut night = crate::config::int(be(s), "ui.night");
     if pers_slider(u, c.x, oy + 182, half - 8, b"Night light %", &mut night, 0, 100) {
         cfg_set_int(be(s), b"ui.night\0", night);
@@ -112,7 +115,9 @@ pub fn page_behavior(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
     crate::settings::cfg_toggle(s, u, Rect::new(x2, oy + 204, half, 26), b"Reduce motion", "ui.reduce_motion");
 
-    ui::label(u, c.x, oy + 252, b"Keyboard shortcuts (change them with keys.<action> in the config file)", t.text_dim);
+    ui::subheading(u, c.x, oy + 250, b"Keyboard shortcuts");
+    let hint = b"Change them with keys.<action> in the config file";
+    ui::label(u, c.x + 170, oy + 252, hint, t.text_dim);
     // live bindings from the registry; a chord an earlier action already uses never runs: say so
     let clash = crate::shortcuts::conflicts(be(s));
     let mut rows: Vec<(String, String, bool)> = crate::shortcuts::ACTIONS

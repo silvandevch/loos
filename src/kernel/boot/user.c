@@ -22,7 +22,7 @@ uint32_t user_xfeatures = 3, user_xsize = 512;
 
 static void xsave_init(uint64_t cr4)
 {
-    if (user_xsave) return;
+    if (!user_xsave) {
     uint32_t a = 1, b, c, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
     if (!(c & (1u << 26))) return;                                 /* no XSAVE: FXSAVE, SSE only */
@@ -39,6 +39,11 @@ static void xsave_init(uint64_t cr4)
     user_xfeatures = features;
     user_xsize = b;
     user_xsave = 1;
+    }
+    if (user_xsave) {
+        __asm__ volatile("movq %0, %%cr4" : : "r"(cr4 | (1ull << 18)));   /* OSXSAVE on this CPU */
+        __asm__ volatile("xsetbv" : : "c"(0), "a"(user_xfeatures), "d"(0));
+    }
 }
 uint32_t user_xstate_features(void) { return user_xsave ? user_xfeatures : 0; }
 uint32_t user_xstate_size(void) { return user_xsize; }
@@ -46,47 +51,62 @@ uint32_t user_xstate_size(void) { return user_xsize; }
 /* Local-APIC one-shot timer on vector 0x20: arming it before entering ring 3 (with IF set in the user's RFLAGS) ends a
  * thread's time slice even when it never makes a system call, as Linux's scheduler tick does. The kernel itself runs
  * with interrupts off; ktimer_stub (usermode.S) acknowledges a stray delivery there through lapic_eoi. */
-static volatile uint32_t *tl;
+static volatile uint32_t *timers[SMP_MAX_CPUS];
 static uint32_t timer_per_ms;
 volatile uint32_t *lapic_eoi;
 
-static void timer_init(void)
+/* Program one CPU's local APIC for the user slice timer. The 8259s are already masked by the BSP. */
+static void timer_base(uint32_t cpu)
 {
-    if (tl) return;
+    if (cpu >= SMP_MAX_CPUS || timers[cpu]) return;
     uint64_t base = rdmsr(0x1b);
     if (!(base & (1 << 11)) || (base & (1 << 10))) { serial_puts("user: local APIC not in xAPIC mode, no preemption\n"); return; }
     volatile uint32_t *l = (volatile uint32_t *)(uintptr_t)(base & 0x000ffffffffff000ull);
-    /* 8259s: remapped to 0x30-0x3f and fully masked (every device here is polled), so no legacy IRQ lands on an
-     * exception vector once user code runs with IF set */
-    outb(0x20, 0x11); outb(0xa0, 0x11); outb(0x21, 0x30); outb(0xa1, 0x38); outb(0x21, 4); outb(0xa1, 2);
-    outb(0x21, 1); outb(0xa1, 1); outb(0x21, 0xff); outb(0xa1, 0xff);
     l[0xf0 / 4] = (l[0xf0 / 4] & ~0xffu) | 0x1ff;                   /* software enable, spurious vector 0xff */
     l[0x3e0 / 4] = 3;                                               /* divide by 16 */
     l[0x320 / 4] = 0x20;                                            /* one-shot, vector 0x20, unmasked */
+    timers[cpu] = l;
+    if (cpu == 0) lapic_eoi = &l[0xb0 / 4];
+    uint64_t *blk = cpu == 0 ? (uint64_t *)ucpu : (uint64_t *)cpu_locals[cpu].ucpu;
+    blk[7] = (uint64_t)(uintptr_t)&l[0xb0 / 4];
+}
+
+static void timer_init(void)
+{
+    if (timers[0]) return;
+    outb(0x20, 0x11); outb(0xa0, 0x11); outb(0x21, 0x30); outb(0xa1, 0x38); outb(0x21, 4); outb(0xa1, 2);
+    outb(0x21, 1); outb(0xa1, 1); outb(0x21, 0xff); outb(0xa1, 0xff);
+    timer_base(0);
+    volatile uint32_t *l = timers[0];
+    if (!l) return;
     l[0x380 / 4] = 0xffffffffu;
     udelay(10000);
     uint32_t left = l[0x390 / 4];
     l[0x380 / 4] = 0;
     timer_per_ms = (0xffffffffu - left) / 10;
     if (!timer_per_ms) { serial_puts("user: APIC timer does not count, no preemption\n"); return; }
-    lapic_eoi = &l[0xb0 / 4];
-    tl = l;
 }
 
-int user_timer_ok(void) { return tl != 0; }
+int user_timer_ok(void) { return timers[0] != 0; }
+int user_timer_ok_cpu(uint32_t cpu) { return cpu < SMP_MAX_CPUS && timers[cpu] != 0; }
 
 /* Start a slice of `us` microseconds. A tick that expired while the kernel ran (pending in the IRR) is taken here, with
  * the kernel's own handler, instead of cutting the new slice short. */
-void user_timer_arm(uint32_t us)
+void user_timer_arm_cpu(uint32_t cpu, uint32_t us)
 {
+    if (cpu >= SMP_MAX_CPUS) return;
+    volatile uint32_t *tl = timers[cpu];
     if (!tl) return;
     tl[0x380 / 4] = 0;
     if (tl[0x210 / 4] & 1) __asm__ volatile("sti; nop; cli" ::: "memory");   /* IRR bit 0x20 */
     uint64_t n = (uint64_t)timer_per_ms * us / 1000;
     tl[0x380 / 4] = n ? (n > 0xffffffffu ? 0xffffffffu : (uint32_t)n) : 1;
 }
-void user_timer_stop(void) { if (tl) tl[0x380 / 4] = 0; }
-void user_timer_eoi(void) { if (tl) tl[0xb0 / 4] = 0; }
+void user_timer_stop_cpu(uint32_t cpu) { if (cpu < SMP_MAX_CPUS && timers[cpu]) timers[cpu][0x380 / 4] = 0; }
+void user_timer_eoi_cpu(uint32_t cpu) { if (cpu < SMP_MAX_CPUS && timers[cpu]) timers[cpu][0xb0 / 4] = 0; }
+void user_timer_arm(uint32_t us) { user_timer_arm_cpu(0, us); }
+void user_timer_stop(void) { user_timer_stop_cpu(0); }
+void user_timer_eoi(void) { user_timer_eoi_cpu(0); }
 
 void user_init(void)
 {
@@ -108,4 +128,25 @@ void user_init(void)
     wrmsr(MSR_FMASK, 0x4700);                                     /* clear IF, DF, TF, NT on entry */
     wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)ucpu);                /* kernel mode GS -> per-CPU block */
     wrmsr(MSR_KGS_BASE, 0);                                       /* user GS (swapped in by swapgs) */
+}
+
+/* Ring-3 entry state for an application processor: same SYSCALL MSRs and per-CPU timer as the BSP. */
+void user_init_ap(uint32_t cpu)
+{
+    if (cpu == 0 || cpu >= SMP_MAX_CPUS) return;
+    uint64_t cr0, cr4;
+    __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+    cr0 = (cr0 & ~4ull) | 2ull;
+    __asm__ volatile("movq %0, %%cr0" : : "r"(cr0));
+    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ull << 9) | (1ull << 10);
+    __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
+    xsave_init(cr4);
+    timer_base(cpu);
+    wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);                         /* SCE */
+    wrmsr(MSR_STAR, (0x10ull << 48) | (0x08ull << 32));
+    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)usys_entry);
+    wrmsr(MSR_FMASK, 0x4700);
+    wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)cpu_locals[cpu].ucpu);
+    wrmsr(MSR_KGS_BASE, 0);
 }

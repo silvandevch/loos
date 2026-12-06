@@ -33,6 +33,7 @@ static void cmdline_word(const char *v, char *out, size_t cap)    /* copies the 
 extern uint32_t loos_smss_selftest(void);
 extern uint32_t loos_comp_selftest(void);
 extern uint32_t loos_net_selftest(void);
+extern uint32_t loos_support_selftest(void);
 extern int32_t loos_xhci_probe(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
 extern int32_t loos_net_attach_e1000(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t ip, uint32_t gw);
 extern void loos_net_poll(uint64_t now_ms);
@@ -63,12 +64,45 @@ size_t net_nic_summary(char *out, size_t cap)
     out[o] = 0;
     return o;
 }
+/* virtio-gpu modern PCI capabilities: common cfg (1) and notify cfg (2) offsets inside their BAR. */
+static int virtio_gpu_caps(const struct pci_dev *d, int *bar, uint32_t *common, uint32_t *notify, uint32_t *mult)
+{
+    uint8_t p = (uint8_t)pci_read32(d, 0x34);
+    int have_c = 0, have_n = 0;
+    for (int guard = 0; p && guard < 32; guard++) {
+        uint32_t h = pci_read32(d, p);
+        uint8_t id = h & 0xff, next = (h >> 8) & 0xff, len = (h >> 16) & 0xff, type = (h >> 24) & 0xff;
+        if (id == 0x09 && len >= 16) {
+            int b = pci_read32(d, p + 4) & 0xff;   /* cap.bar */
+            uint32_t off = (pci_read32(d, p + 8));
+            if (type == 1) { *bar = b; *common = off; have_c = 1; }
+            else if (type == 2) { *notify = off; *mult = len >= 20 ? pci_read32(d, p + 16) : 0; have_n = 1; }
+        }
+        p = next;
+    }
+    return have_c && have_n;
+}
+
 static void net_gpu_probe(void)
 {
     static struct pci_dev devs[64];
     int n = pci_scan(devs, 64);
     for (int i = 0; i < n; i++) {
         uint64_t size = 0, bar;
+        if (devs[i].class_code == 0x03 && devs[i].vendor == 0x1af4 && (devs[i].device == 0x1050 || devs[i].device == 0x1040 || devs[i].device == 0x1110)) {
+            int b = 0; uint32_t c = 0, no = 0, mul = 0;
+            if (!virtio_gpu_caps(&devs[i], &b, &c, &no, &mul)) continue;
+            bar = pci_bar(&devs[i], b, &size);
+            if (!bar || !size || vm_map_mmio(bar, size) < 0) continue;
+            pci_enable(&devs[i]);
+            void *dma = kalloc(2u << 20, 4096);
+            if (!dma) { serial_puts("gpu: virtio-gpu no DMA\n"); continue; }
+            memset(dma, 0, 2u << 20);
+            uint32_t out[4] = { 0 };
+            int r = loos_gpu_virtio_probe(bar, c, no, mul, dma, (uint64_t)(uintptr_t)dma, 2u << 20, out);
+            if (r == 0) { serial_puts("gpu: virtio-gpu "); serial_dec(out[0]); serial_puts("x"); serial_dec(out[1]); serial_puts(out[2] == 4 ? ", 3D readback ok" : out[2] == 3 ? ", 3D resource ok" : out[2] >= 5 ? ", 3D step FAILED " : out[2] == 1 ? ", 3D ctx ok" : out[2] == 2 ? ", 3D ctx FAILED" : ", no 3D feature"); if (out[2] >= 5) serial_dec(out[2]); serial_puts(" feats "); serial_hex(out[3]); serial_puts("\n"); }
+            else { serial_puts("gpu: virtio-gpu probe failed "); serial_dec((uint64_t)(-r)); serial_puts("\n"); }
+        }
         if (devs[i].class_code == 0x03 && devs[i].vendor == 0x1234 && devs[i].device == 0x1111) {   /* Bochs / QEMU std VGA */
             bar = pci_bar(&devs[i], 2, &size);
             if (!bar || vm_map_mmio(bar, size ? size : 0x1000) < 0) continue;
@@ -233,6 +267,16 @@ void kmain(const struct loos_bootinfo *bi)
     }
     if (bi->cmdline[0]) { serial_puts("cmdline: "); serial_puts(bi->cmdline); serial_puts("\n"); }
 
+    /* Processors before any compat/GUI session: the Linux layer and Wine need every AP online. */
+    struct acpi_cpus cpus;
+    serial_puts("ACPI: RSDP "); serial_hex(bi->rsdp_phys);
+    if (acpi_parse_madt(bi->rsdp_phys, &cpus) == 0) { serial_puts(", MADT lists "); serial_dec(cpus.count); serial_puts(" CPUs\n"); }
+    else { serial_puts(", no MADT\n"); cpus.count = 1; }
+    if (have_video) splash_progress(52, "Processors");
+    uint32_t online = safe_mode ? 1 : smp_start_aps(bi, &cpus);
+    serial_puts("SMP: "); serial_dec(online); serial_puts(" CPUs online\n");
+    if (online > 1) { serial_puts("smp: workers "); serial_puts(loos_smp_selftest(online) ? "ok\n" : "FAILED\n"); }
+
     const char *lin_cmd = cmdline_get(bi, "loos.lin");          /* run a Linux program from the initrd: loos.lin=/bin/prog,arg,... */
     if (lin_cmd && *lin_cmd) {
         if (cmdline_get(bi, "loos.net")) net_gpu_probe();                    /* NIC + DHCP before the program starts */
@@ -273,13 +317,6 @@ void kmain(const struct loos_bootinfo *bi)
     k_counter++;                                                 /* the write must succeed on the RW data page */
     if (have_video) splash_progress(38, "Memory protection");
 
-    struct acpi_cpus cpus;
-    serial_puts("ACPI: RSDP "); serial_hex(bi->rsdp_phys);
-    if (acpi_parse_madt(bi->rsdp_phys, &cpus) == 0) { serial_puts(", MADT lists "); serial_dec(cpus.count); serial_puts(" CPUs\n"); }
-    else { serial_puts(", no MADT\n"); cpus.count = 1; }
-    if (have_video) splash_progress(52, "Processors");
-    uint32_t online = safe_mode ? 1 : smp_start_aps(bi, &cpus);
-    serial_puts("SMP: "); serial_dec(online); serial_puts(" CPUs online\n");
     uint64_t sys = loos_kexec_init(online);
     uint64_t a[6] = { 0 }, child = 0;
     int st = loos_kexec_syscall(6, a, &child);                     /* CreateProcess: exercises Ob + Ps */
@@ -288,6 +325,7 @@ void kmain(const struct loos_bootinfo *bi)
     report_selftest("smss", loos_smss_selftest(), 0xf);
     report_selftest("compositor", loos_comp_selftest(), 0xf);
     report_selftest("net", loos_net_selftest(), 0xf);
+    report_selftest("support", loos_support_selftest(), 0x3ff);
     usb_probe();
     net_gpu_probe();
     { const char *fu = cmdline_get(bi, "loos.fetch"); if (fu) { char url[256]; cmdline_word(fu, url, sizeof url); web_selftest(url); } }

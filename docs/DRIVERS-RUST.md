@@ -11,6 +11,7 @@ calls them after the executive is up and prints one serial line each.
 | xHCI + HID + USB mass storage | `loos-drivers/src/{xhci,usb}.rs` | `usb: xHCI ..., devices 3 (keyboards 1, mice 1, storage 1, sectors 16384)` | **QEMU `-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-storage`** |
 | AHCI / NVMe | `loos-drivers/src/{ahci,nvme}.rs`, glue `src/kernel/boot/rustblk.c` | disks register as `sata%d` / `nvme%d` | **these are now the kernel's only AHCI/NVMe drivers** (`ahci.c`/`nvme.c` removed); `boot/bios/install_test.sh` passes on IDE, AHCI and NVMe (install, `btrfs check`, boot installed disk). Writes end with FLUSH CACHE EXT / NVMe Flush |
 | Display modesetting | `loos-drivers/src/gpu.rs` (EDID, Bochs VGA) | `gpu: bochs vga, modes 8` | probed on QEMU std VGA; `loos_gpu_set_mode` exported but unused (the boot framebuffer mode is kept) |
+| virtio-gpu transport | `loos-drivers/src/virtio_gpu.rs` | `gpu: virtio-gpu WxH, 3D readback ok` | QEMU `-vga std -device virtio-gpu-gl-pci -display gtk,gl=on`: VIRTIO 1 control queue, display info, 2D resources, virgl 3D context/create/attach, 3D transfer upload/readback. DRM render node + Mesa Venus are the remaining user-space layer. |
 
 DMA memory is `kalloc`'d (identity-mapped, so bus address = pointer). Reproduce the USB line:
 

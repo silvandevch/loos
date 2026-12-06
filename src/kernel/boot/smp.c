@@ -6,10 +6,10 @@
 #include "kernel.h"
 
 extern const char ap_tramp_start[], ap_data_start[], ap_tramp_end[];
+extern void loos_ap_main(uint32_t cpu);
 #define TRAMP_PHYS 0x8000u
 
 static volatile uint32_t cpus_online = 1;
-static uint8_t ap_stacks[ACPI_MAX_CPUS][4096] __attribute__((aligned(16)));
 static uint64_t tramp_pml4[512] __attribute__((aligned(4096)));
 static uint64_t tramp_pdpt[512] __attribute__((aligned(4096)));
 static uint64_t tramp_pd[512] __attribute__((aligned(4096)));
@@ -30,8 +30,11 @@ static void send_ipi(uint32_t apic_id, uint32_t lo)
 void ap_entry(void)
 {
     __asm__ volatile("movq %0, %%cr3" : : "r"(kernel_cr3) : "memory");
-    kgdt_load();
+    const uint64_t *data = (const uint64_t *)(uintptr_t)(TRAMP_PHYS + (ap_data_start - ap_tramp_start));
+    uint32_t cpu = (uint32_t)data[3];
+    cpu_init_ap(cpu);
     __atomic_fetch_add(&cpus_online, 1, __ATOMIC_SEQ_CST);
+    loos_ap_main(cpu);
     for (;;) __asm__ volatile("cli; hlt");
 }
 
@@ -67,9 +70,11 @@ uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c
     uint32_t started = 0;
     for (uint32_t i = 0; i < c->count; i++) {
         if (c->apic_id[i] == bsp) continue;
+        if (started + 1 >= SMP_MAX_CPUS) break;
         data[0] = vm_virt_to_phys(bi, tramp_pml4);
-        data[1] = (uint64_t)(uintptr_t)&ap_stacks[started][sizeof ap_stacks[0]];
+        data[1] = (uint64_t)(uintptr_t)(cpu_locals[started + 1].stack + sizeof cpu_locals[0].stack);
         data[2] = (uint64_t)(uintptr_t)&ap_entry;
+        data[3] = started + 1;
         uint32_t before = cpus_online;
         send_ipi(c->apic_id[i], 0xc500);                       /* INIT, assert, level */
         udelay(10000);
@@ -83,3 +88,14 @@ uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c
     }
     return cpus_online;
 }
+
+/* Wake every AP out of hlt so it drains its run queue: fixed IPI, all excluding self. */
+void smp_wake_aps(void)
+{
+    if (!lapic || cpus_online <= 1) return;
+    lapic[0x310 / 4] = 0;                                  /* destination ignored by the shorthand */
+    lapic[0x300 / 4] = 0x21u | (3u << 18);                 /* vector 0x21, all excluding self, assert */
+    for (int i = 0; i < 1000 && (lapic[0x300 / 4] & 0x1000); i++) udelay(10);
+}
+
+uint32_t smp_online_count(void) { return cpus_online; }

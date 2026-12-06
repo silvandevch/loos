@@ -19,6 +19,7 @@ pub mod ps2;
 pub mod storage;
 pub mod usb;
 pub mod xhci;
+pub mod virtio_gpu;
 pub mod virtio_net;
 
 /// Errors common to all drivers.

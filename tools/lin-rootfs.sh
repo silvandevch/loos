@@ -26,13 +26,13 @@ for b in "$@"; do
     fi
     if [[ $b == *=/* ]]; then
         src=${b%%=/*}; dst=/${b#*=/}; mkdir -p "$stage$(dirname "$dst")"
-        if [ -d "$src" ]; then mkdir -p "$stage$dst"; tar -C "$src" -cf - . | tar -C "$stage$dst" -xf -; else cp -pL "$src" "$stage$dst"; fi
+        if [ -d "$src" ]; then mkdir -p "$stage$dst"; tar -C "$src" --hard-dereference -cf - . | tar -C "$stage$dst" -xf -; else cp -pL "$src" "$stage$dst"; fi
         find "$src" -type f \( -name '*.so*' -o -perm -u+x \) | while read -r s; do if head -c4 "$s" | grep -q ELF; then deps "$s"; fi; done
         continue
     fi
     if [ -d "$b" ]; then
         mkdir -p "$stage$b"
-        tar -C "$b" --exclude=test --exclude=tests --exclude=__pycache__ --exclude=site-packages --exclude=idlelib --exclude=tkinter -cf - . | tar -C "$stage$b" -xf -
+        tar -C "$b" --hard-dereference --exclude=test --exclude=tests --exclude=__pycache__ --exclude=site-packages --exclude=idlelib --exclude=tkinter -cf - . | tar -C "$stage$b" -xf -
         find "$b" -type f \( -name '*.so*' -o -perm -u+x \) -not -path '*/site-packages/*' | while read -r s; do deps "$s"; done
     else
         add "$b"; deps "$b"
@@ -54,6 +54,6 @@ printf 'nameserver 10.0.2.3\n' > "$stage/etc/resolv.conf"
 printf '127.0.0.1 localhost\n' > "$stage/etc/hosts"
 printf 'hosts: files dns\npasswd: files\ngroup: files\n' > "$stage/etc/nsswitch.conf"
 for ca in /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt; do [ -e "$ca" ] && { mkdir -p "$stage$(dirname "$ca")"; cp -L "$ca" "$stage$ca"; }; done
-tar --format=ustar --owner=0 --group=0 --numeric-owner -C "$stage" -cf "$out" .
+tar --format=ustar --hard-dereference --owner=0 --group=0 --numeric-owner -C "$stage" -cf "$out" .
 echo "$key" > "$out.key"
 echo "$out: $(tar -tf "$out" | wc -l) entries, $(du -h "$out" | cut -f1)"

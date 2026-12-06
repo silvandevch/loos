@@ -98,9 +98,15 @@ Vulkan, drawn by Mesa's software Vulkan (lavapipe) into Wine's Wayland driver, w
 
 | Piece | Where | Notes |
 |---|---|---|
-| Runtime stage | `tools/wine-runtime.sh OUTDIR` | Host Wine (WoW64 build), DXVK, vkd3d, lavapipe; debug info stripped (1.6 GB → ~0.75 GB); cached per Wine version. `WINE_I386=0` drops 32-bit DLLs |
-| Prefix | built by the same script | `C:` drive + registry made with `wineboot` on the host for user `user` (no Mono/Gecko); only `c:`/`z:` links ship, nothing from the build host's home |
-| Test | `boot/lin_app_test.sh win-notepad` / `win-winecfg` | Boots LoOS in QEMU, starts the program, types, compares screenshots |
+| Runtime stage | `tools/wine-runtime.sh OUTDIR` | Host Wine (WoW64 build) + Mesa's software Vulkan (lavapipe); debug info stripped (1.6 GB → ~0.75 GB); cached per Wine version. `DXVK_DIR`/`VKD3D_DIR` (or `OUTDIR/dxvk`, `OUTDIR/vkd3d-proton`) install full DXVK 8/9/10/11 and vkd3d-proton 12. `WINE_I386=0` drops 32-bit DLLs. The stage never downloads. |
+| Prefix | built by the same script | `C:` drive + registry made with `wineboot` on the host for user `user`; Wine Gecko installed from the host MSIs by default, Wine Mono opt-in (`WINE_MONO=1`, needs an output volume that can hold Wine's `?` file names); only `c:`/`z:` links ship, nothing from the build host's home. D3D DLL overrides and CSMT are set in the registry. |
+| Test | `boot/lin_app_test.sh win-notepad` / `win-winecfg` / `win-dxdiag` / `win-doom` | Boots LoOS in QEMU, starts the program, types, compares screenshots. `win-doom` runs Chocolate Doom + Freedoom (`out/win-apps/doom`, `tests/lin/run-doom.sh`), a real Windows game: in-game, 4 vCPUs, ~28 fps at its 35 fps cap and ~65 fps uncapped (`-timedemo`). |
+
+Game runtime: full **DXVK** (D3D 8/9/10/11) and **vkd3d-proton** (D3D 12) are installed when a release bundle is
+provided in `DXVK_DIR`/`VKD3D_DIR` (or dropped in `OUTDIR/dxvk` and `OUTDIR/vkd3d-proton`). The build never
+downloads them; without a bundle the host Wine's stack is used (Fedora's `wine-dxvk` gives D3D11/DXGI through
+Vulkan, and D3D8/9/10 go through wined3d). The prefix gets native DLL overrides plus CSMT, so a D3D9 game starts
+on DXVK's Vulkan path instead of Wine's OpenGL path.
 
 Linux-layer fixes Wine needed (each has a test in `crates/loos-lin/tests/lin.rs`):
 
@@ -110,3 +116,19 @@ Linux-layer fixes Wine needed (each has a test in `crates/loos-lin/tests/lin.rs`
   TEB in `%gs`.
 - A fault while its signal is blocked or ignored kills the process (Linux `force_sig_fault`) instead of re-running
   the faulting instruction forever.
+- `clone3` (glibc's thread creation), `futex_waitv`/`futex_wake`/`futex_wait` (fsync-style fast waits),
+  `openat2`, `madvise`/`mincore`, `membarrier`, `getcpu`, `sched_setaffinity`, `sendfile`, `copy_file_range`,
+  `preadv`/`pwritev`, `fsync`-family no-ops and the single-CPU `sched_getattr` surface that Wine, DXVK and
+  vkd3d-proton probe at startup.
+
+Game limits today: threads of the main game process run on the application processors (the BSP services their
+traps and keeps the desktop/child processes); Mesa is still software (lavapipe), and there is no audio device or
+gamepad input path yet. Frame presentation was the frame-rate ceiling until it was fixed (a full-screen composite
+per frame hid the damaged-rectangle path: see `docs/LINUX-COMPAT.md`); with that gone, lavapipe is the limit
+again — `vkcube` holds ~53 fps at 500×500 on four cores.
+
+Wine uses the kernel's `/dev/ntsync` objects for fast synchronization when available and
+falls back to its wineserver otherwise. The remaining gap is GPU acceleration: software rasterization caps the
+frame rate even with four cores. Mouse look works through the synthetic Wayland server's
+relative-pointer/pointer-constraints protocols; pointer confinement is reported but the desktop cursor is only
+frozen for a full lock, not clipped to a region.

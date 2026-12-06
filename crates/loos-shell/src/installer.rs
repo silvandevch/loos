@@ -248,16 +248,16 @@ fn width(s: &[u8]) -> i32 {
     unsafe { ffi::shell_text_width(b.as_ptr() as *const c_char) }
 }
 
-unsafe extern "C" fn disk_row(u: *mut UiCtx, row: Rect, i: i32, selected: bool, user: *mut c_void) {
+unsafe extern "C" fn disk_row(u: *mut UiCtx, row: Rect, i: i32, _selected: bool, user: *mut c_void) {
     let (Some(u), Some(in_)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellInstaller).as_mut() }) else { return };
     let d = in_.disks[i as usize];
     let th = t(u);
     let usable = !d.boot_media && !d.too_small;
-    let fg = if usable { if selected { th.accent_text } else { th.text } } else { th.text_dim };
+    let fg = if usable { th.text } else { th.text_dim };
     let mut size = [0u8; 24];
     util::size(d.bytes, &mut size);
     ui::label(u, row.x + 14, row.y + 6, bytes0(&d.name), fg);
-    ui::label(u, row.x + 14, row.y + 26, if d.model[0] != 0 { bytes0(&d.model) } else { b"Unknown model" }, if selected && usable { th.accent_text } else { th.text_dim });
+    ui::label(u, row.x + 14, row.y + 26, if d.model[0] != 0 { bytes0(&d.model) } else { b"Unknown model" }, th.text_dim);
     ui::label_right(u, row.x + row.w - 14, row.y + 6, bytes0(&size), fg);
     let note: &[u8] = if d.boot_media { b"Installation media" } else if d.too_small { b"Too small (needs 2 GB)" } else { b"" };
     if !note.is_empty() {

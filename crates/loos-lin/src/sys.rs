@@ -15,6 +15,8 @@ const EDESTADDRREQ: i64 = 89;
 use crate::fs::{normalize, resolve, Kind, LinFs, Stat};
 use crate::loader;
 use crate::mem::*;
+use crate::mountns::MountNs;
+use crate::ntsync::{self, NtSync};
 use crate::wayland::{Frame as WaylandFrame, InFd, OutFd, Server as WaylandServer, SharedFd, KEYMAP_PATH};
 use core::cell::RefCell;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -91,6 +93,10 @@ impl LinNet for Stack {
 pub enum Wait {
     /// futex word (pid, address).
     Futex(Pid, u64),
+    /// `futex_waitv`: a set of futex words (index into [`LinSystem::futex_sets`]).
+    FutexSet(u32),
+    /// `ntsync` multi-object wait (id into the device's waiter table).
+    NtSync(u64),
     /// Timed sleep.
     Sleep,
     /// Pipe readable/writable.
@@ -238,6 +244,56 @@ pub struct SigAct {
     pub mask: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapKind {
+    Uid,
+    Gid,
+    Setgroups,
+}
+
+/// A PID namespace: local pids are handed out in order, starting at 1 (the init).
+#[derive(Clone, Debug, Default)]
+pub struct PidNs {
+    next: Pid,
+}
+
+impl PidNs {
+    fn alloc(&mut self) -> Pid {
+        self.next += 1;
+        self.next
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NsKind {
+    Mnt,
+    User,
+    Pid,
+    Ipc,
+    Uts,
+}
+
+impl NsKind {
+    const fn flag(self) -> u64 {
+        match self {
+            NsKind::Mnt => 0x2_0000,
+            NsKind::User => 0x1000_0000,
+            NsKind::Pid => 0x2000_0000,
+            NsKind::Ipc => 0x0800_0000,
+            NsKind::Uts => 0x0400_0000,
+        }
+    }
+    const fn name(self) -> &'static str {
+        match self {
+            NsKind::Mnt => "mnt",
+            NsKind::User => "user",
+            NsKind::Pid => "pid",
+            NsKind::Ipc => "ipc",
+            NsKind::Uts => "uts",
+        }
+    }
+}
+
 enum FKind {
     Reg(String),
     Gen(Vec<u8>),
@@ -253,6 +309,14 @@ enum FKind {
     Epoll(usize),
     /// timerfd: index into `timers`.
     TimerFd(usize),
+    /// `/dev/ntsync` itself (object creation and waits).
+    NtSync,
+    /// One NT synchronization object created through `/dev/ntsync`.
+    NtSyncObj(u32),
+    /// A namespace file descriptor (`/proc/self/ns/mnt`, ...).
+    Ns(NsKind, usize),
+    /// `/proc/self/uid_map`, `gid_map`, `setgroups`.
+    Map(MapKind),
 }
 
 /// A timerfd: next expiry on the monotonic clock (`now_ns` domain; 0 = disarmed) and the period.
@@ -311,6 +375,18 @@ struct Pipe {
     gen: u64,
 }
 
+/// One thread blocked in `NTSYNC_IOC_WAIT_ANY` / `WAIT_ALL`.
+struct NtWait {
+    tid: Pid,
+    /// `struct ntsync_wait_args *` from the ioctl (for writing `index`).
+    args: u64,
+    /// Object ids from the child descriptors (the alert event, if any, is separate).
+    ids: Vec<u32>,
+    alert: Option<u32>,
+    all: bool,
+    owner: u32,
+}
+
 /// A Linux process.
 #[derive(Clone)]
 pub struct Process {
@@ -340,6 +416,26 @@ pub struct Process {
     /// RLIMIT_NOFILE (soft, hard): the soft limit bounds descriptor numbers. Programs such as wineserver raise
     /// the soft limit to the hard one and expect more than 1024 descriptors.
     pub nofile: (u64, u64),
+    /// Per-process mount namespace (shared by fork, copied by unshare(CLONE_NEWNS)).
+    pub mnt_ns: Rc<RefCell<MountNs>>,
+    /// Inside a user namespace (getuid/getgid report 0).
+    pub userns: bool,
+    /// UTS hostname (`uname` nodename).
+    pub hostname: String,
+    /// PID namespace in which this process's children are born.
+    pub child_pid_ns: Rc<RefCell<PidNs>>,
+    /// This process's PID inside its own PID namespace (`getpid`).
+    pub local_pid: Pid,
+    /// Parent PID inside the same namespace (0 for a namespace init).
+    pub local_ppid: Pid,
+    /// uid/gid inside a user namespace (`getuid`/`getgid`).
+    pub uid: u32,
+    /// gid inside a user namespace.
+    pub gid: u32,
+    /// Writable uid map: (inside, outside, count).
+    pub uid_map: Vec<(u32, u32, u32)>,
+    /// Writable gid map: (inside, outside, count).
+    pub gid_map: Vec<(u32, u32, u32)>,
 }
 
 /// Outcome of a syscall.
@@ -411,6 +507,9 @@ pub struct LinSystem<F: LinFs> {
     next_clip_token: u32,
     /// The desktop clipboard's text, for connections made after it was set.
     clip_text: Option<Vec<u8>>,
+    /// `futex_waitv` wait sets: id -> (waiting thread, the (pid, address) keys it waits on).
+    futex_sets: BTreeMap<u32, (Pid, Vec<(Pid, u64)>)>,
+    next_futex_set: u32,
     /// memfd seals by file (files without an entry are sealed against new seals).
     seals: BTreeMap<String, u32>,
     /// Unlinked files kept for open descriptors: hidden path -> open-file objects still referring to it.
@@ -459,11 +558,17 @@ pub struct LinSystem<F: LinFs> {
     rng: u64,
     wakeq: Vec<Pid>,
     deferred: Vec<(Pid, Option<Pid>, u32)>,
+    /// CPUs visible to Linux programs (the BSP plus the AP workers that run game threads).
+    pub cpus: u32,
     /// Optional LoOS network stack used by AF_INET datagram sockets.
     net: Option<Box<dyn LinNet>>,
     eventfds: Vec<(u64, bool)>,
     /// timerfds.
     pub(crate) timers: Vec<Timer>,
+    /// NT synchronization objects (`/dev/ntsync`) and threads blocked on them.
+    ntsync: NtSync,
+    ntsync_waits: BTreeMap<u64, NtWait>,
+    next_ntsync_wait: u64,
     /// epoll sets: (fd, events, data, activity seen at the last report for EPOLLET).
     /// epoll sets: (fd, events, data, last activity reported, the open file registered). A
     /// registration belongs to the open file, as on Linux: once that file is closed it is gone, even
@@ -471,6 +576,14 @@ pub struct LinSystem<F: LinFs> {
     epolls: Vec<Vec<(i32, u32, u64, u64, alloc::rc::Weak<RefCell<OpenFile>>)>>,
     /// The pending [`Sys::ExecForeign`] request.
     pub foreign_exec: Option<ForeignExec>,
+    /// Namespace inherited by new processes.
+    root_ns: Rc<RefCell<MountNs>>,
+    /// Mount namespaces addressable by `/proc/self/ns/mnt` descriptors.
+    ns_reg: BTreeMap<usize, Rc<RefCell<MountNs>>>,
+    /// PID namespace inherited by new processes.
+    root_pid_ns: Rc<RefCell<PidNs>>,
+    /// PID namespaces addressable by `/proc/self/ns/pid` descriptors.
+    pid_ns_reg: BTreeMap<usize, Rc<RefCell<PidNs>>>,
 }
 
 #[path = "sysio.rs"]
@@ -480,11 +593,29 @@ fn err<T>(e: i64) -> Result<T, i64> {
     Err(e)
 }
 
+/// Render a uid/gid map the way `/proc/self/{uid,gid}_map` presents it.
+fn map_text(map: &[(u32, u32, u32)]) -> String {
+    if map.is_empty() {
+        return "0 1000 1\n".into();
+    }
+    map.iter().map(|&(inside, outside, count)| format!("{inside} {outside} {count}\n")).collect()
+}
+
 impl<F: LinFs> LinSystem<F> {
     /// New subsystem over `fs`. Pid 1 is reserved.
     pub fn new(fs: F) -> Self {
+        let root_ns = Rc::new(RefCell::new(MountNs::default()));
+        let mut ns_reg = BTreeMap::new();
+        ns_reg.insert(Rc::as_ptr(&root_ns) as usize, root_ns.clone());
+        let root_pid_ns = Rc::new(RefCell::new(PidNs::default()));
+        let mut pid_ns_reg = BTreeMap::new();
+        pid_ns_reg.insert(Rc::as_ptr(&root_pid_ns) as usize, root_pid_ns.clone());
         Self {
             foreign_exec: None,
+            root_ns,
+            ns_reg,
+            root_pid_ns,
+            pid_ns_reg,
             fs,
             procs: BTreeMap::new(),
             threads: BTreeMap::new(),
@@ -497,6 +628,8 @@ impl<F: LinFs> LinSystem<F> {
             clip_out: BTreeMap::new(),
             next_clip_token: 1,
             clip_text: None,
+            futex_sets: BTreeMap::new(),
+            next_futex_set: 1,
             seals: BTreeMap::new(),
             unlinked_open: BTreeMap::new(),
             wayland_screen: (1024, 768),
@@ -525,10 +658,14 @@ impl<F: LinFs> LinSystem<F> {
             rng: 0x9E37_79B9_7F4A_7C15,
             wakeq: Vec::new(),
             deferred: Vec::new(),
+            cpus: 1,
             net: None,
             eventfds: Vec::new(),
             timers: Vec::new(),
             epolls: Vec::new(),
+            ntsync: NtSync::new(),
+            ntsync_waits: BTreeMap::new(),
+            next_ntsync_wait: 1,
         }
     }
 
@@ -838,6 +975,11 @@ impl<F: LinFs> LinSystem<F> {
         }
     }
 
+    /// The surface holding a locked pointer (game mouse capture) on connection `conn`, if any.
+    pub fn wayland_captured(&self, conn: usize) -> Option<u32> {
+        self.socks.get(conn).and_then(|s| s.wayland.as_ref()).and_then(|w| w.captured())
+    }
+
     /// Move a server socket's pending events (and the fds they carry) to its client.
     fn wayland_flush(&mut self, srv: usize) {
         let Some(server) = self.socks[srv].wayland.as_mut() else { return };
@@ -1138,6 +1280,13 @@ impl<F: LinFs> LinSystem<F> {
                     *n = n.saturating_sub(1);
                 }
             }
+            if let FKind::NtSyncObj(id) = &f.borrow().kind {
+                let id = *id;
+                // A blocked waiter still refers to the object even if its own fd was closed.
+                if !self.ntsync_waits.values().any(|w| w.ids.contains(&id) || w.alert == Some(id)) {
+                    self.ntsync.remove(id);
+                }
+            }
             if let FKind::Sock(i) = f.borrow().kind {
                 if let Some(h) = self.socks[i].udp.take() {
                     if let Some(net) = self.stack_mut() {
@@ -1213,7 +1362,7 @@ impl<F: LinFs> LinSystem<F> {
         acts[0] = SigAct::default();
         self.procs.insert(
             pid,
-            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7) },
+            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() },
         );
         self.threads.insert(pid, Thread { tid: pid, pid, regs, state: TState::Runnable, sigmask: 0, pending: 0, altstack: (0, 0), clear_tid: 0, robust: 0, resume_deadline: None, fx: fx_default(), fault: None, name: String::new(), recent: Default::default() });
         Ok(pid)
@@ -1260,6 +1409,12 @@ impl<F: LinFs> LinSystem<F> {
                 restart = true;
                 continue;
             }
+            if let Wait::FutexSet(id) = w {
+                self.futex_sets.remove(&id);
+            }
+            if let Wait::NtSync(id) = w {
+                self.ntsync_waits.remove(&id);
+            }
             let t = self.threads.get_mut(&tid).unwrap();
             t.state = TState::Runnable;
             t.regs.rax = if matches!(w, Wait::Sleep | Wait::Poll) { 0 } else { (-ETIMEDOUT) as u64 };
@@ -1281,7 +1436,11 @@ impl<F: LinFs> LinSystem<F> {
                     Some((nr, a)) => {
                         self.syscall_inner(tid, nr, a);
                     }
-                    None => t.regs.rax = if let Wait::VFork(c) = wait { c as u64 } else { 0 },
+                    None => {
+                        if !matches!(wait, Wait::NtSync(_)) {
+                            t.regs.rax = if let Wait::VFork(c) = wait { c as u64 } else { 0 };
+                        }
+                    }
                 }
             }
         }
@@ -1467,6 +1626,8 @@ impl<F: LinFs> LinSystem<F> {
                     self.futex_wake(pid, th.clear_tid, 1);
                 }
             }
+            self.futex_sets.retain(|_, (tid, _)| *tid != t);
+            self.ntsync_waits.retain(|_, w| w.tid != t);
         }
         let fds: Vec<FdEnt> = core::mem::take(&mut p.fds).into_values().collect();
         for f in fds {
@@ -1480,7 +1641,10 @@ impl<F: LinFs> LinSystem<F> {
         for c in self.procs.values_mut().filter(|c| c.ppid == pid) {
             c.ppid = 0;
         }
-        let reap = ppid == 0 || !self.procs.contains_key(&ppid);
+        // A waiting parent's process is briefly absent from `procs` while its own syscall is being
+        // serviced; the thread table still proves it is alive. Reaping the child then loses the wait.
+        let parent_alive = ppid != 0 && (self.procs.contains_key(&ppid) || self.threads.values().any(|t| t.pid == ppid));
+        let reap = !parent_alive;
         if !reap {
             self.procs.insert(pid, p);
             self.deferred.push((ppid, None, 17));
@@ -1508,6 +1672,23 @@ impl<F: LinFs> LinSystem<F> {
             t.regs.rax = 0;
             woken += 1;
         }
+        // A `futex_waitv` waiter counts as one waiter for any of its keys.
+        if woken < n {
+            let mut sets: Vec<u32> = self.futex_sets.iter().filter(|(_, (_, keys))| keys.contains(&(pid, addr))).map(|(id, _)| *id).collect();
+            sets.sort_unstable();
+            for id in sets {
+                if woken >= n {
+                    break;
+                }
+                let Some((tid, _)) = self.futex_sets.remove(&id) else { continue };
+                let Some(t) = self.threads.get_mut(&tid) else { continue };
+                if matches!(t.state, TState::Blocked { wait: Wait::FutexSet(x), .. } if x == id) {
+                    t.state = TState::Runnable;
+                    t.regs.rax = 0;
+                    woken += 1;
+                }
+            }
+        }
         woken
     }
 
@@ -1534,11 +1715,18 @@ impl<F: LinFs> LinSystem<F> {
                 _ => None,
             };
             let pid = self.threads.get(&tid).map(|t| t.pid);
-            let shown = path_arg
-                .zip(pid)
-                .and_then(|(addr, pid)| self.process_mut(pid)?.mem.read_cstr(addr, 512).ok())
-                .map(|p| format!(" \"{p}\""))
-                .unwrap_or_default();
+            let shown = if nr == 42 {
+                // connect: show the Unix path or inet endpoint being reached.
+                pid.and_then(|pid| self.process_mut(pid).and_then(|p| Self::sock_key_at(p, a[1], a[2]).ok()))
+                    .map(|k| format!(" \"{k}\""))
+                    .unwrap_or_default()
+            } else {
+                path_arg
+                    .zip(pid)
+                    .and_then(|(addr, pid)| self.process_mut(pid)?.mem.read_cstr(addr, 512).ok())
+                    .map(|p| format!(" \"{p}\""))
+                    .unwrap_or_default()
+            };
             // A successful execve replaced the memory the arguments lived in: show the new argv.
             let shown = match (nr, r, pid.and_then(|p| self.procs.get(&p))) {
                 (59, Sys::Exec, Some(p)) => format!(" argv {:?}", p.argv),
@@ -1642,6 +1830,28 @@ impl<F: LinFs> LinSystem<F> {
         Sys::Blocked
     }
 
+    fn ns_node(p: &Process, abs: &str) -> Option<(NsKind, usize)> {
+        let rest = abs.strip_prefix("/proc/")?;
+        let (who, kind) = rest.split_once("/ns/")?;
+        if who != "self" && who != "thread-self" && who.parse::<Pid>().ok() != Some(p.pid) && who.parse::<Pid>().ok() != Some(p.local_pid) {
+            return None;
+        }
+        let kind = match kind {
+            "mnt" => NsKind::Mnt,
+            "user" => NsKind::User,
+            "pid" => NsKind::Pid,
+            "ipc" => NsKind::Ipc,
+            "uts" => NsKind::Uts,
+            _ => return None,
+        };
+        let id = match kind {
+            NsKind::Mnt => Rc::as_ptr(&p.mnt_ns) as usize,
+            NsKind::Pid => Rc::as_ptr(&p.child_pid_ns) as usize,
+            _ => p.pid as usize,
+        };
+        Some((kind, id))
+    }
+
     fn path_for(&mut self, p: &Process, dirfd: i32, path: &str, follow: bool) -> Result<String, i64> {
         if path.is_empty() {
             return err(ENOENT);
@@ -1654,8 +1864,19 @@ impl<F: LinFs> LinSystem<F> {
                 _ => return err(ENOTDIR),
             }
         };
-        if path.starts_with("/proc/self/") || path.starts_with("/dev/") || path.starts_with("/proc/") {
-            return Ok(normalize(&base, path));
+        let normalized = normalize(&base, path);
+        let mapped = {
+            let ns = p.mnt_ns.borrow();
+            if ns.is_empty() { None } else { Some(ns.translate(&normalized)) }
+        };
+        if let Some(mapped) = mapped {
+            if mapped.starts_with("/proc/") || mapped == "/proc" || mapped.starts_with("/dev/") || mapped.starts_with("/sys/") {
+                return Ok(mapped);
+            }
+            return resolve(&mut self.fs, "/", &mapped, follow);
+        }
+        if path.starts_with("/proc/self/") || path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") {
+            return Ok(normalized);
         }
         resolve(&mut self.fs, &base, path, follow)
     }
@@ -1675,7 +1896,16 @@ impl<F: LinFs> LinSystem<F> {
             "/proc/self/cmdline" => p.argv.iter().map(|a| format!("{a}\0")).collect(),
             "/proc/self/comm" => format!("{}\n", p.exe.rsplit('/').next().unwrap_or("")),
             "/proc/self/status" => format!("Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nThreads:\t{}\nVmSize:\t{} kB\n", p.exe.rsplit('/').next().unwrap_or(""), p.pid, p.pid, p.ppid, p.threads.len(), p.mem.mapped() / 1024),
-            "/proc/cpuinfo" => "processor\t: 0\nvendor_id\t: LoOS\nmodel name\t: x86-64 (LoOS native)\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2 syscall nx lm\n\n".into(),
+            "/proc/cpuinfo" => {
+                let mut s = String::new();
+                for c in 0..self.cpus.max(1) {
+                    s += &format!("processor\t: {c}\nvendor_id\t: LoOS\nmodel name\t: x86-64 (LoOS native)\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2 syscall nx lm\n\n");
+                }
+                s
+            }
+            "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/present" | "/sys/devices/system/cpu/possible" => {
+                format!("0-{}\n", self.cpus.max(1) - 1)
+            }
             // The resolver configuration follows the network: its DNS server, when one is attached.
             "/etc/resolv.conf" => {
                 let d = self.net.as_ref()?.dns_server()?;
@@ -1686,11 +1916,23 @@ impl<F: LinFs> LinSystem<F> {
             "/proc/self/stat" => {
                 // All 52 fields, as proc(5) lists them; libuv reads rss (24) and vsize (23).
                 let (comm, vsize, rss) = (p.exe.rsplit('/').next().unwrap_or(""), p.mem.mapped(), p.mem.resident_pages());
-                let mut f = format!("{} ({comm}) R {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 0 {vsize} {rss} 18446744073709551615", p.pid, p.ppid, p.pid, p.pid, p.threads.len());
+                let mut f = format!("{} ({comm}) R {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 0 {vsize} {rss} 18446744073709551615", p.local_pid, p.local_ppid, p.pid, p.pid, p.threads.len());
                 f += &" 0".repeat(52 - 25);
                 f + "\n"
             }
+            "/proc/self/uid_map" => "0 1000 1\n".into(),
+            "/proc/self/gid_map" => "0 1000 1\n".into(),
+            "/proc/self/setgroups" => "deny\n".into(),
             "/proc/sys/kernel/random/uuid" => "00000000-0000-4000-8000-000000000000\n".into(),
+            // Flatpak's OSTree reads the boot id; keep it stable for the life of the system.
+            "/proc/sys/kernel/random/boot_id" => "00000000-0000-4000-8000-000000000000\n".into(),
+            "/proc/sys/kernel/osrelease" => "6.1.0-loos\n".into(),
+            "/proc/sys/kernel/ostype" => "Linux\n".into(),
+            "/proc/sys/kernel/hostname" => format!("{}\n", p.hostname),
+            "/proc/sys/kernel/overflowuid" => "65534\n".into(),
+            "/proc/sys/kernel/overflowgid" => "65534\n".into(),
+            "/proc/sys/user/max_user_namespaces" => "15000\n".into(),
+            "/proc/sys/kernel/unprivileged_userns_clone" => "1\n".into(),
             _ => return None,
         };
         Some(t.into_bytes())
@@ -1703,6 +1945,10 @@ impl<F: LinFs> LinSystem<F> {
         match path {
             "/run/user/1000/wayland-0" => return Ok(Stat { ino: 17, kind: Kind::Fifo, mode: 0o777, size: 0, nlink: 1, uid: 1000, gid: 1000, mtime: 0, rdev: 0 }),
             _ => {}
+        }
+        if let Some((kind, id)) = Self::ns_node(p, path) {
+            let _ = id;
+            return Ok(Stat { ino: 14, kind: Kind::Symlink, mode: 0o777, size: kind.name().len() as u64 + 12, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 });
         }
         if self.bound_socket(path).is_some() {
             return Ok(Stat { ino: 19, kind: Kind::Socket, mode: 0o755, size: 0, nlink: 1, uid: 1000, gid: 1000, mtime: 0, rdev: 0 });
@@ -1747,6 +1993,7 @@ impl<F: LinFs> LinSystem<F> {
             "/dev/urandom" => (9, 1, 9, 0o666),
             "/dev/tty" => (11, 5, 0, 0o666),
             "/dev/console" => (12, 5, 1, 0o620),
+            "/dev/ntsync" => (14, 10, 261, 0o666),
             _ => return None,
         };
         Some(Stat { ino, kind: Kind::Char, mode, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: crate::fs::makedev(major, minor) })
@@ -1764,7 +2011,7 @@ impl<F: LinFs> LinSystem<F> {
         w(&mut b, 40, st.rdev);
         w(&mut b, 48, st.size);
         w(&mut b, 56, 4096);
-        w(&mut b, 64, st.size.div_ceil(512));
+        w(&mut b, 64, match st.kind { Kind::Dir => 8, Kind::File => st.size.div_ceil(4096).max(1) * 8, _ => 0 });
         for o in [72, 88, 104] {
             w(&mut b, o, st.mtime as u64);
         }
@@ -1781,7 +2028,7 @@ impl<F: LinFs> LinSystem<F> {
         b[28..30].copy_from_slice(&(st.st_mode() as u16).to_le_bytes());
         b[32..40].copy_from_slice(&st.ino.to_le_bytes());
         b[40..48].copy_from_slice(&st.size.to_le_bytes());
-        b[48..56].copy_from_slice(&st.size.div_ceil(512).to_le_bytes());
+        b[48..56].copy_from_slice(&(match st.kind { Kind::Dir => 8u64, Kind::File => st.size.div_ceil(4096).max(1) * 8, _ => 0 }).to_le_bytes());
         for o in [64, 80, 96, 112] {
             b[o..o + 8].copy_from_slice(&st.mtime.to_le_bytes());
         }
@@ -1796,7 +2043,7 @@ impl<F: LinFs> LinSystem<F> {
     fn proc_fd(p: &Process, abs: &str) -> Option<Result<FileRef, i64>> {
         let rest = abs.strip_prefix("/proc/")?;
         let (who, n) = rest.split_once("/fd/")?;
-        if who != "self" && who != "thread-self" && who.parse::<Pid>().ok() != Some(p.pid) {
+        if who != "self" && who != "thread-self" && who.parse::<Pid>().ok() != Some(p.pid) && who.parse::<Pid>().ok() != Some(p.local_pid) {
             return None;
         }
         Some(n.parse::<i32>().ok().and_then(|n| p.fds.get(&n)).map(|e| e.file.clone()).ok_or(ENOENT))
@@ -1813,6 +2060,9 @@ impl<F: LinFs> LinSystem<F> {
             FKind::EventFd(_) => "anon_inode:[eventfd]".into(),
             FKind::TimerFd(_) => "anon_inode:[timerfd]".into(),
             FKind::Epoll(_) => "anon_inode:[eventpoll]".into(),
+            FKind::NtSync | FKind::NtSyncObj(_) => "anon_inode:[ntsync]".into(),
+            FKind::Ns(k, id) => format!("{}:[{}]", k.name(), id),
+            FKind::Map(_) => "/proc/self/uid_map".into(),
             _ => "anon_inode:[loos]".into(),
         }
     }
@@ -1840,14 +2090,27 @@ impl<F: LinFs> LinSystem<F> {
         let acc = flags & 3;
         // /proc/self/fd: the process's open descriptors as a directory (listed by getdents64). Programs scan it to
         // close inherited descriptors; without it they fall back to closing every number up to RLIMIT_NOFILE.
-        if abs == "/proc/self/fd" || abs == "/proc/thread-self/fd" || abs.strip_prefix("/proc/").and_then(|r| r.strip_suffix("/fd")) == Some(p.pid.to_string().as_str()) {
+        let pid_fd_dir = abs.strip_prefix("/proc/").and_then(|r| r.strip_suffix("/fd")).is_some_and(|w| w == p.pid.to_string().as_str() || w == p.local_pid.to_string().as_str());
+        if abs == "/proc/self/fd" || abs == "/proc/thread-self/fd" || pid_fd_dir {
             return Ok(self.new_fd(FKind::Dir(PROC_FD_DIR.to_string()), flags));
+        }
+        if let Some((kind, id)) = Self::ns_node(p, abs) {
+            return Ok(self.new_fd(FKind::Ns(kind, id), flags));
+        }
+        if let Some(kind) = match abs {
+            "/proc/self/uid_map" => Some(MapKind::Uid),
+            "/proc/self/gid_map" => Some(MapKind::Gid),
+            "/proc/self/setgroups" => Some(MapKind::Setgroups),
+            _ => None,
+        } {
+            return Ok(self.new_fd(FKind::Map(kind), flags));
         }
         let kind = match abs {
             "/dev/null" => Some(FKind::Null),
             "/dev/zero" => Some(FKind::Zero),
             "/dev/urandom" | "/dev/random" => Some(FKind::Random),
             "/dev/tty" | "/dev/console" => Some(FKind::Tty),
+            "/dev/ntsync" => Some(FKind::NtSync),
             _ => self.generated(p, abs).map(FKind::Gen),
         };
         if let Some(k) = kind {
@@ -1990,6 +2253,18 @@ impl<F: LinFs> LinSystem<F> {
                     n
                 }
                 FKind::Null => 0,
+                FKind::Ns(_, _) => return err(EINVAL),
+                FKind::Map(k) => {
+                    let s = match k {
+                        MapKind::Uid => map_text(&p.uid_map),
+                        MapKind::Gid => map_text(&p.gid_map),
+                        MapKind::Setgroups => "deny\n".into(),
+                    };
+                    let o = (off as usize).min(s.len());
+                    let n = count.min(s.len() - o);
+                    data[..n].copy_from_slice(&s.as_bytes()[o..o + n]);
+                    n
+                }
                 FKind::Zero => count,
                 FKind::Random => {
                     drop(fb);
@@ -2077,6 +2352,8 @@ impl<F: LinFs> LinSystem<F> {
                     8
                 }
                 FKind::PipeW(_) | FKind::Sock(_) | FKind::Epoll(_) => return err(EBADF),
+                FKind::NtSync | FKind::NtSyncObj(_) => return err(EINVAL),
+                FKind::Ns(_, _) => return err(EINVAL),
                 FKind::Dir(_) => return err(EISDIR),
             };
             if at.is_none() && matches!(fb.kind, FKind::Reg(_) | FKind::Gen(_)) {
@@ -2089,9 +2366,16 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn do_write(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], f: &FileRef, buf: u64, count: u64, at: Option<u64>) -> Result<Sys, i64> {
         let count = count.min(1 << 20) as usize;
         let data = p.mem.read_vec(buf, count)?;
+        self.write_bytes(p, tid, nr, a, f, &data, at)
+    }
+
+    /// Write bytes that are already in kernel memory (sendfile, the network, a splice).
+    #[allow(clippy::too_many_arguments)]
+    fn write_bytes(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], f: &FileRef, data: &[u8], at: Option<u64>) -> Result<Sys, i64> {
         let flags = f.borrow().flags;
         let sock = if let FKind::Sock(i) = f.borrow().kind { Some(i) } else { None };
         if let Some(i) = sock {
@@ -2142,8 +2426,24 @@ impl<F: LinFs> LinSystem<F> {
             (o.off, match &o.kind {
                 FKind::Reg(path) => Some(Ok(path.clone())),
                 FKind::PipeW(i) => Some(Err(*i)),
-                FKind::Tty | FKind::Null | FKind::Zero | FKind::Random => None,
-                FKind::EventFd(i) => {
+                FKind::Map(k) => {
+                    let text = core::str::from_utf8(data).unwrap_or("");
+                    let parsed: Vec<(u32, u32, u32)> = text
+                        .lines()
+                        .filter_map(|line| {
+                            let mut it = line.split_whitespace();
+                            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                        })
+                        .collect();
+                    match k {
+                        MapKind::Uid => p.uid_map = parsed,
+                        MapKind::Gid => p.gid_map = parsed,
+                        MapKind::Setgroups => {}
+                    }
+                    drop(o);
+                    return Ok(Sys::Ret(data.len() as i64));
+                }
+                FKind::Tty | FKind::Null | FKind::Zero | FKind::Random => None,                FKind::EventFd(i) => {
                     let i = *i;
                     drop(o);
                     if data.len() < 8 {
@@ -2203,7 +2503,7 @@ impl<F: LinFs> LinSystem<F> {
             }
             None => {
                 if matches!(f.borrow().kind, FKind::Tty) {
-                    self.console_out.extend(&data);
+                    self.console_out.extend(data);
                 }
                 data.len()
             }
@@ -2287,7 +2587,40 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 ok(total)
             }
-            2 | 257 | 437 => {
+            295 | 327 | 296 | 328 => {
+                // preadv / preadv2 / pwritev / pwritev2: vectored I/O at an explicit offset, fd position kept.
+                let f = self.fd(p, a[0] as i32)?;
+                if matches!(f.borrow().kind, FKind::PipeR(_) | FKind::PipeW(_) | FKind::Tty | FKind::Sock(_)) {
+                    return err(ESPIPE);
+                }
+                if a[2] > 1024 {
+                    return err(EINVAL);
+                }
+                let (read, mut off) = (nr == 295 || nr == 327, a[3]);
+                let mut total = 0i64;
+                for i in 0..a[2] {
+                    let base = p.mem.read_u64(a[1] + i * 16)?;
+                    let len = p.mem.read_u64(a[1] + i * 16 + 8)?;
+                    let r = if read {
+                        self.do_read(p, tid, nr, a, &f, base, len, Some(off))?
+                    } else {
+                        self.do_write(p, tid, nr, a, &f, base, len, Some(off))?
+                    };
+                    match r {
+                        Sys::Ret(n) if n >= 0 => {
+                            total += n;
+                            off = off.saturating_add(n as u64);
+                            if (n as u64) < len {
+                                break;
+                            }
+                        }
+                        other if total == 0 => return Ok(other),
+                        _ => break,
+                    }
+                }
+                ok(total)
+            }
+            2 | 257 => {
                 // open / openat
                 let (dirfd, pp, fl, mode) = if nr == 2 { (AT_FDCWD, a[0], a[1], a[2]) } else { (a[0] as i32, a[1], a[2], a[3]) };
                 let path = p.mem.read_cstr(pp, 4096)?;
@@ -2296,6 +2629,35 @@ impl<F: LinFs> LinSystem<F> {
                 let f = self.open_path(p, &abs, fl, mode as u32)?;
                 let fd = self.alloc_fd(p, 0)?;
                 p.fds.insert(fd, FdEnt { file: f, cloexec: fl & 0o2000000 != 0 });
+                ok(fd as i64)
+            }
+            437 => {
+                // openat2(dirfd, path, struct open_how { u64 flags, u64 mode, u64 resolve }, size)
+                let size = a[3] as usize;
+                if size < 24 {
+                    return err(EINVAL);
+                }
+                let fl = p.mem.read_u64(a[2])?;
+                let mode = p.mem.read_u64(a[2] + 8)?;
+                let resolve = p.mem.read_u64(a[2] + 16)?;
+                // RESOLVE_* changes path confinement; the LoOS VFS has no such confinement model.
+                if fl > u32::MAX as u64 || mode > u32::MAX as u64 || resolve != 0 {
+                    return err(EINVAL);
+                }
+                let path = p.mem.read_cstr(a[1], 4096)?;
+                let abs = self.path_for(p, a[0] as i32, &path, fl as u32 & 0o400000 == 0)?;
+                let f = self.open_path(p, &abs, fl as u32, mode as u32)?;
+                let fd = self.alloc_fd(p, 0)?;
+                p.fds.insert(fd, FdEnt { file: f, cloexec: fl as u32 & 0o2000000 != 0 });
+                ok(fd as i64)
+            }
+            85 => {
+                // creat(path, mode): Open with O_CREAT|O_WRONLY|O_TRUNC.
+                let path = p.mem.read_cstr(a[0], 4096)?;
+                let abs = self.path_for(p, AT_FDCWD, &path, true)?;
+                let f = self.open_path(p, &abs, 0o1 | 0o100 | 0o1000, a[1] as u32)?;
+                let fd = self.alloc_fd(p, 0)?;
+                p.fds.insert(fd, FdEnt { file: f, cloexec: false });
                 ok(fd as i64)
             }
             3 => {
@@ -2333,6 +2695,7 @@ impl<F: LinFs> LinSystem<F> {
                             FKind::Reg(x) | FKind::Dir(x) => Ok(x.clone()),
                             FKind::Gen(d) => Err(Stat { ino: 7, kind: Kind::File, mode: 0o444, size: d.len() as u64, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
                             FKind::PipeR(_) | FKind::PipeW(_) | FKind::Sock(_) | FKind::EventFd(_) | FKind::Epoll(_) => Err(Stat { ino: 13, kind: Kind::Fifo, mode: 0o600, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
+                            FKind::NtSync | FKind::NtSyncObj(_) => Err(Self::device_stat("/dev/ntsync").unwrap()),
                             FKind::Null => Err(Self::device_stat("/dev/null").unwrap()),
                             FKind::Zero => Err(Self::device_stat("/dev/zero").unwrap()),
                             FKind::Random => Err(Self::device_stat("/dev/urandom").unwrap()),
@@ -2575,6 +2938,152 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 ok(0)
             }
+            27 => {
+                // mincore(addr, length, vec): one status byte per page, bit 0 = resident.
+                if a[0] % PAGE != 0 || a[1] == 0 {
+                    return err(EINVAL);
+                }
+                let pages = ceil(a[1]) / PAGE;
+                if pages > (1 << 22) {
+                    return err(ENOMEM);
+                }
+                let mut vec = vec![0u8; pages as usize];
+                for (i, b) in vec.iter_mut().enumerate() {
+                    if p.mem.prot_at(a[0] + i as u64 * PAGE).is_some() {
+                        *b = 1;
+                    }
+                }
+                p.mem.write(a[2], &vec)?;
+                ok(0)
+            }
+            40 => self.sys_sendfile(p, tid, nr, a),
+            326 => self.sys_copy_file_range(p, tid, nr, a),
+            203 => {
+                // sched_setaffinity(pid, len, mask): the kernel is single-CPU, so CPU 0 must be in the set.
+                if a[1] < 8 || a[1] > 1024 {
+                    return err(EINVAL);
+                }
+                let mask = p.mem.read_u64(a[2])?;
+                let n = self.cpus.clamp(1, 64);
+                let allowed = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                if mask == 0 || mask & !allowed != 0 {
+                    return err(EINVAL);
+                }
+                ok(0)
+            }
+            148 => {
+                // sched_rr_get_interval(pid, timespec *): SCHED_OTHER has no round-robin interval.
+                if a[1] != 0 {
+                    p.mem.write(a[1], &[0u8; 16])?;
+                }
+                ok(0)
+            }
+            314 => {
+                // sched_setattr(pid, attr, flags): only SCHED_OTHER (0) exists.
+                if p.mem.read_u32(a[1])? < 48 || p.mem.read_u32(a[1] + 4)? != 0 {
+                    return err(EINVAL);
+                }
+                ok(0)
+            }
+            315 => {
+                // sched_getattr(pid, attr, size, flags)
+                if a[2] < 48 {
+                    return err(EINVAL);
+                }
+                let n = a[2].min(56) as usize;
+                let mut b = vec![0u8; n];
+                b[0..4].copy_from_slice(&48u32.to_le_bytes()); // sched_policy = SCHED_OTHER, nice = 0
+                p.mem.write(a[1], &b)?;
+                ok(0)
+            }
+            309 => {
+                // getcpu(cpu *, node *, tcache)
+                if a[0] != 0 {
+                    p.mem.write_u32(a[0], 0)?;
+                }
+                if a[1] != 0 {
+                    p.mem.write_u32(a[1], 0)?;
+                }
+                ok(0)
+            }
+            324 => {
+                // membarrier(cmd, flags, cpu, ...): one CPU, so the barriers are the syscall boundary itself.
+                match a[0] {
+                    0 => ok(0x2 | 0x8 | 0x10), // QUERY: GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED
+                    0x2 | 0x8 | 0x10 => ok(0),
+                    _ => err(EINVAL),
+                }
+            }
+            325 => ok(0), // mlock2: every page is already resident and unpaged
+            274 => {
+                // get_robust_list(pid, head **, len *)
+                let t = self.threads.get(&tid).ok_or(ESRCH)?;
+                if a[1] != 0 {
+                    p.mem.write_u64(a[1], t.robust)?;
+                }
+                if a[2] != 0 {
+                    p.mem.write_u64(a[2], 24)?;
+                }
+                ok(0)
+            }
+            187 => ok(0), // readahead: all files are memory-backed
+            162 => {
+                // sync: write back every shared mapping of every process.
+                self.sync_maps(p, 0, u64::MAX);
+                let pids: Vec<Pid> = self.procs.keys().copied().collect();
+                for pid in pids {
+                    if let Some(mut q) = self.procs.remove(&pid) {
+                        self.sync_maps(&mut q, 0, u64::MAX);
+                        self.procs.insert(pid, q);
+                    }
+                }
+                ok(0)
+            }
+            227 | 164 => err(EPERM), // clock_settime / settimeofday: no CAP_SYS_TIME
+            132 | 235 => {
+                // utime / utimes: timestamps live in the VFS policy, not per file; the target must exist.
+                let path = p.mem.read_cstr(a[0], 4096)?;
+                let abs = self.path_for(p, AT_FDCWD, &path, true)?;
+                self.stat_abs(p, &abs)?;
+                ok(0)
+            }
+            135 => {
+                // personality(PER_LINUX) and the query form are accepted; nothing else is modelled.
+                if a[0] == 0xffff_ffff || a[0] == 0 {
+                    ok(0)
+                } else {
+                    err(EINVAL)
+                }
+            }
+            115 => {
+                // getgroups: one supplementary group (the caller's).
+                if a[0] == 0 {
+                    return ok(1);
+                }
+                if a[0] < 1 {
+                    return err(EINVAL);
+                }
+                p.mem.write_u32(a[1], p.gid)?;
+                ok(1)
+            }
+            116 => ok(0), // setgroups: accepted; the map governs the real group ids
+            117 | 119 => {
+                if p.userns {
+                    if nr == 117 {
+                        if a[0] != u32::MAX as u64 { p.uid = a[0] as u32; }
+                    } else if a[0] != u32::MAX as u64 {
+                        p.gid = a[0] as u32;
+                    }
+                }
+                ok(0)
+            }
+            122 | 123 => {
+                let old = if nr == 122 { p.uid } else { p.gid };
+                if p.userns {
+                    if nr == 122 { p.uid = a[0] as u32 } else { p.gid = a[0] as u32 }
+                }
+                ok(old as i64)
+            }
             149 | 150 | 151 | 152 | 153 => ok(0), // mlock*, munlock*
             13 => {
                 // rt_sigaction(sig, act, oact, size)
@@ -2690,6 +3199,17 @@ impl<F: LinFs> LinSystem<F> {
             16 => {
                 // ioctl
                 let f = self.fd(p, a[0] as i32)?;
+                let nt = {
+                    let b = f.borrow();
+                    match &b.kind {
+                        FKind::NtSync => Some(None),
+                        FKind::NtSyncObj(id) => Some(Some(*id)),
+                        _ => None,
+                    }
+                };
+                if let Some(obj) = nt {
+                    return self.ntsync_ioctl(p, tid, nr, a, obj);
+                }
                 let tty = matches!(f.borrow().kind, FKind::Tty);
                 match a[1] {
                     0x5401 if tty => {
@@ -2907,6 +3427,8 @@ impl<F: LinFs> LinSystem<F> {
                 let abs = self.path_for(p, dirfd, &path, false)?;
                 let t = if abs == "/proc/self/exe" {
                     p.exe.clone()
+                } else if let Some((k, id)) = Self::ns_node(p, &abs) {
+                    format!("{}:[{}]", k.name(), id)
                 } else if let Some(f) = Self::proc_fd(p, &abs) {
                     Self::fd_link(&f?)
                 } else {
@@ -2966,18 +3488,23 @@ impl<F: LinFs> LinSystem<F> {
                 ok(0)
             }
             // sched_get_priority_max / _min: SCHED_FIFO and SCHED_RR use 1..99, the others only 0.
-            // capget(header, data): every process runs as root with all capabilities (v3: two 32-bit sets).
+            // capget(header, data): a non-root user has no capabilities. Reporting the full set
+            // makes bubblewrap think a non-setuid binary was given file capabilities and refuse
+            // to start. Inside a user namespace (uid 0) the same sets are what bwrap expects.
             125 => {
                 p.mem.write_u32(a[0], 0x2008_0522)?; // _LINUX_CAPABILITY_VERSION_3
                 if a[1] != 0 {
-                    let set = [u32::MAX, u32::MAX, 0, 0x1ff, 0x1ff, 0];
-                    for (k, word) in [set[0], set[1], set[2], set[3], set[4], set[5]].iter().enumerate() {
+                    let (eff, prm) = if p.userns { (u32::MAX, u32::MAX) } else { (0, 0) };
+                    for (k, word) in [eff, prm, 0, 0, 0, 0].iter().enumerate() {
                         p.mem.write_u32(a[1] + k as u64 * 4, *word)?;
                     }
                 }
                 ok(0)
             }
-            126 => ok(0), // capset: accepted
+            126 => {
+                // capset: dropping capabilities is a no-op in this model.
+                ok(0)
+            }
             // getpriority returns 20 - nice (every process runs at nice 0); setpriority is accepted.
             140 => ok(20),
             141 => ok(0),
@@ -3026,11 +3553,14 @@ impl<F: LinFs> LinSystem<F> {
                 self.cache_invalidate(&path);
                 ok(0)
             }
-            90 | 268 => {
-                // chmod(path, mode) / fchmodat(dirfd, path, mode, flags)
-                let (d, pp, m) = if nr == 90 { (AT_FDCWD, a[0], a[1]) } else { (a[0] as i32, a[1], a[2]) };
+            90 | 268 | 452 => {
+                // chmod(path, mode) / fchmodat(dirfd, path, mode, flags) / fchmodat2(...)
+                let (d, pp, m, fl) = match nr {
+                    90 => (AT_FDCWD, a[0], a[1], 0),
+                    _ => (a[0] as i32, a[1], a[2], a[3]),
+                };
                 let path = p.mem.read_cstr(pp, 4096)?;
-                let abs = self.path_for(p, d, &path, true)?;
+                let abs = self.path_for(p, d, &path, fl & 0x100 == 0)?;
                 if self.bound_socket(&abs).is_some() {
                     return ok(0);
                 }
@@ -3076,20 +3606,32 @@ impl<F: LinFs> LinSystem<F> {
             }
             310 | 311 => self.process_vm(p, nr == 311, a),
             // identity
-            39 | 186 => ok(if nr == 39 { p.pid } else { tid } as i64),
-            110 => ok(p.ppid as i64),
-            102 | 104 | 107 | 108 => ok(crate::fs::USER_ID as i64), // get[e]uid / get[e]gid
-            105 | 106 | 113 | 114 => ok(0), // set*id: already that user
-            111 | 121 | 112 | 124 => ok(p.pid as i64),
+            39 | 186 => ok(if nr == 39 { p.local_pid } else { tid } as i64),
+            110 => ok(p.local_ppid as i64),
+            102 | 104 | 107 | 108 => ok(if nr == 102 || nr == 107 { p.uid } else { p.gid } as i64), // get[e]uid / get[e]gid
+            105 | 106 | 113 | 114 => {
+                // set*id: inside a user namespace the mapped ids are ours.
+                if p.userns {
+                    match nr { 105 | 113 => p.uid = a[0] as u32, _ => p.gid = a[0] as u32 }
+                }
+                ok(0)
+            }
+            111 | 121 | 112 | 124 => ok(p.local_pid as i64),
             95 => {
                 let old = p.umask;
                 p.umask = a[0] as u32 & 0o777;
                 ok(old as i64)
             }
+            170 => {
+                // sethostname
+                let host = p.mem.read_cstr(a[0], a[1].min(64) as usize)?;
+                p.hostname = host;
+                ok(0)
+            }
             63 => {
                 // uname
                 let mut b = vec![0u8; 390];
-                for (i, s) in ["Linux", "loos", "6.1.0-loos", "#1 SMP LoOS", "x86_64", "(none)"].iter().enumerate() {
+                for (i, s) in ["Linux", p.hostname.as_str(), "6.1.0-loos", "#1 SMP LoOS", "x86_64", "(none)"].iter().enumerate() {
                     b[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
                 }
                 p.mem.write(a[0], &b)?;
@@ -3179,11 +3721,13 @@ impl<F: LinFs> LinSystem<F> {
             }
             24 => ok(0), // sched_yield
             204 => {
-                // sched_getaffinity
+                // sched_getaffinity: report the CPUs the Linux scheduler can actually use.
                 if a[1] < 8 {
                     return err(EINVAL);
                 }
-                p.mem.write_u64(a[2], 1)?;
+                let n = self.cpus.clamp(1, 64);
+                let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                p.mem.write_u64(a[2], mask)?;
                 ok(8)
             }
             318 => {
@@ -3216,7 +3760,40 @@ impl<F: LinFs> LinSystem<F> {
                 self.threads.get_mut(&tid).unwrap().robust = a[0];
                 ok(0)
             }
-            334 | 435 => err(ENOSYS), // rseq, clone3 → glibc falls back to clone
+            334 => err(ENOSYS), // rseq → glibc falls back to its own CPU-id tracking
+            449 => self.sys_futex_waitv(p, tid, nr, a),
+            454 => {
+                // futex_wake(uaddr, mask, nr_wake, flags): the mask only selects FUTEX2 waiter bits, which
+                // this layer does not model (no FUTEX2_NUMA); every waiter on the word is eligible.
+                let op = if a[3] & 0x80 != 0 { 128 } else { 0 }; // FUTEX2_PRIVATE
+                let key = Self::futex_key(&p.mem, op, a[0], p.pid);
+                Ok(Sys::Ret(self.futex_wake(key.0, key.1, a[2] as usize) as i64))
+            }
+            455 => {
+                // futex_wait(uaddr, val, mask, flags, timeout, clockid): the single-futex form of futex_waitv.
+                let (val, mask, flags) = (a[1], a[2], a[3]);
+                if mask == 0 {
+                    return err(EINVAL);
+                }
+                let op = if flags & 0x80 != 0 { 128 } else { 0 };
+                if p.mem.read_u32(a[0])? as u64 != val & 0xffff_ffff {
+                    return err(EAGAIN);
+                }
+                let key = Self::futex_key(&p.mem, op, a[0], p.pid);
+                let deadline = if a[4] == 0 {
+                    None
+                } else {
+                    let ns = Self::timespec(&mut p.mem, a[4])?;
+                    Some(if a[5] == 0 { ns.saturating_sub(self.epoch_base_s * 1_000_000_000) } else { self.now_ns.saturating_add(ns) })
+                };
+                Ok(self.block(tid, Wait::Futex(key.0, key.1), nr, a, deadline, false))
+            }
+            435 => self.sys_clone3(p, tid, a),
+            272 => self.sys_unshare(p, a[0]),
+            165 => self.sys_mount(p, a),
+            166 => self.sys_umount2(p, a),
+            155 => self.sys_pivot_root(p, a),
+            308 => self.sys_setns(p, a),
             202 => self.sys_futex(p, tid, nr, a),
             56 => self.sys_clone(p, tid, a),
             57 => self.sys_clone(p, tid, [17, 0, 0, 0, 0, 0]),
@@ -3685,7 +4262,10 @@ impl<F: LinFs> LinSystem<F> {
                 let any = Self::inet_key(&key).ok().map(|(_, port)| format!("inet:0.0.0.0:{port}"));
                 let found = |k: &str| self.socks.iter().position(|s| s.listening && !s.closed && s.key.as_deref() == Some(k));
                 let Some(l) = found(&key).or_else(|| any.as_deref().and_then(found)) else {
-                    return err(111); // ECONNREFUSED
+                    // Linux distinguishes a missing socket file (ENOENT) from one that exists
+                    // with no listener (ECONNREFUSED); GLib relies on that to fall back when
+                    // there is no session bus.
+                    return err(if key.starts_with("unix:") { ENOENT } else { 111 });
                 };
                 if self.socks[l].backlog.len() >= 128 {
                     return err(111);
@@ -3862,7 +4442,7 @@ impl<F: LinFs> LinSystem<F> {
         let status = (code & 0xff) << 8;
         if group || p.threads.len() == 1 {
             // exit_process re-inserts the zombie; take our own copy out of the way.
-            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7) });
+            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() });
             let pid = dead.pid;
             dead.exit = None;
             self.procs.insert(pid, dead);
@@ -3871,6 +4451,8 @@ impl<F: LinFs> LinSystem<F> {
         }
         let th = self.threads.remove(&tid).ok_or(ESRCH)?;
         p.threads.retain(|&t| t != tid);
+        self.futex_sets.retain(|_, (t, _)| *t != tid);
+        self.ntsync_waits.retain(|_, w| w.tid != tid);
         if th.clear_tid != 0 && p.mem.write_u32(th.clear_tid, 0).is_ok() {
             self.futex_wake(p.pid, th.clear_tid, 1);
         }
@@ -3941,6 +4523,207 @@ impl<F: LinFs> LinSystem<F> {
             }
         }
         (pid, addr)
+    }
+
+    /// `/dev/ntsync`: object creation on the device fd, object ioctls on child fds, and multi-object waits.
+    fn ntsync_ioctl(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], obj: Option<u32>) -> Result<Sys, i64> {
+        match obj {
+            None => match a[1] {
+                ntsync::CREATE_SEM => {
+                    let (count, max) = (p.mem.read_u32(a[2])?, p.mem.read_u32(a[2] + 4)?);
+                    let id = self.ntsync.create_sem(count, max)?;
+                    self.ntsync_fd(p, id)
+                }
+                ntsync::CREATE_MUTEX => {
+                    let (owner, count) = (p.mem.read_u32(a[2])?, p.mem.read_u32(a[2] + 4)?);
+                    let id = self.ntsync.create_mutex(owner, count)?;
+                    self.ntsync_fd(p, id)
+                }
+                ntsync::CREATE_EVENT => {
+                    let (manual, signaled) = (p.mem.read_u32(a[2])?, p.mem.read_u32(a[2] + 4)?);
+                    let id = self.ntsync.create_event(manual != 0, signaled != 0);
+                    self.ntsync_fd(p, id)
+                }
+                ntsync::WAIT_ANY | ntsync::WAIT_ALL => self.ntsync_wait(p, tid, nr, a, a[1] == ntsync::WAIT_ALL),
+                _ => err(ENOTTY),
+            },
+            Some(id) => match a[1] {
+                ntsync::SEM_RELEASE => {
+                    let count = p.mem.read_u32(a[2])?;
+                    let prev = self.ntsync.sem_release(id, count)?;
+                    p.mem.write_u32(a[2], prev)?;
+                    self.ntsync_wake(p);
+                    Ok(Sys::Ret(0))
+                }
+                ntsync::SEM_READ => {
+                    let (count, max) = self.ntsync.sem_read(id).ok_or(EINVAL)?;
+                    p.mem.write_u32(a[2], count)?;
+                    p.mem.write_u32(a[2] + 4, max)?;
+                    Ok(Sys::Ret(0))
+                }
+                ntsync::MUTEX_UNLOCK => {
+                    let owner = p.mem.read_u32(a[2])?;
+                    let prev = self.ntsync.mutex_unlock(id, owner)?;
+                    p.mem.write_u32(a[2] + 4, prev)?;
+                    self.ntsync_wake(p);
+                    Ok(Sys::Ret(0))
+                }
+                ntsync::MUTEX_KILL => {
+                    let owner = p.mem.read_u32(a[2])?;
+                    self.ntsync.mutex_kill(id, owner)?;
+                    self.ntsync_wake(p);
+                    Ok(Sys::Ret(0))
+                }
+                ntsync::MUTEX_READ => {
+                    let (owner, count, dead) = self.ntsync.mutex_read(id).ok_or(EINVAL)?;
+                    p.mem.write_u32(a[2], owner)?;
+                    p.mem.write_u32(a[2] + 4, count)?;
+                    if dead { Ok(Sys::Ret(-EOWNERDEAD)) } else { Ok(Sys::Ret(0)) }
+                }
+                ntsync::EVENT_SET | ntsync::EVENT_PULSE | ntsync::EVENT_RESET => {
+                    let prev = match a[1] {
+                        ntsync::EVENT_SET => self.ntsync.event_set(id),
+                        ntsync::EVENT_PULSE => self.ntsync.event_pulse(id),
+                        _ => self.ntsync.event_reset(id),
+                    }
+                    .ok_or(EINVAL)?;
+                    if a[1] != ntsync::EVENT_RESET {
+                        self.ntsync_wake(p);
+                    }
+                    if a[1] == ntsync::EVENT_PULSE {
+                        self.ntsync.event_pulse_finish(id);
+                    }
+                    p.mem.write_u32(a[2], prev)?;
+                    Ok(Sys::Ret(0))
+                }
+                ntsync::EVENT_READ => {
+                    let (manual, signaled) = self.ntsync.event_read(id).ok_or(EINVAL)?;
+                    p.mem.write_u32(a[2], manual)?;
+                    p.mem.write_u32(a[2] + 4, signaled)?;
+                    Ok(Sys::Ret(0))
+                }
+                _ => err(ENOTTY),
+            },
+        }
+    }
+
+    /// Make a process descriptor for a freshly created ntsync object.
+    fn ntsync_fd(&mut self, p: &mut Process, id: u32) -> Result<Sys, i64> {
+        if self.ntsync.len() == 1 {
+            self.diag += "lin: ntsync: Wine created NT objects (kernel fast sync)\n";
+        }
+        let fd = self.alloc_fd(p, 0)?;
+        p.fds.insert(fd, FdEnt { file: self.new_fd(FKind::NtSyncObj(id), 2), cloexec: true });
+        Ok(Sys::Ret(fd as i64))
+    }
+
+    /// Try to complete `ids` (plus an optional alert event) for `owner`; `Some((index, abandoned))`.
+    fn ntsync_attempt(&mut self, ids: &[u32], alert: Option<u32>, all: bool, owner: u32) -> Option<(usize, bool)> {
+        if all {
+            if let Some((_, dead)) = self.ntsync.acquire_all(ids, owner) {
+                return Some((0, dead));
+            }
+            if let Some(a) = alert {
+                if let Some((_, dead)) = self.ntsync.acquire_any(&[a], owner) {
+                    return Some((ids.len(), dead));
+                }
+            }
+            None
+        } else {
+            let mut wait = ids.to_vec();
+            if let Some(a) = alert {
+                wait.push(a);
+            }
+            self.ntsync.acquire_any(&wait, owner)
+        }
+    }
+
+    /// `NTSYNC_IOC_WAIT_ANY` / `WAIT_ALL`.
+    fn ntsync_wait(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], all: bool) -> Result<Sys, i64> {
+        let ap = a[2];
+        let timeout = p.mem.read_u64(ap)?;
+        let objs = p.mem.read_u64(ap + 8)?;
+        let count = p.mem.read_u32(ap + 16)?;
+        let flags = p.mem.read_u32(ap + 24)?;
+        let owner = p.mem.read_u32(ap + 28)?;
+        let alert_fd = p.mem.read_u32(ap + 32)?;
+        let pad = p.mem.read_u32(ap + 36)?;
+        if pad != 0 || flags & !ntsync::WAIT_REALTIME != 0 || count > ntsync::MAX_WAIT || owner == 0 {
+            return err(EINVAL);
+        }
+        if all && count == 0 {
+            p.mem.write_u32(ap + 20, 0)?;
+            return Ok(Sys::Ret(0));
+        }
+        let mut ids = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let fd = p.mem.read_u32(objs + i as u64 * 4)? as i32;
+            let f = self.fd(p, fd)?;
+            let id = match &f.borrow().kind {
+                FKind::NtSyncObj(id) => *id,
+                _ => return err(EINVAL),
+            };
+            if all && ids.contains(&id) {
+                return err(EINVAL); // WAIT_ALL requires distinct objects
+            }
+            ids.push(id);
+        }
+        let alert = if alert_fd != 0 {
+            let f = self.fd(p, alert_fd as i32)?;
+            let id = {
+                let b = f.borrow();
+                match &b.kind {
+                    FKind::NtSyncObj(id) => *id,
+                    _ => return err(EINVAL),
+                }
+            };
+            Some(id)
+        } else {
+            None
+        };
+        if let Some((index, dead)) = self.ntsync_attempt(&ids, alert, all, owner) {
+            p.mem.write_u32(ap + 20, index as u32)?;
+            return Ok(Sys::Ret(if dead { -EOWNERDEAD } else { 0 }));
+        }
+        // Wine passes an absolute CLOCK_MONOTONIC value, or an absolute CLOCK_REALTIME one with the flag.
+        let deadline = if timeout == u64::MAX {
+            None
+        } else if flags & ntsync::WAIT_REALTIME != 0 {
+            Some(timeout.saturating_sub(self.epoch_base_s.saturating_mul(1_000_000_000)))
+        } else {
+            Some(timeout)
+        };
+        let id = self.next_ntsync_wait;
+        self.next_ntsync_wait = self.next_ntsync_wait.wrapping_add(1).max(1);
+        self.ntsync_waits.insert(id, NtWait { tid, args: ap, ids, alert, all, owner });
+        Ok(self.block(tid, Wait::NtSync(id), nr, a, deadline, false))
+    }
+
+    /// A synchronization object changed: complete every waiter that can now proceed.
+    fn ntsync_wake(&mut self, p: &mut Process) {
+        let waits: Vec<u64> = self.ntsync_waits.keys().copied().collect();
+        for wid in waits {
+            let Some(w) = self.ntsync_waits.get(&wid) else { continue };
+            let (tid, args, ids, alert, all, owner) = (w.tid, w.args, w.ids.clone(), w.alert, w.all, w.owner);
+            let Some((index, dead)) = self.ntsync_attempt(&ids, alert, all, owner) else { continue };
+            self.ntsync_waits.remove(&wid);
+            let pid = self.threads.get(&tid).map(|t| t.pid);
+            let wrote = if pid == Some(p.pid) {
+                p.mem.write_u32(args + 20, index as u32).is_ok()
+            } else {
+                pid.and_then(|pid| self.procs.get_mut(&pid)).is_some_and(|q| q.mem.write_u32(args + 20, index as u32).is_ok())
+            };
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = TState::Runnable;
+                t.regs.rax = if !wrote {
+                    (-EFAULT) as u64
+                } else if dead {
+                    (-EOWNERDEAD) as u64
+                } else {
+                    0
+                };
+            }
+        }
     }
 
     fn sys_futex(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
@@ -4016,6 +4799,308 @@ impl<F: LinFs> LinSystem<F> {
         }
     }
 
+    /// `futex_waitv`: block until one of up to 128 futex words is woken (Wine/Proton's fast sync path).
+    fn sys_futex_waitv(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        let (list, count, flags, timeout, clockid) = (a[0], a[1], a[2], a[3], a[4]);
+        if count == 0 || count > 128 || flags != 0 || clockid > 1 {
+            return err(EINVAL);
+        }
+        let mut keys = Vec::new();
+        for i in 0..count {
+            let e = list + i * 24;
+            let val = p.mem.read_u64(e)?;
+            let uaddr = p.mem.read_u64(e + 8)?;
+            let wflags = p.mem.read_u32(e + 16)?;
+            let reserved = p.mem.read_u32(e + 20)?;
+            // FUTEX2 flags carry the word size (bits 0..1) and FUTEX2_PRIVATE (0x80). Only 32-bit words
+            // and no FUTEX2_NUMA are modelled; unknown/reserved bits are rejected as Linux does.
+            let size = wflags & 0x03;
+            if reserved != 0 || uaddr % 4 != 0 || wflags & !(0x80 | 0x03) != 0 || (size != 0 && size != 2) {
+                return err(EINVAL);
+            }
+            if p.mem.read_u32(uaddr)? as u64 != val & 0xffff_ffff {
+                return err(EAGAIN);
+            }
+            keys.push(Self::futex_key(&p.mem, wflags & 0x80, uaddr, p.pid));
+        }
+        let deadline = if timeout == 0 {
+            None
+        } else {
+            let ns = Self::timespec(&mut p.mem, timeout)?;
+            Some(if clockid == 0 { ns.saturating_sub(self.epoch_base_s * 1_000_000_000) } else { self.now_ns.saturating_add(ns) })
+        };
+        let id = self.next_futex_set;
+        self.next_futex_set = self.next_futex_set.wrapping_add(1).max(1);
+        self.futex_sets.insert(id, (tid, keys));
+        Ok(self.block(tid, Wait::FutexSet(id), nr, a, deadline, false))
+    }
+
+    /// `clone3`: the extensible clone. The common glibc/Wine thread path maps exactly onto [`Self::sys_clone`].
+    fn sys_unshare(&mut self, p: &mut Process, flags: u64) -> Result<Sys, i64> {
+        const NEWNS: u64 = 0x2_0000;
+        const NEWUSER: u64 = 0x1000_0000;
+        const NEWUTS: u64 = 0x0400_0000;
+        const NEWIPC: u64 = 0x0800_0000;
+        const NEWPID: u64 = 0x2000_0000;
+        if flags & !(NEWNS | NEWUSER | NEWUTS | NEWIPC | NEWPID) != 0 {
+            return err(EINVAL);
+        }
+        if flags & NEWNS != 0 {
+            let copy = (*p.mnt_ns.borrow()).clone();
+            let ns = Rc::new(RefCell::new(copy));
+            self.ns_reg.insert(Rc::as_ptr(&ns) as usize, ns.clone());
+            p.mnt_ns = ns;
+        }
+        if flags & NEWPID != 0 {
+            // Linux applies a new PID namespace to the caller's *children*: the caller keeps
+            // its pid, and the next child is PID 1 in the new namespace.
+            let ns = Rc::new(RefCell::new(PidNs::default()));
+            self.pid_ns_reg.insert(Rc::as_ptr(&ns) as usize, ns.clone());
+            p.child_pid_ns = ns;
+        }
+        if flags & NEWUSER != 0 {
+            // bwrap writes uid_map/gid_map; getuid/getgid then report 0 inside the namespace.
+            p.userns = true;
+            p.uid = 0;
+            p.gid = 0;
+        }
+        Ok(Sys::Ret(0))
+    }
+
+    fn sys_mount(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        const MS_RDONLY: u64 = 1;
+        const MS_REMOUNT: u64 = 0x20;
+        const MS_BIND: u64 = 0x1000;
+        const MS_REC: u64 = 0x4000;
+        let target = p.mem.read_cstr(a[1], 4096)?;
+        let fstype = p.mem.read_cstr(a[2], 256)?;
+        let flags = a[3];
+        let source = if a[0] == 0 { String::new() } else { p.mem.read_cstr(a[0], 4096)? };
+        if flags & MS_REMOUNT != 0 {
+            return Ok(Sys::Ret(0));
+        }
+        let target_ns = normalize(&p.cwd, &target);
+        if flags & MS_BIND != 0 || fstype.is_empty() || fstype == "none" {
+            if source.is_empty() {
+                return err(EINVAL);
+            }
+            let src = self.path_for(p, AT_FDCWD, &source, false)?;
+            let st = self.fs.lstat(&src)?;
+            if flags & MS_REC == 0 && st.kind == Kind::Symlink {
+                return err(EINVAL);
+            }
+            p.mnt_ns.borrow_mut().set(&target_ns, &src, "bind", flags);
+            return Ok(Sys::Ret(0));
+        }
+        match fstype.as_str() {
+            "tmpfs" => {
+                let stage = {
+                    let mut ns = p.mnt_ns.borrow_mut();
+                    let n = ns.next_stage;
+                    ns.next_stage += 1;
+                    format!("/run/loos-mnt/{n}")
+                };
+                let _ = self.fs.mkdir("/run/loos-mnt", 0o755);
+                self.fs.mkdir(&stage, 0o755)?;
+                if self.fs.lstat(&target_ns).is_err() {
+                    self.fs.mkdir(&target_ns, 0o755)?;
+                }
+                p.mnt_ns.borrow_mut().set(&target_ns, &stage, "tmpfs", flags | MS_RDONLY & 0);
+                Ok(Sys::Ret(0))
+            }
+            "proc" => {
+                p.mnt_ns.borrow_mut().set(&target_ns, "/proc", "proc", flags);
+                Ok(Sys::Ret(0))
+            }
+            "devtmpfs" | "dev" => {
+                p.mnt_ns.borrow_mut().set(&target_ns, "/dev", "devtmpfs", flags);
+                Ok(Sys::Ret(0))
+            }
+            "sysfs" => {
+                p.mnt_ns.borrow_mut().set(&target_ns, "/sys", "sysfs", flags);
+                Ok(Sys::Ret(0))
+            }
+            _ => err(ENOSYS),
+        }
+    }
+
+    fn sys_umount2(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        let target = p.mem.read_cstr(a[0], 4096)?;
+        let target = normalize(&p.cwd, &target);
+        if p.mnt_ns.borrow_mut().remove(&target) {
+            Ok(Sys::Ret(0))
+        } else {
+            err(EINVAL)
+        }
+    }
+
+    fn sys_pivot_root(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        let new_root = p.mem.read_cstr(a[0], 4096)?;
+        let put_old = p.mem.read_cstr(a[1], 4096)?;
+        let new_root = self.path_for(p, AT_FDCWD, &new_root, true)?;
+        self.fs.lstat(&new_root)?;
+        let old_root = p.mnt_ns.borrow().translate("/");
+        let put = normalize(&p.cwd, &put_old);
+        let mut ns = p.mnt_ns.borrow_mut();
+        ns.set("/", &new_root, "bind", 0);
+        ns.set(&put, &old_root, "bind", 0);
+        drop(ns);
+        p.cwd = "/".into();
+        Ok(Sys::Ret(0))
+    }
+
+    fn sys_setns(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        let f = self.fd(p, a[0] as i32)?;
+        let (kind, id) = match &f.borrow().kind {
+            FKind::Ns(k, id) => (*k, *id),
+            _ => return err(EINVAL),
+        };
+        if a[1] != 0 && a[1] != kind.flag() {
+            return err(EINVAL);
+        }
+        match kind {
+            NsKind::Mnt => {
+                let ns = self.ns_reg.get(&id).cloned().ok_or(EINVAL)?;
+                p.mnt_ns = ns;
+            }
+            NsKind::Pid => {
+                let ns = self.pid_ns_reg.get(&id).cloned().ok_or(EINVAL)?;
+                // setns(CLONE_NEWPID) applies to the caller's next child, like unshare.
+                p.child_pid_ns = ns;
+            }
+            NsKind::User => {
+                p.userns = true;
+                p.uid = 0;
+                p.gid = 0;
+            }
+            // IPC/UTS switching is accepted once the corresponding namespace state exists.
+            NsKind::Ipc | NsKind::Uts => {}
+        }
+        Ok(Sys::Ret(0))
+    }
+
+    fn sys_clone3(&mut self, p: &mut Process, tid: Pid, a: [u64; 6]) -> Result<Sys, i64> {
+        let (base, size) = (a[0], a[1] as usize);
+        if size < 64 {
+            return err(EINVAL);
+        }
+        let flags = p.mem.read_u64(base)?;
+        let _pidfd = p.mem.read_u64(base + 8)?;
+        let child_tid = p.mem.read_u64(base + 16)?;
+        let parent_tid = p.mem.read_u64(base + 24)?;
+        let exit_signal = p.mem.read_u64(base + 32)?;
+        let stack = p.mem.read_u64(base + 40)?;
+        let stack_size = p.mem.read_u64(base + 48)?;
+        let tls = p.mem.read_u64(base + 56)?;
+        // set_tid (a PID namespace request) is not supported; neither is returning a pidfd yet.
+        if size >= 72 && p.mem.read_u64(base + 64)? != 0 {
+            return err(EINVAL);
+        }
+        if size >= 80 && p.mem.read_u64(base + 72)? != 0 {
+            return err(EINVAL);
+        }
+        if flags & 0x1000 != 0 {
+            return err(EINVAL); // CLONE_PIDFD: no pidfd descriptor yet
+        }
+        if flags & 0xff != 0 || exit_signal > 64 {
+            return err(EINVAL); // clone3 keeps the exit signal out of the flag word
+        }
+        let sp = if stack == 0 { 0 } else { stack.checked_add(stack_size).ok_or(EINVAL)? };
+        self.sys_clone(p, tid, [flags | exit_signal, sp, parent_tid, child_tid, tls, 0])
+    }
+
+    /// `sendfile`: regular file -> any writable file. The input offset only advances by what was written.
+    fn sys_sendfile(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        let out = self.fd(p, a[0] as i32)?;
+        let inp = self.fd(p, a[1] as i32)?;
+        let count = a[3].min(1 << 20) as usize;
+        if count == 0 {
+            return Ok(Sys::Ret(0));
+        }
+        let (path, fd_off) = {
+            let f = inp.borrow();
+            match &f.kind {
+                FKind::Reg(path) => (path.clone(), f.off),
+                _ => return err(EINVAL),
+            }
+        };
+        let off = if a[2] != 0 { p.mem.read_u64(a[2])? } else { fd_off };
+        let mut data = vec![0u8; count];
+        let n = self.fs.read(&path, off, &mut data)?;
+        if let Some(b) = self.page_cache.get(&path) {
+            b.borrow().read_at(off as usize, &mut data[..n]);
+        }
+        if n == 0 {
+            return Ok(Sys::Ret(0));
+        }
+        let r = self.write_bytes(p, tid, nr, a, &out, &data[..n], None)?;
+        let Sys::Ret(w) = r else { return Ok(r) }; // blocked: nothing consumed, the syscall restarts
+        if w > 0 {
+            let next = off + w as u64;
+            if a[2] != 0 {
+                p.mem.write_u64(a[2], next)?;
+            } else {
+                inp.borrow_mut().off = next;
+            }
+        }
+        Ok(Sys::Ret(w))
+    }
+
+    /// `copy_file_range`: regular file -> regular file, in kernel space.
+    fn sys_copy_file_range(&mut self, p: &mut Process, _tid: Pid, _nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        if a[5] != 0 {
+            return err(EINVAL);
+        }
+        let inp = self.fd(p, a[0] as i32)?;
+        let out = self.fd(p, a[2] as i32)?;
+        let count = a[4].min(1 << 20) as usize;
+        let (spath, sfd_off) = {
+            let f = inp.borrow();
+            match &f.kind {
+                FKind::Reg(path) => (path.clone(), f.off),
+                _ => return err(EINVAL),
+            }
+        };
+        let (dpath, dfd_off) = {
+            let f = out.borrow();
+            match &f.kind {
+                FKind::Reg(path) => (path.clone(), f.off),
+                _ => return err(EINVAL),
+            }
+        };
+        let soff = if a[1] != 0 { p.mem.read_u64(a[1])? } else { sfd_off };
+        let doff = if a[3] != 0 { p.mem.read_u64(a[3])? } else { dfd_off };
+        if count == 0 {
+            return Ok(Sys::Ret(0));
+        }
+        let mut data = vec![0u8; count];
+        let n = self.fs.read(&spath, soff, &mut data)?;
+        if let Some(b) = self.page_cache.get(&spath) {
+            b.borrow().read_at(soff as usize, &mut data[..n]);
+        }
+        if n == 0 {
+            return Ok(Sys::Ret(0));
+        }
+        let w = self.fs.write(&dpath, doff, &data[..n])?;
+        if let Some(b) = self.page_cache.get(&dpath) {
+            b.borrow_mut().write_at(doff as usize, &data[..w]);
+        }
+        if w > 0 {
+            let (next_in, next_out) = (soff + w as u64, doff + w as u64);
+            if a[1] != 0 {
+                p.mem.write_u64(a[1], next_in)?;
+            } else {
+                inp.borrow_mut().off = next_in;
+            }
+            if a[3] != 0 {
+                p.mem.write_u64(a[3], next_out)?;
+            } else {
+                out.borrow_mut().off = next_out;
+            }
+        }
+        Ok(Sys::Ret(w as i64))
+    }
+
     fn sys_clone(&mut self, p: &mut Process, tid: Pid, a: [u64; 6]) -> Result<Sys, i64> {
         let (flags, stack, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
         let parent_regs = self.threads[&tid].regs;
@@ -4060,6 +5145,27 @@ impl<F: LinFs> LinSystem<F> {
         child.ppid = p.pid;
         child.threads = vec![new];
         child.exit = None;
+        // CLONE_NEWPID gives the child a fresh namespace where it is PID 1; otherwise it
+        // inherits the parent's child namespace and the next local pid.
+        if flags & 0x2000_0000 != 0 {
+            let ns = Rc::new(RefCell::new(PidNs::default()));
+            self.pid_ns_reg.insert(Rc::as_ptr(&ns) as usize, ns.clone());
+            child.child_pid_ns = ns;
+            child.local_pid = 1;
+            child.local_ppid = 0;
+        } else {
+            let ns = p.child_pid_ns.clone();
+            let local = ns.borrow_mut().alloc();
+            child.child_pid_ns = ns;
+            child.local_pid = local;
+            child.local_ppid = if local == 1 { 0 } else { p.local_pid };
+        }
+        if flags & 0x2_0000 != 0 {
+            // CLONE_NEWNS: a private copy of the parent's mount table.
+            let ns = Rc::new(RefCell::new((*p.mnt_ns.borrow()).clone()));
+            self.ns_reg.insert(Rc::as_ptr(&ns) as usize, ns.clone());
+            child.mnt_ns = ns;
+        }
         for f in child.fds.values() {
             let _ = f; // shared open-file descriptions: Rc clone already bumped refs
         }

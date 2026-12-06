@@ -41,8 +41,11 @@ mac-discord|$nss $discord=$pe/44 ln:$pe/44/electron=Discord $discord/updater.nod
 mac-claude|$nss $discord=$pe/44 ln:$pe/44/electron=Discord $mac/Claude.app=/Applications/Claude.app||/Applications/Claude.app
 mac-vscode|$nss /usr/share/code=$pe/42 ln:$pe/42/electron=code $mac/VSCode.app=/Applications/VSCode.app||/Applications/VSCode.app --disable-extensions
 win-notepad|$wine|$wenv|/usr/bin/wine64 notepad|l o o s
+win-dxdiag|$wine|$wenv|/usr/bin/wine64 dxdiag|tab tab
 win-firefox|$wine $winapps/firefox=/home/.wine/drive_c/firefox|$wenv $ffwin|/usr/bin/wine64 /home/.wine/drive_c/firefox/firefox.exe -no-remote -wait-for-browser about:blank|ctrl-l l o o s
 win-winecfg|$wine|$wenv|/usr/bin/wine64 winecfg|tab tab
+win-doom|$wine $root/out/win-apps/doom=/home/.wine/drive_c/doom $root/tests/lin/run-doom.sh=/home/run-doom.sh|$wenv|/home/run-doom.sh|ret ret
+vkcube|/usr/bin/vkcube /usr/lib64/libvulkan.so.1 /usr/lib64/libvulkan_lvp.so /usr/share/vulkan/icd.d/lvp_icd.x86_64.json|VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json|/usr/bin/vkcube --wsi wayland|
 EOF
 }
 if [ -z "$app" ] || [ "$app" = list ]; then table | cut -d'|' -f1; exit 0; fi

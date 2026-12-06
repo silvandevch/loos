@@ -7,11 +7,14 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use loos_lin::fs::{LinFs, MemFs};
 use loos_lin::mem::{UserMem, PROT_EXEC, PROT_WRITE};
 use loos_lin::sys::{Delivery, LinSystem, Pid, Sys};
 use loos_shell::desktop::Desktop;
 use loos_shell::hosted::HostEvent;
+use crate::smp;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
@@ -30,6 +33,119 @@ pub(crate) struct UFrame {
 }
 
 const _: () = assert!(core::mem::offset_of!(UFrame, fx) == 192, "UFrame.fx must sit where usermode.S saves the FPU state");
+
+/// Application processors that can run Linux threads.
+const MAX_AP: usize = 8;
+const AP_IDLE: u32 = 0;
+const AP_REQ: u32 = 1;
+const AP_WORK: u32 = 2;
+const AP_TRAP: u32 = 3;
+const AP_STOP: u32 = 4;
+
+const EMPTY_FRAME: UFrame = UFrame {
+    gpr: [0; 16],
+    vector: 0,
+    error: 0,
+    rip: 0,
+    cs: loos_lin::sys::USER_CS as u64,
+    rflags: 2,
+    rsp: 0,
+    ss: loos_lin::sys::USER_SS as u64,
+    cr3: 0,
+    fx: [0; loos_lin::sys::FX_SIZE],
+};
+
+/// One AP mailbox. The BSP owns the LinSystem and fills the frame; the AP only executes it.
+struct ApSlot {
+    frame: UnsafeCell<UFrame>,
+    fs: AtomicU64,
+    gs: AtomicU64,
+    tid: AtomicU32,
+    state: AtomicU32,
+    cr2: AtomicU64,
+}
+// SAFETY: access to `frame` is handed between the BSP and exactly one AP by the `state` protocol
+// (REQ -> WORK -> TRAP -> WORK/IDLE) with acquire/release ordering.
+unsafe impl Sync for ApSlot {}
+impl ApSlot {
+    const fn new() -> Self {
+        Self { frame: UnsafeCell::new(EMPTY_FRAME), fs: AtomicU64::new(0), gs: AtomicU64::new(0), tid: AtomicU32::new(0), state: AtomicU32::new(AP_IDLE), cr2: AtomicU64::new(0) }
+    }
+}
+static AP: [ApSlot; MAX_AP] = [const { ApSlot::new() }; MAX_AP];
+static AP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Runs on an AP: request work from the BSP, enter ring 3, hand the trap back, repeat.
+pub(crate) fn lin_ap_worker(cpu: u32) {
+    let cpu = cpu as usize;
+    if cpu == 0 || cpu >= MAX_AP {
+        return;
+    }
+    let slot = &AP[cpu];
+    let mut run = false;
+    loop {
+        if !run {
+            if !AP_ACTIVE.load(Ordering::Acquire) {
+                if slot.state.load(Ordering::Acquire) == AP_STOP {
+                    return;
+                }
+                slot.state.store(AP_IDLE, Ordering::Release);
+                core::hint::spin_loop();
+                continue;
+            }
+            slot.state.store(AP_REQ, Ordering::Release);
+            loop {
+                match slot.state.load(Ordering::Acquire) {
+                    AP_WORK => break,
+                    AP_STOP => return,
+                    AP_IDLE => break,
+                    _ => core::hint::spin_loop(),
+                }
+            }
+            if slot.state.load(Ordering::Acquire) != AP_WORK {
+                core::hint::spin_loop();
+                continue;
+            }
+        }
+        run = false;
+        let frame = unsafe { &mut *slot.frame.get() };
+        let mut cr2 = 0u64;
+        // SAFETY: FS/GS MSRs and ring-3 entry on this AP; the frame was filled by the BSP.
+        let v = unsafe {
+            wrmsr(MSR_FS_BASE, slot.fs.load(Ordering::Relaxed));
+            wrmsr(MSR_KERNEL_GS_BASE, slot.gs.load(Ordering::Relaxed));
+            if user_timer_ok_cpu(cpu as u32) != 0 {
+                user_timer_arm_cpu(cpu as u32, SLICE_US);
+            }
+            let v = run_user(frame);
+            cr2 = read_cr2();
+            user_timer_stop_cpu(cpu as u32);
+            if v == VEC_TICK {
+                user_timer_eoi_cpu(cpu as u32);
+            }
+            v
+        };
+        frame.vector = v;
+        slot.cr2.store(cr2, Ordering::Release);
+        if !AP_ACTIVE.load(Ordering::Acquire) {
+            slot.state.store(AP_STOP, Ordering::Release);
+            return;
+        }
+        slot.state.store(AP_TRAP, Ordering::Release);
+        loop {
+            match slot.state.load(Ordering::Acquire) {
+                AP_WORK => {
+                    run = true;
+                    break;
+                }
+                AP_IDLE => break,
+                AP_STOP => return,
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
 
 /// Vector run_user returns when the time-slice timer ended the user thread's run.
 pub(crate) const VEC_TICK: u64 = 0x20;
@@ -63,6 +179,10 @@ extern "C" {
     pub(crate) fn user_timer_arm(us: u32);
     pub(crate) fn user_timer_stop();
     pub(crate) fn user_timer_eoi();
+    fn user_timer_ok_cpu(cpu: u32) -> i32;
+    fn user_timer_arm_cpu(cpu: u32, us: u32);
+    fn user_timer_stop_cpu(cpu: u32);
+    fn user_timer_eoi_cpu(cpu: u32);
     fn user_xstate_features() -> u32;
     fn user_xstate_size() -> u32;
     fn serial_putc(c: i8);
@@ -384,6 +504,16 @@ struct Lin {
     hot: BTreeMap<(Pid, u64), u32>,
     /// TSC cycles per phase since the last heartbeat: loop, user, syscall, fault, present; then fault count.
     prof: [u64; 6],
+    /// Presentation cost since the last heartbeat: TSC cycles and how many shows.
+    present_cycles: u64,
+    present_n: u64,
+    /// Of that: rendering the shell, and blitting it to scan-out.
+    render_cycles: u64,
+    blit_cycles: u64,
+    /// Spacing between Wayland frames (commit to commit) since the last heartbeat.
+    frame_gap_cycles: u64,
+    frame_gap_n: u64,
+    last_frame_tsc: u64,
     /// TSC cycles spent handling each syscall number since the last heartbeat.
     sys_cycles: BTreeMap<u64, u64>,
     /// Wayland frames shown so far.
@@ -401,6 +531,21 @@ struct Lin {
     lprof: [u64; 4],
     /// When the oldest key not yet followed by a new frame went to a Wayland client (input latency).
     key_at: Option<u64>,
+    /// Threads currently executing on each AP (BSP scheduling must skip them).
+    ap_tids: [Option<Pid>; MAX_AP],
+    /// Round-robin cursor for handing work to APs.
+    ap_last: Pid,
+    /// Set when a thread on an AP ended the main process.
+    main_status: Option<i32>,
+    /// AP workers are running for this session.
+    ap_enabled: bool,
+    /// Diagnostics: AP frames handed out and traps serviced.
+    ap_fills: u64,
+    ap_traps: u64,
+    /// TSC value at which the Linux clock was last sampled (for the vDSO time page on APs).
+    tsc_clock: u64,
+    /// The process the session is waiting on (AP traps compare against it).
+    main_pid: Pid,
 }
 
 impl Lin {
@@ -449,8 +594,194 @@ impl Lin {
         cr3
     }
 
+    /// Pick a thread for the BSP, skipping threads an AP owns.
     fn pick(&mut self) -> Option<Pid> {
-        self.sys.next_runnable(self.last)
+        let n = self.sys.threads().count();
+        let mut after = self.last;
+        for _ in 0..n {
+            let tid = self.sys.next_runnable(after)?;
+            after = tid;
+            if self.ap_tids.iter().flatten().any(|&t| t == tid) {
+                continue;
+            }
+            return Some(tid);
+        }
+        None
+    }
+
+    /// Pick a thread for an AP: runnable, not already on another CPU, and not a Prism process.
+    fn pick_ap(&mut self) -> Option<Pid> {
+        let n = self.sys.threads().count();
+        let mut after = self.ap_last;
+        for _ in 0..n {
+            let tid = self.sys.next_runnable(after)?;
+            after = tid;
+            if self.ap_tids.iter().flatten().any(|&t| t == tid) {
+                continue;
+            }
+            let pid = self.sys.thread(tid)?.pid;
+            // Keep child processes on the BSP for now: cross-process wait/exit needs the process table
+            // consistent while the BSP services an AP trap. Wine's game threads share the main pid.
+            if pid != self.main_pid || self.prism.owns(pid) {
+                continue;
+            }
+            self.ap_last = after;
+            return Some(tid);
+        }
+        None
+    }
+
+    /// Fill an AP mailbox with `tid`'s ring-3 state. The BSP's `LinSystem` stays the only owner of the process.
+    fn fill_ap(&mut self, cpu: usize, tid: Pid) -> bool {
+        let Some(pid) = self.sys.thread(tid).map(|t| t.pid) else { return false };
+        match self.sys.deliver_signal(tid) {
+            Delivery::Killed(_) => return false,
+            Delivery::Handler(_) | Delivery::None => {}
+        }
+        if self.sys.thread(tid).is_none() {
+            return false;
+        }
+        // Without a working slice timer a user thread on this AP could never be recalled.
+        if unsafe { user_timer_ok_cpu(cpu as u32) } == 0 {
+            return false;
+        }
+        let cr3 = self.cr3_for(pid);
+        if cr3 == 0 {
+            return false;
+        }
+        let t = self.sys.thread(tid).unwrap();
+        let r = t.regs;
+        let f = unsafe { &mut *AP[cpu].frame.get() };
+        f.gpr = [r.rax, r.rcx, r.rdx, r.rbx, 0, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
+        f.rip = r.rip;
+        f.rsp = r.rsp;
+        f.rflags = (r.rflags & 0xcd5) | 2 | 0x200; // IF on: the AP's slice timer preempts ring 3
+        f.cr3 = cr3;
+        f.fx = *t.fx;
+        AP[cpu].fs.store(r.fs_base, Ordering::Relaxed);
+        AP[cpu].gs.store(r.gs_base, Ordering::Relaxed);
+        AP[cpu].tid.store(tid, Ordering::Release);
+        self.ap_tids[cpu] = Some(tid);
+        self.ap_fills += 1;
+        self.sys.set_clock_page(self.tsc_clock, self.tsc_mult);
+        AP[cpu].state.store(AP_WORK, Ordering::Release);
+        true
+    }
+
+    /// Service AP mailboxes: hand out work, or take a trap and either resume the thread or let it go.
+    fn service_aps(&mut self) {
+        if !self.ap_enabled {
+            return;
+        }
+        for cpu in 1..MAX_AP {
+            match AP[cpu].state.load(Ordering::Acquire) {
+                AP_REQ => {
+                    if !AP_ACTIVE.load(Ordering::Acquire) {
+                        AP[cpu].state.store(AP_IDLE, Ordering::Release);
+                        continue;
+                    }
+                    let Some(tid) = self.pick_ap() else {
+                        AP[cpu].state.store(AP_IDLE, Ordering::Release);
+                        continue;
+                    };
+                    if !self.fill_ap(cpu, tid) {
+                        self.ap_tids[cpu] = None;
+                        AP[cpu].state.store(AP_IDLE, Ordering::Release);
+                    }
+                }
+                AP_TRAP => {
+                    let tid = AP[cpu].tid.load(Ordering::Acquire);
+                    self.ap_tids[cpu] = None;
+                    let resume = self.handle_ap_trap(cpu, tid);
+                    if resume && AP_ACTIVE.load(Ordering::Acquire) && self.fill_ap(cpu, tid) {
+                        // WORK already published.
+                    } else {
+                        AP[cpu].state.store(AP_IDLE, Ordering::Release);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A trap from an AP: save its frame, run the syscall/fault on the BSP, and report whether to resume it.
+    fn handle_ap_trap(&mut self, cpu: usize, tid: Pid) -> bool {
+        self.ap_traps += 1;
+        let frame = unsafe { &*AP[cpu].frame.get() };
+        let Some(pid) = self.sys.thread(tid).map(|t| t.pid) else { return false };
+        let vector = frame.vector;
+        let g = frame.gpr;
+        {
+            let Some(t) = self.sys.thread_mut(tid) else { return false };
+            let r = &mut t.regs;
+            [r.rax, r.rcx, r.rdx, r.rbx, _, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15] = g;
+            r.rip = frame.rip;
+            r.rsp = frame.rsp;
+            r.rflags = frame.rflags;
+            *t.fx = frame.fx;
+        }
+        if vector == VEC_TICK {
+            self.preemptions += 1;
+            return true;
+        }
+        if vector == 0x100 {
+            let (nr, a) = (g[0], [g[7], g[6], g[2], g[10], g[8], g[9]]);
+            self.syscalls += 1;
+            *self.hot.entry((tid, nr)).or_insert(0) += 1;
+            let r = self.sys.syscall(tid, nr, a);
+            match r {
+                Sys::ProcessExit(st) => {
+                    if pid == self.main_pid {
+                        self.main_status = Some(st);
+                    }
+                    return false;
+                }
+                Sys::ThreadExit | Sys::Blocked => return false,
+                Sys::ExecForeign => return false,
+                _ => {}
+            }
+            if !LinSystem::<MemFs>::io_neutral(nr) {
+                self.present_wayland();
+            }
+            return self.sys.thread(tid).is_some();
+        }
+        // Fault: the AP's CR2 is saved in its mailbox (the BSP's CR2 is unrelated).
+        let cr2 = AP[cpu].cr2.load(Ordering::Acquire);
+        let write = frame.error & 2 != 0;
+        let fixed = vector == 14
+            && match self.sys.process_mut(pid).and_then(|p| p.mem.handle_fault_kind(cr2, write, frame.error & 0x10 != 0)) {
+                Some((va, pa, prot)) => match self.pml4.get(&pid) {
+                    Some(&(_, cr3)) => map_page(cr3 as *mut u64, va, pa, prot),
+                    None => true,
+                },
+                None => false,
+            };
+        if fixed {
+            return true;
+        }
+        self.sys.fault(tid, vector, frame.error, cr2);
+        self.sys.thread(tid).is_some()
+    }
+
+    /// Stop AP workers before the session returns, so no user code runs in a freed address space.
+    fn stop_aps(&mut self) {
+        if !self.ap_enabled {
+            return;
+        }
+        AP_ACTIVE.store(false, Ordering::Release);
+        for cpu in 1..MAX_AP {
+            AP[cpu].state.store(AP_STOP, Ordering::Release);
+        }
+        let until = unsafe { time_us() }.saturating_add(500_000);
+        while unsafe { time_us() } < until {
+            let all = AP[1..].iter().all(|s| matches!(s.state.load(Ordering::Acquire), AP_STOP | AP_IDLE));
+            if all {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.ap_tids = [None; MAX_AP];
+        self.ap_enabled = false;
     }
 
     fn shell(&mut self) -> Option<&mut Desktop> {
@@ -528,6 +859,10 @@ impl Lin {
                     continue;
                 }
                 self.wayland_windows.insert(key, (win, title.clone()));
+                if self.show_console {
+                    self.show_console = false; // the program draws in its own window now: the panel is not needed
+                    self.dirty = true;
+                }
                 if frame.toplevel {
                     let surface = frame.surface;
                     self.sys.wayland_input(conn, |w| w.keyboard_focus(surface)); // a new top-level window has the focus
@@ -553,6 +888,12 @@ impl Lin {
             }
             self.dirty = true;
             self.frames_shown += 1;
+            let t_frame = rdtsc();
+            if self.last_frame_tsc != 0 {
+                self.frame_gap_cycles += t_frame.wrapping_sub(self.last_frame_tsc);
+                self.frame_gap_n += 1;
+            }
+            self.last_frame_tsc = t_frame;
             if let Some(t) = self.key_at.take() {
                 // SAFETY: monotonic clock.
                 say(&alloc::format!("lin: key to frame {} ms\n", (unsafe { time_us() } - t) / 1000));
@@ -601,7 +942,17 @@ impl Lin {
             any = true;
             if ev.ty == 2 {
                 self.input_stats[0] += 1;
-                if let Some(d) = self.shell() {
+                // A game that locked the pointer gets the raw delta and the desktop cursor stays put; the
+                // shell still sees the buttons (click / focus handling), just not the motion.
+                let captured = self.wayland_windows.keys().find_map(|&(conn, surface)| (self.sys.wayland_captured(conn) == Some(surface)).then_some((conn, surface)));
+                if let Some((conn, surface)) = captured {
+                    if let Some(d) = self.shell() {
+                        d.pointer(0, 0, ev.buttons);
+                    }
+                    // SAFETY: monotonic clock.
+                    let ms = (unsafe { time_us() } / 1000) as u32;
+                    self.sys.wayland_input(conn, |w| w.pointer_relative(surface, ev.dx, ev.dy, ms));
+                } else if let Some(d) = self.shell() {
                     d.pointer(ev.dx, ev.dy, ev.buttons);
                 }
             } else {
@@ -688,7 +1039,7 @@ impl Lin {
     fn heartbeat(&mut self, now: u64) {
         let (procs, threads) = self.sys.counts();
         say(&alloc::format!(
-            "lin: {}s running, {} syscalls, {} preemptions, {} page-table rebuilds, {} processes, {} threads, {} windows, {} frames, {} screen updates, input mouse/keys {}/{} -> app pointer/keys {}/{}\n",
+            "lin: {}s running, {} syscalls, {} preemptions, {} page-table rebuilds, {} processes, {} threads, {} windows, {} frames, {} screen updates, input mouse/keys {}/{} -> app pointer/keys {}/{} (AP fills {} traps {})\n",
             (now - self.started_us) / 1_000_000,
             self.syscalls,
             self.preemptions,
@@ -701,7 +1052,9 @@ impl Lin {
             self.input_stats[0],
             self.input_stats[1],
             self.input_stats[2],
-            self.input_stats[3]
+            self.input_stats[3],
+            self.ap_fills,
+            self.ap_traps
         ));
         // The busiest thread/syscall pairs of the last 10 s: shows what a busy-but-stuck program spins on.
         let mut hot: Vec<((Pid, u64), u32)> = core::mem::take(&mut self.hot).into_iter().collect();
@@ -740,6 +1093,14 @@ impl Lin {
         let lp = core::mem::take(&mut self.lprof);
         say(&alloc::format!("lin:   loop parts (% of all): clock {} io {} pick {} poll-sweeps {}\n", lp[0] * 100 / all, lp[1] * 100 / all, lp[2] * 100 / all, lp[3] * 100 / all));
         say(&alloc::format!("lin:   time: loop {}%, user {}%, syscall {}%, fault {}% ({} faults), present {}%\n", pct(0), pct(1), pct(2), pct(3), p[5], pct(4)));
+        let to_us = |c: u64| ((c as u128 * self.tsc_mult as u128) >> 32) as u64 / 1000;
+        let pc = core::mem::take(&mut self.present_cycles);
+        let pn = core::mem::take(&mut self.present_n).max(1);
+        let gc = core::mem::take(&mut self.frame_gap_cycles);
+        let gn = core::mem::take(&mut self.frame_gap_n).max(1);
+        let rc = core::mem::take(&mut self.render_cycles);
+        let bc = core::mem::take(&mut self.blit_cycles);
+        say(&alloc::format!("lin:   present: {} shows, {} us each (render {} us, blit {} us); {} frames, {} us apart\n", pn, to_us(pc) / pn, to_us(rc) / pn, to_us(bc) / pn, gn, to_us(gc) / gn));
         // Every process's share, so a quiet process (a renderer waiting on something) is visible too.
         let mut per: BTreeMap<Pid, u32> = BTreeMap::new();
         for ((t, _), n) in &hot {
@@ -817,12 +1178,18 @@ impl Lin {
 
     /// Draw the shell (with the program windows in it) onto the screen, at most ~60 times a second.
     fn show(&mut self) {
+        self.show_inner(false)
+    }
+
+    /// `force` skips the 60 Hz throttle: the session went idle, so whatever the throttle held back goes out
+    /// now. The console's own rate limit still applies (rendering it is a whole-screen repaint).
+    fn show_inner(&mut self, force: bool) {
         // SAFETY: monotonic clock.
         let now = unsafe { time_us() };
         if self.show_console && console_changed() && now.saturating_sub(self.last_present_us) >= 250_000 {
             self.dirty = true; // a console-only change redraws at most 4 times a second
         }
-        if self.back.is_null() || self.shell.is_null() || now.saturating_sub(self.last_present_us) < 16_000 {
+        if self.back.is_null() || self.shell.is_null() || (!force && now.saturating_sub(self.last_present_us) < 16_000) {
             return;
         }
         if now.saturating_sub(self.clock_us) >= 1_000_000 {
@@ -838,6 +1205,7 @@ impl Lin {
         d.tick((now / 1000) as u32, h, m); // the same clock the desktop host uses
         self.route_host_events(); // the tick may have moved or resized windows
         let Some(d) = (unsafe { self.shell.as_mut() }) else { return };
+        let t_show = rdtsc();
         if overlay {
             if !self.dirty {
                 return;
@@ -851,17 +1219,25 @@ impl Lin {
             if self.show_console {
                 draw_console(frame, self.screen);
             }
+            let t_mid = rdtsc();
+            self.render_cycles += t_mid.wrapping_sub(t_show);
             // SAFETY: plain kernel call; gui_vid was set before the session.
             unsafe { gui_present() };
+            self.blit_cycles += rdtsc().wrapping_sub(t_mid);
         } else {
             let r = d.render();
             if r.w <= 0 || r.h <= 0 {
                 self.dirty = false;
                 return;
             }
+            let t_mid = rdtsc();
+            self.render_cycles += t_mid.wrapping_sub(t_show);
             // SAFETY: plain kernel call; the rectangle lies on screen.
             unsafe { gui_present_rect(r.x, r.y, r.w, r.h) };
+            self.blit_cycles += rdtsc().wrapping_sub(t_mid);
         }
+        self.present_cycles += rdtsc().wrapping_sub(t_show);
+        self.present_n += 1;
         self.presents += 1;
         // The frames are on screen now: Wayland clients may draw their next one.
         self.sys.wayland_presented();
@@ -871,6 +1247,7 @@ impl Lin {
 
     /// Run until process `main` ends. Returns its wait status (exit code << 8, or signal number).
     fn run(&mut self, main: Pid) -> i32 {
+        self.main_pid = main;
         // The Linux clock runs on the TSC (the vDSO reads the same counter): calibrate it once.
         let mult = tsc_mult();
         self.tsc_mult = mult;
@@ -913,13 +1290,23 @@ impl Lin {
                 self.beat_us = now;
                 self.heartbeat(now);
             }
+            // APs trap into the BSP; service their mailboxes before choosing BSP work.
+            self.tsc_clock = clock;
+            self.service_aps();
+            if let Some(st) = self.main_status.take() {
+                status = Some(st);
+                self.stop_aps();
+                break;
+            }
             let t_pk = rdtsc();
             let picked = self.pick();
             self.lprof[2] += rdtsc().wrapping_sub(t_pk);
             let Some(tid) = picked else {
                 slice_of = None;
-                self.last_present_us = 0; // idle: show any frame the throttle held back
-                self.show();
+                self.show_inner(true); // idle: show any frame the throttle held back
+                if self.ap_enabled && self.ap_tids.iter().any(Option::is_some) {
+                    continue; // APs are running user threads; keep servicing their traps
+                }
                 if (self.sys.net_attached() && self.sys.io_waiters()) || (self.input && !self.wayland_windows.is_empty()) {
                     continue; // waiting for the network or the user: keep polling in real time
                 }
@@ -932,6 +1319,7 @@ impl Lin {
                     }
                     None => {
                         say("lin: deadlock (all threads blocked)\n");
+                        self.stop_aps();
                         return -1;
                     }
                 }
@@ -975,6 +1363,7 @@ impl Lin {
             let cr3 = self.cr3_for(pid);
             if cr3 == 0 {
                 say("lin: out of memory building page tables\n");
+                self.stop_aps();
                 return -1;
             }
             let t = self.sys.thread(tid).unwrap();
@@ -1061,6 +1450,7 @@ impl Lin {
                     idle_spins += 1;
                     if idle_spins > 8 {
                         say("lin: unrecoverable fault loop\n");
+                        self.stop_aps();
                         return -2;
                     }
                     say("lin: fault vector ");
@@ -1143,6 +1533,7 @@ impl Lin {
                 status = Some(0);
             }
         }
+        self.stop_aps();
         // SAFETY: stops the slice timer (other ring-3 users run without it).
         unsafe { user_timer_stop() };
         self.flush_console();
@@ -1246,6 +1637,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     let trace_arg = trace_arg.map(|a| String::from(a.split('@').next().unwrap()));
     let trace_only = trace_arg.and_then(|a| a.strip_prefix("strace:").map(|l| l.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<u64>>()));
     let mut sys = LinSystem::new(fs);
+    sys.cpus = smp::online().min(64).max(1) as u32;
     sys.trace = trace;
     sys.trace_only = trace_only;
     sys.trace_proc = trace_proc;
@@ -1265,6 +1657,8 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     let mut env = alloc::vec![
         String::from("PATH=/bin:/usr/bin"),
         String::from("HOME=/home"),
+        String::from("TMPDIR=/tmp"),
+        String::from("TMP=/tmp"),
         String::from("TERM=linux"),
         String::from("XDG_RUNTIME_DIR=/run/user/1000"),
         String::from("WAYLAND_DISPLAY=wayland-0"),
@@ -1332,10 +1726,22 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
         let wa = d.comp.work_area;
         lin_set_work_area(&mut sys, wa.w, wa.h);
     }
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None };
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
     if lin.input {
         // SAFETY: polled i8042 setup, as the desktop does.
         unsafe { ps2_init() };
+    }
+    // Hand Linux threads to the APs when they are online and have a working slice timer. The BSP remains the
+    // only owner of LinSystem; APs only enter ring 3 and trap back.
+    let ncpu = smp::online().min(MAX_AP);
+    if ncpu > 1 && unsafe { user_timer_ok_cpu(1) } != 0 {
+        AP_ACTIVE.store(true, Ordering::Release);
+        lin.ap_enabled = true;
+        for c in 1..ncpu {
+            if !smp::spawn(c, lin_ap_worker, c as u32) {
+                say("lin: no AP worker slot\n");
+            }
+        }
     }
     let st = lin.run(pid);
     // The program is gone: so are its windows.

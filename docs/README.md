@@ -13,6 +13,7 @@ no accounts, no phone-home. Runs Windows applications. Native filesystem is
 |---|---|---|
 | 1 | [OVERVIEW.md](OVERVIEW.md) | What LoOS is, what we're building, principles. |
 | 2 | [ARCHITECTURE.md](ARCHITECTURE.md) | The layers: boot → kernel → Win32 → UI. |
+| 2b | [SMP.md](SMP.md) | Per-CPU bring-up, AP run queues, IPIs, and the path to Linux threads on all cores. |
 | 3 | [LAYOUT.md](LAYOUT.md) | Where every file lives on disk (and how to stay low-space). |
 | 4 | [BUILD.md](BUILD.md) | How to build, step by step (Wine **and** Windows VM). |
 | 5 | [TOOLS.md](TOOLS.md) | Every command/tool, what it does, examples. |
@@ -34,6 +35,8 @@ no accounts, no phone-home. Runs Windows applications. Native filesystem is
 | 16e | [API-STYLE.md](API-STYLE.md) | API authoring + doc standard (every symbol documented; enforced). |
 | 16f | [TOOLCHAINS.md](TOOLCHAINS.md) | Compilers/targets: gcc, g++, clang, rust, LoOS libc. |
 | 16g | [PYTHON.md](PYTHON.md) | Native Python (python3, pip, C extensions) on LoOS. |
+| 16h | [STORE.md](STORE.md) | The graphical LoOS Store: native, Windows, Linux and macOS apps. |
+| 16i | [FLATPAK-SNAP.md](FLATPAK-SNAP.md) | What Flatpak/Snap still need: squashfs, namespaces, OSTree, portals. |
 | 17 | [INSTALL.md](INSTALL.md) | Booting and installing LoOS (installer, recovery, updates). |
 | 18 | [STATUS.md](STATUS.md) | Honest codebase snapshot: what works, what doesn't yet. |
 | 18b | [BROWSER.md](BROWSER.md) | The native LoOS Browser (live pages in QEMU) and the staged Firefox/Gecko port plan. |

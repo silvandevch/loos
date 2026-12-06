@@ -378,3 +378,32 @@ fn clipboard_text_flows_both_ways_through_pipes() {
     s.set_clipboard(Some(b"other".to_vec()), false);
     assert!(events(&mut s).iter().any(|e| e.0 == 50 && e.1 == 2), "cancelled");
 }
+
+#[test]
+fn relative_pointer_and_lock_capture_game_motion() {
+    let mut s = connected();
+    bind(&mut s, "wl_seat", 7, 10);
+    s.receive(&req(10, 0, u32s(&[11]))).unwrap(); // wl_seat.get_pointer
+    bind(&mut s, "wl_compositor", 5, 20);
+    s.receive(&req(20, 0, u32s(&[21]))).unwrap(); // wl_compositor.create_surface
+    s.pointer_motion(21, 10, 10, 1);
+    s.take_events();
+    bind(&mut s, "zwp_relative_pointer_manager_v1", 1, 30);
+    s.receive(&req(30, 1, u32s(&[31, 11]))).unwrap(); // get_relative_pointer
+    bind(&mut s, "zwp_pointer_constraints_v1", 1, 40);
+    s.receive(&req(40, 1, u32s(&[41, 21, 11, 0, 1]))).unwrap(); // lock_pointer
+    assert!(events(&mut s).iter().any(|e| e.0 == 41 && e.1 == 0), "locked event");
+    assert_eq!(s.captured(), Some(21));
+    s.pointer_motion(21, 15, 12, 2);
+    let ev = events(&mut s);
+    let rel = ev.iter().find(|e| e.0 == 31 && e.1 == 0).expect("relative_motion event");
+    let w: Vec<u32> = rel.2.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+    assert_eq!((w[2] as i32, w[3] as i32), (5 * 256, 2 * 256), "delta in 24.8 fixed point");
+    assert!(!ev.iter().any(|e| e.0 == 11 && e.1 == 2), "no absolute wl_pointer.motion while locked");
+    // Destroying the constraint releases the pointer: absolute motion flows again.
+    s.receive(&req(41, 0, vec![])).unwrap();
+    assert_eq!(s.captured(), None);
+    s.take_events();
+    s.pointer_motion(21, 18, 14, 3);
+    assert!(events(&mut s).iter().any(|e| e.0 == 11 && e.1 == 2), "absolute motion after unlock");
+}

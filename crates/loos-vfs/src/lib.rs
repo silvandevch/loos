@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+pub mod squashfs;
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};

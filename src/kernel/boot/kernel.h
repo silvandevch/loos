@@ -30,8 +30,12 @@ int bootmenu_run(struct video *v, struct loos_bootinfo *bi, int force, uint32_t 
 void bugcheck_set_video(struct video *v);               /* stop screen target */
 void bugcheck_selftest(const char *what);               /* loos.bugcheck=pf|ud|gp|manual */
 
+/* virtio-gpu 2D transport probe (crates/loos-drivers/src/virtio_gpu.rs) */
+int loos_gpu_virtio_probe(uint64_t mmio, uint32_t common, uint32_t notify, uint32_t notify_mult, void *dma, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
+
 /* crates/kffi (Rust, no_std) */
 uint64_t loos_kexec_init(uint32_t cpus);                /* System pid, 0 on failure */
+uint32_t loos_smp_selftest(uint32_t cpus);              /* AP worker smoke test */
 int loos_kexec_syscall(uint32_t number, const uint64_t args6[6], uint64_t *value);
 size_t loos_kbugcheck_name(uint32_t code, char *out, size_t cap);
 
@@ -146,6 +150,33 @@ int acpi_poweroff(void);   /* S5 via FADT + DSDT _S5_; returns only if the machi
 
 /* smp.c */
 uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c);   /* returns CPUs online incl. BSP */
+void smp_wake_aps(void);                                                            /* IPI all APs: drain their run queues */
+uint32_t smp_online_count(void);
+
+/* cpu.c: per-CPU GDT/TSS/IST/stack/LAPIC state for application processors */
+#define SMP_MAX_CPUS 32
+struct tss64 {
+    uint32_t r0;
+    uint64_t rsp[3];
+    uint64_t r1;
+    uint64_t ist[7];
+    uint64_t r2;
+    uint16_t r3;
+    uint16_t iomap;
+} __attribute__((packed));
+struct cpu_local {
+    uint8_t gdt[64] __attribute__((aligned(16)));
+    struct tss64 tss;
+    uint8_t ist[2][8192] __attribute__((aligned(16)));
+    uint8_t utrap[8192] __attribute__((aligned(16)));   /* ring-3 trap stack (TSS.rsp0) */
+    uint8_t ucpu[64] __attribute__((aligned(16)));      /* usermode.S per-CPU block */
+    uint8_t stack[65536] __attribute__((aligned(16)));  /* kernel stack for AP scheduling */
+    uint32_t apic_id;
+    volatile uint32_t online;
+};
+extern struct cpu_local cpu_locals[SMP_MAX_CPUS];
+void cpu_init_ap(uint32_t cpu);
+void trap_load_idt(void);
 
 /* vm.c: page-table inspection used for the W^X self check */
 uint64_t vm_pte(uint64_t cr3, uint64_t vaddr, uint64_t *page_size);
@@ -154,8 +185,11 @@ uint64_t vm_virt_to_phys(const struct loos_bootinfo *bi, const void *p);
 
 /* user.c + usermode.S + crates/kffi/src/lin.rs: ring 3 and the Linux subsystem */
 void user_init(void);
+void user_init_ap(uint32_t cpu);
 int user_timer_ok(void);
+int user_timer_ok_cpu(uint32_t cpu);
 void user_timer_arm(uint32_t us), user_timer_stop(void), user_timer_eoi(void);
+void user_timer_arm_cpu(uint32_t cpu, uint32_t us), user_timer_stop_cpu(uint32_t cpu), user_timer_eoi_cpu(uint32_t cpu);
 uint32_t user_xstate_features(void), user_xstate_size(void);
 void shellhost_set_compat(const uint8_t *initrd, size_t len);
 struct video;

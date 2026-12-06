@@ -24,6 +24,7 @@ pub mod exfat;
 pub mod fat;
 pub mod iso9660;
 pub mod ntfs;
+pub mod squashfs;
 pub mod udf;
 mod util;
 

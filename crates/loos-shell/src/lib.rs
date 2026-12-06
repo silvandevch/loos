@@ -33,6 +33,7 @@ pub mod menu;
 pub mod notify;
 pub mod openwith;
 pub mod perms;
+pub mod pkgd;
 pub mod raster;
 pub mod session;
 pub mod settings;

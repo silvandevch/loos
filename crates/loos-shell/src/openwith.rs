@@ -79,6 +79,14 @@ pub fn is_program(op: Opener) -> bool {
     !matches!(op, Opener::Folder | Opener::Document)
 }
 
+/// The handler `files.open_with` names for `name` ("ext=handler,..."; extensions match case-insensitively):
+/// `notepad`, or a program's LoOS path. `None` when the extension is not listed.
+pub fn association<'a>(map: &'a str, name: &[u8]) -> Option<&'a str> {
+    let dot = name.iter().rposition(|&c| c == b'.')?;
+    let ext = &name[dot + 1..];
+    map.split(',').filter_map(|e| e.split_once('=')).find(|(x, _)| x.trim().as_bytes().eq_ignore_ascii_case(ext)).map(|(_, h)| h.trim()).filter(|h| !h.is_empty())
+}
+
 /// The compat runtime's command for `path` (the file's path, which is the same inside the runtime): leading
 /// `VAR=value` entries are environment, then the program and its arguments (one entry per line in the
 /// launch request).
@@ -90,6 +98,11 @@ pub fn command(op: Opener, path: &str) -> Vec<String> {
             "WINEPREFIX=/home/.wine".into(),
             "USER=user".into(),
             "WINEDEBUG=err+all,fixme-all".into(),
+            // Fast synchronisation when the Linux layer has futex_waitv; Wine 11 ignores it and uses its
+            // wineserver/ntsync path, older Wine/Proton builds take it.
+            "WINEFSYNC=1".into(),
+            // DXVK/vkd3d-proton write their own logs; keep them off the serial console.
+            "DXVK_LOG_LEVEL=none".into(),
             "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json".into(),
             "/usr/bin/wine64".into(),
             "start".into(),
@@ -128,6 +141,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn associations_match_the_extension() {
+        let map = "txt=notepad, MD = notepad,odt=/programs/usr/bin/kwrite,bad";
+        assert_eq!(association(map, b"a.TXT"), Some("notepad"));
+        assert_eq!(association(map, b"r.md"), Some("notepad"));
+        assert_eq!(association(map, b"doc.odt"), Some("/programs/usr/bin/kwrite"));
+        assert_eq!(association(map, b"noext"), None);
+        assert_eq!(association(map, b"x.bad"), None);
+        assert_eq!(association("", b"a.txt"), None);
+    }
+
+    #[test]
     fn programs_are_recognised_by_their_bytes() {
         assert_eq!(classify(b"setup.exe", false, b"MZ\x90\0"), Opener::Windows);
         assert_eq!(classify(b"renamed.bin", false, b"MZ\x90\0"), Opener::Windows, "content wins over the name");
@@ -162,9 +186,9 @@ mod tests {
     #[test]
     fn commands_per_layer() {
         let w = command(Opener::Windows, "/home/user/Downloads/game.exe");
-        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(4));
-        assert_eq!(&w[5..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
-        assert!(w[..4].iter().all(|e| e.contains('=')), "environment first");
+        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(6));
+        assert_eq!(&w[7..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
+        assert!(w[..6].iter().all(|e| e.contains('=')), "environment first");
         assert_eq!(command(Opener::Linux, "/home/user/a.out"), ["/home/user/a.out"]);
         assert_eq!(command(Opener::Mac, "/Applications/X.app"), ["/Applications/X.app"]);
         assert!(command(Opener::Document, "/x.txt").is_empty());

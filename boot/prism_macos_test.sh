@@ -21,7 +21,34 @@ cases='/bin/pwd|/
 /usr/bin/base64,-i,/tmp/f|aGVsbG8K
 /usr/bin/jot,3,5|7
 /bin/mkdir,-p,/tmp/a/b|
-/usr/bin/mktemp,-d,/tmp/zXXXX|'
+/usr/bin/mktemp,-d,/tmp/zXXXX|
+/bin/ls,/tmp|f
+/bin/cp,-v,/tmp/f,/tmp/g|/tmp/f -> /tmp/g
+/bin/mv,-v,/tmp/f,/tmp/g|/tmp/f -> /tmp/g
+/bin/rm,-v,/tmp/f|/tmp/f
+/usr/bin/find,/tmp,-name,f|/tmp/f
+/usr/bin/grep,-n,ell,/tmp/f|1:hello
+/usr/bin/sed,-n,s/hello/bye/p,/tmp/f|bye
+/usr/bin/sort,/tmp/f|hello
+/usr/bin/uniq,/tmp/f|hello
+/usr/bin/stat,-f,%z,/tmp/f|6
+/bin/cat,/tmp/f|hello
+/usr/bin/tail,-n,1,/tmp/f|hello
+/usr/bin/cut,-c1-3,/tmp/f|hel
+/usr/bin/paste,-s,/tmp/f|hello
+/bin/expr,2,+,3|5
+/bin/test,-f,/tmp/f|
+/usr/bin/touch,/tmp/f|
+/bin/mkdir,/tmp/newdir|
+/bin/ln,-s,f,/tmp/link|
+/usr/bin/id,-u|501
+/bin/date,-r,0,+%Y|1970
+/usr/bin/du,-k,/tmp/f|4	/tmp/f
+/usr/bin/basename,/a/b/c|c
+/usr/bin/env|HOME=/home
+/bin/chmod,600,/tmp/f|
+/usr/bin/chgrp,staff,/tmp/f|
+/usr/bin/split,-l,1,/tmp/f,/tmp/part|'
 tools=$(echo "$cases" | cut -d'|' -f1 | cut -d, -f1 | sort -u)
 for t in $tools; do
     [ -s "$out/bin/$(basename "$t")" ] || scp -q "$mac:$t" "$out/bin/$(basename "$t")" || { echo "prism macos test: cannot copy $t from $mac"; exit 1; }

@@ -21,6 +21,15 @@ loos-shell = { path = "../loos-shell" }
 loos-lin = { path = "../loos-lin" }
 loos-prism = { path = "../loos-prism" }
 loos-win32k = { path = "../loos-win32k" }
+loos-kmem = { path = "../kmem" }
+loos-btrfs = { path = "../loos-btrfs" }
+loos-btrfs-ops = { path = "../loos-btrfs-ops" }
+loos-tasksched = { path = "../tasksched" }
+loos-vt = { path = "../vt" }
+loos-winget = { path = "../winget" }
+loos-msix = { path = "../msix" }
+loos-msi = { path = "../msi" }
+loos-kms = { path = "../kms" }
 loos-drivers = { path = "../loos-drivers" }
 loos-net = { path = "../loos-net" }
 loos-compositor = { path = "../loos-compositor" }

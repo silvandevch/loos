@@ -29,6 +29,8 @@ pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
 pub const ELOOP: i64 = 40;
+pub const EOVERFLOW: i64 = 75;
 pub const ETIMEDOUT: i64 = 110;
+pub const EOWNERDEAD: i64 = 130;
 /// File too large.
 pub const EFBIG: i64 = 27;

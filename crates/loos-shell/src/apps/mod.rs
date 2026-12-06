@@ -1,11 +1,12 @@
-//! Built-in apps: Notepad, LoCmd terminal, Calculator, LoOS Browser. Logic is safe Rust
-//! ([`editor`], [`term`], [`calc`], [`browser`]); the `loos_*_frame` functions draw through the C
+//! Built-in apps: Notepad, LoCmd terminal, Calculator, LoOS Browser, LoOS Store. Logic is safe Rust
+//! ([`editor`], [`term`], [`calc`], [`browser`], [`store`]); the `loos_*_frame` functions draw through the C
 //! widget toolkit (`src/shell/ui.h`) until it is ported (prompts/shell-rust/PHASE-5).
 #![allow(clippy::missing_safety_doc, missing_docs)]
 
 pub mod browser;
 pub mod calc;
 pub mod editor;
+pub mod store;
 pub mod term;
 
 use crate::draw::{Rect, Theme};
@@ -247,6 +248,18 @@ pub extern "C" fn loos_notepad_new(be: *const c_void, path: *const c_char) -> *m
         n.open();
     }
     Box::into_raw(n)
+}
+
+/// Loads `path` (NUL-terminated) into an existing Notepad.
+#[no_mangle]
+pub unsafe extern "C" fn loos_notepad_open_path(app: *mut Notepad, path: *const c_char) {
+    // SAFETY: app is from loos_notepad_new; path is NUL-terminated.
+    let (n, p) = unsafe { (&mut *app, core::ffi::CStr::from_ptr(path).to_bytes()) };
+    let k = p.len().min(159);
+    n.path = [0; 160];
+    n.path[..k].copy_from_slice(&p[..k]);
+    n.path_caret = k as i32;
+    n.open();
 }
 
 impl Notepad {

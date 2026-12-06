@@ -117,6 +117,7 @@ app|LoCmd|loos-cmd.exe|terminal shell console prompt cmd\n\
 app|LoOS Notepad|loos-notepad.exe|text editor notes plugins\n\
 app|LoOS Task Manager|loos-taskmgr.exe|processes monitor cpu memory kill\n\
 app|LoOS Browser|loos-browser.exe|web browser internet html url firefox tabs history bookmarks\n\
+app|LoOS Store|loos-store.exe|store apps install software catalog windows linux macos prism native\n\
 setting|Privacy|settings:privacy|telemetry permissions camera microphone location\n\
 setting|Network firewall|settings:firewall|connections block allow sockets\n\
 setting|App permissions|settings:permissions|files notifications camera mic\n\
@@ -204,10 +205,11 @@ mod tests {
         let inv = Box::leak(Box::new(unsafe { core::mem::zeroed::<ShellInventory>() }));
         init(inv);
         defaults(inv);
-        assert_eq!(inv.n, 16);
-        let apps = inv.item[..16].iter().filter(|i| i.kind == ITEM_APP).count();
-        assert_eq!(apps, 5);
+        assert_eq!(inv.n, 17);
+        let apps = inv.item[..17].iter().filter(|i| i.kind == ITEM_APP).count();
+        assert_eq!(apps, 6);
         assert_eq!(&inv.item[4].name[..12], b"LoOS Browser");
+        assert_eq!(&inv.item[5].name[..10], b"LoOS Store");
     }
 
     #[test]

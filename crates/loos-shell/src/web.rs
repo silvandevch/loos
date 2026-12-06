@@ -20,6 +20,21 @@ pub unsafe extern "C" fn loos_web_fetch(
 }
 
 /// Why the last fetch failed, NUL-terminated into `out`; returns the length (0 when unknown).
+/// Raw package fetch for `pkgd` (no browser deflate, caller-selected limit). Host builds stub it.
+#[cfg(not(target_os = "none"))]
+#[no_mangle]
+pub unsafe extern "C" fn loos_pkg_fetch(
+    _url: *const c_char,
+    _out: *mut c_char,
+    _cap: usize,
+    _out_len: *mut usize,
+    _final_url: *mut c_char,
+    _final_cap: usize,
+    _headers: *const c_char,
+    _max_body: usize,
+) -> bool {
+    false
+}
 #[cfg(not(target_os = "none"))]
 #[no_mangle]
 pub unsafe extern "C" fn loos_web_last_error(_out: *mut c_char, _cap: usize) -> usize {
@@ -29,6 +44,7 @@ pub unsafe extern "C" fn loos_web_last_error(_out: *mut c_char, _cap: usize) -> 
 #[cfg(target_os = "none")]
 extern "C" {
     fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, raw_len: *mut usize, final_url: *mut u8, final_cap: usize) -> i32;
+    fn loos_net_fetch_raw(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, final_url: *mut u8, final_cap: usize, headers: *const u8, max_body: usize) -> i32;
     fn loos_net_last_error(out: *mut u8, cap: usize) -> usize;
 }
 
@@ -229,4 +245,21 @@ pub unsafe extern "C" fn loos_web_fetch(
 ) -> bool {
     // SAFETY: kernel bridge contract from web.h.
     unsafe { kernel::fetch(url, out, cap, out_len, raw_len, final_url, final_cap) }
+}
+
+/// Raw package fetch for `pkgd`: native HTTPS/TCP, no browser deflate, caller-selected body limit.
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub unsafe extern "C" fn loos_pkg_fetch(
+    url: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
+    final_url: *mut c_char,
+    final_cap: usize,
+    headers: *const c_char,
+    max_body: usize,
+) -> bool {
+    // SAFETY: forwarded contract from pkgd; all buffers are caller-owned.
+    unsafe { loos_net_fetch_raw(url.cast(), out.cast(), cap, out_len, final_url.cast(), final_cap, headers.cast(), max_body) == 1 }
 }

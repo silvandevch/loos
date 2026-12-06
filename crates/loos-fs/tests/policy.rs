@@ -10,7 +10,7 @@ fn repo(path: &str) -> String {
 
 #[test]
 fn installer_offers_no_filesystem_choice() {
-    let ui = repo("src/shell/installer.c").to_lowercase();
+    let ui = repo("crates/loos-shell/src/installer.rs").to_lowercase();
     for fs in ["ntfs", "ext4", "ext3", "exfat", "xfs", "zfs", "reiser", "refs", "f2fs", "fat32"] {
         assert!(!ui.contains(fs), "the installer UI mentions {:?}: filesystem choices are forbidden (docs/BTRFS.md)", fs);
     }

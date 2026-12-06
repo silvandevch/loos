@@ -107,3 +107,13 @@ for a in x86_64 arm64; do
     clang -target $a-apple-macos11 -O1 -fobjc-arc -fno-stack-protector -c "$here/http.m" -o "$out/http_$a.o"
     "$ld" -arch $a -platform_version macos 11.0 11.0 -L"$here" -lSystem -lobjc -lCoreFoundation "$out/http_$a.o" -o "$out/http_$a" -undefined dynamic_lookup -no_fixup_chains
 done
+# The AppKit probe: a window, a paint and a clean quit through the win32k window bridge.
+for a in x86_64 arm64; do
+    clang -target $a-apple-macos11 -O1 -fobjc-arc -fblocks -fno-stack-protector -c "$here/gui.m" -o "$out/gui_$a.o"
+    "$ld" -arch $a -platform_version macos 11.0 11.0 -L"$here" -lSystem -lobjc "$out/gui_$a.o" -o "$out/gui_$a" -undefined dynamic_lookup -no_fixup_chains
+done
+# The CLI/ABI probe: fts, POSIX regex, libm, setjmp, wide strings and uuid.
+for a in x86_64 arm64; do
+    clang -target $a-apple-macos11 -O1 -fno-stack-protector -c "$here/compat.c" -o "$out/compat_$a.o"
+    "$ld" -arch $a -platform_version macos 11.0 11.0 -L"$here" -lSystem "$out/compat_$a.o" -o "$out/compat_$a" -undefined dynamic_lookup -no_fixup_chains
+done

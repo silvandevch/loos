@@ -1139,7 +1139,7 @@ fn path_bound_local_socket_shows_in_the_file_system_until_unlinked() {
     assert_eq!(sc(&mut sys, srv, 87, &[name]), 0, "unlink");
     assert_eq!(sc(&mut sys, cli, 6, &[path, st]), -ENOENT);
     let c2 = sc(&mut sys, cli, 41, &[1, 1, 0]) as u64;
-    assert_eq!(sc(&mut sys, cli, 42, &[c2, abs, 18]), -111);
+    assert_eq!(sc(&mut sys, cli, 42, &[c2, abs, 18]), -ENOENT);
 }
 
 #[test]
@@ -1427,4 +1427,297 @@ fn page_cache_keeps_clean_files_but_never_serves_stale_bytes() {
     let m = map(&mut sys);
     assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(m, 1).unwrap(), b"B");
     assert_eq!(sys.fs.file("/lib/libx.so").unwrap(), b"B", "the file itself was never overwritten from the cache");
+}
+
+#[test]
+fn clone3_maps_the_extensible_clone_arguments() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let args = put_bytes(&mut sys, pid, &[0u8; 72]);
+    let stack = 0x7fff_e000_0000u64;
+    sys.process_mut(pid).unwrap().mem.map_fixed(stack, 0x10000, 3, &[], "tstack3").unwrap();
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM; exit_signal is a separate field in clone3.
+        mem.write_u64(args, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000).unwrap();
+        mem.write_u64(args + 32, 17).unwrap();
+        mem.write_u64(args + 40, stack).unwrap();
+        mem.write_u64(args + 48, 0x10000).unwrap();
+    }
+    let tid = sc(&mut sys, pid, 435, &[args, 72]) as u32;
+    assert!(tid > pid);
+    let t = sys.thread(tid).unwrap();
+    assert_eq!((t.regs.rax, t.regs.rsp, t.pid), (0, stack + 0x10000, pid));
+    // A PID-namespace request is rejected, and clone3 keeps the low flag byte empty.
+    sys.process_mut(pid).unwrap().mem.write_u64(args + 64, 1).unwrap();
+    assert_eq!(sc(&mut sys, pid, 435, &[args, 72]), -EINVAL);
+}
+
+#[test]
+fn openat2_and_creat_read_the_right_structures() {
+    let mut sys = new_sys();
+    sys.fs.add_file("/tmp/hello", b"hi", 0o644);
+    let pid = spawn_nop(&mut sys);
+    let path = put(&mut sys, pid, "/tmp/hello");
+    let how = put_bytes(&mut sys, pid, &[0u8; 24]);
+    let fd = sc(&mut sys, pid, 437, &[(-100i64) as u64, path, how, 24]);
+    assert!(fd >= 3, "openat2 -> {fd}");
+    sc(&mut sys, pid, 3, &[fd as u64]);
+    // RESOLVE_* is not modelled and must be rejected instead of silently ignored.
+    sys.process_mut(pid).unwrap().mem.write_u64(how + 16, 1).unwrap();
+    assert_eq!(sc(&mut sys, pid, 437, &[(-100i64) as u64, path, how, 24]), -EINVAL);
+    // creat() is open(O_CREAT|O_WRONLY|O_TRUNC).
+    let created = put(&mut sys, pid, "/tmp/new");
+    let cfd = sc(&mut sys, pid, 85, &[created, 0o644]);
+    assert!(cfd >= 3);
+    assert_eq!(sys.fs.file("/tmp/new").unwrap(), b"");
+}
+
+#[test]
+fn kernel_side_copy_mincore_and_cpu_queries() {
+    let mut sys = new_sys();
+    sys.fs.add_file("/tmp/src", b"hello world", 0o644);
+    sys.fs.add_file("/tmp/dst", b"", 0o644);
+    let pid = spawn_nop(&mut sys);
+    let src = put(&mut sys, pid, "/tmp/src");
+    let dst = put(&mut sys, pid, "/tmp/dst");
+    let in_fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, src, 0]) as u64;
+    let out_fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, dst, 1]) as u64;
+    assert_eq!(sc(&mut sys, pid, 40, &[out_fd, in_fd, 0, 11]), 11);
+    assert_eq!(sys.fs.file("/tmp/dst").unwrap(), b"hello world");
+    // copy_file_range with explicit offsets leaves the descriptor positions alone.
+    sys.fs.truncate("/tmp/dst", 0).unwrap();
+    let offs = put_bytes(&mut sys, pid, &[0u8; 16]);
+    assert_eq!(sc(&mut sys, pid, 326, &[in_fd, offs, out_fd, offs + 8, 11, 0]), 11);
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        assert_eq!(mem.read_u64(offs).unwrap(), 11);
+        assert_eq!(mem.read_u64(offs + 8).unwrap(), 11);
+    }
+    assert_eq!(sys.fs.file("/tmp/dst").unwrap(), b"hello world");
+    // mincore: the data page is resident, the unused one is not.
+    let vec = put(&mut sys, pid, &"\0".repeat(8));
+    assert_eq!(sc(&mut sys, pid, 27, &[0x20_0000, 4096, vec]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(vec, 1).unwrap(), [1]);
+    assert_eq!(sc(&mut sys, pid, 27, &[0x1000_0000, 4096, vec]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(vec, 1).unwrap(), [0]);
+    // membarrier advertises only what the single-CPU kernel implements; getcpu is always 0.
+    assert_eq!(sc(&mut sys, pid, 324, &[0, 0, 0, 0]), 0x1a);
+    assert_eq!(sc(&mut sys, pid, 324, &[0x10, 0, 0, 0]), 0);
+    let cpu = put_bytes(&mut sys, pid, &[0u8; 8]);
+    assert_eq!(sc(&mut sys, pid, 309, &[cpu, cpu + 4, 0]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(cpu, 8).unwrap(), [0; 8]);
+}
+
+#[test]
+fn futex_waitv_wakes_and_reports_a_set_waiter() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let word = put(&mut sys, pid, "\0\0\0\0");
+    sys.process_mut(pid).unwrap().mem.write_u32(word, 7).unwrap();
+    let list = put_bytes(&mut sys, pid, &[0u8; 24]);
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        mem.write_u64(list, 7).unwrap(); // expected value
+        mem.write_u64(list + 8, word).unwrap();
+        mem.write_u32(list + 16, 0x80 | 0x02).unwrap(); // FUTEX2_PRIVATE | FUTEX2_SIZE_U32
+    }
+    // A value mismatch fails before blocking.
+    sys.process_mut(pid).unwrap().mem.write_u32(word, 8).unwrap();
+    assert_eq!(sc(&mut sys, pid, 449, &[list, 1, 0, 0, 1]), -EAGAIN);
+    sys.process_mut(pid).unwrap().mem.write_u32(word, 7).unwrap();
+    // Main thread waits on the vector; a second thread wakes the word through futex_wake.
+    let stack = 0x7fff_d000_0000u64;
+    sys.process_mut(pid).unwrap().mem.map_fixed(stack - 0x10000, 0x10000, 3, &[], "tstackv").unwrap();
+    let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
+    let t2 = sc(&mut sys, pid, 56, &[flags, stack, 0, 0, 0]) as u32;
+    assert_eq!(sys.syscall(pid, 449, [list, 1, 0, 0, 1, 0]), Sys::Blocked);
+    assert_eq!(sc(&mut sys, t2, 454, &[word, 0, 1, 0x80]), 1);
+    assert_eq!(sys.thread(pid).unwrap().state, TState::Runnable);
+    assert_eq!(sys.thread(pid).unwrap().regs.rax, 0);
+}
+
+#[test]
+fn ntsync_events_semaphores_and_mutexes_drive_wine_fast_sync() {
+    use loos_lin::ntsync::*;
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let path = put(&mut sys, pid, "/dev/ntsync");
+    let dev = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 2]); // O_RDWR
+    assert!(dev >= 3, "open /dev/ntsync -> {dev}");
+    let dev = dev as u64;
+
+    // Auto-reset event: create, set, read, then WAIT_ANY consumes it.
+    let ea = put(&mut sys, pid, &"\0".repeat(8));
+    let ev = sc(&mut sys, pid, 16, &[dev, CREATE_EVENT, ea]) as u64;
+    assert!(ev >= 3);
+    let prev = put(&mut sys, pid, "\0\0\0\0");
+    assert_eq!(sc(&mut sys, pid, 16, &[ev, EVENT_SET, prev]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_u32(prev).unwrap(), 0, "previous state");
+    assert_eq!(sc(&mut sys, pid, 16, &[ev, EVENT_READ, ea]), 0);
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        assert_eq!((mem.read_u32(ea).unwrap(), mem.read_u32(ea + 4).unwrap()), (0, 1), "manual=0 signaled=1");
+    }
+    let args = put(&mut sys, pid, &"\0".repeat(40));
+    let fds = put(&mut sys, pid, &"\0".repeat(8));
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, ev as u32).unwrap();
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        mem.write_u64(args, u64::MAX).unwrap(); // infinite
+        mem.write_u64(args + 8, fds).unwrap();
+        mem.write_u32(args + 16, 1).unwrap(); // count
+        mem.write_u32(args + 28, 7).unwrap(); // owner
+    }
+    assert_eq!(sc(&mut sys, pid, 16, &[dev, WAIT_ANY, args]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_u32(args + 20).unwrap(), 0, "index of the event");
+
+    // A blocked WAIT_ANY wakes when another thread signals the event.
+    let ea2 = put(&mut sys, pid, &"\0".repeat(8));
+    let ev2 = sc(&mut sys, pid, 16, &[dev, CREATE_EVENT, ea2]) as u64;
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, ev2 as u32).unwrap();
+    assert_eq!(sys.syscall(pid, 16, [dev, WAIT_ANY, args, 0, 0, 0]), Sys::Blocked);
+    let stack = 0x7fff_c000_0000u64;
+    sys.process_mut(pid).unwrap().mem.map_fixed(stack - 0x10000, 0x10000, 3, &[], "tntsync").unwrap();
+    let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
+    let t2 = sc(&mut sys, pid, 56, &[flags, stack, 0, 0, 0]) as u32;
+    assert_eq!(sc(&mut sys, t2, 16, &[ev2, EVENT_SET, prev]), 0);
+    assert_eq!(sys.thread(pid).unwrap().state, TState::Runnable);
+    assert_eq!(sys.thread(pid).unwrap().regs.rax, 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_u32(args + 20).unwrap(), 0);
+
+    // Semaphore: release wakes a waiter and the wait consumes one token.
+    let sa = put(&mut sys, pid, &"\0".repeat(8));
+    let sem = sc(&mut sys, pid, 16, &[dev, CREATE_SEM, sa]) as u64; // count=0, max=0
+    assert!(sem >= 3);
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, sem as u32).unwrap();
+    // max=0 cannot be released; recreate with max=1.
+    sys.process_mut(pid).unwrap().mem.write_u32(sa, 0).unwrap();
+    sys.process_mut(pid).unwrap().mem.write_u32(sa + 4, 1).unwrap();
+    let sem = sc(&mut sys, pid, 16, &[dev, CREATE_SEM, sa]) as u64;
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, sem as u32).unwrap();
+    assert_eq!(sys.syscall(pid, 16, [dev, WAIT_ANY, args, 0, 0, 0]), Sys::Blocked);
+    let token = put(&mut sys, pid, "\0\0\0\0");
+    sys.process_mut(pid).unwrap().mem.write_u32(token, 1).unwrap();
+    assert_eq!(sc(&mut sys, t2, 16, &[sem, SEM_RELEASE, token]), 0);
+    assert_eq!(sys.thread(pid).unwrap().state, TState::Runnable);
+    assert_eq!(sc(&mut sys, pid, 16, &[sem, SEM_READ, sa]), 0);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_u32(sa).unwrap(), 0, "token consumed by the waiter");
+
+    // Mutex: owned by 7, a waiter owned by 8 is not signaled; unlocking by 7 wakes it.
+    sys.process_mut(pid).unwrap().mem.write_u32(sa, 0).unwrap();
+    sys.process_mut(pid).unwrap().mem.write_u32(sa + 4, 0).unwrap();
+    let mutex = sc(&mut sys, pid, 16, &[dev, CREATE_MUTEX, sa]) as u64;
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, mutex as u32).unwrap();
+    sys.process_mut(pid).unwrap().mem.write_u32(args + 28, 8).unwrap(); // owner 8
+    assert_eq!(sc(&mut sys, pid, 16, &[dev, WAIT_ANY, args]), 0, "unowned mutex acquired");
+    assert_eq!(sc(&mut sys, pid, 16, &[mutex, MUTEX_READ, sa]), 0);
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        assert_eq!((mem.read_u32(sa).unwrap(), mem.read_u32(sa + 4).unwrap()), (8, 1));
+        mem.write_u32(args + 28, 9).unwrap();
+    }
+    assert_eq!(sys.syscall(pid, 16, [dev, WAIT_ANY, args, 0, 0, 0]), Sys::Blocked);
+    {
+        let mem = &mut sys.process_mut(pid).unwrap().mem;
+        mem.write_u32(token, 8).unwrap();
+        mem.write_u32(token + 4, 0).unwrap();
+    }
+    assert_eq!(sc(&mut sys, t2, 16, &[mutex, MUTEX_UNLOCK, token]), 0);
+    assert_eq!(sys.thread(pid).unwrap().state, TState::Runnable);
+
+    // Timeout on a still-unsignaled event.
+    sys.process_mut(pid).unwrap().mem.write_u32(fds, ev2 as u32).unwrap();
+    let deadline = sys.now_ns + 2_000_000;
+    sys.process_mut(pid).unwrap().mem.write_u64(args, deadline).unwrap();
+    assert_eq!(sys.syscall(pid, 16, [dev, WAIT_ANY, args, 0, 0, 0]), Sys::Blocked);
+    sys.advance(3_000_000);
+    assert_eq!(sys.thread(pid).unwrap().regs.rax as i64, -ETIMEDOUT);
+}
+
+#[test]
+fn smp_topology_is_visible_to_linux_programs() {
+    let mut sys = new_sys();
+    sys.cpus = 4;
+    let pid = spawn_nop(&mut sys);
+    let mask = put_bytes(&mut sys, pid, &[0u8; 8]);
+    assert_eq!(sc(&mut sys, pid, 204, &[0, 8, mask]), 8);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_u64(mask).unwrap(), 0xf, "CPUs 0-3 online");
+    assert_eq!(sc(&mut sys, pid, 203, &[0, 8, mask]), 0, "pin to a subset");
+    sys.process_mut(pid).unwrap().mem.write_u64(mask, 0x2).unwrap();
+    assert_eq!(sc(&mut sys, pid, 203, &[0, 8, mask]), 0);
+    let p = put(&mut sys, pid, "/proc/cpuinfo");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, p, 0]) as u64;
+    let buf = put_bytes(&mut sys, pid, &[0u8; 4096]);
+    let n = sc(&mut sys, pid, 0, &[fd, buf, 4096]) as usize;
+    let info = sys.process_mut(pid).unwrap().mem.read_vec(buf, n).unwrap();
+    assert!(String::from_utf8_lossy(&info).contains("processor\t: 3\n"), "four cpuinfo entries");
+    let p = put_bytes(&mut sys, pid, b"/sys/devices/system/cpu/online\0");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, p, 0]);
+    assert!(fd >= 0, "open sysfs -> {fd}");
+    let n = sc(&mut sys, pid, 0, &[fd as u64, buf, 64]);
+    assert!(n >= 0, "read sysfs -> {n}");
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(buf, n as usize).unwrap(), b"0-3\n");
+}
+
+#[test]
+fn proc_exposes_the_boot_id_flatpak_reads() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let path = put(&mut sys, pid, "/proc/sys/kernel/random/boot_id");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0]);
+    assert!(fd >= 3, "open boot_id -> {fd}");
+    let buf = put_bytes(&mut sys, pid, &[0u8; 64]);
+    let n = sc(&mut sys, pid, 0, &[fd as u64, buf, 64]);
+    assert_eq!(n, 37, "boot_id length");
+    let id = sys.process_mut(pid).unwrap().mem.read_vec(buf, n as usize).unwrap();
+    assert!(id.ends_with(b"\n"));
+    assert_eq!(&id[..8], b"00000000");
+}
+
+#[test]
+fn pid_namespace_renumbers_children_and_grandchildren() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    let parent_pid = sc(&mut sys, pid, 39, &[]) as u32;
+    assert_eq!(sc(&mut sys, pid, 272, &[0x2000_0000]), 0, "unshare(CLONE_NEWPID)");
+    let child = sc(&mut sys, pid, 57, &[]) as u32;
+    assert!(child > 1);
+    assert_eq!(sc(&mut sys, child, 39, &[]), 1, "namespace init");
+    assert_eq!(sc(&mut sys, child, 110, &[]), 0, "init has no visible parent");
+    // The unshare caller stays in the old namespace with its old pid.
+    assert_eq!(sc(&mut sys, pid, 39, &[]), parent_pid as i64);
+    // A grandchild is pid 2 and sees its parent as 1.
+    let grand = sc(&mut sys, child, 57, &[]) as u32;
+    assert_eq!(sc(&mut sys, grand, 39, &[]), 2);
+    assert_eq!(sc(&mut sys, grand, 110, &[]), 1);
+    // /proc/<local>/ns/pid is addressable from inside the namespace.
+    let p = put(&mut sys, grand, "/proc/2/ns/pid");
+    let st = put(&mut sys, grand, &"\0".repeat(64));
+    let n = sc(&mut sys, grand, 89, &[p, st, 64]);
+    assert!(n > 5);
+    let link = sys.process_mut(grand).unwrap().mem.read_vec(st, n as usize).unwrap();
+    assert!(link.starts_with(b"pid:["), "got {:?}", String::from_utf8_lossy(&link));
+}
+
+#[test]
+fn user_namespace_reports_zero_and_accepts_maps() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    assert_eq!(sc(&mut sys, pid, 102, &[]), 1000, "uid outside");
+    assert_eq!(sc(&mut sys, pid, 272, &[0x1000_0000]), 0, "unshare(CLONE_NEWUSER)");
+    assert_eq!(sc(&mut sys, pid, 102, &[]), 0, "uid inside the namespace");
+    assert_eq!(sc(&mut sys, pid, 104, &[]), 0, "gid inside the namespace");
+    let path = put(&mut sys, pid, "/proc/self/uid_map");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 1]);
+    assert!(fd >= 3, "open uid_map -> {fd}");
+    let map = put(&mut sys, pid, "0 1000 1\n");
+    assert_eq!(sc(&mut sys, pid, 1, &[fd as u64, map, 9]), 9);
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0]);
+    let buf = put_bytes(&mut sys, pid, &[0u8; 32]);
+    let n = sc(&mut sys, pid, 0, &[fd as u64, buf, 32]);
+    let got = sys.process_mut(pid).unwrap().mem.read_vec(buf, n as usize).unwrap();
+    assert_eq!(&got, b"0 1000 1\n");
+    assert_eq!(sc(&mut sys, pid, 117, &[0, 0, 0]), 0, "setresuid");
+    assert_eq!(sc(&mut sys, pid, 102, &[]), 0);
 }

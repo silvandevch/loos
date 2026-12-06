@@ -56,7 +56,8 @@ const A_NOTEPAD: usize = 3;
 const A_TERM: usize = 4;
 const A_CALC: usize = 5;
 const A_BROWSER: usize = 6;
-const NAPPS: usize = 7;
+const A_STORE: usize = 7;
+const NAPPS: usize = 8;
 
 pub type AllocFn = unsafe extern "C" fn(usize, *mut c_void) -> *mut c_void;
 pub type LogFn = unsafe extern "C" fn(*const c_char, *mut c_void);
@@ -116,7 +117,7 @@ pub struct Desktop {
 }
 
 /// Built-in apps: Start target and the window owner their window carries.
-const APP_OWNERS: [(&[u8], u32); 7] = [
+const APP_OWNERS: [(&[u8], u32); 8] = [
     (b"files", 100),
     (b"settings", 101),
     (b"loos-taskmgr.exe", 102),
@@ -124,6 +125,7 @@ const APP_OWNERS: [(&[u8], u32); 7] = [
     (b"loos-cmd.exe", 104),
     (b"calc.exe", 105),
     (b"loos-browser.exe", 106),
+    (b"loos-store.exe", 107),
 ];
 
 /// The window owner of a program started from `path`: all its windows share it (one taskbar button).
@@ -203,6 +205,7 @@ unsafe extern "C" fn launch(it: *const ShellItem, user: *mut c_void) {
         b"loos-cmd.exe" => A_TERM,
         b"calc.exe" => A_CALC,
         b"loos-browser.exe" => A_BROWSER,
+        b"loos-store.exe" => A_STORE,
         b"files" => A_FILES,
         b"settings" => A_SETTINGS,
         p if p.starts_with(b"/") => {
@@ -272,25 +275,63 @@ impl Desktop {
                 unsafe { log(m.as_ptr() as *const c_char, d.aux) };
             }
         };
-        if !openwith::is_program(op) {
-            say(self, &[b"No app opens ", name, b" yet"]);
-            return;
-        }
-        let prefix = nul(&self.compat_prefix);
-        let inner = match path.strip_prefix(prefix) {
-            Some(rest) if !prefix.is_empty() && (rest.is_empty() || rest[0] == b'/') => rest,
-            _ => {
-                let mut where_: alloc::vec::Vec<u8> = b"Programs run from ".to_vec();
-                where_.extend_from_slice(if prefix.is_empty() { b"the Programs volume" } else { prefix });
-                say(self, &[&where_, b": copy ", name, b" there"]);
-                return;
+        // documents go to their `files.open_with` handler; programs to their compat layer
+        let (prog, op, file): (alloc::vec::Vec<u8>, _, Option<&[u8]>) = if openwith::is_program(op) {
+            (path.to_vec(), op, None)
+        } else {
+            let map = crate::config::get(&self.be, "files.open_with");
+            match openwith::association(&map, name) {
+                Some("notepad") => {
+                    self.open_in_notepad(path);
+                    return;
+                }
+                Some(h) if h.starts_with('/') => {
+                    let mut hp = [0u8; crate::filemgr::FM_PATH];
+                    let k = h.len().min(hp.len() - 1);
+                    hp[..k].copy_from_slice(&h.as_bytes()[..k]);
+                    let mut he = crate::backend::FsEntry::EMPTY;
+                    let hop = if self.be.fs_stat(hp.as_ptr() as *const c_char, &mut he) { crate::filemgr::opener_for(&self.files, &he, &hp) } else { openwith::Opener::Document };
+                    if !openwith::is_program(hop) {
+                        say(self, &[b"The program for ", name, b" is missing: ", h.as_bytes()]);
+                        return;
+                    }
+                    (h.as_bytes().to_vec(), hop, Some(path))
+                }
+                _ => {
+                    say(self, &[b"No app opens ", name, b" yet (Open in Notepad, or set files.open_with)"]);
+                    return;
+                }
             }
         };
-        let inner = core::str::from_utf8(if inner.is_empty() { b"/" } else { inner }).unwrap_or("/");
-        let cmd = openwith::command(op, inner);
+        let prefix = nul(&self.compat_prefix);
+        let inside = |p: &[u8]| -> Option<alloc::string::String> {
+            let rest = p.strip_prefix(prefix).filter(|r| !prefix.is_empty() && (r.is_empty() || r[0] == b'/'))?;
+            Some(core::str::from_utf8(if rest.is_empty() { b"/" } else { rest }).ok()?.into())
+        };
+        let (Some(inner), Some(arg)) = (inside(&prog), file.map_or(Some(None), |f| inside(f).map(Some))) else {
+            let mut where_: alloc::vec::Vec<u8> = b"Programs run from ".to_vec();
+            where_.extend_from_slice(if prefix.is_empty() { b"the Programs volume" } else { prefix });
+            say(self, &[&where_, b": copy ", name, b" there"]);
+            return;
+        };
+        let mut cmd = openwith::command(op, &inner);
+        cmd.extend(arg);
         self.launch = Some(openwith::request_text(&cmd).into_bytes());
-        self.running = Some(Box::new(path.to_vec()));
+        self.running = Some(Box::new(prog.clone()));
         say(self, &[b"Starting ", name, b" (", openwith::layer_name(op).as_bytes(), b")"]);
+    }
+
+    /// Opens `path` (a LoOS path) in Notepad.
+    pub fn open_in_notepad(&mut self, path: &[u8]) {
+        self.open(A_NOTEPAD);
+        if !self.app[A_NOTEPAD].is_null() {
+            let mut z = [0u8; 160];
+            let n = path.len().min(159);
+            z[..n].copy_from_slice(&path[..n]);
+            // SAFETY: the app is a live Notepad; z is NUL-terminated.
+            unsafe { crate::apps::loos_notepad_open_path(self.app[A_NOTEPAD] as *mut _, z.as_ptr() as *const c_char) };
+            self.aw[A_NOTEPAD].dirty = true;
+        }
     }
 
     /// A zeroed desktop on the heap (host tests; the kernel uses the `.bss` instance).
@@ -524,7 +565,8 @@ impl Desktop {
             A_NOTEPAD => (b"Notepad", 103, app_frame(crate::apps::loos_notepad_frame as *const ()), self.centered(720, 480, 40)),
             A_TERM => (b"LoCmd", 104, app_frame(crate::apps::loos_term_frame as *const ()), self.centered(760, 440, -60)),
             A_CALC => (b"Calculator", 105, app_frame(crate::apps::loos_calc_frame as *const ()), self.centered(320, 480, 200)),
-            _ => (b"LoOS Browser", 106, app_frame(crate::apps::browser::loos_browser_frame as *const ()), self.centered(1000, 720, 0)),
+            A_BROWSER => (b"LoOS Browser", 106, app_frame(crate::apps::browser::loos_browser_frame as *const ()), self.centered(1000, 720, 0)),
+            _ => (b"LoOS Store", 107, app_frame(crate::apps::store::loos_store_frame as *const ()), self.centered(1180, 800, 0)),
         };
         // Rust apps are created on first open and live for the session (their state survives closing the window).
         if self.app[slot].is_null() {
@@ -536,7 +578,8 @@ impl Desktop {
                 A_NOTEPAD => crate::apps::loos_notepad_new(be, c"/home/user/README.txt".as_ptr()) as *mut c_void,
                 A_TERM => crate::apps::loos_term_new(be) as *mut c_void,
                 A_CALC => crate::apps::loos_calc_new() as *mut c_void,
-                _ => crate::apps::browser::loos_browser_new(be, c"loos://home".as_ptr()) as *mut c_void,
+                A_BROWSER => crate::apps::browser::loos_browser_new(be, c"loos://home".as_ptr()) as *mut c_void,
+                _ => crate::apps::store::loos_store_new(be) as *mut c_void,
             };
         }
         if self.surf[slot].is_null() {
@@ -582,6 +625,7 @@ impl Desktop {
             ("/home/user/Pictures", true, 0, 1_700_000_350),
             ("/home/user/README.txt", false, 1337, 1_700_009_999),
             ("/home/user/.config", true, 0, 1_700_000_400),
+            ("/home/user/.config/loos-store", true, 0, 1_700_000_400),
             ("/home/user/Web", true, 0, 1_700_000_500),
             ("/etc", true, 0, 1_700_000_000),
             ("/etc/loos.conf", false, 220, 1_700_000_000),
@@ -594,7 +638,7 @@ impl Desktop {
         for p in [
             "/bin", "/sbin", "/lib", "/lib64", "/usr", "/usr/bin", "/usr/lib", "/usr/share", "/usr/share/fonts", "/var", "/var/log", "/var/tmp",
             "/var/lib", "/opt", "/srv", "/mnt", "/media", "/root", "/tmp", "/run", "/dev", "/proc", "/sys", "/boot", "/boot/efi",
-            "/boot/efi/EFI", "/boot/efi/EFI/BOOT", "/boot/efi/LOOS", "/etc/ssl", "/etc/ssl/certs", "/Windows", "/Windows/System32",
+            "/boot/efi/EFI", "/boot/efi/EFI/BOOT", "/boot/efi/LOOS", "/etc/ssl", "/etc/ssl/certs", "/etc/apt", "/var/lib/loos-pkg", "/Windows", "/Windows/System32",
             "/Windows/Fonts", "/Program Files", "/Program Files/LoOS", "/ProgramData", "/Users", "/Users/Public",
         ] {
             m.add_node(p, true, 0, t, 0);
@@ -618,6 +662,9 @@ impl Desktop {
         }
         m.put_file("/etc/hostname", b"loos\n");
         m.put_file("/etc/os-release", b"NAME=\"LoOS\"\nID=loos\nPRETTY_NAME=\"LoOS\"\nHOME_URL=\"\"\n");
+        // Package sources are explicit. `main`, `restricted` and `multiverse` fit the current
+        // transport; add `universe` only with a transport that can stream ~19 MiB indexes.
+        m.put_file("/etc/apt/sources.list", b"# LoOS package sources. HTTPS only; local HTTP mirrors are allowed.\ndeb https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse\n");
         m.put_file("/Program Files/LoOS/README.txt", b"Windows programs installed here are run by the LoOS Windows layer.\n");
         m.put_file("/home/user/README.txt", README.as_bytes());
         m.put_file("/home/user/Web/index.html", WEB_INDEX.as_bytes());
@@ -897,6 +944,11 @@ impl Desktop {
                     _ => {}
                 }
             }
+            crate::menu::KIND_FILES if code == crate::filemgr::FMM_OPEN_TEXT => {
+                if let Some(p) = crate::filemgr::cursor_file(&self.files) {
+                    self.open_in_notepad(nul(&p));
+                }
+            }
             crate::menu::KIND_FILES => {
                 crate::filemgr::menu_pick(&mut self.files, code);
                 self.aw[A_FILES].dirty = true;
@@ -1091,9 +1143,40 @@ impl Desktop {
             }
             _ => {}
         }
+        // The Store animates an install; keep its window repainting until the transaction ends.
+        if self.aw[A_STORE].is_open() && !self.app[A_STORE].is_null() && unsafe { crate::apps::store::loos_store_busy(self.app[A_STORE]) } {
+            self.aw[A_STORE].dirty = true;
+        }
         for i in 0..NAPPS {
             if self.aw[i].is_open() {
                 self.aw[i].pump();
+            }
+        }
+        // A built-in opened from the Store ("Open").
+        if self.aw[A_STORE].is_open() && !self.app[A_STORE].is_null() {
+            let mut t = [0u8; 192];
+            // SAFETY: t is writable for its length; the app is a live StoreUi.
+            if unsafe { crate::apps::store::loos_store_take_launch(self.app[A_STORE], t.as_mut_ptr().cast(), t.len()) } {
+                let target = nul(&t);
+                if target.starts_with(b"/") {
+                    // An installed apt package: open_file() classifies the ELF/script, strips the
+                    // /programs prefix and hands the command to the Linux compatibility session.
+                    self.open_file(target);
+                } else {
+                    let slot = match target {
+                        b"files" => Some(A_FILES),
+                        b"settings" => Some(A_SETTINGS),
+                        b"loos-taskmgr.exe" => Some(A_TASKS),
+                        b"loos-notepad.exe" => Some(A_NOTEPAD),
+                        b"loos-cmd.exe" => Some(A_TERM),
+                        b"calc.exe" => Some(A_CALC),
+                        b"loos-browser.exe" => Some(A_BROWSER),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        self.open(slot);
+                    }
+                }
             }
         }
         if self.aw[A_TERM].is_open() && !self.app[A_TERM].is_null() && unsafe { crate::apps::loos_term_take_exit(self.app[A_TERM]) } {
@@ -1447,6 +1530,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn store_opens_and_paints() {
+        let _g = crate::test_lock();
+        let (mut d, back) = desk(1280, 720);
+        // Launch it the way Start does, not by reaching for the slot.
+        let mut found = None;
+        for i in 0..d.inv.n as usize {
+            if nul(&d.inv.item[i].target) == b"loos-store.exe" {
+                found = Some(i);
+            }
+        }
+        let i = found.expect("the Store is discoverable in Start");
+        // SAFETY: the item lives in the desktop inventory; the desktop outlives the call.
+        unsafe { launch(&d.inv.item[i] as *const _, &mut *d as *mut Desktop as *mut c_void) };
+        assert!(d.aw[A_STORE].is_open(), "the Store window opens");
+        d.tick(1200, 9, 42);
+        assert!(d.render().w > 0);
+        assert!(back.iter().any(|&p| p != 0));
+    }
+
+    #[test]
     fn config_lines_reach_the_backend_and_account_section_stops_parsing() {
         let _g = crate::test_lock();
         let (mut d, _b) = desk(1024, 600);
@@ -1521,6 +1624,37 @@ pub(crate) mod tests {
         assert!(be.fs_write(c"/home/user/x.exe".as_ptr(), b"MZ".as_ptr() as *const c_char, 2));
         d.open_file(b"/home/user/x.exe");
         assert!(d.launch.is_none());
+        unsafe { desktop_launch_finished(dp, 0) };
+        core::mem::forget(inner);
+    }
+
+    #[test]
+    fn documents_open_with_their_associated_app() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        let mut inner = alloc::boxed::Box::new(MemBackend::new());
+        inner.add_node("/home", true, 0, 1, 0);
+        let ibe = alloc::boxed::Box::leak(alloc::boxed::Box::new(inner.vtable()));
+        assert!(ibe.fs_write(c"/home/kwrite".as_ptr(), b"\x7fELF\x02".as_ptr() as *const c_char, 5));
+        assert!(ibe.fs_write(c"/home/a.odt".as_ptr(), b"PK".as_ptr() as *const c_char, 2));
+        let dp = &mut *d as *mut Desktop;
+        assert!(unsafe { desktop_mount_compat(dp, c"/programs".as_ptr(), c"Programs".as_ptr(), ibe, 1 << 30, 1 << 29) });
+        // a text file goes to Notepad by default
+        let be = d.be;
+        assert!(be.fs_write(c"/home/user/n.txt".as_ptr(), b"hi".as_ptr() as *const c_char, 2));
+        d.open_file(b"/home/user/n.txt");
+        let mut out = [0u8; 512];
+        let mut take = |dp| unsafe { desktop_take_launch(dp, out.as_mut_ptr() as *mut c_char, 512) as usize };
+        assert!(d.aw[A_NOTEPAD].is_open() && take(dp) == 0, "status: {}", core::str::from_utf8(crate::filemgr::bytes0(&d.files.status)).unwrap());
+        // an unlisted document says how to get one
+        d.open_file(b"/programs/home/a.odt");
+        assert_eq!(take(dp), 0);
+        assert!(crate::filemgr::bytes0(&d.files.status).ends_with(b"set files.open_with)"));
+        // a program handler gets the file as its argument
+        d.apply_config(b"files.open_with=odt=/programs/home/kwrite\n");
+        d.open_file(b"/programs/home/a.odt");
+        let n = take(dp);
+        assert_eq!(&out[..n], b"/home/kwrite\n/home/a.odt\n");
         unsafe { desktop_launch_finished(dp, 0) };
         core::mem::forget(inner);
     }

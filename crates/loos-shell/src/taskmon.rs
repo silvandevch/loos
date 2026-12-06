@@ -318,13 +318,28 @@ fn num_str(out: &mut [u8], mut v: u32) {
     out[n] = 0;
 }
 
-unsafe extern "C" fn row_proc(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: *mut c_void) {
+/// Right edges (from the row's right side) of the PID, CPU, Memory, Threads and Sockets columns
+/// in a row `w` px wide, and how many of them show: the rightmost go first so the name keeps 170 px.
+fn columns(w: i32) -> ([i32; 5], usize) {
+    const FULL: [i32; 5] = [400, 320, 220, 130, 20];
+    let mut k = 5;
+    while k > 1 && w - (FULL[0] - FULL[k - 1] + 20) - 70 < 190 {
+        k -= 1;
+    }
+    let shift = FULL[k - 1] - 20;
+    let mut e = [0; 5];
+    for i in 0..k {
+        e[i] = FULL[i] - shift;
+    }
+    (e, k)
+}
+
+unsafe extern "C" fn row_proc(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
     let (Some(u), Some(t)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellTaskmon).as_mut() }) else { return };
     let p = t.p[t.view[i as usize] as usize];
     let th = unsafe { &*u.theme };
-    let tc = if sel { th.accent_text } else { th.text };
-    let dc = if sel { th.accent_text } else { th.text_dim };
-    let mut b = [0u8; 32];
+    let tc = th.text;
+    let dc = th.text_dim;
     let indent = t.depth[i as usize] * 16;
     if t.tree && t.filter[0] == 0 {
         let mut has_kids = false;
@@ -335,25 +350,39 @@ unsafe extern "C" fn row_proc(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user:
         }
         unsafe {
             if indent != 0 {
-                ffi::fb_fill(user_of(u), u.clip, Rect::new(row.x + 8 + indent - 8, row.y + 10, 6, 1), th.border);
+                // elbow from the parent's column into this row
+                let ex = row.x + indent - 10;
+                ffi::fb_fill(user_of(u), u.clip, Rect::new(ex, row.y, 1, 11), th.border);
+                ffi::fb_fill(user_of(u), u.clip, Rect::new(ex, row.y + 10, 9, 1), th.border);
             }
             if has_kids {
-                ffi::fb_fill(user_of(u), u.clip, Rect::new(row.x + 8 + indent - 2, row.y + 6, 5, 5), th.text_dim);
+                // disclosure caret pointing down: rows of 7, 5, 3, 1 px
+                for k in 0..4 {
+                    ffi::fb_fill(user_of(u), u.clip, Rect::new(row.x + indent + 3 + k, row.y + 8 + k, 7 - 2 * k, 1), th.text_dim);
+                }
             }
         }
     }
     ui::label(u, row.x + 14 + indent, row.y + 3, bytes0(&p.name), tc);
-    num_str(&mut b, p.pid);
-    ui::label_right(u, row.x + row.w - 400, row.y + 3, bytes0(&b), dc);
-    let mut c = [0u8; 24];
-    util::pct10(p.cpu_x10, &mut c);
-    ui::label_right(u, row.x + row.w - 320, row.y + 3, bytes0(&c), if p.cpu_x10 >= 500 { th.danger } else { dc });
-    util::size(p.mem, &mut b);
-    ui::label_right(u, row.x + row.w - 220, row.y + 3, bytes0(&b), dc);
-    num_str(&mut b, p.threads);
-    ui::label_right(u, row.x + row.w - 130, row.y + 3, bytes0(&b), dc);
-    num_str(&mut b, p.sockets);
-    ui::label_right(u, row.x + row.w - 20, row.y + 3, bytes0(&b), if p.sockets != 0 { th.warning } else { dc });
+    let (e, k) = columns(row.w);
+    for col in 0..k {
+        let mut c = [0u8; 24];
+        let mut col_c = dc;
+        match col {
+            0 => num_str(&mut c, p.pid),
+            1 => {
+                util::pct10(p.cpu_x10, &mut c);
+                if p.cpu_x10 >= 500 { col_c = th.danger; }
+            }
+            2 => util::size(p.mem, &mut c),
+            3 => num_str(&mut c, p.threads),
+            _ => {
+                num_str(&mut c, p.sockets);
+                if p.sockets != 0 { col_c = th.warning; }
+            }
+        }
+        ui::label_right(u, row.x + row.w - e[col], row.y + 3, bytes0(&c), col_c);
+    }
 }
 
 fn user_of(u: &UiCtx) -> *mut Fb {
@@ -378,30 +407,26 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         u.released = false;
         u.wheel = 0;
     }
-    let mut b = [0u8; 192];
+    // Summary: dim caption, bright value, pairs that do not fit before the Tree toggle are dropped.
+    let mut c0 = [0u8; 12];
     let mut c1 = [0u8; 16];
     let mut c2 = [0u8; 24];
+    let mut c3 = [0u8; 12];
+    num_str(&mut c0, t.n.max(0) as u32);
     util::pct10(t.total_cpu_x10.min(1000), &mut c1);
     util::size(t.total_mem, &mut c2);
-    let mut k = 0;
-    for &c in b"Processes " { b[k] = c; k += 1; }
-    let mut tmp = [0u8; 12];
-    let mut v = t.n.max(0) as u32;
-    let mut d = 0;
-    if v == 0 { tmp[0] = b'0'; d = 1; }
-    while v != 0 { tmp[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
-    for i in (0..d).rev() { b[k] = tmp[i]; k += 1; }
-    for &c in b"    CPU " { b[k] = c; k += 1; }
-    for &c in bytes0(&c1) { b[k] = c; k += 1; }
-    for &c in b"    Memory " { b[k] = c; k += 1; }
-    for &c in bytes0(&c2) { b[k] = c; k += 1; }
-    for &c in b"    Sockets " { b[k] = c; k += 1; }
-    let mut sv = t.total_sockets;
-    let mut sd = 0;
-    if sv == 0 { tmp[0] = b'0'; sd = 1; }
-    while sv != 0 { tmp[sd] = b'0' + (sv % 10) as u8; sd += 1; sv /= 10; }
-    for i in (0..sd).rev() { b[k] = tmp[i]; k += 1; }
-    ui::label(u, 12, 12, bytes0(&b), th.text);
+    num_str(&mut c3, t.total_sockets);
+    let fw = |s: &[u8]| crate::text::width(&crate::font_data::regular(), 14, s);
+    let mut x = 12;
+    for (cap, val) in [(&b"Processes"[..], bytes0(&c0)), (b"CPU", bytes0(&c1)), (b"Memory", bytes0(&c2)), (b"Sockets", bytes0(&c3))] {
+        let end = x + fw(cap) + 6 + fw(val);
+        if end > w - 372 {
+            break;
+        }
+        ui::label(u, x, 12, cap, th.text_dim);
+        ui::label(u, x + fw(cap) + 6, 12, val, th.text);
+        x = end + 22;
+    }
     let tree_before = t.tree;
     ui::toggle(u, Rect::new(w - 360, 8, 150, 26), b"Tree", &mut t.tree);
     if tree_before != t.tree {
@@ -413,26 +438,26 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         build_view(t);
     }
     let top = 44;
-    let bottom = h - 170;
+    // Details take a third of the height, up to 170 px (four sockets), so short windows keep list rows.
+    let bottom = h - (h / 3).clamp(64, 170);
     let hdr = Rect::new(8, top, w - 16, 24);
     const NAMES: [&[u8]; 6] = [b"Name\0", b"PID\0", b"CPU\0", b"Memory\0", b"Threads\0", b"Sockets\0"];
-    let rx = [22, w - 16 - 400, w - 16 - 320, w - 16 - 220, w - 16 - 130, w - 16 - 20];
-    for i in 0..6 {
+    let (e, k) = columns(w - 16);
+    for i in 0..=k {
         let mut lb = [0u8; 24];
         let mut n = 0;
         for &c in bytes0(NAMES[i]) { lb[n] = c; n += 1; }
         if t.sort == i as i32 {
-            for &c in if t.desc { b" v" } else { b" ^" } { lb[n] = c; n += 1; }
+            for &c in if t.desc { " \u{2193}".as_bytes() } else { " \u{2191}".as_bytes() } { lb[n] = c; n += 1; }
         }
         lb[n] = 0;
-        if i == 0 { ui::label(u, 8 + rx[i], top + 4, bytes0(&lb), th.text_dim); }
-        else { ui::label_right(u, 8 + rx[i], top + 4, bytes0(&lb), th.text_dim); }
+        if i == 0 { ui::label(u, 30, top + 4, bytes0(&lb), th.text_dim); }
+        else { ui::label_right(u, w - 8 - e[i - 1], top + 4, bytes0(&lb), th.text_dim); }
     }
     if u.pressed && ui::hovered(u, hdr) {
-        let x = u.mx - 8;
         let mut pick = 0;
-        for i in 1..6 {
-            if x > rx[i] - 70 {
+        for i in 1..=k {
+            if u.mx > w - 8 - e[i - 1] - 70 {
                 pick = i;
             }
         }
@@ -464,13 +489,16 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         push(b"  handles ", &mut line, &mut n); num_str(&mut t2, p.handles); push(bytes0(&t2), &mut line, &mut n);
         push(b"  disk read ", &mut line, &mut n); push(bytes0(&io1), &mut line, &mut n);
         push(b"  write ", &mut line, &mut n); push(bytes0(&io2), &mut line, &mut n);
-        ui::label(u, 12, dy, bytes0(&line), th.text);
+        let mut fit = [0u8; 192];
+        crate::text::ellipsize(&mut fit, bytes0(&line), w - 12 - 152, &crate::font_data::regular(), 14);
+        ui::label(u, 12, dy, bytes0(&fit), th.text);
         let mut sk = [NetConn::EMPTY; 8];
         let ns = proc_sockets(t, p.pid, &mut sk);
         if ns == 0 {
             ui::label(u, 12, dy + 24, b"No open sockets.", th.text_dim);
         }
-        for i in 0..ns.min(4) as usize {
+        let room = ((h - 8 - (dy + 24)) / 18).clamp(0, 4);
+        for i in 0..ns.min(room) as usize {
             let mut s = [0u8; 96];
             let mut n = 0;
             let push = |x: &[u8], s: &mut [u8; 96], n: &mut usize| { for &c in x { if *n < 95 { s[*n] = c; *n += 1; } } };

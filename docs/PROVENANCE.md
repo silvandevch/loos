@@ -18,6 +18,8 @@ Borrowed open-source projects go in `THIRD-PARTY.md` instead.
 | 2026-10-19 | `src/libc/src/math.c` (fmod loop) | musl `src/math/fmod.c` (algorithm only) | re-implemented in own code; credited | MIT |
 | 2026-10-20 | `boot/uefi/efi.h` | UEFI 2.x specification: table layouts, protocol GUIDs, function order | spec-defined binary interface; written from the spec, not copied from gnu-efi/EDK II | public spec |
 | crates/loos-security/src/x25519.rs | field arithmetic structure after TweetNaCl (public domain, Bernstein et al.) | adapted, rewritten in Rust | public domain | RFC 7748 vectors in tests |
+| 2026-12-06 | `crates/loos-pkgd/keys/ubuntu-archive-keyring.gpg` | Canonical `ubuntu-keyring` package 2023.11.28.1, `usr/share/keyrings/ubuntu-archive-keyring.gpg` | public archive signing keys; needed to verify Ubuntu `InRelease` | public key material; no code |
+| 2026-12-06 | `crates/loos-fs/tests/data/hello-world.snap` | Canonical Snap Store `hello-world` example (revision 29) | real SquashFS+xz regression fixture | public example snap; test data only |
 | | | | | |
 
 Prefer a link/reference to a public spec over a copy. If you copy, name the exact

@@ -119,11 +119,11 @@ The goal is for almost every macOS app to run as if LoOS were macOS. Progress by
 
 | Stage | Scope | Status |
 |---|---|---|
-| 1 | libSystem coverage, pthreads, sockets, kqueue, C++ exceptions | in progress: pthreads, sockets, kqueue, statfs, C++ exceptions, DNS done; 75/683 `/bin`+`/usr/bin` tools |
+| 1 | libSystem coverage, pthreads, sockets, kqueue, C++ exceptions | in progress: pthreads, sockets, kqueue, statfs, C++ exceptions, DNS, POSIX regex, libm, fts, setjmp, glob done; 143/686 `/bin`+`/usr/bin` tools |
 | 2 | Mach IPC, launchd bootstrap, libdispatch, XPC | planned |
 | 3 | Rest of Foundation and CoreFoundation, binary plists | partial |
 | 4 | Swift runtime, dyld shared cache | planned |
-| 5 | Window server, CoreGraphics, QuartzCore, AppKit (SwiftUI on top) | planned |
+| 5 | Window server, CoreGraphics, QuartzCore, AppKit (SwiftUI on top) | first slice: AppKit window/view/color/font/bezier/event classes paint through the win32k window bridge |
 | 6 | Metal | planned (best effort) |
 | 7 | Electron apps, arm64 JIT, `.dmg`/`.pkg` install | partial |
 

@@ -48,7 +48,7 @@ wm.tiling=1
 | `ui.border` | 0 or int 1..4 | `0` | Personalize | Window border width in px. 0: default. |
 | `ui.shadow` | int 0..150 | `100` | Personalize | Window drop shadow strength (%). |
 | `ui.glow` | int 0..150 | `100` | Personalize | Wallpaper glow strength (%). 0: flat gradient, cheapest to draw. |
-| `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Taskbar and flyout opacity (%). |
+| `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Taskbar opacity (%). Flyouts over windows stay opaque. |
 | `ui.icons` | int 0..2 | `0` | Personalize | App tile shape: 0 rounded, 1 circle, 2 square. |
 | `ui.wallpaper` | int 0..3 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour. |
 | `ui.guard` | bool (0/1) | `1` | Personalize | Contrast guard: keep text at least 4.5:1 against its background. |
@@ -63,6 +63,7 @@ wm.tiling=1
 | `ui.taskbar.top` | bool (0/1) | `0` | Personalize | Taskbar at the top of the screen. |
 | `ui.taskbar.size` | int 0..2 | `1` | Personalize | Taskbar size: 0 small, 1 medium, 2 large. |
 | `taskbar.pins` | text ≤95 bytes | `files,loos-browser.exe` | Taskbar button menu: Pin / Unpin | Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`) or program paths (`/programs/usr/bin/kcalc`). |
+| `files.open_with` | text ≤95 bytes | `txt=notepad,md=notepad,log=notepad,ini=notepad,conf=notepad,json=notepad,csv=notepad` | Files: Open with | Document associations, comma separated `ext=handler`: `notepad` or a program path (`odt=/programs/usr/bin/kwrite`). Programs are recognised by their bytes and need no entry. |
 | `wm.tiling` | bool (0/1) | `0` | Behavior, Super+T | Master/stack tiling. |
 | `wm.gap` | int 0..24 | `6` | Behavior | Gap between tiles in px. |
 | `wm.master` | int 30..70 | `55` | Behavior | Main tile width (%). |

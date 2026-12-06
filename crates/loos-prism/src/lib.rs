@@ -27,6 +27,7 @@ use loos_lin::sys::{LinSystem, Pid, Regs, Sys};
 pub mod arm64;
 pub mod bundle;
 pub mod cf;
+pub mod compat;
 pub mod darwin;
 pub mod electron;
 pub mod libsys;
@@ -42,6 +43,9 @@ pub mod loader;
 pub mod macho;
 pub mod pkg;
 pub mod dmg;
+pub mod regex;
+pub mod math;
+pub mod gui;
 
 /// x86-64 SysV argument access over a trapped thread's registers.
 struct X86Call<'a> {

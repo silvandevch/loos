@@ -135,12 +135,6 @@ fn line2(a: &[u8], n: u32, b: &[u8], out: &mut [u8; 96]) -> usize {
     for &c in b { out[k] = c; k += 1; }
     k
 }
-fn line3(a: &[u8], n: u32, b: &[u8], n2: u32, c: &[u8], out: &mut [u8; 96]) -> usize {
-    let mut k = line2(a, n, b, out);
-    k += num_str(&mut out[k..], n2);
-    for &x in c { out[k] = x; k += 1; }
-    k
-}
 
 pub fn page_by_id(id: &[u8]) -> Option<i32> {
     if !id.starts_with(b"settings:") {
@@ -261,7 +255,7 @@ fn width(s: &[u8]) -> i32 {
     unsafe { ffi::shell_text_width(b.as_ptr() as *const c_char) }
 }
 
-unsafe extern "C" fn row_conn(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: *mut c_void) {
+unsafe extern "C" fn row_conn(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
     let (Some(u), Some(s)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellSettings).as_mut() }) else { return };
     let c = s.conns[i as usize];
     let mut rem = [0u8; 64];
@@ -271,7 +265,7 @@ unsafe extern "C" fn row_conn(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user:
     k += num_str(&mut rem[k..], c.port as u32);
     let a = be(s).fw_check(c.proc.as_ptr() as *const c_char);
     let th = unsafe { *u.theme };
-    let tc = if sel { th.accent_text } else { th.text };
+    let tc = th.text;
     ui::label(u, row.x + 8, row.y + 4, bytes0(&c.proc), tc);
     ui::label(u, row.x + 150, row.y + 4, bytes0(&rem[..k]), tc);
     ui::label(u, row.x + 340, row.y + 4, bytes0(&c.proto), th.text_dim);
@@ -279,7 +273,7 @@ unsafe extern "C" fn row_conn(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user:
     ui::label_right(u, row.x + row.w - 8, row.y + 4, if a == FW_ALLOW { b"allowed" } else if a == FW_DENY { b"blocked" } else { b"ask" }, if a == FW_DENY { th.danger } else { th.text_dim });
 }
 
-unsafe extern "C" fn row_app(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: *mut c_void) {
+unsafe extern "C" fn row_app(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
     let (Some(u), Some(s)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellSettings).as_mut() }) else { return };
     let b = be(s);
     let mut granted = 0;
@@ -290,15 +284,15 @@ unsafe extern "C" fn row_app(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: 
     let k = num_str(&mut buf, granted);
     for &c in b" granted" { buf[k] = c; }
     let th = unsafe { *u.theme };
-    ui::label(u, row.x + 8, row.y + 4, bytes0(&s.apps[i as usize]), if sel { th.accent_text } else { th.text });
+    ui::label(u, row.x + 8, row.y + 4, bytes0(&s.apps[i as usize]), th.text);
     ui::label_right(u, row.x + row.w - 8, row.y + 4, bytes0(&buf[..k + 8]), th.text_dim);
 }
 
-unsafe extern "C" fn row_text(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: *mut c_void) {
+unsafe extern "C" fn row_text(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
     let (Some(u), _) = (unsafe { u.as_mut() }, ()) else { return };
     let name = unsafe { &*(user as *const [u8; 32]).add(i as usize) };
     let th = unsafe { *u.theme };
-    ui::label(u, row.x + 8, row.y + 4, bytes0(name), if sel { th.accent_text } else { th.text });
+    ui::label(u, row.x + 8, row.y + 4, bytes0(name), th.text);
 }
 
 fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
@@ -306,41 +300,42 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let mut y = c.y;
     ui::heading(u, c.x, y, b"Privacy");
     y += 44;
-    ui::label(u, c.x, y, b"Telemetry: none. This system contains no telemetry or analytics code.", t.text);
-    y += 28;
-    y += ui::paragraph(u, c.x, y, c.w - 8, b"Nothing leaves this device unless you start it, and the network LED shows when anything does.", t.text_dim) + 18;
-    let mut line = [0u8; 96];
-    let k = line2(b"Open network connections: ", s.nconns.max(0) as u32, b"", &mut line);
-    ui::label(u, c.x, y, bytes0(&line[..k]), t.text);
-    y += 24;
+    y += ui::paragraph(u, c.x, y, c.w - 8, b"No telemetry: this system contains no analytics code. Nothing leaves this device unless you start it, and the network LED shows when anything does.", t.text_dim) + 20;
     let be = be(s);
     let mut rules = [FwRule::EMPTY; MEM_MAX_RULES];
     let nr = be.fw_list(rules.as_mut_ptr(), MEM_MAX_RULES as i32).max(0).min(MEM_MAX_RULES as i32);
     let blocked = rules[..nr as usize].iter().filter(|r| r.action == FW_DENY).count();
-    let k = line3(b"Firewall rules: ", nr as u32, b" (", blocked as u32, b" blocking)", &mut line);
-    ui::label(u, c.x, y, bytes0(&line[..k]), t.text);
-    y += 24;
-    let mut grants = 0;
+    let mut grants = 0u32;
     for a in 0..s.napps as usize {
         for r in 0..RES_COUNT {
             if be.perm_get(s.apps[a].as_ptr() as *const c_char, r) { grants += 1; }
         }
     }
-    let k = line2(b"Permission grants across ", s.napps.max(0) as u32, b" apps: ", &mut line);
-    let k = {
-        let mut n = k;
-        n += num_str(&mut line[n..], grants);
-        n
-    };
-    ui::label(u, c.x, y, bytes0(&line[..k]), t.text);
-    y += 40;
+    // Three tiles across the page (at most 220 px each); stacked when they would be too narrow to read.
+    let gap = 12;
+    let across = (c.w - 8 - 2 * gap) / 3 >= 124;
+    let tw = if across { ((c.w - 8 - 2 * gap) / 3).min(220) } else { (c.w - 8).min(360) };
+    let at = |i: i32| if across { Rect::new(c.x + i * (tw + gap), y, tw, 80) } else { Rect::new(c.x, y + i * (48 + 8), tw, 48) };
+    let mut line = [0u8; 96];
+    let mut num = [0u8; 16];
+    let k = num_str(&mut num, s.nconns.max(0) as u32);
+    ui::stat(u, at(0), &num[..k], b"Connections");
+    let k = num_str(&mut num, nr as u32);
+    let n = line2(b"Firewall rules, ", blocked as u32, b" blocking", &mut line);
+    let cap: &[u8] = if blocked == 0 { b"Firewall rules" } else { &line[..n] };
+    ui::stat(u, at(1), &num[..k], cap);
+    let k = num_str(&mut num, grants);
+    ui::stat(u, at(2), &num[..k], b"App grants");
+    let row_w = if across { 3 * tw + 2 * gap } else { tw };
+    y = at(2).y + at(2).h - 80;
+    y += 80 + 28;
     let mut off = be.net_off_get();
-    if ui::toggle(u, Rect::new(c.x, y, 360, 28), b"Block all network access", &mut off) {
+    if ui::toggle(u, Rect::new(c.x, y, row_w.min(c.w - 8), 28), b"Block all network access", &mut off) {
         be.net_off_set(off);
         changed(s);
     }
-    y += 40;
-    ui::label(u, c.x, y, b"Updates are opt-in; see the Updates page.", t.text_dim);
+    y += 36;
+    ui::paragraph(u, c.x, y, c.w - 8, if off { b"Every connection is refused until you turn this off." } else { b"Updates are opt-in; see the Updates page." }, t.text_dim);
 }
 
 fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {

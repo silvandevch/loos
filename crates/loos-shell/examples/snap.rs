@@ -28,6 +28,34 @@ fn main() {
         f.write_all(&rgb).unwrap();
         println!("{path}");
     };
+    if a.iter().any(|x| x == "--store") {
+        // The App Store fills the canvas; select a Windows app so the source rail, cards and
+        // the cross-platform detail panel all appear in the review shot.
+        for slot in [0, 1, 2] {
+            d.aw[slot].close();
+        }
+        d.open(7);
+        if !d.app[7].is_null() {
+            let store = d.app[7] as *mut loos_shell::apps::store::StoreUi;
+            // SAFETY: slot 7 is the Store after `open(7)`.
+            unsafe {
+                (*store).model.select(2);
+                if a.iter().any(|x| x == "--updates") {
+                    (*store).model.set_view(loos_store::View::Updates);
+                }
+            }
+        }
+        d.comp.toggle_maximize(d.aw[7].win);
+        d.aw[7].dirty = true;
+        for t in 0..4 {
+            d.tick(1000 + t * 50, 9, 41);
+            d.aw[7].dirty = true;
+            d.render();
+        }
+        d.render_all();
+        save(&back, &format!("{out}/{}.ppm", if a.iter().any(|x| x == "--updates") { "store-updates" } else { "store" }));
+        return;
+    }
     if a.iter().any(|x| x == "--taskbar") {
         // start.ppm: Start with a sum typed and the power menu open; menu.ppm: a taskbar button's menu
         let r = loos_shell::launcher::rect(&d.comp);

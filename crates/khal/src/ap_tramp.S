@@ -66,5 +66,6 @@ ap_data_start:
 ap_cr3:   .quad 0
 ap_stack: .quad 0
 ap_entry: .quad 0
+ap_cpu:   .quad 0
 ap_tramp_end:
 .set ap_data_offset, ap_data_start - ap_tramp_start

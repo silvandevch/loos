@@ -214,10 +214,13 @@ Boolean CFBooleanGetValue(const void *b) { return b == &true_obj; }
 /* Called by objc_init once the classes exist: the static objects get their class. */
 void _prism_cf_init(void) {
     extern void _prism_ns_exception_init(void);
+    extern struct cfobj __NSArray0__struct, __NSDictionary0__struct;
     _prism_ns_exception_init();
     true_obj = (struct cfobj){objc_getClass("__NSCFBoolean"), 9, (void *)1, 0, 0};
     false_obj = (struct cfobj){objc_getClass("__NSCFBoolean"), 9, (void *)0, 0, 0};
     null_obj = (struct cfobj){objc_getClass("NSNull"), 0, 0, 0, 0};
+    __NSArray0__struct = (struct cfobj){objc_getClass("__NSCFArray"), 0, 0, 0, 0};
+    __NSDictionary0__struct = (struct cfobj){objc_getClass("__NSCFDictionary"), 0, 0, 0, 0};
 }
 
 /* ------------------------------------------------------------------ NSData */

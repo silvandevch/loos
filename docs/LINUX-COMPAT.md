@@ -192,8 +192,9 @@ The differentiator: Linux apps can use the **LoOS/Win32 API**.
 | L1 syscalls | `sys.rs`: ~120 x86-64 numbers: file I/O (+ `/dev`, generated `/proc`), stat/statx, mmap/mremap/munmap/mprotect/brk, pipes, dup/fcntl/poll, getdents64, time, uname/sysinfo/prlimit, getrandom, errno convention |
 | L2 static binaries | hand-assembled static ELF runs entry→`write`→`exit_group` through loader+syscalls (test interpreter) |
 | L3 dynamic | host's unmodified `ld-linux`/`libc.so.6`/`/usr/bin/true` load: entry in interp, AT_BASE, libc `mmap`ed from a real fd with exact bytes, glibc startup probes (`arch_prctl`, `set_tid_address`, `rseq`→ENOSYS) |
-| L5 threads/signals | `clone` (thread + fork), `futex` (WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAKE_OP/BITSET, timeouts), `exit` clears tid + wakes joiners, `wait4`, `execve`, signals: `rt_sigaction/procmask/sigaltstack/kill/tgkill`, Linux `rt_sigframe`, `rt_sigreturn`, EINTR, default actions |
+| L5 threads/signals | `clone`/`clone3` (thread + fork), `futex` (WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAKE_OP/BITSET, timeouts), `futex_waitv`/`futex_wake`/`futex_wait` (fsync-style many-object waits), `exit` clears tid + wakes joiners, `wait4`, `execve`, signals: `rt_sigaction/procmask/sigaltstack/kill/tgkill`, Linux `rt_sigframe`, `rt_sigreturn`, EINTR, default actions |
 | L6 bridge | `bridge.rs`: syscalls `0x4C4F0000+n` drive `loos-win32k` (create/show/draw/text/events/destroy) |
+| Wine/games | `tools/wine-runtime.sh` stages host Wine + DXVK/vkd3d-proton bundles, Mono/Gecko, Registry overrides and CSMT; the Linux layer supplies `openat2`, `madvise`/`mincore`, `membarrier`, `getcpu`, `sched_setaffinity`, `sendfile`, `copy_file_range`, `preadv`/`pwritev`, `clone3` and a real `/dev/ntsync` device (events, mutexes, semaphores, `WAIT_ANY`/`WAIT_ALL`) so Wine uses kernel fast sync instead of its wineserver |
 | Linux GUI apps | `src/lin/liblooswin.h` public bridge ABI; `crates/loos-lin/src/wayland.rs` implements the tested registry/xdg-shell wire core; standard app launch still requires the socket/ancillary-fd compositor transport |
 
 Also: `MAP_SHARED` (shared buffers survive fork), `CLONE_VM` without `CLONE_THREAD` (vfork/posix_spawn) aliases parent memory until `execve`, and AF_UNIX/AF_INET(loopback) stream sockets (`socket/bind/listen/connect/accept4/socketpair/shutdown/getsockname`).
@@ -216,9 +217,41 @@ runs maintainer scripts.
 Wayland support is now split at a real protocol boundary: Lin exposes the
 synthetic `/run/user/1000/wayland-0` AF_UNIX endpoint, handles `sendmsg`/
 `recvmsg` `SCM_RIGHTS`, imports `memfd_create` + `wl_shm` buffers, and exposes
-committed frames to Win32k for framebuffer composition. The protocol core is
-covered by `crates/loos-lin/tests/wayland.rs`; an unmodified egui/winit app
-still requires an end-to-end QEMU run to validate its full dependency set.
+committed frames to Win32k for framebuffer composition. Wine and DXVK games get
+`zwp_relative_pointer_manager_v1` (raw relative motion) and
+`zwp_pointer_constraints_v1` (pointer lock/confine) — when a game locks the
+pointer, the desktop cursor stays put and PS/2 deltas go to the window as
+`relative_motion`. The protocol core is covered by
+`crates/loos-lin/tests/wayland.rs`; an unmodified egui/winit app still requires
+an end-to-end QEMU run to validate its full dependency set.
+
+### Frame presentation: what actually limited the frame rate
+
+A Linux program's window reaches the screen through `Lin::show` (`crates/kffi/src/lin.rs`), which
+renders the shell's damaged rectangle into the video backbuffer and then calls `gui_present_rect`.
+Two things kept every GUI program — Wine games included — at ~8–14 fps regardless of how many CPUs
+it had:
+
+1. The console panel (`show_console`, shown while a program has no window yet) was only toggled with
+   F12, so a test or a session launched without the desktop composited the **whole screen** every
+   frame (`render_all` + `gui_present`) instead of the damaged rectangle. The panel now goes away
+   when the program's first window appears, as `show_console`'s contract says.
+2. `video_present` pushed every rectangle through a `loos_compositor` surface (`commit` copy in,
+   `compose` copy out) although the Linux desktop is a single opaque full-screen surface. It is now
+   one masked row copy (`loos_comp_blit` in `crates/kffi/src/sys.rs`).
+
+The idle path also reset `last_present_us` to zero to flush a throttled frame, which defeated the
+console's own 4 Hz repaint limit and repainted the full screen ~12 times a second during Wine's
+boot. `Lin::show_inner(force)` now skips only the 60 Hz throttle, not the console rate limit.
+
+Measured with Chocolate Doom + Freedoom (320×200 window, `-timedemo demo1` / normal play, 4 vCPUs,
+1600×1200 scan-out):
+
+| | before | after |
+|---|---:|---:|
+| present per frame | ~60 ms (render 51, blit 9.5) | 2.7 ms (render 2.5, blit 0.2) |
+| Doom `-timedemo` (uncapped) | ~14 fps | ~65 fps |
+| Doom gameplay (35 fps cap) | ~8.5 fps | ~28 fps |
 
 Limits: file-backed `MAP_SHARED` is not written back; AF_INET datagrams use the attached LoOS stack after `LinSystem::attach_net`/`poll_net`, while stream sockets and non-loopback operation without an attached stack fail (`EPROTONOSUPPORT`/`ENETUNREACH`); no vDSO yet.
 **Not yet wired to the kernel entry** (`src/kernel/boot`): the `syscall` path for Linux
@@ -241,7 +274,8 @@ in **ring 3** on the real kernel: `write/open/read/getdents64`, `brk/mmap/munmap
 | Run loop: round-robin over runnable threads, signals delivered before resume, virtual clock follows `time_us`, deadlock detection | `crates/kffi/src/lin.rs` |
 | Boot: `loos.lin=/bin/prog,arg1,arg2` + module `initrd=<ustar tar>` becomes the root fs (`MemFs::load_tar`) | `kmain.c` |
 
-Limits: single CPU and cooperative (no timer preemption: a user thread that spins forever hangs the machine), console is the serial port,
+Limits: user scheduling stays on the BSP (the APIC slice timer preempts code that never traps; application processors
+are brought online but parked), console is the serial port,
 stdin is EOF, root fs is the initrd (a btrfs-backed `LinFs` still needs a btrfs write adapter), file-backed `MAP_SHARED` writes back on
 `msync`/`munmap`/exit. Real busybox/bash binaries were not available offline on the build host; they only need the same syscalls
 (drop them into the tar).

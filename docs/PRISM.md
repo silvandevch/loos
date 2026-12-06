@@ -9,10 +9,17 @@ scheduler, signals and windows. The code is in `crates/loos-prism`.
 | Mach-O parsing: thin x86_64/arm64, universal (fat/fat64), segments, sections, `LC_MAIN`/`LC_UNIXTHREAD`, dylibs, rpaths | `macho.rs` | working |
 | Fixups: `LC_DYLD_INFO` rebase/bind/lazy-bind opcodes, `LC_DYLD_CHAINED_FIXUPS` (`PTR_64`, `PTR_64_OFFSET`), export trie with re-exports | `macho.rs` | working, including arm64e (`PTR_ARM64E`, `USERLAND`, `USERLAND24`) |
 | Loader: bundled dylibs via `@executable_path`/`@loader_path`/`@rpath`, initializers (`__mod_init_func`, `__init_offsets`), TLV templates | `loader.rs` | working |
-| libSystem in Rust: stdio/printf family, malloc, string/memory, POSIX file I/O, env, time, atexit, Mach port names | `libsys.rs` | 136 functions; anything else stops the program with "X is not implemented by Prism's libSystem" |
+| libSystem in Rust: stdio/printf family, malloc, string/memory, POSIX file I/O, env, time, atexit, Mach port names | `libsys.rs` | hundreds of functions; anything else stops the program with "X is not implemented by Prism's libSystem" |
+| libSystem extras: `os_log`, Mach error strings, `set*id`, `uname`, `utime`/`utimes`/`futimens`, `flock`, `getattrlist` (ENOTSUP), IOKit/Security/XPC/SystemConfiguration probing, ACL/xattr probing, termcap, `uuid`, `glob`, `wordexp`, `fgetwln`/`fwprintf`, CommonCrypto | `compat.rs`, `libc/{glob,wordexp,wstdio,compress,crypto}.c` | new |
+| POSIX regex: `regcomp`/`regexec`/`regerror`/`regfree`, ERE and BRE, groups, `{m,n}`, bracket classes, GNU `\w \s \d \b` | `regex.rs` | working, leftmost-longest |
+| libm: `exp`/`log`/`pow`/`sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`, hyperbolics, rounding, `hypot`, `scalbn`, `frexp`/`modf` | `math.rs` | new, no `libm` dependency |
+| BSD `fts`: physical/logical walks, `FTS_COMFOLLOW`, `FTS_SEEDOT`, `FTS_NOSTAT`, `FTS_XDEV`, sort comparator, postorder entries | `libc/fts.c` | new |
+| `setjmp`/`longjmp`/`sigsetjmp`/`siglongjmp`: Darwin `jmp_buf` layouts for x86_64 and arm64 | `libc/setjmp.c` | new |
 | Darwin syscalls (BSD class 2, Mach traps, `thread_set_tsd_base`), errno/flags/`stat64` translation, carry-flag convention | `darwin.rs` | common calls; Mach IPC returns `MACH_SEND_INVALID_DEST` |
 | Apple Silicon: AArch64 interpreter (integer, loads/stores, LSE atomics, exclusives, scalar FP, common SIMD), arm64e pointer authentication | `arm64.rs` | runs Apple's own arm64e tools |
 | `.app` bundles (`Info.plist` XML, `CFBundleExecutable`) | `bundle.rs` | working (binary plists not yet) |
+| AppKit first slice: `NSApplication`, `NSWindow`, `NSView`, `NSResponder`, `NSColor`, `NSFont`, `NSBezierPath`, `NSEvent`, menus; controls `NSButton` (push/toggle/checkbox/radio), `NSTextField`/`NSSecureTextField`, `NSSlider`, `NSProgressIndicator`, `NSImageView`, `NSScrollView`, `NSStackView`, `NSBox`, `NSTableView`/`NSTableColumn`, `NSTabView`/`NSTabViewItem`, `NSSplitView`, `NSAlert`, `NSTextView`, `NSPopUpButton`, `NSSegmentedControl`, `NSViewController`, `NSWindowController`, `NSLayoutConstraint` (simple equality); every window is a LoOS win32k window | `libc/appkit.m`, `gui.rs` | new, control/layout/paint/action probe passes both arches |
+
 
 ## How it fits in
 
@@ -132,11 +139,11 @@ checking. A program cannot tell the difference unless it inspects pointer bits i
 
 | Stage | Scope | Status |
 |---|---|---|
-| 1 | libSystem coverage; pthreads, sockets, `kqueue` on epoll, `statfs`/`getmntinfo`, C++ exceptions, `getaddrinfo`/DNS (done); tool coverage | in progress |
+| 1 | libSystem coverage; pthreads, sockets, `kqueue` on epoll, `statfs`/`getmntinfo`, C++ exceptions, `getaddrinfo`/DNS (done); POSIX regex, libm, `fts`, `setjmp`, `glob`, `wordexp`, CommonCrypto, `os_log`; tool coverage | in progress — 143 of 686 `/bin`+`/usr/bin` tools have every import implemented (was 75); **41 real Apple binaries now run under QEMU with macOS-matching output** |
 | 2 | `mach_msg` with port rights, launchd bootstrap registry, libdispatch on threads, XPC | planned |
 | 3 | NSCharacterSet, NSScanner, formatters, NSAttributedString, NSOperationQueue, NSThread, NSURLSession, JSON, binary plists | partial |
 | 4 | Swift runtime; loading frameworks from a user-supplied dyld shared cache | planned |
-| 5 | Window server shim on the win32k/compositor path; CoreGraphics, CoreText, QuartzCore; AppKit; SwiftUI | planned |
+| 5 | Window server shim on the win32k/compositor path; CoreGraphics, CoreText, QuartzCore; AppKit; SwiftUI | first slice: AppKit window/view/control/table/tab/alert classes draw and route events through the existing win32k bridge; a control + layout + paint + action probe passes x86_64 and arm64 |
 | 6 | Metal (compute and basic render passes) | planned |
 | 7 | Electron apps via the Linux Electron runtime; arm64 JIT; `.dmg`/`.pkg` install flows | partial |
 
@@ -169,6 +176,17 @@ Known gaps today:
   the shared scratch buffer used by some calls is not per-thread.
 - The ARM64 interpreter has no JIT. QEMU TCG and Dynarmic are C/C++ and do not fit the no_std
   kernel crate.
+- `getattrlist` reports `ENOTSUP` (BSD tools fall back to `stat`); ACLs, extended attributes and
+  file flags are probing-only (there is no ACL/xattr store yet). `chflags`-style flag strings are
+  parsed and printed, but setting a flag that needs kernel support fails.
+- `fts` always stats for traversal (the `FTS_NOSTAT` performance hint is accepted but not used to
+  skip the stat), so callers always see a valid `fts_statp`. `st_blocks` follows APFS's 4 KiB
+  allocation so `du -k` matches macOS. `getopt` treats a leading `-` in an optstring as BSD does.
+- Compressed input is a stub: zlib, bzip2 and liblzma entry points open as unavailable, so
+  `grep -z/-j/--lzma` and similar options report an unsupported stream. Ordinary files work.
+- AppKit is a first slice: `NSApplication`, `NSWindow`, `NSView`, colors, fonts, `NSBezierPath`,
+  events and basic menus paint through the win32k bridge. Not yet: nib/storyboard loading,
+  CoreAnimation/CoreGraphics paths, CoreText, `NSButton`/`NSTextField` controls, SwiftUI, Metal.
 - Out of scope: kernel and system extensions, Apple ID and iCloud, FairPlay DRM, App Store
   receipt validation.
 
@@ -182,8 +200,17 @@ Known gaps today:
   interpreter, with output compared against macOS.
 - `boot/prism_macos_test.sh`: those tools plus `realpath`, `uname`, `head`, `base64`, `jot`,
   `mkdir` and `mktemp`, natively (x86_64 slice) on LoOS under QEMU, copied from a Mac over ssh
-  (`PRISM_MAC=user@host`). 75 of the 683 tools in macOS 15's `/bin` and `/usr/bin` have every
-  import implemented.
+  (`PRISM_MAC=user@host`). 143 of the 686 tools in macOS 15's `/bin` and `/usr/bin` have every
+  import implemented, and the harness now runs **41** of them end to end: `ls`, `cp`, `mv`, `rm`,
+  `chmod`, `chgrp`, `find`, `grep`, `sed`, `sort`, `uniq`, `du`, `stat`, `cat`, `head`, `tail`,
+  `cut`, `paste`, `tr`-family basics, `touch`, `mkdir`, `ln`, `split`, `expr`, `test`, `id`,
+  `date`, `env`, `basename`, `dirname`, `realpath`, `pwd`, `printenv`, `cksum`, `sum`, `xxd`,
+  `base64`, `jot`, `getopt` and `mktemp`, with output compared against macOS.
+- `tests/prism/compat.c`: the CLI/ABI probe — `uname`, `fts` over a real tree, POSIX regex
+  (leftmost-longest, groups, bracket classes), libm values, `setjmp`/`longjmp`, `wcsdup`/`wcsstr`,
+  `uuid`, `glob`, `wordexp`, SHA-256 and file flags — runs natively and on the arm64 interpreter.
+- `tests/prism/gui.m`: the AppKit probe (window, view, paint, clean quit) on the win32k window
+  bridge, both architectures. Run it with `PRISM_ONLY=gui boot/prism_test.sh`.
 - `boot/prism_test.sh`: boots LoOS in QEMU and runs the Intel build natively, the arm64 build on
   the interpreter, a universal `.app`, an app with a bundled dylib, and `tests/prism/sig.c`
   (signals, qsort, realpath, mkstemp/mkdtemp, sysctlbyname, sscanf, setmode/getmode, wcwidth,

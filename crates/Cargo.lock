@@ -28,6 +28,9 @@ version = "0.1.0"
 [[package]]
 name = "loos-dpkg"
 version = "0.1.0"
+dependencies = [
+ "ruzstd",
+]
 
 [[package]]
 name = "loos-drivers"
@@ -66,6 +69,9 @@ name = "loos-fs"
 version = "0.1.0"
 dependencies = [
  "loos-fs",
+ "miniz_oxide",
+ "ruzstd",
+ "xz4rust",
 ]
 
 [[package]]
@@ -80,17 +86,26 @@ version = "0.1.0"
 name = "loos-kffi"
 version = "0.1.0"
 dependencies = [
+ "loos-btrfs",
+ "loos-btrfs-ops",
  "loos-compositor",
  "loos-drivers",
  "loos-kdump",
  "loos-kernel",
+ "loos-kmem",
+ "loos-kms",
  "loos-ksync",
  "loos-lin",
+ "loos-msi",
+ "loos-msix",
  "loos-net",
  "loos-prism",
  "loos-security",
  "loos-shell",
+ "loos-tasksched",
+ "loos-vt",
  "loos-win32k",
+ "loos-winget",
  "loos-winrt",
  "miniz_oxide",
 ]
@@ -137,6 +152,18 @@ name = "loos-net"
 version = "0.1.0"
 
 [[package]]
+name = "loos-pkgd"
+version = "0.1.0"
+dependencies = [
+ "loos-dpkg",
+ "loos-fs",
+ "loos-pkgstate",
+ "loos-security",
+ "loos-timesvc",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "loos-pkgstate"
 version = "0.1.0"
 
@@ -164,10 +191,19 @@ version = "0.1.0"
 name = "loos-shell"
 version = "0.1.0"
 dependencies = [
+ "loos-dpkg",
+ "loos-fs",
+ "loos-pkgd",
+ "loos-pkgstate",
  "loos-security",
+ "loos-store",
  "loos-vfs",
  "miniz_oxide",
 ]
+
+[[package]]
+name = "loos-store"
+version = "0.1.0"
 
 [[package]]
 name = "loos-tasksched"
@@ -218,3 +254,13 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"

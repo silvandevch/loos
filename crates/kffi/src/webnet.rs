@@ -235,7 +235,7 @@ fn dechunk(mut d: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn get_once(u: &Url, roots: &RootStore) -> Result<Response, String> {
+fn get_once(u: &Url, roots: &RootStore, max_body: usize, extra: &str) -> Result<Response, String> {
     let ip = resolve(&u.host)?;
     let h = net()?.stack.tcp_connect(IpAddr::V4(Ipv4Addr::from(ip)), u.port).map_err(|_| "no route to the host".to_string())?;
     let t0 = now_ms();
@@ -267,9 +267,10 @@ fn get_once(u: &Url, roots: &RootStore) -> Result<Response, String> {
             }
         }
     }
+    let extra = if extra.is_empty() { String::new() } else { format!("\r\n{extra}") };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LoOS-Browser/1.0\r\nAccept: text/html,text/plain,*/*;q=0.8\r\nAccept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        u.path, u.host
+        "GET {} HTTP/1.1\r\nHost: {}{}\r\nUser-Agent: LoOS-Package/1.0\r\nAccept: */*\r\nAccept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        u.path, u.host, extra
     );
     c.write(req.as_bytes())?;
     let mut raw = Vec::new();
@@ -305,7 +306,7 @@ fn get_once(u: &Url, roots: &RootStore) -> Result<Response, String> {
         } else if !open {
             return fail("the server closed the connection without answering");
         }
-        if raw.len() > MAX_BODY + 65536 {
+        if raw.len() > max_body + 65536 {
             return fail("the page is too large");
         }
         if now_ms() - idle > IDLE_MS {
@@ -333,17 +334,26 @@ fn absolute(base: &Url, loc: &str) -> String {
 
 /// GETs `url`, following redirects. Returns the body and the final URL.
 pub(super) fn get(url: &str) -> Result<(Vec<u8>, String), String> {
+    get_with_limit(url, MAX_BODY, "")
+}
+
+fn get_with_limit(url: &str, max_body: usize, extra: &str) -> Result<(Vec<u8>, String), String> {
     let store = roots();
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = parse_url(&cur)?;
-        let r = get_once(&u, &store)?;
+        let r = get_once(&u, &store, max_body, extra)?;
         match r.status {
             301 | 302 | 303 | 307 | 308 => {
                 let Some(l) = r.location else { return fail("redirect without a Location") };
                 cur = absolute(&u, &l);
             }
-            200..=299 => return Ok((r.body, cur)),
+            200..=299 => {
+                if r.body.len() > max_body {
+                    return fail("the response is larger than the requested limit");
+                }
+                return Ok((r.body, cur));
+            }
             s => {
                 // Error pages are still pages: show what the server sent.
                 if r.body.is_empty() {
@@ -378,8 +388,7 @@ fn deflate_stored(d: &[u8]) -> Vec<u8> {
 ///
 /// # Safety
 /// `url` is NUL-terminated; `out`/`final_url` are writable for their stated capacities; the length pointers are valid.
-#[no_mangle]
-pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, raw_len: *mut usize, final_url: *mut u8, final_cap: usize) -> i32 {
+fn net_ready() -> Result<(), String> {
     let msg = match NET.get().as_ref() {
         None => {
             let mut b = [0u8; 128];
@@ -396,10 +405,15 @@ pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize
             "The e1000 adapter is present but DHCP has not answered (link {}, {} frames sent, {} received). Check that the VM network is NAT or bridged and connected.",
             if n.link { "up" } else { "down" }, n.tx, n.rx
         ),
-        Some(_) => String::new(),
+        Some(_) => return Ok(()),
     };
-    if !msg.is_empty() {
-        *LAST_ERROR.get() = Some(msg);
+    *LAST_ERROR.get() = Some(msg.clone());
+    Err(msg)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, raw_len: *mut usize, final_url: *mut u8, final_cap: usize) -> i32 {
+    if net_ready().is_err() {
         return 0;
     }
     let mut n = 0;
@@ -424,6 +438,62 @@ pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize
                 core::ptr::copy_nonoverlapping(z.as_ptr(), out, z.len());
                 *out_len = z.len();
                 *raw_len = body.len().max(1);
+                core::ptr::copy_nonoverlapping(fb.as_ptr(), final_url, fl);
+                *final_url.add(fl) = 0;
+            }
+            1
+        }
+        Err(e) => {
+            *LAST_ERROR.get() = Some(e);
+            -1
+        }
+    }
+}
+
+/// Raw package fetch. Same transport, no browser deflate, with a caller-selected body limit.
+///
+/// Returns 1 on success, 0 when no native network is configured, -1 on failure.
+///
+/// # Safety
+/// `url` is NUL-terminated; `out`/`final_url` are writable for their stated capacities; length pointers are valid.
+#[no_mangle]
+pub unsafe extern "C" fn loos_net_fetch_raw(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, final_url: *mut u8, final_cap: usize, headers: *const u8, max_body: usize) -> i32 {
+    if net_ready().is_err() {
+        return 0;
+    }
+    let mut n = 0;
+    // SAFETY: NUL-terminated per contract.
+    while unsafe { *url.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: n bytes before the NUL.
+    let Ok(u) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(url, n) }) else { return -1 };
+    let mut hn = 0;
+    let mut extra = "";
+    if !headers.is_null() {
+        // SAFETY: headers is NUL-terminated per the pkgd contract.
+        while unsafe { *headers.add(hn) } != 0 {
+            hn += 1;
+        }
+        // SAFETY: hn bytes before the NUL.
+        extra = core::str::from_utf8(unsafe { core::slice::from_raw_parts(headers, hn) }).unwrap_or("");
+        // Reject a header block that could terminate the request or inject a second one.
+        if extra.contains("\r\n\r\n") || extra.contains('\n') && !extra.contains("\r\n") {
+            return -1;
+        }
+    }
+    match get_with_limit(u, max_body.min(64 << 20), extra) {
+        Ok((body, fin)) => {
+            if body.len() > cap {
+                *LAST_ERROR.get() = Some("the package response is larger than the buffer".to_string());
+                return -1;
+            }
+            let fb = fin.as_bytes();
+            let fl = fb.len().min(final_cap.saturating_sub(1));
+            // SAFETY: capacities checked above; pointers valid per contract.
+            unsafe {
+                core::ptr::copy_nonoverlapping(body.as_ptr(), out, body.len());
+                *out_len = body.len();
                 core::ptr::copy_nonoverlapping(fb.as_ptr(), final_url, fl);
                 *final_url.add(fl) = 0;
             }

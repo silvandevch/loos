@@ -34,6 +34,8 @@ with tarfile.open(dst, "w", format=tarfile.USTAR_FORMAT) as t:
         add(t, "bin/http_" + a, open(f"{src}/http_{a}", "rb").read())
         add(t, "bin/json_" + a, open(f"{src}/json_{a}", "rb").read())
         add(t, "bin/gcd_" + a, open(f"{src}/gcd_{a}", "rb").read())
+        add(t, "bin/gui_" + a, open(f"{src}/gui_{a}", "rb").read())
+        add(t, "bin/compat_" + a, open(f"{src}/compat_{a}", "rb").read())
         try: add(t, "bin/stl_" + a, open(f"{src}/stl_{a}", "rb").read())
         except FileNotFoundError: pass
     for a in ("x86_64", "arm64"):
@@ -162,6 +164,24 @@ for cmd in /bin/stl_x86_64 /bin/stl_arm64; do
         "cout: 3 removed" "lin: program finished, status 0"
 done
 fi
+
+for prog in /bin/gui_x86_64 /bin/gui_arm64; do
+    case_ "$prog" "$prog (AppKit: window, paint through the window bridge, clean quit)" "^(prism:|prism gui:)" 180 \
+        "prism gui: clicked 3" "prism gui: slider 75" "prism gui: table rows=4 tabs=2 alert buttons=2" \
+        "prism gui: painted" "prism gui: done clicks=3"
+done
+
+for prog in /bin/compat_x86_64 /bin/compat_arm64; do
+    case_ "$prog" "$prog (CLI ABI: fts, regex, libm, setjmp, wide strings, uuid)" "^(prism:|compat:)" 180 \
+        "compat: uname=0 Darwin/LoOS/" "compat: strmode=[-rw-r--r-- ] humanize=5/1.2MB bsize=512" \
+        "compat: fts files=2 dirs=2 posts=2 a=1 sub=1" "compat: regex rc=0 rx=0 span=2,11" "compat: digits rc=0 rx=0 span=2,5" \
+        "compat: math e=1 l=1 p=1 s=1 c=1 a=1" "compat: jmp=7" "compat: wcs=1 off=6" \
+        "compat: uuid=0 12345678-1234-5678-9ABC-DEF012345678" \
+        "compat: glob rc=0 n=2 has_a=1" "compat: wordexp rc=0 n=3 second=two words" \
+        "compat: sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" \
+        "compat: md5=900150983cd24fb0d6963f7d28e17f72" "compat: sha1=a9993e364706816aba3e25717850c26c9cd0d89d" \
+        "compat: flags str=uchg,hidden parse=0 set=2 clr=20" "compat: done"
+done
 
 n=${#lins[@]}
 runs=$(mktemp -d)

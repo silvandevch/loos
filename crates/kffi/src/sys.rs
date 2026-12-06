@@ -8,12 +8,12 @@ use core::net::{IpAddr, Ipv4Addr};
 use loos_compositor::d3d11::{Context, Format, SwapChain, SwapEffect};
 use loos_compositor::Compositor;
 use core::cell::UnsafeCell;
-use loos_compositor::SurfaceId;
 use loos_drivers::e1000::E1000;
 use loos_drivers::gpu::{BochsVga, Gpu};
 use loos_drivers::hw::{DmaArena, Mmio, Nic};
 use loos_drivers::storage::BlockDev;
 use loos_drivers::xhci::{Kind, Xhci};
+use loos_drivers::virtio_gpu::{Layout as GpuLayout, VirtioGpu};
 use loos_kernel::smss::{Launcher, Outcome, SmConfig, Smss};
 use loos_kernel::ProcessId;
 use loos_net::stack::Stack;
@@ -232,40 +232,45 @@ impl<T> Global<T> {
     }
 }
 
-struct Desktop {
-    comp: Compositor,
-    surface: SurfaceId,
-}
-static DESKTOP: Global<Desktop> = Global::new();
-
-/// Presents the rectangle `(x, y, w, h)` of the shell's `back` buffer (`bw` x `bh`, 0xAARRGGBB) to the
-/// scan-out buffer through the compositor. Returns 0 on success, -1 when the caller must blit itself
-/// (unsupported pixel layout or no memory).
+/// Blits the rectangle `(x, y, w, h)` of the shell's `back` buffer (`bw` x `bh`, 0xAARRGGBB) onto the
+/// scan-out buffer, which is one opaque full-screen surface: the compositor would only copy the same
+/// pixels through a scratch surface and back, so this writes them straight out.
+///
+/// The scan-out format keeps alpha as padding, so the top byte is cleared (`rgbx` swaps red and blue
+/// instead: red in the low byte). Returns -1 when the arguments cannot be trusted, and 0 once blitted.
 ///
 /// # Safety
-/// `back` points at `bw * bh` pixels; `screen` at `bh` rows of `pitch` bytes of 32-bit BGRX scan-out memory.
+/// `back` points at `bw * bh` pixels; `screen` at `bh` rows of `pitch` bytes of 32-bit scan-out memory.
 #[no_mangle]
-pub unsafe extern "C" fn loos_comp_present(back: *const u32, bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, screen: *mut u8, pitch: u32) -> i32 {
-    let d = DESKTOP.get();
-    if d.is_none() {
-        let mut comp = Compositor::new(bw, bh);
-        let Ok(surface) = comp.create_surface(0, 0, bw, bh) else { return -1 };
-        let _ = comp.set_opaque(surface, true);
-        *d = Some(Desktop { comp, surface });
-    }
-    let d = d.as_mut().unwrap();
-    if d.comp.size() != (bw, bh) {
+pub unsafe extern "C" fn loos_comp_blit(back: *const u32, bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, screen: *mut u8, pitch: u32, rgbx: i32) -> i32 {
+    if back.is_null() || screen.is_null() || bw <= 0 || bh <= 0 || w <= 0 || h <= 0 || (pitch as usize) < 4 * (bw.max(1) as usize) {
         return -1;
     }
+    let (x, y) = (x.max(0), y.max(0));
+    if x >= bw || y >= bh {
+        return 0; // nothing on screen
+    }
+    let w = w.min(bw - x) as usize;
+    let h = h.min(bh - y) as usize;
+    let (bw, bh) = (bw as usize, bh as usize);
+    let stride = pitch as usize / 4;
     // SAFETY: per the function contract.
-    let src = unsafe { core::slice::from_raw_parts(back, (bw * bh) as usize) };
-    let r = loos_compositor::Rect::new(x, y, w, h);
-    if d.comp.commit(d.surface, src, Some(r)).is_err() {
-        return -1;
+    let (src, dst) = unsafe {
+        (core::slice::from_raw_parts(back, bw * bh), core::slice::from_raw_parts_mut(screen.cast::<u32>(), stride * bh))
+    };
+    for row in 0..h {
+        let s = &src[(y as usize + row) * bw + x as usize..][..w];
+        let d = &mut dst[(y as usize + row) * stride + x as usize..][..w];
+        if rgbx != 0 {
+            for (d, &p) in d.iter_mut().zip(s) {
+                *d = (p & 0x0000_ff00) | (p >> 16 & 0xff) | (p & 0xff) << 16;
+            }
+        } else {
+            for (d, &p) in d.iter_mut().zip(s) {
+                *d = p & 0x00ff_ffff;
+            }
+        }
     }
-    // SAFETY: scan-out memory is `bh` rows of `pitch` bytes; compose writes only damaged rows inside it.
-    let out = unsafe { core::slice::from_raw_parts_mut(screen.cast::<u32>(), (pitch as usize / 4) * bh as usize) };
-    d.comp.compose(out, pitch as usize / 4);
     0
 }
 
@@ -319,6 +324,64 @@ pub(crate) fn net_stack() -> Option<&'static mut Stack> {
 /// Returns 0, or a negative error.
 ///
 /// # Safety
+/// Probe a virtio-gpu device: map its common/notify capabilities into one BAR window, negotiate
+/// VIRTIO 1, query the display and report `out[0]=width`, `out[1]=height`.
+#[no_mangle]
+pub unsafe extern "C" fn loos_gpu_virtio_probe(mmio: u64, common: u32, notify: u32, notify_mult: u32, dma_virt: *mut u8, dma_phys: u64, dma_len: u64, out: *mut u32) -> i32 {
+    let lay = GpuLayout { common: common as usize, notify: notify as usize, notify_mult };
+    let dma = RawDma { virt: dma_virt, phys: dma_phys, len: dma_len as usize };
+    match VirtioGpu::new(RawMmio(mmio as *mut u8), dma, lay) {
+        Ok(mut g) => {
+            let d = g.display();
+            let mut ctx = 0u32;
+            if g.has_3d() {
+                ctx = if g.ctx_create(1, 1).is_ok() { 1 } else { 2 };
+                if ctx == 1 {
+                    // Exercise the 3D resource, submit and readback paths against QEMU's virglrenderer.
+                    if g.resource_create_3d(2, 2, 1, 0xa, 4, 4, 1, 1, 0, 1, 0).is_err() {
+                        ctx = 5;
+                    } else if g.attach_backing(2, 4, 4).is_err() {
+                        ctx = 6;
+                    } else if g.ctx_attach_resource(1, 2).is_err() {
+                        ctx = 7;
+                    } else {
+                        let color = [0x44u8, 0x33, 0x22, 0x11];
+                        let mut px = [0u8; 16];
+                        for c in px.chunks_exact_mut(4) {
+                            c.copy_from_slice(&color);
+                        }
+                        let mut ok = g.inline_write_3d(1, 2, 0, 0, 4, 4, &px).is_ok();
+                        if !ok {
+                            // Fall back to the guest-backed 3D transfer path (no virgl draw).
+                            g.resource_write(0, &px);
+                            ok = g.transfer_to_3d(2, 0, 0, 4, 4).is_ok();
+                        }
+                        if !ok {
+                            ctx = 8;
+                        } else if g.transfer_from_3d(2, 0, 0, 4, 4).is_err() {
+                            ctx = 9;
+                        } else {
+                            let mut got = [0u8; 4];
+                            g.resource_read(0, &mut got);
+                            ctx = if got == color { 4 } else { 10 };
+                        }
+                    }
+                    let _ = g.ctx_destroy(1);
+                }
+            }
+            // SAFETY: caller provides four writable u32s.
+            unsafe {
+                *out = d.width;
+                *out.add(1) = d.height;
+                *out.add(2) = ctx;
+                *out.add(3) = g.feature_lo;
+            }
+            0
+        }
+        Err(e) => -10 - e as i32,
+    }
+}
+
 /// Same contract as [`loos_xhci_probe`] with `dma_len >= loos_drivers::e1000::ARENA_BYTES`; the arena must stay valid forever.
 #[no_mangle]
 pub unsafe extern "C" fn loos_net_attach_e1000(mmio: u64, dma_virt: *mut u8, dma_phys: u64, dma_len: u64, ip: u32, gw: u32) -> i32 {

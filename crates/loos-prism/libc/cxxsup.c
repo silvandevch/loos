@@ -109,6 +109,39 @@ int fcopyfile(int from, int to, copyfile_state_t s, uint32_t flags) {
     }
 }
 
+int open(const char *, int, ...);
+int close(int);
+int fstat(int, void *);
+int fchmod(int, mode_t);
+mode_t umask(mode_t);
+
+/* copyfile(3): copy data and the permission bits. ACLs/xattrs/security metadata do not exist on
+ * LoOS, so their flags are accepted and ignored. */
+int copyfile(const char *from, const char *to, copyfile_state_t s, uint32_t flags) {
+    (void)s; (void)flags;
+    int in = open(from, O_RDONLY, 0);
+    if (in < 0) return -1;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (out < 0) { close(in); return -1; }
+    unsigned char st[144] __attribute__((aligned(8)));
+    int have_mode = fstat(in, st) == 0;
+    mode_t mode = have_mode ? (mode_t)(*(unsigned short *)(st + 4) & 07777) : (mode_t)0666;
+    int r = fcopyfile(in, out, 0, 0);
+    close(in);
+    if (r == 0) fchmod(out, mode);
+    if (close(out) < 0) r = -1;
+    return r;
+}
+
+int copyfile_state_get(copyfile_state_t s, uint32_t flag, void *dst) {
+    (void)s; (void)flag; (void)dst;
+    return -1;
+}
+int copyfile_state_set(copyfile_state_t s, uint32_t flag, const void *src) {
+    (void)s; (void)flag; (void)src;
+    return 0;
+}
+
 /* ---------------------------------------------------------------- message catalogs: none */
 typedef struct __nl_cat_d *nl_catd;
 nl_catd catopen(const char *name, int flag) { (void)name; (void)flag; errno = ENOENT; return (nl_catd)-1; }

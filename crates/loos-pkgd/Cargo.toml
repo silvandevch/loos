@@ -1,0 +1,18 @@
+[package]
+name = "loos-pkgd"
+description = "LoOS package daemon core: apt sources, Release/Index verification, .deb download and install plans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+loos-dpkg = { path = "../dpkg" }
+loos-fs = { path = "../loos-fs" }
+loos-pkgstate = { path = "../pkgstate" }
+loos-security = { path = "../loos-security" }
+loos-timesvc = { path = "../timesvc" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[lints]
+workspace = true

@@ -152,7 +152,9 @@ fn getopt(c: &mut Call, long: bool, only: bool) -> Act {
     let (mut permute, mut in_order) = (long, false);
     match short.first() {
         Some(b'+') => { permute = false; short = &short[1..]; }
-        Some(b'-') => { in_order = true; short = &short[1..]; }
+        // BSD getopt does not treat a leading `-` as GNU's "return operands as option 1";
+        // Apple's tools (env) include it in the option string and expect the usual stop.
+        Some(b'-') => { in_order = false; short = &short[1..]; }
         _ => {}
     }
     let colon = short.first() == Some(&b':');

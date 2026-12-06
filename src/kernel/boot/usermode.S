@@ -94,12 +94,41 @@ ktimer_stub:
     testb $3, 24(%rsp)
     jnz utrap_entry
     pushq %rax
-    movq lapic_eoi(%rip), %rax
+    movq %gs:56, %rax
     testq %rax, %rax
     jz 1f
     movl $0, (%rax)
 1:  popq %rax
     addq $16, %rsp
+    iretq
+
+/* Vector 0x21: inter-processor wakeup. The sender only wants the receiver out of hlt; EOI and return. The
+ * per-CPU LAPIC EOI register is at ucpu+56 (set by cpu.c). */
+.global kipi_stub
+kipi_stub:
+    testb $3, 8(%rsp)                   /* interrupted ring 3? then GS/CR3 are the user's */
+    jz 10f
+    swapgs
+    pushq %rax
+    pushq %r11
+    movq %cr3, %r11                     /* user address space: LAPIC is not mapped there */
+    movq %gs:24, %rax                   /* kernel CR3 from the per-CPU block */
+    movq %rax, %cr3
+    movq %gs:56, %rax
+    testq %rax, %rax
+    jz 2f
+    movl $0, (%rax)
+2:  movq %r11, %cr3
+    popq %r11
+    popq %rax
+    swapgs
+    iretq
+10: pushq %rax
+    movq %gs:56, %rax
+    testq %rax, %rax
+    jz 3f
+    movl $0, (%rax)
+3:  popq %rax
     iretq
 
 /* Every other vector >= 0x20: spurious APIC interrupts (0xff, no EOI) and masked 8259 lines. */

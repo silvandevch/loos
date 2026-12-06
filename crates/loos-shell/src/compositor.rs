@@ -1123,6 +1123,12 @@ impl Compositor {
         (self.theme.surface & 0x00FF_FFFF) | ((op * 255 / 100) as u32) << 24
     }
 
+    /// Fill for flyouts drawn over windows (Start, Quick Settings): opaque, because without a blur
+    /// any see-through panel lets the text of the windows behind bleed into its own.
+    pub fn flyout_color(&self) -> u32 {
+        self.theme.surface | 0xFF00_0000
+    }
+
     pub fn set_wallpaper_cache(&mut self, px: *mut u32) {
         self.wall_cache = px;
         self.wall_key = 0;
@@ -1416,6 +1422,12 @@ fn draw_button_glyph(fb: *mut Fb, clip: Rect, z: Zone, b: Rect, col: u32, scale:
 }
 
 fn blit_client(fb: *mut Fb, clip: Rect, cr: Rect, w: &Window, outer: Rect, rad: i32) {
+    // A client buffer can be larger than its rect until the app redraws at the new size (after a
+    // resize or a scale change): it must never paint outside its own window.
+    let clip = clip.intersect(cr);
+    if clip.is_empty() {
+        return;
+    }
     let src = Rect::new(0, 0, w.client_w, w.client_h);
     unsafe {
         if rad > 0 {
@@ -1942,6 +1954,23 @@ mod tests {
         assert_eq!(offset_of!(Compositor, kbd_mods), 222272);
         assert_eq!(offset_of!(Compositor, no_cull), 222284);
         assert_eq!(offset_of!(Compositor, now_ms), 222300);
+    }
+
+    #[test]
+    fn oversized_client_buffer_stays_inside_its_window() {
+        // After a resize or scale change the app's buffer can still be the old, larger size.
+        let c = comp();
+        c.init(400, 300);
+        let id = c.create(b"Test", Rect::new(50, 40, 200, 120), 0, 1);
+        let cr = c.client_rect(c.get(id).unwrap());
+        let mut client = alloc::vec![0xFFFF_0000u32; (cr.w * (cr.h + 80)) as usize];
+        c.set_client(id, client.as_mut_ptr(), cr.w, cr.h + 80, cr.w);
+        let mut px = alloc::vec![0u32; 400 * 300];
+        let mut fb = crate::ffi::Fb { px: px.as_mut_ptr(), w: 400, h: 300, stride: 400, scale: 100 };
+        draw_window(c, &mut fb, Rect::new(0, 0, 400, 300), c.get(id).unwrap(), 0);
+        let red = |x: i32, y: i32| px[(y * 400 + x) as usize] == 0xFFFF_0000;
+        assert!(red(cr.x + 10, cr.y + 10), "the client is drawn");
+        assert!(!red(cr.x + 10, cr.y + cr.h + 20), "nothing below the window");
     }
 
     #[test]

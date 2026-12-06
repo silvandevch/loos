@@ -38,6 +38,10 @@ pub const LW_SET_TITLE: u32 = 9;
 pub const LW_LINE: u32 = 10;
 /// `LW_POST_QUIT(code)`.
 pub const LW_POST_QUIT: u32 = 11;
+/// `LW_TEXT_EX(hwnd, x, y, str, colorref, pixel_height)`: text in a chosen size.
+pub const LW_TEXT_EX: u32 = 12;
+/// `LW_TEXT_WIDTH(hwnd, str, pixel_height)` → width in pixels.
+pub const LW_TEXT_WIDTH: u32 = 13;
 
 fn lin_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     match msg {
@@ -152,6 +156,40 @@ impl Bridge for Win32Bridge {
             LW_POST_QUIT => {
                 k.post_quit_message(a[0] as i32);
                 0
+            }
+            LW_TEXT_EX => {
+                let Ok(txt) = s(mem, a[3]) else { return -EFAULT };
+                let height = a[5] as i32;
+                match k.get_dc(hwnd) {
+                    Ok(dc) => {
+                        let font = k.create_font(height);
+                        let old = k.select_object(dc, font);
+                        k.set_text_color(dc, a[4] as u32);
+                        k.set_bk_mode(dc, 1);
+                        k.text_out(dc, a[1] as i32, a[2] as i32, &txt);
+                        k.select_object(dc, old);
+                        k.release_dc(hwnd, dc);
+                        k.delete_object(font);
+                        0
+                    }
+                    Err(_) => -EINVAL,
+                }
+            }
+            LW_TEXT_WIDTH => {
+                let Ok(txt) = s(mem, a[1]) else { return -EFAULT };
+                let height = a[2] as i32;
+                match k.get_dc(hwnd) {
+                    Ok(dc) => {
+                        let font = k.create_font(height);
+                        let old = k.select_object(dc, font);
+                        let (w, _) = k.text_extent(dc, &txt);
+                        k.select_object(dc, old);
+                        k.release_dc(hwnd, dc);
+                        k.delete_object(font);
+                        w as i64
+                    }
+                    Err(_) => -EINVAL,
+                }
             }
             _ => -ENOSYS,
         }

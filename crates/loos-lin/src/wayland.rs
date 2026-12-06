@@ -59,6 +59,11 @@ enum Iface {
     Viewport,
     Activation,
     ActivationToken,
+    RelativePointerManager,
+    RelativePointer,
+    PointerConstraints,
+    LockedPointer,
+    ConfinedPointer,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +111,8 @@ struct Obj {
     placed: Option<Placement>,
     /// wl_data_source: the MIME types it offers.
     mimes: Vec<String>,
+    /// Relative pointer: the wl_pointer it follows. Pointer constraint: the wl_pointer it constrains.
+    pointer: Option<u32>,
 }
 
 /// `xdg_positioner` state: where a popup goes relative to an anchor rectangle on its parent.
@@ -235,7 +242,7 @@ pub struct Global {
     pub version: u32,
 }
 
-const GLOBALS: [(&str, u32, Iface); 11] = [
+const GLOBALS: [(&str, u32, Iface); 13] = [
     ("wl_compositor", 5, Iface::Compositor),
     ("wl_subcompositor", 1, Iface::Subcompositor),
     ("wl_shm", 1, Iface::Shm),
@@ -248,6 +255,9 @@ const GLOBALS: [(&str, u32, Iface); 11] = [
     // Window activation (focus hand-over). Firefox marks its window active (and lets its tabs paint) only
     // after a token round trip through this protocol; every desktop compositor offers it.
     ("xdg_activation_v1", 1, Iface::Activation),
+    // Relative motion and pointer capture: Wine's Wayland driver needs both for mouse look in games.
+    ("zwp_relative_pointer_manager_v1", 1, Iface::RelativePointerManager),
+    ("zwp_pointer_constraints_v1", 1, Iface::PointerConstraints),
     ("wl_display", 0, Iface::Display), // sentinel, never advertised
 ];
 
@@ -284,6 +294,10 @@ pub struct Server {
     pub keymap_size: u32,
     pointer_focus: Option<u32>,
     key_focus: Option<u32>,
+    /// Last pointer position in surface coordinates (surface, x, y), for relative-pointer deltas.
+    last_motion: Option<(u32, i32, i32)>,
+    /// Active pointer constraint: (constraint object, surface, pointer, locked).
+    constraint: Option<(u32, u32, u32, bool)>,
     time_ms: u32,
 }
 
@@ -299,7 +313,7 @@ impl Server {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
         let globals = GLOBALS.iter().take(GLOBALS.len() - 1).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, time_ms: 0 }
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0 }
     }
 
     /// The globals `wl_registry.global` advertises.
@@ -446,6 +460,15 @@ impl Server {
         // coordinates include the client's shadow margin in front of it.
         let (gx, gy) = self.geometry_origin(surface);
         let (fx, fy) = (((x + gx) * 256) as u32, ((y + gy) * 256) as u32);
+        // Relative motion is what a captured pointer (games) reads; the delta is in surface coordinates,
+        // which differ from the window geometry by a constant offset.
+        let previous = self.last_motion;
+        self.last_motion = Some((surface, x, y));
+        let (dx, dy) = match previous {
+            Some((s, px, py)) if s == surface => (x - px, y - py),
+            _ => (0, 0),
+        };
+        self.send_relative(dx, dy, time_ms);
         let pointers = self.with(Iface::Pointer);
         if self.pointer_focus != Some(surface) {
             let serial = self.next_serial();
@@ -457,9 +480,36 @@ impl Server {
             }
             self.pointer_focus = Some(surface);
         }
+        let locked = self.constraint.is_some_and(|(_, s, _, locked)| locked && s == surface);
         for &p in &pointers {
-            self.event(p, 2, &words(&[time_ms, fx, fy]));
+            if !locked {
+                self.event(p, 2, &words(&[time_ms, fx, fy]));
+            }
             self.pointer_frame(p);
+        }
+    }
+
+    /// Send relative motion for a raw mouse delta (a captured/locked pointer), without moving the cursor.
+    pub fn pointer_relative(&mut self, surface: u32, dx: i32, dy: i32, time_ms: u32) {
+        if self.pointer_focus == Some(surface) {
+            self.send_relative(dx, dy, time_ms);
+        }
+    }
+
+    /// The surface currently holding a locked pointer (game mouse capture), if any.
+    pub fn captured(&self) -> Option<u32> {
+        self.constraint.filter(|&(_, _, _, locked)| locked).map(|(_, s, _, _)| s)
+    }
+
+    fn send_relative(&mut self, dx: i32, dy: i32, time_ms: u32) {
+        let relative = self.with(Iface::RelativePointer);
+        if relative.is_empty() {
+            return;
+        }
+        let time_us = time_ms as u64 * 1_000;
+        let fixed = |v: i32| ((v as i64) * 256) as i32 as u32;
+        for r in relative {
+            self.event(r, 0, &words(&[(time_us >> 32) as u32, time_us as u32, fixed(dx), fixed(dy), fixed(dx), fixed(dy)]));
         }
     }
 
@@ -567,6 +617,22 @@ impl Server {
                     }
                     if self.key_focus == Some(id) {
                         self.key_focus = None;
+                    }
+                    if self.last_motion.is_some_and(|(s, _, _)| s == id) {
+                        self.last_motion = None;
+                    }
+                    if self.constraint.is_some_and(|(_, s, _, _)| s == id) {
+                        self.constraint = None;
+                    }
+                }
+                Iface::Pointer => {
+                    if self.constraint.is_some_and(|(_, _, p, _)| p == id) {
+                        self.constraint = None;
+                    }
+                }
+                Iface::LockedPointer | Iface::ConfinedPointer => {
+                    if self.constraint.is_some_and(|(c, _, _, _)| c == id) {
+                        self.constraint = None;
                     }
                 }
                 _ => {}
@@ -727,6 +793,48 @@ impl Server {
                 self.new_id(p, 0, Touch, object)?;
             }
             (Pointer, 0) => {}
+            (RelativePointerManager, 0) | (RelativePointer, 0) | (PointerConstraints, 0) => self.destroy(object),
+            (RelativePointerManager, 1) => {
+                // get_relative_pointer(id, wl_pointer)
+                let id = self.new_id(p, 0, RelativePointer, object)?;
+                let pointer = get_u32(p.get(4..).ok_or(Error::Malformed)?)?;
+                if self.objects.get(&pointer).is_none_or(|o| o.iface != Pointer) {
+                    return Err(Error::InvalidState);
+                }
+                self.objects.get_mut(&id).unwrap().pointer = Some(pointer);
+            }
+            (PointerConstraints, 1 | 2) => {
+                // lock_pointer/confine_pointer(id, surface, pointer, region, lifetime)
+                let id = self.new_id(p, 0, if op == 1 { LockedPointer } else { ConfinedPointer }, object)?;
+                let v = |i: usize| get_u32(p.get(i * 4..).ok_or(Error::Malformed)?);
+                let (surface, pointer, region) = (v(1)?, v(2)?, v(3)?);
+                let _lifetime = v(4)?; // 0 oneshot, 1 persistent: kept until the object is destroyed
+                if self.objects.get(&surface).is_none_or(|o| o.surf.is_none()) || self.objects.get(&pointer).is_none_or(|o| o.iface != Pointer) {
+                    return Err(Error::InvalidState);
+                }
+                if region != 0 && !self.objects.contains_key(&region) {
+                    return Err(Error::InvalidState);
+                }
+                if let Some((old, _, _, _)) = self.constraint.take() {
+                    if self.objects.contains_key(&old) {
+                        self.event(old, 1, &[]); // unlocked / unconfined
+                    }
+                }
+                {
+                    let o = self.objects.get_mut(&id).unwrap();
+                    o.surface = Some(surface);
+                    o.pointer = Some(pointer);
+                }
+                self.constraint = Some((id, surface, pointer, op == 1));
+                self.event(id, 0, &[]); // locked / confined
+            }
+            (LockedPointer, 1 | 2) | (ConfinedPointer, 1 | 2) => {} // hint / region
+            (LockedPointer, 0) | (ConfinedPointer, 0) => {
+                if self.constraint.is_some_and(|(c, _, _, _)| c == object) {
+                    self.constraint = None;
+                }
+                self.destroy(object);
+            }
             (XdgWmBase, 1) => {
                 self.new_id(p, 0, XdgPositioner, object)?;
             }
@@ -1228,7 +1336,7 @@ impl Server {
 }
 
 fn new_obj(iface: Iface, version: u32) -> Obj {
-    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new() }
+    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new(), pointer: None }
 }
 
 /// Premultiplied-alpha "over": `src` drawn on top of `dst`.

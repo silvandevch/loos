@@ -80,6 +80,8 @@ pub const FMM_RENAME: u16 = 5;
 pub const FMM_DELETE: u16 = 6;
 pub const FMM_NEWDIR: u16 = 7;
 pub const FMM_REFRESH: u16 = 8;
+/// "Open in Notepad": the desktop handles it (it owns Notepad), see `cursor_file`.
+pub const FMM_OPEN_TEXT: u16 = 9;
 
 /// The item menu for the last right click: (code, label, flags) for [`crate::menu::open`].
 pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)> {
@@ -88,6 +90,7 @@ pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)>
     if f.menu_on_entry {
         alloc::vec![
             (FMM_OPEN, &b"Open"[..], 0),
+            (FMM_OPEN_TEXT, b"Open in Notepad", if cursor_file(f).is_some() { 0 } else { DISABLED }),
             (FMM_CUT, b"Cut", SEP),
             (FMM_COPY, b"Copy", 0),
             (FMM_PASTE, b"Paste", paste),
@@ -562,6 +565,12 @@ pub fn paste(f: &mut ShellFilemgr) -> bool {
 
 // ---------------------------------------------------------------- UI
 
+/// Entry columns for a list `w` px wide: where Size ends (from the right edge) and whether
+/// Modified fits. Narrow lists drop Modified so names keep their room.
+fn columns(w: i32) -> (i32, bool) {
+    if w >= 440 { (176, true) } else { (10, false) }
+}
+
 unsafe extern "C" fn row_entry(u: *mut UiCtx, row: Rect, i: i32, cursor: bool, user: *mut c_void) {
     let (Some(u), Some(f)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellFilemgr).as_mut() }) else { return };
     let idx = f.view[i as usize] as usize;
@@ -571,30 +580,33 @@ unsafe extern "C" fn row_entry(u: *mut UiCtx, row: Rect, i: i32, cursor: bool, u
     if sel && !cursor {
         unsafe { ffi::fb_fill(u.fb, u.clip, row, mix(t.surface, t.accent, 60)) };
     }
-    let tc = if cursor { t.accent_text } else { t.text };
+    let tc = t.text;
     let icon = Rect::new(row.x + 8, row.y + 4, 14, 14);
     unsafe { ffi::fb_fill_round(u.fb, u.clip, icon, if e.is_dir { 3 } else { 2 }, if e.is_dir { t.warning } else { t.text_dim }) };
     let mut name = [0u8; 80];
-    crate::text::ellipsize(&mut name, bytes0(&e.name), row.w - 330, &crate::font_data::regular(), 14);
+    let (size_end, date) = columns(row.w);
+    crate::text::ellipsize(&mut name, bytes0(&e.name), row.w - 40 - size_end - 80 - if date { 40 } else { 0 }, &crate::font_data::regular(), 14);
     let hidden = (e.attrs & FSA_HIDDEN) != 0 || e.name[0] == b'.';
     ui::label(u, row.x + 30, row.y + 3, bytes0(&name), if hidden { t.text_dim } else { tc });
     let mut sz = [0u8; 24];
     if !e.is_dir {
         util::size(e.size, &mut sz);
     }
-    ui::label_right(u, row.x + row.w - 176, row.y + 3, bytes0(&sz), if cursor { t.accent_text } else { t.text_dim });
-    let mut tm = [0u8; 24];
-    util::time(e.mtime, &mut tm);
-    ui::label_right(u, row.x + row.w - 10, row.y + 3, bytes0(&tm), if cursor { t.accent_text } else { t.text_dim });
+    ui::label_right(u, row.x + row.w - size_end, row.y + 3, bytes0(&sz), t.text_dim);
+    if date {
+        let mut tm = [0u8; 24];
+        util::time(e.mtime, &mut tm);
+        ui::label_right(u, row.x + row.w - 10, row.y + 3, bytes0(&tm), t.text_dim);
+    }
 }
 
-unsafe extern "C" fn row_vol(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: *mut c_void) {
+unsafe extern "C" fn row_vol(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
     let (Some(u), Some(f)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellFilemgr).as_mut() }) else { return };
     let v = f.vols[i as usize];
     let t = unsafe { *u.theme };
     let mut sz = [0u8; 24];
     util::size(v.avail, &mut sz);
-    ui::label(u, row.x + 8, row.y + 2, if v.label[0] != 0 { bytes0(&v.label) } else { bytes0(&v.mount) }, if sel { t.accent_text } else { t.text });
+    ui::label(u, row.x + 8, row.y + 2, if v.label[0] != 0 { bytes0(&v.label) } else { bytes0(&v.mount) }, t.text);
     let mut line = [0u8; 48];
     let mut n = 0;
     for &c in bytes0(&v.fstype) { line[n] = c; n += 1; }
@@ -604,6 +616,13 @@ unsafe extern "C" fn row_vol(u: *mut UiCtx, row: Rect, i: i32, sel: bool, user: 
         for &c in b" ro" { line[n] = c; n += 1; }
     }
     ui::label(u, row.x + 8, row.y + 18, bytes0(&line[..n]), t.text_dim);
+}
+
+/// The path of the file (not folder) under the cursor.
+pub fn cursor_file(f: &ShellFilemgr) -> Option<[u8; FM_PATH]> {
+    if f.cursor >= f.nview { return None; }
+    let e = &f.ent[f.view[f.cursor as usize] as usize];
+    if e.is_dir { None } else { Some(cstr_join(&f.cwd, &e.name)) }
 }
 
 /// What double-clicking the entry at `p` does, from its first bytes.
@@ -673,9 +692,9 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         u.released = false;
         u.wheel = 0;
     }
-    if ui::button(u, Rect::new(8, 8, 32, 28), b"<") { back(f); }
-    if ui::button(u, Rect::new(44, 8, 32, 28), b">") { forward(f); }
-    if ui::button(u, Rect::new(80, 8, 32, 28), b"^") { up(f); }
+    if ui::icon_button(u, Rect::new(8, 8, 32, 28), "\u{2190}".as_bytes(), b"Back") { back(f); }
+    if ui::icon_button(u, Rect::new(44, 8, 32, 28), "\u{2192}".as_bytes(), b"Forward") { forward(f); }
+    if ui::icon_button(u, Rect::new(80, 8, 32, 28), "\u{2191}".as_bytes(), b"Up one folder") { up(f); }
     let fw = 200;
     if ui::textfield(u, Rect::new(120, 8, w - 120 - fw - 24, 28), &mut f.addr, &mut f.addr_caret, b"Path") {
         let addr = f.addr;
@@ -703,15 +722,18 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
     let lx = side + 8;
     let lw = w - lx - 8;
     let hdr = Rect::new(lx, top, lw, 24);
-    let sort_name: &[u8] = if f.sort == FM_SORT_NAME { if f.sort_desc { b"Name v\0" } else { b"Name ^\0" } } else { b"Name\0" };
-    let sort_size: &[u8] = if f.sort == FM_SORT_SIZE { if f.sort_desc { b"Size v\0" } else { b"Size ^\0" } } else { b"Size\0" };
-    let sort_date: &[u8] = if f.sort == FM_SORT_DATE { if f.sort_desc { b"Modified v\0" } else { b"Modified ^\0" } } else { b"Modified\0" };
+    let sort_name: &[u8] = if f.sort == FM_SORT_NAME { if f.sort_desc { "Name \u{2193}\0".as_bytes() } else { "Name \u{2191}\0".as_bytes() } } else { b"Name\0" };
+    let sort_size: &[u8] = if f.sort == FM_SORT_SIZE { if f.sort_desc { "Size \u{2193}\0".as_bytes() } else { "Size \u{2191}\0".as_bytes() } } else { b"Size\0" };
+    let sort_date: &[u8] = if f.sort == FM_SORT_DATE { if f.sort_desc { "Modified \u{2193}\0".as_bytes() } else { "Modified \u{2191}\0".as_bytes() } } else { b"Modified\0" };
+    let (size_end, date) = columns(lw);
     ui::label(u, lx + 30, top + 4, sort_name, t.text_dim);
-    ui::label_right(u, lx + lw - 176, top + 4, sort_size, t.text_dim);
-    ui::label_right(u, lx + lw - 10, top + 4, sort_date, t.text_dim);
+    ui::label_right(u, lx + lw - size_end, top + 4, sort_size, t.text_dim);
+    if date {
+        ui::label_right(u, lx + lw - 10, top + 4, sort_date, t.text_dim);
+    }
     if u.pressed && ui::hovered(u, hdr) {
-        if u.mx > lx + lw - 130 { set_sort(f, FM_SORT_DATE); }
-        else if u.mx > lx + lw - 260 { set_sort(f, FM_SORT_SIZE); }
+        if date && u.mx > lx + lw - 130 { set_sort(f, FM_SORT_DATE); }
+        else if u.mx > lx + lw - size_end - 84 { set_sort(f, FM_SORT_SIZE); }
         else { set_sort(f, FM_SORT_NAME); }
     }
     unsafe { ffi::fb_hline(u.fb, u.clip, lx, top + 24, lw, t.border) };

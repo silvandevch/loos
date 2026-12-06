@@ -16,7 +16,7 @@ service so `loos pkg install` works the same for a `.msix` and a `.deb`.
 
 ## The one service (`pkgd`)
 
-`pkgd` is a single system service. Front-ends (CLI, the LoOS Store UI, MSI/APPX
+`pkgd` is a single system service. Front-ends (CLI, the [LoOS Store](STORE.md) UI, MSI/APPX
 shell integration, `apt`/`winget` shims) all talk to it. It owns:
 
 - the **install database** (what is installed, from which source, which files it
@@ -67,6 +67,61 @@ loos pkg source add|remove|list  # winget sources + apt repos
 winget install 7zip.7zip
 apt-get install -y build-essential
 ```
+
+## Implemented today (`pkgd` / apt slice)
+
+The apt half is wired end to end behind the Store:
+
+| Piece | Where | What works |
+|---|---|---|
+| Source config | `crates/loos-pkgd/src/sources.rs` | `sources.list` one-line + deb822 `.sources`, `[arch=...]`, HTTPS policy, private HTTP mirrors, pool URL safety |
+| OpenPGP | `openpgp.rs` + `keys/ubuntu-archive-keyring.gpg` | v4 RSA signatures, SHA-256/384/512, clearsigned `InRelease`, dash-unescape, CRLF canonicalisation, issuer key lookup |
+| Release | `release.rs` | Suite/date/Valid-Until checks, `SHA256:` entries, size + hash verification |
+| Index | `index.rs` | `Packages` parsing, gzip (including trailing empty members), newest-version selection |
+| Service | `service.rs` | signed refresh → resolve → download → verify → unpack; dependency plan with base libraries filtered |
+| Transport | `crates/loos-shell/src/pkgd.rs` | raw native HTTPS/TCP (`loos_pkg_fetch`, 64 MiB cap), `/etc/apt/sources.list`, backend file sink |
+| Payload | `crates/dpkg/src/archive.rs` | ar + tar, `data.tar` and `data.tar.zst` (ruzstd), path-escape rejection |
+| Ownership | `crates/loos-shell/src/pkgd.rs` + `crates/pkgstate` | per-package file ownership at `/var/lib/loos-pkg/owned.tsv` |
+| Run | `pkgd` + `openwith` | installs into `/programs`, sets exec bits, discovers `/usr/bin/<name>`, `open_file()` hands it to `loos_compat_run` |
+
+Default source: `https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse`.
+The live noble `main`+`universe` index is **≈70,854 packages**. Real verified proof against
+the live archive:
+
+```bash
+cd crates
+# offline mirror tree of InRelease, Packages.gz and pool files
+cargo run -p loos-pkgd --example mirror -- /tmp/ubuntu hello
+cargo run -p loos-pkgd --example mirror -- /tmp/ubuntu nano   # + libtinfo6/libncursesw6
+cargo run -p loos-pkgd --example verify -- /tmp/ubuntu/dists/noble/InRelease
+```
+
+`hello` installs 15 files; `nano` installs its dependency plan (`libtinfo6 → libncursesw6 →
+nano`). The Store's **Ubuntu packages** view searches the same index and installs any hit.
+
+### Flatpak and Snap
+
+**Snap now installs for real** through `crates/loos-pkgd/src/snapstore.rs`:
+
+- Snap Store `v2/snaps/info/<name>` metadata (with the required Ubuntu series headers)
+- SHA3-384 and size verification of the download
+- SquashFS extraction (`loos-fs::squashfs`, xz/gzip/zstd) into `/programs/snap/<name>`
+- `meta/snap.yaml` app discovery and a launch command through the Linux compatibility layer
+
+This is a **non-sandboxed** Snap path: it does not yet use `snap-confine`, mount namespaces or
+AppArmor. Simple snaps run; apps that assume a base snap/portal/confinement may not.
+
+**Flatpak now runs, non-sandboxed.** The resolver honours `Provides`, so the noble `flatpak`
+plan resolves end-to-end (112 packages), choosing `dbus` for `default-dbus-system-bus` and
+pulling `bubblewrap`, `libostree`, `xdg-dbus-proxy`, `gpgme`, `fuse3` and the rest. The
+closure installs for real (1350 files, 202 symlinks, 93.7 MiB in the verified run). Inside
+LoOS the `flatpak` CLI opens a user installation, resolves a runtime, and launches the app
+through `tools/bwrap-shim.sh`, which speaks bubblewrap's `--args`/`--info-fd`/`--sync-fd`
+protocol and maps `/usr` and `/app` to the deployment. `boot/flatpak_test.sh` proves it.
+
+**Flatpak still needs for a sandbox**: a real PID namespace and credential translation,
+overlay/propagation, seccomp/AppArmor, a session D-Bus and portals. The shim performs no
+isolation, and `seccomp` still returns `ENOSYS`; LoOS does not claim a Flatpak sandbox.
 
 ## Privacy
 

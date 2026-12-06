@@ -1,0 +1,15 @@
+[package]
+name = "xz4rust"
+version = "0.2.3"
+edition = "2021"
+license = "MIT"
+description = "Memory safe pure Rust no-std XZ decoder (vendored decode-only subset)"
+publish = false
+
+[features]
+default = []
+alloc = []
+
+[lib]
+name = "xz4rust"
+path = "src/lib.rs"

@@ -46,6 +46,14 @@ pub(crate) const D_RUNE: u64 = 0x4000;
 pub(crate) const D_ERRSTR: u64 = 0x5000;
 /// Static results: `struct tm`, `asctime` text, `struct passwd`.
 pub(crate) const D_STATIC: u64 = 0x7000;
+/// `getpwent` / `getgrent` enumeration cursors (compat.rs).
+pub(crate) const D_PWSTATE: u64 = 0x9100;
+pub(crate) const D_GRSTATE: u64 = 0x9108;
+/// `os_log_default`, `bootstrap_port`, termcap's `ospeed` and IOKit's master port.
+pub(crate) const D_OSLOG_DEFAULT: u64 = 0x9110;
+pub(crate) const D_BOOTSTRAP: u64 = 0x9118;
+pub(crate) const D_OSPEED: u64 = 0x9120;
+pub(crate) const D_IOMASTER: u64 = 0x9128;
 /// `FILE` objects: the one for fd `n` lives at `SHIM_DATA + FILE0 + n * FILE_SIZE`.
 const FILE0: u64 = 0x100;
 const FILE_SIZE: u64 = 0x100;
@@ -74,7 +82,13 @@ pub fn data_symbol(name: &str) -> Option<u64> {
         "_optreset" => D_OPTRESET,
         "__DefaultRuneLocale" => D_RUNE,
         "_sys_nerr" => D_ERRSTR - 8,
+        "_sys_errlist" => D_ERRSTR,
+        "_sys_siglist" => crate::misc::D_SIGNAME,
         "_sys_signame" => crate::misc::D_SIGNAME,
+        "_os_log_default" => D_OSLOG_DEFAULT,
+        "_bootstrap_port" => D_BOOTSTRAP,
+        "_ospeed" => D_OSPEED,
+        "_kIOMasterPortDefault" | "_kIOMainPortDefault" => D_IOMASTER,
         _ => return None,
     })
 }
@@ -93,6 +107,11 @@ pub fn data_init() -> Vec<u8> {
     put(D_OPTIND, 1);
     put(D_OPTERR, 1);
     put(D_ERRSTR - 8, crate::posix::errors().count() as u64);
+    put(D_OSLOG_DEFAULT, 1);
+    put(D_BOOTSTRAP, TASK_PORT + 16);
+    put(D_OSPEED, 38400);
+    put(D_PWSTATE, 2);
+    put(D_GRSTATE, 1);
     put(TSD_MAIN, SHIM_DATA + TSD_MAIN - PTHREAD_HDR); // slot 0: pthread_self
     crate::posix::init_data(&mut d);
     crate::misc::init_data(&mut d);
@@ -259,10 +278,14 @@ pub struct State {
     pub runtime: Option<usize>,
     /// Initializers of images `dlopen` mapped, until the program's `dlopen` runs them.
     pub dl_inits: Vec<u64>,
+    /// Compiled regular expressions, keyed by the id stored in a program's `regex_t`.
+    pub regexes: BTreeMap<u64, crate::regex::Regex>,
+    /// Next regular-expression id.
+    pub next_regex: u64,
 }
 
 fn find_func(name: &str) -> Option<Func> {
-    FUNCS.iter().chain(crate::posix::FUNCS).chain(crate::posix2::FUNCS).chain(crate::getopt::FUNCS).chain(crate::signal::FUNCS).chain(crate::posix3::FUNCS).chain(crate::process::FUNCS).chain(crate::wide::FUNCS).chain(crate::misc::FUNCS).chain(crate::cf::string::FUNCS).chain(crate::cf::number::FUNCS).chain(crate::cf::collection::FUNCS).chain(crate::cf::url::FUNCS).chain(crate::cf::plist::FUNCS).find(|f| f.0 == name).map(|f| f.1)
+    FUNCS.iter().chain(crate::posix::FUNCS).chain(crate::posix2::FUNCS).chain(crate::getopt::FUNCS).chain(crate::signal::FUNCS).chain(crate::posix3::FUNCS).chain(crate::process::FUNCS).chain(crate::wide::FUNCS).chain(crate::misc::FUNCS).chain(crate::compat::FUNCS).chain(crate::regex::FUNCS).chain(crate::math::FUNCS).chain(crate::gui::FUNCS).chain(crate::cf::string::FUNCS).chain(crate::cf::number::FUNCS).chain(crate::cf::collection::FUNCS).chain(crate::cf::url::FUNCS).chain(crate::cf::plist::FUNCS).find(|f| f.0 == name).map(|f| f.1)
 }
 
 pub(crate) type Func = fn(&mut Call) -> Act;
@@ -271,7 +294,7 @@ impl State {
     /// State for a freshly loaded program.
     pub fn new(stubs: Vec<String>) -> Self {
         let funcs = stubs.iter().map(|s| find_func(s)).collect();
-        Self { stubs, funcs, rng: 0x853c_49e6_748f_ea9b, ..Self::default() }
+        Self { stubs, funcs, rng: 0x853c_49e6_748f_ea9b, next_regex: 1, ..Self::default() }
     }
 
     /// Stubs `dlopen` bound after the program started (`stubs` extends the current list).
@@ -1174,7 +1197,7 @@ static FUNCS: &[(&str, Func)] = &[
     f!("__NSGetArgc", |c| c.ret(SHIM_DATA + D_ARGC)),
     f!("__NSGetArgv", |c| c.ret(SHIM_DATA + D_ARGV)),
     f!("__NSGetEnviron", |c| c.ret(SHIM_DATA + D_ENVIRON)),
-    f!("_sysconf", |c| { let n = c.arg(); c.ret(match n { 29 => PAGE, 57 | 58 => 1, 3 => 100, 5 => 256, _ => u64::MAX }) }),
+    f!("_sysconf", |c| { let n = c.arg(); c.ret(match n { 29 => PAGE, 200 | 201 => 4096, 47 => 1, 57 | 58 => 1, 3 => 100, 5 => 1024, _ => u64::MAX }) }),
     f!("_getpagesize", |c| c.ret(PAGE)),
     // time
     f!("_time", |c| { let p = c.arg(); let (s, _) = timespec_now(c); if p != 0 { let _ = c.mem.write_u64(p, s); } c.ret(s) }),

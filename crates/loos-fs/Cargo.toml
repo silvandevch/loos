@@ -11,6 +11,11 @@ default = []
 # Host builds: adds file-backed block devices for tests and tools.
 std = []
 
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "0.8", default-features = false }
+xz4rust = { path = "../vendor/xz4rust", default-features = false, features = ["alloc"] }
+
 [lints]
 workspace = true
 

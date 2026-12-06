@@ -143,6 +143,12 @@ fn a11y_reg(u: &mut UiCtx, id: u32, role: i32, name: &[u8], value: &[u8], r: Rec
     }
 }
 
+/// Registers one custom-drawn control with the accessibility tree. Used by the Store cards,
+/// which paint themselves instead of using [`button`].
+pub fn a11y_register(u: &mut UiCtx, id: u32, role: i32, name: &[u8], value: &[u8], r: Rect, checked: bool, focusable: bool) {
+    a11y_reg(u, id, role, name, value, r, checked, focusable);
+}
+
 pub fn id(s: &[u8]) -> u32 {
     let mut h = 2_166_136_261u32;
     for &b in bytes0(s) {
@@ -371,6 +377,10 @@ fn focus_ring(u: &UiCtx, r: Rect) {
 }
 
 fn button_impl(u: &mut UiCtx, r: Rect, label: &[u8], accent: bool) -> bool {
+    button_drawn(u, r, label, label, accent)
+}
+/// `name` identifies the button (focus id, accessibility); `shown` is what is drawn on it.
+fn button_drawn(u: &mut UiCtx, r: Rect, label: &[u8], shown: &[u8], accent: bool) -> bool {
     let id = id(label) ^ (r.x * 31 + r.y * 17) as u32;
     let mut clicked = click_logic(u, id, r);
     a11y_reg(u, id, A11Y_BUTTON, label, b"", r, false, true);
@@ -397,13 +407,17 @@ fn button_impl(u: &mut UiCtx, r: Rect, label: &[u8], accent: bool) -> bool {
     if u.focus == id {
         focus_ring(u, r);
     }
-    let tw = fw(label);
-    draw_text(u.fb, u.clip, r.x + (r.w - tw) / 2, r.y + (r.h - 16) / 2, label, if accent { th.accent_text } else { th.text });
+    let tw = fw(shown);
+    draw_text(u.fb, u.clip, r.x + (r.w - tw) / 2, r.y + (r.h - 16) / 2, shown, if accent { th.accent_text } else { th.text });
     clicked
 }
 
 pub fn button(u: &mut UiCtx, r: Rect, label: &[u8]) -> bool {
     button_impl(u, r, label, false)
+}
+/// A button showing a symbol (such as an arrow) that screen readers announce as `name`.
+pub fn icon_button(u: &mut UiCtx, r: Rect, glyph: &[u8], name: &[u8]) -> bool {
+    button_drawn(u, r, name, glyph, false)
 }
 pub fn button_accent(u: &mut UiCtx, r: Rect, label: &[u8]) -> bool {
     button_impl(u, r, label, true)
@@ -500,6 +514,15 @@ fn shown_text<'a>(buf: &'a [u8], mask: bool, disp: &'a mut [u8; 292]) -> &'a [u8
 }
 
 pub fn textfield(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeholder: &[u8]) -> bool {
+    textfield_padded(u, r, buf, caret, placeholder, 8)
+}
+
+/// A text field with extra left padding, for a drawn glyph inside the field.
+pub fn textfield_left(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeholder: &[u8], pad: i32) -> bool {
+    textfield_padded(u, r, buf, caret, placeholder, pad.max(8))
+}
+
+fn textfield_padded(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeholder: &[u8], pad: i32) -> bool {
     let cap = buf.len();
     let id = textfield_id(placeholder, r);
     let mask = u.mask_next;
@@ -521,10 +544,10 @@ pub fn textfield(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeh
     }
     if u.pressed && hovered(u, r) {
         let sh = shown_text(buf, mask, &mut disp);
-        let off0 = text_off(sh, *caret * step, r.w - 16, step);
+        let off0 = text_off(sh, *caret * step, r.w - pad - 8, step);
         let idx = {
             let s = &sh[(off0 as usize).min(sh.len())..];
-            crate::font::index_at(&font_data::regular(), 14, s, u.mx - (r.x + 8)) as i32
+            crate::font::index_at(&font_data::regular(), 14, s, u.mx - (r.x + pad)) as i32
         };
         let pos = (off0 + idx) / step;
         *caret = pos.max(0).min(len);
@@ -605,14 +628,14 @@ pub fn textfield(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, placeh
     let saved = clip_push(u, Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4));
     let ty = r.y + (r.h - 16) / 2;
     let sh = shown_text(buf, mask, &mut disp);
-    let off = text_off(sh, *caret * step, r.w - 16, step);
+    let off = text_off(sh, *caret * step, r.w - pad - 8, step);
     if len != 0 {
-        draw_text(u.fb, u.clip, r.x + 8, ty, &sh[(off as usize).min(sh.len())..], th.text);
+        draw_text(u.fb, u.clip, r.x + pad, ty, &sh[(off as usize).min(sh.len())..], th.text);
     } else if !placeholder.is_empty() {
-        draw_text(u.fb, u.clip, r.x + 8, ty, placeholder, th.text_dim);
+        draw_text(u.fb, u.clip, r.x + pad, ty, placeholder, th.text_dim);
     }
     if focused && (u.reduce_motion || ((u.frame / 30) & 1) == 0) {
-        let cx = r.x + 8 + prefix_w(sh, off, *caret * step);
+        let cx = r.x + pad + prefix_w(sh, off, *caret * step);
         unsafe { ffi::fb_fill(u.fb, u.clip, Rect::new(cx, ty, 1, 16), th.text) };
     }
     clip_pop(u, saved);
@@ -991,9 +1014,35 @@ pub fn heading(u: &mut UiCtx, x: i32, y: i32, s: &[u8]) {
     let th = *t(u);
     draw_text_ex(u.fb, u.clip, x, y, s, th.text, 26);
 }
+/// Section title inside a page: semibold, one step above body text.
+pub fn subheading(u: &mut UiCtx, x: i32, y: i32, s: &[u8]) {
+    let th = *t(u);
+    let s = bytes0(s);
+    a11y_reg(u, 0, A11Y_LABEL, s, b"", Rect::new(x, y, fw(s), 18), false, false);
+    draw_text_ex(u.fb, u.clip, x, y, s, th.text, 15);
+}
 pub fn separator(u: &mut UiCtx, x: i32, y: i32, w: i32) {
     let th = *t(u);
     unsafe { ffi::fb_hline(u.fb, u.clip, x, y, w, th.border) };
+}
+/// A figure at a glance: `value` large over a dim `caption`, on a raised tile.
+pub fn stat(u: &mut UiCtx, r: Rect, value: &[u8], caption: &[u8]) {
+    let th = *t(u);
+    let (v, cap) = (bytes0(value), bytes0(caption));
+    unsafe { ffi::fb_fill_round(u.fb, u.clip, r, 8, th.surface_hi) };
+    let mut fit = [0u8; 96];
+    if r.h < 64 {
+        // compact: value and caption on one line
+        let vw = text::width(&font_data::semibold(), 22, v);
+        draw_text_ex(u.fb, u.clip, r.x + 16, r.y + (r.h - 26) / 2, v, th.text, 22);
+        text::ellipsize(&mut fit, cap, r.w - 44 - vw, &font_data::regular(), 14);
+        draw_text(u.fb, u.clip, r.x + 28 + vw, r.y + (r.h - 18) / 2, &fit, th.text_dim);
+    } else {
+        draw_text_ex(u.fb, u.clip, r.x + 16, r.y + 12, v, th.text, 22);
+        text::ellipsize(&mut fit, cap, r.w - 24, &font_data::regular(), 14);
+        draw_text(u.fb, u.clip, r.x + 16, r.y + r.h - 28, &fit, th.text_dim);
+    }
+    a11y_reg(u, 0, A11Y_LABEL, cap, v, r, false, false);
 }
 pub fn panel(u: &mut UiCtx, r: Rect, c: u32) {
     unsafe { ffi::fb_fill_round(u.fb, u.clip, r, 6, c) };

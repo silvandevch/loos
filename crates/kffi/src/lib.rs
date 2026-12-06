@@ -7,10 +7,12 @@
 extern crate alloc;
 
 pub mod heap;
+pub mod support;
 
 #[cfg(target_os = "none")]
 mod compat;
 mod lin;
+mod smp;
 mod sys;
 #[cfg(target_os = "none")]
 mod win;
@@ -20,6 +22,12 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use loos_kdump::format::{Context, DumpWriter, Header, SliceSink};
 pub use loos_shell; // shell drawing core for the boot desktop
+
+/// Boot self-test for crates that are linked but have no other call site (see [`support`]).
+#[no_mangle]
+pub extern "C" fn loos_support_selftest() -> u32 {
+    support::selftest()
+}
 use loos_kernel::{dispatch, ObjectManager, SyscallArgs};
 
 #[cfg(target_os = "none")]
@@ -30,7 +38,7 @@ extern "C" {
 
 #[cfg(target_os = "none")]
 struct KAlloc(UnsafeCell<heap::Heap>);
-// SAFETY: the kernel runs Rust code on one CPU and never from interrupt handlers.
+// SAFETY: allocating Rust code runs on the BSP; AP workers only touch static, allocation-free state.
 #[cfg(target_os = "none")]
 unsafe impl Sync for KAlloc {}
 #[cfg(target_os = "none")]

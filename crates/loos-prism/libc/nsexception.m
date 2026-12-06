@@ -78,6 +78,10 @@ static void uncaught(id e) {
 }
 void _prism_ns_exception_init(void) {
     extern void (*objc_setUncaughtExceptionHandler(void (*)(id)))(id);
+    /* The typeinfo @catch (NSException *) compares against. */
+    struct prism_ns_ehtype { const void *vtable; const char *name; Class cls; };
+    extern struct prism_ns_ehtype OBJC_EHTYPE_$_NSException;
+    OBJC_EHTYPE_$_NSException.cls = objc_getClass("NSException");
     objc_setUncaughtExceptionHandler(uncaught);
 }
 

@@ -18,7 +18,7 @@ The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone;
 | Toolkit | `ui.rs`, `apphost.rs` | immediate-mode widgets, focus ring, accessibility registry, `AppWindow` hosts a frame function in a compositor window |
 | Theme + Looks | `theme.rs`, `look.rs`, `looks_ui.rs`, `settings.rs` | base palettes, HSL accent, token overrides, 8 whole-desktop **Looks**, behaviour keys, night light (see [UI-CUSTOMIZATION.md](UI-CUSTOMIZATION.md)) |
 | Backend contract | `backend.rs`, `backend_mem.rs` | the only way shell code reaches the OS (NetMonitor/Firewall, Perms, Fs, Ps, local config). `MemBackend` is the in-process reference |
-| Apps | `settings.rs`, `filemgr.rs`, `taskmon.rs`, `apps/` (Notepad, LoCmd, Calculator, Browser) | privacy control center, files, task monitor, built-ins |
+| Apps | `settings.rs`, `filemgr.rs`, `taskmon.rs`, `apps/` (Notepad, LoCmd, Calculator, Browser, Store) | privacy control center, files, task monitor, built-ins |
 | Session | `session.rs`, `installer.rs` | local accounts (PBKDF2-HMAC-SHA256, per-account salt, exponential lockout), login/lock screen, setup wizard |
 | Privacy services | `perms.rs`, `notify.rs` | per-app permission broker, notification center with permission gate |
 | Desktop object | `desktop.rs` | the whole shell as one object; exports `desktop_*` (see `src/kernel/boot/shellabi.h`) |
@@ -61,7 +61,7 @@ The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone;
 
 ## Tests
 
-`cargo +1.97.1 test -p loos-shell` (97 tests: compositor, wm, taskbar, ui, settings, session, notify, theme, looks, desktop boot,
+`cargo +1.97.1 test -p loos-shell` (153 tests: compositor, wm, taskbar, ui, settings, session, notify, theme, looks, store, pkgd, desktop boot,
 backend). `cargo run -p loos-shell --example snap -- <dir> [w h]` writes one PPM per Look; add `--pages` for the new Settings pages.
 Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920x1080, UI scale 100%`.
 
@@ -90,7 +90,8 @@ subset and a development-only QEMU web bridge).
 | LoCmd | LoCmd | `help cls ver whoami title exit history echo (echo x > file) cd dir/ls type/cat mkdir/md del/rm tasklist`, Windows paths, Up/Down history |
 | Calculator | LoOS Calculator | buttons + keyboard, `+ - * / % ( )`, unary minus, 12-digit fixed point (no floats: kernel is soft-float) |
 | LoOS Browser | LoOS Browser | tabs, back/forward/reload, address bar, bookmarks/history (persisted), HTML+CSS subset renderer, local files and `loos://` pages, local search; under `./loos qemu` live HTTP(S) pages via the host web bridge (COM2), offline fallback otherwise. See [BROWSER.md](BROWSER.md) |
+| LoOS Store | LoOS Store | Discover / Your library / Updates, 42-app catalog from native LoOS, Windows (Wine), Linux (ELF) and macOS (Prism), source/category filters, multi-token search, install progress and a persisted local library. Linux apps install from the OpenPGP-verified Ubuntu mirror through `pkgd`; the Ubuntu packages view searches the full index. See [STORE.md](STORE.md) |
 
 Logic is safe Rust with unit tests (`cargo test -p loos-shell`). Files have contents: `shell_backend.fs_read/fs_write`
-(in-memory backend: 16 files x 16 KiB). The Windows `.exe` builds in `apps/` remain for the PE
+(in-memory backend: 64 files, up to 4 MiB each). The Windows `.exe` builds in `apps/` remain for the PE
 compatibility corpus; they run natively once the process loader exists.
