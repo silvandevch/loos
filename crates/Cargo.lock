@@ -162,6 +162,7 @@ dependencies = [
  "loos-pkgstate",
  "loos-security",
  "loos-timesvc",
+ "loos-winget",
  "miniz_oxide",
 ]
 
@@ -195,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "loos-dpkg",
  "loos-fs",
+ "loos-msix",
  "loos-pkgd",
  "loos-pkgstate",
  "loos-security",

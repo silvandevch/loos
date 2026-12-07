@@ -11,7 +11,7 @@ mon=$sockdir/monitor.sock; log=$out/lin-dyn.log; rm -f "$log" "$out"/shot-*.ppm
 hmp() { echo "$1" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1; sleep 0.3; }
 drive() {
     for _ in $(seq 1 900); do grep -aq "wayland window" "$log" 2>/dev/null && break; sleep 0.5; done
-    sleep 10                                   # let Firefox finish its first paints
+    sleep ${SETTLE:-10}                        # let Firefox finish its first paints (SETTLE=s)
     hmp "screendump $out/shot-before.ppm"
     for k in l o o s; do hmp "sendkey $k"; done
     sleep 5

@@ -7,9 +7,10 @@ The graphical app shelf (`crates/loos-shell/src/apps/store.rs`) and its catalog/
 
 ## What it is
 
-A local catalog front-end. Opening the store does **not** contact a server, create an
-account, or report usage. The catalog is compiled into the shell, so the same shelf is
-available offline and on the first boot.
+A catalogue front-end. The curated shelf is local and offline; the **Ubuntu, Snap, Flathub
+and Winget views are live searches over those projects' own indexes**, so the app list is not
+hardcoded. Opening the store creates no account and reports no usage; a source is contacted
+only when you search it.
 
 | Source | Entries | Runs on |
 |---|---|---|
@@ -18,12 +19,25 @@ available offline and on the first boot.
 | Linux | 17 curated + every Ubuntu package | Native ELF through `loos-lin` (apt) |
 | macOS | 7 | Mach-O through Prism |
 
-The **Ubuntu packages** view is a live search over the signed apt index (≈70k packages in
-noble `main` + `universe`), not a static shelf.
+Live views:
 
-The catalog lives in [`crates/loos-store/src/catalog.rs`](../crates/loos-store/src/catalog.rs).
-Every entry names its source, execution runtime, category, version, size, package id,
-license and search tags. A source filter, category filter, free-text search and the
+| View | Index | Install |
+|---|---|---|
+| **Ubuntu packages** | signed apt index, ≈70k packages (noble `main` + `universe`) | verified `.deb` + dependency closure |
+| **Snap Store** | `api.snapcraft.io/v2/snaps/find` search | SHA3-384 + SquashFS extraction (non-sandboxed) |
+| **Flathub** | `flathub.org/api/v2/appstream` id list + per-app metadata | browse-only in this build |
+| **Winget** | Microsoft's own `source.msix` → `Public/index.db` (16,709 packages) | browse-only in this build |
+
+The Winget view reads the same SQLite index the Winget client uses (`loos-pkgd::sqlite` +
+`wingetidx`), not a scraped page. Snap and Flathub use their public JSON APIs. Nothing in the
+live paths contains a hardcoded app list; the curated shelf remains for the LoOS-native,
+Windows, Linux and macOS entries that ship with the system.
+
+The curated shelf lives in [`crates/loos-store/src/catalog.rs`](../crates/loos-store/src/catalog.rs);
+the live clients are [`crates/loos-pkgd/src/catalog.rs`](../crates/loos-pkgd/src/catalog.rs),
+[`sqlite.rs`](../crates/loos-pkgd/src/sqlite.rs) and
+[`wingetidx.rs`](../crates/loos-pkgd/src/wingetidx.rs). A curated entry names its source,
+execution runtime, category, version, size, package id, license and search tags. A source filter, category filter, free-text search and the
 `Discover / Your library / Updates` views are pure logic in
 [`model.rs`](../crates/loos-store/src/model.rs).
 
@@ -68,9 +82,10 @@ One mirror operation runs at a time; the Store paints “Contacting the mirror..
 
 ![Updates and the package index](../shots/store-updates.png)
 
-The `Hello World (Snap)` entry uses the Snap path: Snap Store metadata, SHA3-384 verification,
-SquashFS extraction into `/programs/snap/hello-world` and the default app command. It is
-non-sandboxed until mount namespaces and AppArmor exist.
+The Snap view is also a real installer: Snap Store metadata, SHA3-384 verification, SquashFS
+extraction into `/programs/snap/<name>` and the default app command. It is non-sandboxed until
+AppArmor and full confinement exist. Flathub and Winget are searchable catalogues in this
+build; their installers are the next step and the UI says so instead of pretending.
 
 Native built-ins are preinstalled and `Open` launches them through the desktop.
 Windows and macOS entries are still local-library transactions until their runtime launch

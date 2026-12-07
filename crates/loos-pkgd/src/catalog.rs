@@ -9,6 +9,7 @@
 
 use crate::json::{self, Value};
 use crate::wingetidx::Index as WingetIndex;
+use crate::wingetidx::App as WingetIndexApp;
 use crate::{Error, Transport};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -94,6 +95,7 @@ const SNAP_HEADERS: [(&str, &str); 2] = [("Snap-Device-Series", "16"), ("Accept"
 const FLATHUB_IDS: &str = "https://flathub.org/api/v2/appstream";
 const FLATHUB_APP: &str = "https://flathub.org/api/v2/appstream/";
 const WINGET_MSIX: &str = "https://cdn.winget.microsoft.com/cache/source.msix";
+const WINGET_RAW: &str = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/";
 
 /// Percent-encode a query for a URL.
 pub fn encode(q: &str) -> String {
@@ -233,6 +235,69 @@ pub fn winget_index(t: &mut dyn Transport) -> Result<WingetIndex, Error> {
     WingetIndex::parse(&db).ok_or(Error::Parse)
 }
 
+/// One installer from a Winget manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WingetInstaller {
+    /// Architecture (`x64`, `x86`, `arm64`, `neutral`).
+    pub arch: String,
+    /// Installer type (`msi`, `exe`, `msix`, `zip`, ...).
+    pub kind: String,
+    /// Download URL.
+    pub url: String,
+    /// Lower-case hex SHA-256.
+    pub sha256: String,
+    /// Silent switches, when the manifest gives them.
+    pub silent: Option<String>,
+}
+
+/// Fetch `<id>.installer.yaml` for an index entry.
+pub fn winget_installers(t: &mut dyn Transport, app: &WingetIndexApp) -> Result<Vec<WingetInstaller>, Error> {
+    if app.path.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let url = format!("{WINGET_RAW}{}/{}.installer.yaml", app.path, app.id);
+    let data = t.get(&url, 2 << 20)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    Ok(parse_winget_installers(text))
+}
+
+/// Parse the `Installers` list from an installer manifest.
+pub fn parse_winget_installers(text: &str) -> Vec<WingetInstaller> {
+    let Some(v) = loos_winget::yaml::parse(text).ok() else { return Vec::new() };
+    let Some(items) = v.get("Installers").and_then(loos_winget::yaml::Value::as_seq) else { return Vec::new() };
+    let mut out = Vec::new();
+    for it in items {
+        let Some(url) = it.get("InstallerUrl").and_then(loos_winget::yaml::Value::as_str) else { continue };
+        let Some(sha) = it.get("InstallerSha256").and_then(loos_winget::yaml::Value::as_str) else { continue };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        out.push(WingetInstaller {
+            arch: it.get("Architecture").and_then(loos_winget::yaml::Value::as_str).unwrap_or("neutral").to_string(),
+            kind: it.get("InstallerType").and_then(loos_winget::yaml::Value::as_str).unwrap_or("exe").to_string(),
+            url: url.to_string(),
+            sha256: sha.to_ascii_lowercase(),
+            silent: it
+                .get("InstallerSwitches")
+                .and_then(|s| s.get("Silent"))
+                .and_then(loos_winget::yaml::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        });
+    }
+    out
+}
+
+/// Pick the best installer for this x86-64 machine.
+pub fn choose_winget_installer<'a>(list: &'a [WingetInstaller]) -> Option<&'a WingetInstaller> {
+    for want in ["x64", "neutral", "x86"] {
+        if let Some(i) = list.iter().find(|i| i.arch.eq_ignore_ascii_case(want)) {
+            return Some(i);
+        }
+    }
+    list.first()
+}
+
 /// Search a parsed Winget index.
 pub fn winget_search(index: &WingetIndex, query: &str, limit: usize) -> Vec<RemoteApp> {
     index
@@ -271,6 +336,17 @@ mod tests {
         assert_eq!(v.name, "Firefox");
         assert_eq!(v.publisher, "Mozilla");
         assert_eq!(v.version, "128.0");
+    }
+
+    #[test]
+    fn winget_manifest_picks_the_x64_installer() {
+        let yaml = "PackageIdentifier: Mozilla.Firefox\nInstallers:\n- Architecture: x86\n  InstallerType: exe\n  InstallerUrl: https://example/x86.exe\n  InstallerSha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n- Architecture: x64\n  InstallerType: msi\n  InstallerUrl: https://example/x64.msi\n  InstallerSha256: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n  InstallerSwitches:\n    Silent: /qn\n";
+        let list = parse_winget_installers(yaml);
+        assert_eq!(list.len(), 2);
+        let pick = choose_winget_installer(&list).unwrap();
+        assert_eq!(pick.arch, "x64");
+        assert_eq!(pick.kind, "msi");
+        assert_eq!(pick.silent.as_deref(), Some("/qn"));
     }
 
     #[test]

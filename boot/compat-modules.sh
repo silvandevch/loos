@@ -32,7 +32,9 @@ cc=(clang --target=x86_64-linux-gnu -static -nostdlib -O2 -ffreestanding -fno-st
 # Windows (Wine) and macOS (Prism) programs. Built by lin-rootfs.sh (shared libraries, links, /etc).
 # Toolchain output goes to a local temporary folder: linkers wrote broken files on the exFAT data drive.
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui")
+# A shell in the compat root: the Store's Winget/Flathub installer scripts and user scripts need
+# one, and it costs a few hundred KB next to the GUI runtimes.
+items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env")
 printf 'LoOS says hello from the initrd\n' > "$work/motd"; items+=("$work/motd=/etc/motd")
 if "$root/tests/prism/build.sh" "$work/prism" >"$out/prism-build.log" 2>&1; then
     for a in x86_64 arm64; do

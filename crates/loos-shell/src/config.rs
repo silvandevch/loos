@@ -92,7 +92,7 @@ pub const KEYS: &[Key] = &[
     k("ui.taskbar.labels", Kind::Bool, "0", "Personalize, Quick Settings", "Show window titles next to taskbar icons."),
     k("ui.taskbar.top", Kind::Bool, "0", "Personalize", "Taskbar at the top of the screen."),
     k("ui.taskbar.size", Kind::Int(0, 2), "1", "Personalize", "Taskbar size: 0 small, 1 medium, 2 large."),
-    k("taskbar.pins", Kind::Text(95), "files,loos-browser.exe", "Taskbar button menu: Pin / Unpin", "Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`) or program paths (`/programs/usr/bin/kcalc`)."),
+    k("taskbar.pins", Kind::Text(95), "files,loos-browser.exe,loos-store.exe", "Taskbar button menu: Pin / Unpin", "Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`, `loos-store.exe`) or program paths (`/programs/usr/bin/kcalc`)."),
     // ---- window manager
     k("files.open_with", Kind::Text(95), "txt=notepad,md=notepad,log=notepad,ini=notepad,conf=notepad,json=notepad,csv=notepad", "Files: Open with", "Document associations, comma separated `ext=handler`: `notepad` or a program path (`odt=/programs/usr/bin/kwrite`). Programs are recognised by their bytes and need no entry."),
     k("wm.tiling", Kind::Bool, "0", "Behavior, Super+T", "Master/stack tiling."),

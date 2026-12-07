@@ -1160,27 +1160,28 @@ mod tests {
             let (mut d, _b) = desk(1280, 720);
             d.take_config(); // the baseline: later changes are what gets saved
             let b = btns(&d);
-            assert_eq!(pins(&d), "files,loos-browser.exe");
+            assert_eq!(pins(&d), "files,loos-browser.exe,loos-store.exe");
             assert_eq!((b[0].pin, b[0].count), (0, 1), "Files is pinned and running");
             assert_eq!((b[1].pin, b[1].count, b[1].win), (1, 0, 0), "the Browser is pinned, not running");
-            assert!(b[2..].iter().all(|b| b.pin < 0 && b.count == 1), "Task Manager and Settings: running, not pinned");
+            assert_eq!((b[2].pin, b[2].count), (2, 0), "the Store is pinned, not running");
+            assert!(b[3..].iter().all(|b| b.pin < 0 && b.count == 1), "Task Manager and Settings: running, not pinned");
             // a click on a pin that is not running starts it, on the same button
             let r = button_rect(&d.taskbar, &d.comp, 1);
             press(&mut d, r, 1);
             let b = btns(&d);
-            assert_eq!(b.len(), 4);
+            assert_eq!(b.len(), 5);
             assert_eq!(b[1].count, 1);
             assert_eq!(d.comp.focus, b[1].win);
             assert_eq!(&d.comp.get(b[1].win).unwrap().title[..12], b"LoOS Browser");
             // pin Task Manager from its button menu; unpin the Browser
             let tm = btns(&d).iter().position(|b| d.comp.get(b.win).is_some_and(|w| w.title.starts_with(b"Task Manager"))).unwrap();
             menu(&mut d, tm, MI_PIN);
-            assert_eq!(pins(&d), "files,loos-browser.exe,loos-taskmgr.exe");
-            assert!(btns(&d)[2].pin == 2, "the new pin goes last among the pins");
+            assert_eq!(pins(&d), "files,loos-browser.exe,loos-store.exe,loos-taskmgr.exe");
+            assert!(btns(&d)[3].pin == 3, "the new pin goes last among the pins");
             menu(&mut d, 1, MI_UNPIN);
-            assert_eq!(pins(&d), "files,loos-taskmgr.exe");
+            assert_eq!(pins(&d), "files,loos-store.exe,loos-taskmgr.exe");
             let saved = d.take_config().unwrap();
-            assert!(saved.windows(35).any(|w| w == b"taskbar.pins=files,loos-taskmgr.exe"), "saved like any setting");
+            assert!(saved.windows(50).any(|w| w == b"taskbar.pins=files,loos-store.exe,loos-taskmgr.exe"), "saved like any setting");
             // close from the menu
             let n = d.comp.nwin;
             let br = btns(&d).iter().position(|b| b.pin < 0 && d.comp.get(b.win).is_some_and(|w| w.title.starts_with(b"LoOS Browser"))).unwrap();
@@ -1198,7 +1199,7 @@ mod tests {
             let b = d.host_open(b"KCalc - History", 300, 200, true, None);
             let bs = btns(&d);
             let g = bs.iter().position(|x| x.count == 2).expect("one button for both windows");
-            assert_eq!(bs.len(), 5, "Files, Browser pin, Tasks, Settings, KCalc");
+            assert_eq!(bs.len(), 6, "Files, Browser and Store pins, Tasks, Settings, KCalc");
             assert_eq!(bs[g].win, b, "the button stands for the most recent window");
             let r = button_rect(&d.taskbar, &d.comp, g as i32);
             press(&mut d, r, 1);
@@ -1208,10 +1209,10 @@ mod tests {
             assert_eq!(d.comp.focus, b);
             // pin the running program by its path
             menu(&mut d, g, MI_PIN);
-            assert_eq!(pins(&d), "files,loos-browser.exe,/programs/usr/bin/kcalc");
+            assert_eq!(pins(&d), "files,loos-browser.exe,loos-store.exe,/programs/usr/bin/kcalc");
             let bs = btns(&d);
-            assert_eq!((bs[2].pin, bs[2].count), (2, 2), "the pin and the running windows are one button");
-            assert_eq!(&d.taskbar.pins[2].name[..5], b"kcalc");
+            assert_eq!((bs[3].pin, bs[3].count), (3, 2), "the pin and the running windows are one button");
+            assert_eq!(&d.taskbar.pins[3].name[..5], b"kcalc");
         }
 
         #[test]

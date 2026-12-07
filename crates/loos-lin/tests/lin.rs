@@ -1721,3 +1721,38 @@ fn user_namespace_reports_zero_and_accepts_maps() {
     assert_eq!(sc(&mut sys, pid, 117, &[0, 0, 0]), 0, "setresuid");
     assert_eq!(sc(&mut sys, pid, 102, &[]), 0);
 }
+
+/// Firefox hands content pixels to the parent in a memfd that each process maps MAP_SHARED on its own
+/// (the fd crosses by SCM_RIGHTS, so neither mapping is inherited). Writes on either side, to pages the
+/// other side has or has not touched yet, must be visible to the other, also after ftruncate grows it.
+#[test]
+fn memfd_mapped_separately_by_two_processes_stays_coherent() {
+    let mut sys = new_sys();
+    let a = spawn_nop(&mut sys);
+    let name = put(&mut sys, a, "shmem");
+    let fd = sc(&mut sys, a, 319, &[name, 1]) as u64; // MFD_CLOEXEC
+    assert_eq!(sc(&mut sys, a, 77, &[fd, 0x4000]), 0);
+    let b = sc(&mut sys, a, 57, &[]) as u32; // fork: b inherits the fd, not a mapping
+    let ma = sc(&mut sys, a, 9, &[0, 0x4000, 3, 1, fd, 0]) as u64;
+    let mb = sc(&mut sys, b, 9, &[0, 0x4000, 3, 1, fd, 0]) as u64;
+    let rd = |s: &mut LinSystem<loos_lin::fs::MemFs>, p: u32, at: u64| s.process_mut(p).unwrap().mem.read_u64(at).unwrap();
+    sys.process_mut(b).unwrap().mem.write_u64(mb + 0x10, 0x1111).unwrap();
+    assert_eq!(rd(&mut sys, a, ma + 0x10), 0x1111, "b -> a, page untouched by a");
+    sys.process_mut(a).unwrap().mem.write_u64(ma + 0x3008, 0x2222).unwrap();
+    assert_eq!(rd(&mut sys, b, mb + 0x3008), 0x2222, "a -> b, page untouched by b");
+    sys.process_mut(b).unwrap().mem.write_u64(mb + 0x10, 0x3333).unwrap();
+    assert_eq!(rd(&mut sys, a, ma + 0x10), 0x3333, "b -> a, page both touched");
+    // A third, later mapping in a sees what is already there.
+    let m2 = sc(&mut sys, a, 9, &[0, 0x4000, 1, 1, fd, 0]) as u64;
+    assert_eq!(rd(&mut sys, a, m2 + 0x3008), 0x2222);
+    sys.process_mut(b).unwrap().mem.write_u64(mb + 0x3008, 0x4444).unwrap();
+    assert_eq!(rd(&mut sys, a, m2 + 0x3008), 0x4444, "read-only shared view follows writes");
+    // What the CPU sees: after write faults on both sides every view maps the same physical page.
+    for off in [0u64, 0x1000, 0x2000, 0x3000] {
+        sys.process_mut(b).unwrap().mem.handle_fault(mb + off, true).unwrap();
+        sys.process_mut(a).unwrap().mem.handle_fault(ma + off, true).unwrap();
+        let pa = sys.process_mut(a).unwrap().mem.pte(ma + off).unwrap().0;
+        assert_eq!(sys.process_mut(b).unwrap().mem.pte(mb + off).unwrap().0, pa, "page {off:#x}");
+        assert_eq!(sys.process_mut(a).unwrap().mem.pte(m2 + off).unwrap().0, pa, "page {off:#x}");
+    }
+}

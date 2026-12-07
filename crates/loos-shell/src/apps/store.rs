@@ -71,6 +71,12 @@ pub struct StoreUi {
     /// A Snap install waiting to run, by snap name.
     snap_name_job: Option<String>,
     snap_name_job_at: u32,
+    /// A Winget install waiting to run, by package id.
+    winget_job: Option<String>,
+    winget_job_at: u32,
+    /// A Flathub ref/install waiting to run, by app id.
+    flathub_job: Option<String>,
+    flathub_job_at: u32,
     apt_query: String,
     apt_sel: usize,
     apt_scroll: i32,
@@ -107,6 +113,10 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         remote_job_at: 0,
         snap_name_job: None,
         snap_name_job_at: 0,
+        winget_job: None,
+        winget_job_at: 0,
+        flathub_job: None,
+        flathub_job_at: 0,
         apt_query: String::new(),
         apt_sel: 0,
         apt_scroll: 0,
@@ -129,7 +139,7 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
 /// True while an install animation is running (the desktop keeps the window redrawing).
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_busy(app: *const c_void) -> bool {
-    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.model.installing.is_some() || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.remote_job.is_some() || s.snap_name_job.is_some() || s.pkg_refresh)
+    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.model.installing.is_some() || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.remote_job.is_some() || s.snap_name_job.is_some() || s.winget_job.is_some() || s.flathub_job.is_some() || s.pkg_refresh)
 }
 
 /// Copies a pending built-in launch target and clears it. Returns false when nothing is pending.
@@ -194,6 +204,9 @@ impl StoreUi {
             self.apt_scroll = 0;
         } else {
             // Network sources run one step later, after the frame paints "Contacting...".
+            self.hits.clear();
+            self.apt_sel = 0;
+            self.apt_scroll = 0;
             self.toast(alloc::format!("Contacting {}...", self.live_source.label()), now);
             self.remote_job = Some((self.live_source, q));
             self.remote_job_at = now.wrapping_add(250);
@@ -431,6 +444,34 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
             let be = s.be.0;
             let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
             match pkg.install_snap(&name, now_unix()) {
+                Ok(msg) => {
+                    s.toast(msg, now);
+                    s.refresh_live(now);
+                }
+                Err(msg) => s.toast(msg, now),
+            }
+        }
+    }
+    if let Some(id) = s.winget_job.clone() {
+        if now >= s.winget_job_at {
+            s.winget_job = None;
+            let be = s.be.0;
+            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
+            match pkg.install_winget(&id, now_unix()) {
+                Ok(msg) => {
+                    s.toast(msg, now);
+                    s.refresh_live(now);
+                }
+                Err(msg) => s.toast(msg, now),
+            }
+        }
+    }
+    if let Some(id) = s.flathub_job.clone() {
+        if now >= s.flathub_job_at {
+            s.flathub_job = None;
+            let be = s.be.0;
+            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
+            match pkg.install_flathub(&id, now_unix()) {
                 Ok(msg) => {
                     s.toast(msg, now);
                     s.refresh_live(now);
@@ -1300,9 +1341,10 @@ fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
             s.toast(format!("Contacting archive.ubuntu.com for {}...", hit.id), now);
         }
         Origin::Snap => {
+            let key = alloc::format!("snap:{}", hit.id);
             if let Some(p) = s.pkg.as_ref() {
-                if p.is_installed(&hit.id) {
-                    if let Some(path) = p.launch(&hit.id) {
+                if p.is_installed(&key) {
+                    if let Some(path) = p.launch(&key) {
                         let n = path.len().min(s.launch.len() - 1);
                         s.launch[..n].copy_from_slice(path.as_bytes());
                         s.launch[n] = 0;
@@ -1314,8 +1356,28 @@ fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
             s.snap_name_job_at = now.wrapping_add(300);
             s.toast(format!("Contacting api.snapcraft.io for {}...", hit.name), now);
         }
-        Origin::Flathub | Origin::Winget | Origin::Loos => {
-            s.toast(format!("{} is browse-only here: the {} installer is not wired into the Store yet.", hit_title(hit), hit.origin.label()), now);
+        Origin::Winget => {
+            if let Some(p) = s.pkg.as_ref() {
+                if p.is_installed(&hit.id) {
+                    if let Some(path) = p.launch(&hit.id) {
+                        let n = path.len().min(s.launch.len() - 1);
+                        s.launch[..n].copy_from_slice(path.as_bytes());
+                        s.launch[n] = 0;
+                    }
+                    return;
+                }
+            }
+            s.winget_job = Some(hit.id.clone());
+            s.winget_job_at = now.wrapping_add(300);
+            s.toast(format!("Contacting cdn.winget.microsoft.com for {}...", hit.name), now);
+        }
+        Origin::Flathub => {
+            s.flathub_job = Some(hit.id.clone());
+            s.flathub_job_at = now.wrapping_add(300);
+            s.toast(format!("Contacting dl.flathub.org for {}...", hit.name), now);
+        }
+        Origin::Loos => {
+            s.toast(format!("{} is a LoOS app; use its Open action.", hit_title(hit)), now);
         }
     }
 }
@@ -1379,10 +1441,15 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     fill(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), mix(t.surface_hi, t.surface, 45), 14);
     stroke(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), 14, 1, mix(t.border, accent, 26));
     let r = Rect::new(panel.x + 28, action_y + 14, panel.w - 56, 42);
-    let installed = s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.id));
-    let launch = s.pkg.as_ref().and_then(|p| p.launch(&hit.id));
-    let busy = s.apt_job.as_deref() == Some(hit.id.as_str()) || s.snap_name_job.as_deref() == Some(hit.id.as_str()) || s.pkg_refresh;
-    let installable = matches!(hit.origin, Origin::Ubuntu | Origin::Snap);
+    let key = if hit.origin == Origin::Snap { alloc::format!("snap:{}", hit.id) } else { hit.id.clone() };
+    let installed = s.pkg.as_ref().is_some_and(|p| p.is_installed(&key));
+    let launch = s.pkg.as_ref().and_then(|p| p.launch(&key));
+    let busy = s.apt_job.as_deref() == Some(hit.id.as_str())
+        || s.snap_name_job.as_deref() == Some(hit.id.as_str())
+        || s.winget_job.as_deref() == Some(hit.id.as_str())
+        || s.flathub_job.as_deref() == Some(hit.id.as_str())
+        || s.pkg_refresh;
+    let installable = matches!(hit.origin, Origin::Ubuntu | Origin::Snap | Origin::Flathub | Origin::Winget);
     if busy {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
@@ -1399,17 +1466,25 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
             fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
             stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
             dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
-            txt(ui, r.x + 30, r.y + 12, "Installed", t.text, 13, true);
-            if ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
+            let state: &str = if hit.origin == Origin::Winget { "Staged" } else { "Installed" };
+            txt(ui, r.x + 30, r.y + 12, state, t.text, 13, true);
+            if matches!(hit.origin, Origin::Ubuntu | Origin::Snap)
+                && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove")
+            {
                 if let Some(p) = s.pkg.as_mut() {
-                    let _ = p.remove(&hit.id);
+                    let _ = p.remove(&key);
                 }
                 s.refresh_live(ui.now_ms);
                 s.toast(format!("{} removed", hit.id), ui.now_ms);
             }
         }
     } else if installable {
-        let label: &[u8] = if hit.origin == Origin::Snap { b"Install from Snap Store" } else { b"Install from Ubuntu" };
+        let label: &[u8] = match hit.origin {
+            Origin::Snap => b"Install from Snap Store",
+            Origin::Flathub => b"Install from Flathub",
+            Origin::Winget => b"Install from Winget",
+            _ => b"Install from Ubuntu",
+        };
         if ui::button_accent(ui, r, label) {
             live_action(s, &hit, ui.now_ms);
         }
@@ -1418,10 +1493,12 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         stroke(ui, r, 8, 1, mix(t.border, accent, 40));
         txt(ui, r.x + 18, r.y + 13, "Browse-only in this build", t.text, 12, true);
     }
-    let note: &[u8] = if installable {
-        b"Installs only when you press the button; every downloaded file is verified first."
-    } else {
-        b"The catalogue is live; this source's installer is the next step and is not claimed yet."
+    let note: &[u8] = match hit.origin {
+        Origin::Ubuntu => b"Downloads the signed package and every non-base dependency, verifies each .deb, and writes it to the Programs volume.",
+        Origin::Snap => b"Downloads the published snap, verifies SHA3-384, and extracts SquashFS into the Programs volume.",
+        Origin::Winget => b"Fetches the Winget manifest, verifies the installer's SHA-256, then extracts or stages it for Wine.",
+        Origin::Flathub => b"Downloads the Flathub ref; the Flatpak CLI performs the OSTree install when it is present.",
+        Origin::Loos => b"A native LoOS app.",
     };
     let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
     ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, note, t.text_dim);
@@ -1499,6 +1576,37 @@ mod tests {
         d.tick(1200, 9, 42);
         d.render_all();
         assert!(back.iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn live_views_render_snap_flathub_and_winget_rows() {
+        let _g = crate::test_lock();
+        let (mut d, back) = crate::desktop::tests::desk(1280, 720);
+        d.open(7);
+        let s = unsafe { &mut *(d.app[7] as *mut StoreUi) };
+        for (view, origin, id) in [
+            (View::Snap, Origin::Snap, "firefox"),
+            (View::Flathub, Origin::Flathub, "org.mozilla.firefox"),
+            (View::Winget, Origin::Winget, "Mozilla.Firefox"),
+        ] {
+            s.model.set_view(view);
+            s.live_source = origin;
+            s.hits = alloc::vec![RemoteHit {
+                origin,
+                id: id.into(),
+                name: "Firefox".into(),
+                publisher: "Mozilla".into(),
+                version: "128.0".into(),
+                summary: "Web browser".into(),
+                description: "A browser from a live catalogue.".into(),
+                category: "Network".into(),
+            }];
+            s.apt_sel = 0;
+            d.aw[7].dirty = true;
+            d.tick(1200, 9, 42);
+            d.render_all();
+            assert!(back.iter().any(|&p| p != 0), "{:?} drew nothing", view);
+        }
     }
 
     #[test]

@@ -380,6 +380,162 @@ impl Pkgd {
         }
     }
 
+    /// Absolute path inside the Programs volume.
+    fn root_path(&self, rel: &str) -> String {
+        let rel = rel.trim_start_matches('/');
+        if self.root.is_empty() { alloc::format!("/{rel}") } else { alloc::format!("{}/{}", self.root, rel) }
+    }
+
+    fn mkdirs(&self, rel: &str) -> bool {
+        let mut acc = String::new();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            acc.push('/');
+            acc.push_str(part);
+            let p = cs(&self.root_path(&acc));
+            // SAFETY: path is NUL-terminated; existing directories are fine.
+            unsafe { be_fs_mkdir(self.be, p.as_ptr()) };
+        }
+        true
+    }
+
+    fn write_rel(&self, rel: &str, data: &[u8], exec: bool) -> bool {
+        if let Some((dir, _)) = rel.rsplit_once('/') {
+            self.mkdirs(dir);
+        }
+        let p = cs(&self.root_path(rel));
+        // SAFETY: path is NUL-terminated; data is valid for its length.
+        if !unsafe { be_fs_write(self.be, p.as_ptr(), data.as_ptr().cast(), data.len()) } {
+            return false;
+        }
+        if exec {
+            // SAFETY: path is NUL-terminated; the backend copy is live for this call.
+            unsafe { (*self.be).fs_set_exec(p.as_ptr(), true) };
+        }
+        true
+    }
+
+    fn read_rel(&self, rel: &str, max: usize) -> Option<Vec<u8>> {
+        let mut buf = alloc::vec![0u8; max];
+        let p = cs(&self.root_path(rel));
+        // SAFETY: buf is writable for its length; path is NUL-terminated.
+        let n = unsafe { be_fs_read(self.be, p.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 { None } else { buf.truncate(n as usize); Some(buf) }
+    }
+
+    fn rel_exists(&self, rel: &str) -> bool {
+        let mut e = FsEntry::EMPTY;
+        let p = cs(&self.root_path(rel));
+        // SAFETY: e is writable; path is NUL-terminated.
+        unsafe { (*self.be).fs_stat(p.as_ptr(), &mut e) }
+    }
+
+    /// Installs a Winget package: fetch the manifest, download the selected installer, verify its
+    /// SHA-256, then extract (zip/msix) or stage it with a runnable script. Returns the status line.
+    pub fn install_winget(&mut self, id: &str, _now: i64) -> Result<String, String> {
+        self.ensure_root();
+        if self.winget.is_none() {
+            let mut t = WebTransport;
+            self.winget = catalog::winget_index(&mut t).ok();
+        }
+        let app = self
+            .winget
+            .as_ref()
+            .and_then(|i| i.apps.iter().find(|a| a.id == id))
+            .cloned()
+            .ok_or_else(|| alloc::format!("{id} is not in the Winget index"))?;
+        let mut t = WebTransport;
+        let list = catalog::winget_installers(&mut t, &app).map_err(|e| alloc::format!("Winget manifest: {}", explain(&e)))?;
+        let inst = catalog::choose_winget_installer(&list).cloned().ok_or_else(|| "the manifest has no x64 installer".to_string())?;
+        let data = t.get(&inst.url, 64 << 20).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
+        if !loos_pkgstate::sha256::verify(&data, &inst.sha256) {
+            return Err(alloc::format!("SHA-256 mismatch for {}; nothing was installed", inst.url));
+        }
+        let dir = alloc::format!("winget/{id}");
+        self.mkdirs(&dir);
+        let file = inst.url.rsplit('/').next().unwrap_or("installer").split('?').next().unwrap_or("installer");
+        let file = file.replace(['/', '\\', ':'], "_");
+        let staged = alloc::format!("{dir}/{file}");
+        if !self.write_rel(&staged, &data, false) {
+            return Err("the Programs volume rejected the installer".into());
+        }
+        // A zip/MSIX is a portable package: extract it and point .launch at an executable.
+        let mut extracted = false;
+        let lower_url = inst.url.to_ascii_lowercase();
+        let archive = matches!(inst.kind.as_str(), "zip" | "msix" | "appx")
+            || lower_url.ends_with(".zip")
+            || lower_url.ends_with(".msix")
+            || lower_url.ends_with(".appx")
+            || data.starts_with(b"PK\x03\x04");
+        if archive {
+            if let Ok(z) = loos_msix::zip::Archive::open(&data) {
+                let base = alloc::format!("{dir}/app");
+                let mut exe: Option<String> = None;
+                for e in z.entries() {
+                    if e.name.ends_with('/') {
+                        self.mkdirs(&alloc::format!("{base}/{}", e.name.trim_end_matches('/')));
+                        continue;
+                    }
+                    if let Ok(bytes) = z.read(&e.name) {
+                        let rel = alloc::format!("{base}/{}", e.name);
+                        let _ = self.write_rel(&rel, &bytes, false);
+                        if exe.is_none() && e.name.to_ascii_lowercase().ends_with(".exe") {
+                            exe = Some(rel);
+                        }
+                    }
+                }
+                if let Some(exe) = exe {
+                    let _ = self.write_rel(&alloc::format!("{dir}/.launch"), exe.as_bytes(), false);
+                }
+                extracted = true;
+            }
+        }
+        let script = alloc::format!("{dir}/install.sh");
+        let wine = if inst.kind == "msi" || inst.kind == "wix" { "msiexec" } else { "wine" };
+        let silent = inst.silent.clone().unwrap_or_else(|| if inst.kind == "msi" || inst.kind == "wix" { "/qn".into() } else { "/S".into() });
+        let call = if wine == "msiexec" { alloc::format!("msiexec /i \"$I\" {silent}") } else { alloc::format!("wine \"$I\" {silent}") };
+        let text = alloc::format!(
+            "#!/bin/sh\n# LoOS: verified Winget installer for {id}\nI=\"{staged}\"\nif command -v {wine} >/dev/null 2>&1; then\n  exec {call}\nfi\nif [ -x /usr/bin/{wine} ]; then\n  exec /usr/bin/{call}\nfi\necho \"Wine is not installed; the verified installer is at $I\"\n"
+        );
+        let _ = self.write_rel(&script, text.as_bytes(), true);
+        let marker = if extracted { ".installed" } else { ".staged" };
+        let _ = self.write_rel(&alloc::format!("{dir}/{marker}"), b"ok\n", false);
+        self.status = alloc::format!(
+            "winget {} {}: {} ({}), SHA-256 verified{}",
+            app.id,
+            inst.arch,
+            file,
+            if data.len() >= 1 << 20 { alloc::format!("{} MB", data.len() >> 20) } else { alloc::format!("{} KB", (data.len() + 1023) / 1024) },
+            if extracted { ", extracted" } else { ", installer staged" }
+        );
+        Ok(self.status.clone())
+    }
+
+    /// Stages a Flathub app: download its `flatpakref` and, when the Flatpak CLI is installed,
+    /// leave a script that adds the remote and installs the ref. The CLI needs the Flatpak runtime
+    /// and a TLS path; the Store reports the real result instead of faking a deployment.
+    pub fn install_flathub(&mut self, id: &str, _now: i64) -> Result<String, String> {
+        self.ensure_root();
+        let url = alloc::format!("https://dl.flathub.org/repo/appstream/{id}.flatpakref");
+        let mut t = WebTransport;
+        let data = t.get(&url, 64 << 10).map_err(|e| alloc::format!("Flathub ref: {}", explain(&e)))?;
+        let dir = "flatpak";
+        self.mkdirs(dir);
+        let ref_file = alloc::format!("{dir}/{id}.flatpakref");
+        if !self.write_rel(&ref_file, &data, false) {
+            return Err("the Programs volume rejected the Flatpak ref".into());
+        }
+        if !self.rel_exists("usr/bin/flatpak") {
+            return Err("flatpakref downloaded, but the Flatpak CLI is not installed. Install Flatpak from the Ubuntu view first.".into());
+        }
+        let script = alloc::format!("{dir}/install-{id}.sh");
+        let text = alloc::format!(
+            "#!/bin/sh\nset -e\n/usr/bin/flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo\nexec /usr/bin/flatpak install --user --noninteractive /{ref_file}\n"
+        );
+        let _ = self.write_rel(&script, text.as_bytes(), true);
+        self.status = alloc::format!("Flathub {id}: ref downloaded; Open runs the Flatpak installer (non-sandboxed).");
+        Ok(self.status.clone())
+    }
+
     /// Installs a Snap Store package (non-sandboxed): downloads, verifies SHA3-384, extracts
     /// SquashFS under `/programs/snap/<name>` and remembers the default app command.
     pub fn install_snap(&mut self, name: &str, _now: i64) -> Result<String, String> {
@@ -505,9 +661,17 @@ impl Pkgd {
         self.db.packages().count()
     }
 
-    /// True when apt owns a package record.
+    /// True when apt owns a package record, a Snap is extracted, or a Winget package is staged.
     pub fn is_installed(&self, name: &str) -> bool {
-        self.db.version(name).is_some()
+        if self.db.version(name).is_some() {
+            return true;
+        }
+        let snap = name.strip_prefix("snap:").unwrap_or(name);
+        if self.rel_exists(&alloc::format!("snap/{snap}/meta/snap.yaml")) {
+            return true;
+        }
+        self.rel_exists(&alloc::format!("winget/{name}/.staged"))
+            || self.rel_exists(&alloc::format!("winget/{name}/.installed"))
     }
 
     /// The installed binary to launch for `name`, as a `/programs/...` path.
@@ -534,6 +698,19 @@ impl Pkgd {
                 }
             }
             return None;
+        }
+        // Winget: a portable package records its executable; an installer is staged as a script.
+        if let Some(p) = self.read_rel(&alloc::format!("winget/{name}/.launch"), 4096) {
+            let rel = core::str::from_utf8(&p).unwrap_or("").trim();
+            if !rel.is_empty() {
+                return Some(self.root_path(rel));
+            }
+        }
+        if self.rel_exists(&alloc::format!("winget/{name}/install.sh")) {
+            return Some(self.root_path(&alloc::format!("winget/{name}/install.sh")));
+        }
+        if self.rel_exists(&alloc::format!("flatpak/install-{name}.sh")) {
+            return Some(self.root_path(&alloc::format!("flatpak/install-{name}.sh")));
         }
         if self.db.version(name).is_none() {
             return None;

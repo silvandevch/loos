@@ -62,7 +62,7 @@ wm.tiling=1
 | `ui.taskbar.labels` | bool (0/1) | `0` | Personalize, Quick Settings | Show window titles next to taskbar icons. |
 | `ui.taskbar.top` | bool (0/1) | `0` | Personalize | Taskbar at the top of the screen. |
 | `ui.taskbar.size` | int 0..2 | `1` | Personalize | Taskbar size: 0 small, 1 medium, 2 large. |
-| `taskbar.pins` | text ≤95 bytes | `files,loos-browser.exe` | Taskbar button menu: Pin / Unpin | Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`) or program paths (`/programs/usr/bin/kcalc`). |
+| `taskbar.pins` | text ≤95 bytes | `files,loos-browser.exe,loos-store.exe` | Taskbar button menu: Pin / Unpin | Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`, `loos-store.exe`) or program paths (`/programs/usr/bin/kcalc`). |
 | `files.open_with` | text ≤95 bytes | `txt=notepad,md=notepad,log=notepad,ini=notepad,conf=notepad,json=notepad,csv=notepad` | Files: Open with | Document associations, comma separated `ext=handler`: `notepad` or a program path (`odt=/programs/usr/bin/kwrite`). Programs are recognised by their bytes and need no entry. |
 | `wm.tiling` | bool (0/1) | `0` | Behavior, Super+T | Master/stack tiling. |
 | `wm.gap` | int 0..24 | `6` | Behavior | Gap between tiles in px. |

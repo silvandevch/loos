@@ -11,6 +11,7 @@ loos-vfs = { path = "../loos-vfs" }
 loos-security = { path = "../loos-security" }
 loos-store = { path = "../loos-store" }
 loos-pkgd = { path = "../loos-pkgd" }
+loos-msix = { path = "../msix" }
 loos-dpkg = { path = "../dpkg" }
 loos-pkgstate = { path = "../pkgstate" }
 loos-fs = { path = "../loos-fs" }

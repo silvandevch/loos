@@ -5153,6 +5153,12 @@ impl<F: LinFs> LinSystem<F> {
             child.child_pid_ns = ns;
             child.local_pid = 1;
             child.local_ppid = 0;
+        } else if Rc::ptr_eq(&p.child_pid_ns, &self.root_pid_ns) {
+            // The root namespace is the one clone() answers in: getpid() in the child must equal
+            // the pid the parent got back (Firefox's IPC aborts in SetOtherPid otherwise).
+            child.child_pid_ns = self.root_pid_ns.clone();
+            child.local_pid = new;
+            child.local_ppid = p.pid;
         } else {
             let ns = p.child_pid_ns.clone();
             let local = ns.borrow_mut().alloc();
