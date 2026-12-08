@@ -92,6 +92,23 @@ pub fn tile_rect(s: &Switcher, c: &Compositor, i: i32) -> Rect {
     Rect::new(x0 + (i % cols) * (TILE_W + GAP), y0 + (i / cols) * (TILE_H + GAP), TILE_W, TILE_H)
 }
 
+/// A window's live picture scaled into `area` (aspect kept); its app tile when there is no picture (minimized).
+/// Shared by Alt+Tab and the taskbar's hover previews.
+pub fn thumb(c: &Compositor, fb: *mut Fb, clip: Rect, area: Rect, w: &crate::compositor::Window) {
+    if !w.client.is_null() && w.client_w > 0 && w.client_h > 0 && (w.flags & WF_MINIMIZED) == 0 {
+        let (mut tw, mut th) = (area.w, area.w * w.client_h / w.client_w);
+        if th > area.h {
+            th = area.h;
+            tw = (area.h * w.client_w / w.client_h).max(1);
+        }
+        let r = Rect::new(area.x + (area.w - tw) / 2, area.y + (area.h - th) / 2, tw, th);
+        unsafe { ffi::fb_blit_scaled(fb, clip, r, w.client, w.client_w, w.client_h, w.client_stride) };
+    } else {
+        let sz = 48.min(area.h - 8);
+        taskbar::draw_app_tile(fb, clip, Rect::new(area.x + (area.w - sz) / 2, area.y + (area.h - sz) / 2, sz, sz), taskbar::title(w), c.tile_radius(sz));
+    }
+}
+
 pub fn draw(s: &Switcher, c: &Compositor, fb: *mut Fb, clip: Rect) {
     if !s.open || s.n == 0 {
         return;
@@ -113,20 +130,7 @@ pub fn draw(s: &Switcher, c: &Compositor, fb: *mut Fb, clip: Rect) {
                 ffi::fb_stroke_round(fb, clip, r, 10, 2, t.accent);
             }
         }
-        let area = Rect::new(r.x + 8, r.y + 8, r.w - 16, THUMB_H - 8);
-        if !w.client.is_null() && w.client_w > 0 && w.client_h > 0 && (w.flags & WF_MINIMIZED) == 0 {
-            // keep the window's aspect ratio inside the thumbnail area
-            let (mut tw, mut th) = (area.w, area.w * w.client_h / w.client_w);
-            if th > area.h {
-                th = area.h;
-                tw = (area.h * w.client_w / w.client_h).max(1);
-            }
-            let thumb = Rect::new(area.x + (area.w - tw) / 2, area.y + (area.h - th) / 2, tw, th);
-            unsafe { ffi::fb_blit_scaled(fb, clip, thumb, w.client, w.client_w, w.client_h, w.client_stride) };
-        } else {
-            let sz = 56;
-            taskbar::draw_app_tile(fb, clip, Rect::new(area.x + (area.w - sz) / 2, area.y + (area.h - sz) / 2, sz, sz), taskbar::title(w), c.tile_radius(sz));
-        }
+        thumb(c, fb, clip, Rect::new(r.x + 8, r.y + 8, r.w - 16, THUMB_H - 8), w);
         let mut label = [0u8; 96];
         taskbar::ellipsize(&mut label, taskbar::title(w), r.w - 16);
         taskbar::text(fb, clip, r.x + 8, r.y + THUMB_H + 8, &label, if i == s.sel { t.text } else { t.text_dim });

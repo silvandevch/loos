@@ -16,7 +16,7 @@ use crate::inventory::{ShellInventory, ShellItem, ITEM_SETTING};
 use crate::launcher::ShellLauncher;
 use crate::session::{ShellAccounts, ShellLogin, ShellSession};
 use crate::settings::ShellSettings;
-use crate::taskbar::{ShellTaskbar, QS_SETTINGS};
+use crate::taskbar::{ShellTaskbar, QS_MUTE, QS_SETTINGS, QS_VOLUME};
 use crate::taskmon::ShellTaskmon;
 use crate::ui::UiCtx;
 use crate::wm::ShellWm;
@@ -31,6 +31,12 @@ const DM_FILES: u16 = 3;
 const DM_TASKS: u16 = 4;
 const DM_TILE: u16 = 5;
 const DM_SHOW_DESKTOP: u16 = 6;
+const DM_ICONS: u16 = 7;
+const DM_ICON_SIZE: u16 = 8;
+const DM_REFRESH: u16 = 9;
+const IM_OPEN: u16 = 1;
+const IM_RENAME: u16 = 2;
+const IM_DELETE: u16 = 3;
 // window menu codes
 const WM_MAXIMIZE: u16 = 1;
 const WM_MINIMIZE: u16 = 2;
@@ -107,6 +113,14 @@ pub struct Desktop {
     /// The `[shell]` text last handed to the host by [`Desktop::take_config`]. Boxed so all-zero is `None`
     /// (guaranteed for `Option<Box<_>>`; a zeroed `Option<Vec<_>>` is not `None`: Vec keeps its niche in the capacity).
     pub cfg_saved: Option<Box<alloc::vec::Vec<u8>>>,
+    /// Desktop icons ([`crate::deskicons`]).
+    pub icons: crate::deskicons::DeskIcons,
+    /// When the tray next asks the backend for audio and battery.
+    pub tray_poll: u32,
+    /// The low-battery warning was shown for this discharge.
+    pub bat_warned: bool,
+    /// Toasts and the notification center ([`crate::notify`]).
+    pub notify: crate::notify::ShellNotify,
     /// A program the kernel should start (`openwith::request_text`), taken by `desktop_take_launch`.
     /// All-zero is `None` (Vec's pointer is non-null).
     pub launch: Option<alloc::vec::Vec<u8>>,
@@ -171,11 +185,23 @@ unsafe extern "C" fn on_quick(action: i32, value: u32, user: *mut c_void) {
     let d = unsafe { &mut *(user as *mut Desktop) };
     if action == QS_SETTINGS {
         d.open(A_SETTINGS);
+    } else if action == QS_VOLUME {
+        d.set_volume(value as i32, false); // moving the slider unmutes, as on Windows
+    } else if action == QS_MUTE {
+        d.set_volume(d.taskbar.volume, value != 0);
     } else {
         crate::settings::quick(&mut d.settings, action, value);
         d.sync_look();
     }
 }
+/// The compositor's backdrop layer: desktop icons over the wallpaper, in logical px.
+unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
+    let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
+    let mut view = unsafe { *fb };
+    view.scale = c.scale_pct as i32;
+    crate::deskicons::draw(&d.icons, c, &mut view, c.clip_logical(clip));
+}
+
 unsafe extern "C" fn on_pin(owner: u32, pin: bool, user: *mut c_void) {
     let d = unsafe { &mut *(user as *mut Desktop) };
     d.set_pinned(owner, pin);
@@ -257,7 +283,8 @@ impl Desktop {
             m.truncate(95);
             m.push(0);
             crate::filemgr::set_status(&mut self.files, &m);
-            self.say(core::str::from_utf8(&m[..m.len() - 1]).unwrap_or(""));
+            let msg = alloc::string::String::from_utf8_lossy(&m[..m.len() - 1]).into_owned();
+            self.tell("Cannot open", &msg);
             return;
         }
         let op = crate::filemgr::opener_for(&self.files, &e, &cpath);
@@ -274,6 +301,12 @@ impl Desktop {
                 // SAFETY: m is NUL-terminated.
                 unsafe { log(m.as_ptr() as *const c_char, d.aux) };
             }
+        };
+        // a reason it could not open: also a toast, since the desktop may be where it was opened from
+        let fail = |d: &mut Self, parts: &[&[u8]]| {
+            say(d, parts);
+            let m: alloc::vec::Vec<u8> = parts.concat();
+            crate::notify::system(&mut d.notify, b"Cannot open", &m);
         };
         // documents go to their `files.open_with` handler; programs to their compat layer
         let (prog, op, file): (alloc::vec::Vec<u8>, _, Option<&[u8]>) = if openwith::is_program(op) {
@@ -292,13 +325,13 @@ impl Desktop {
                     let mut he = crate::backend::FsEntry::EMPTY;
                     let hop = if self.be.fs_stat(hp.as_ptr() as *const c_char, &mut he) { crate::filemgr::opener_for(&self.files, &he, &hp) } else { openwith::Opener::Document };
                     if !openwith::is_program(hop) {
-                        say(self, &[b"The program for ", name, b" is missing: ", h.as_bytes()]);
+                        fail(self, &[b"The program for ", name, b" is missing: ", h.as_bytes()]);
                         return;
                     }
                     (h.as_bytes().to_vec(), hop, Some(path))
                 }
                 _ => {
-                    say(self, &[b"No app opens ", name, b" yet (Open in Notepad, or set files.open_with)"]);
+                    fail(self, &[b"No app opens ", name, b" yet (Open in Notepad, or set files.open_with)"]);
                     return;
                 }
             }
@@ -311,7 +344,7 @@ impl Desktop {
         let (Some(inner), Some(arg)) = (inside(&prog), file.map_or(Some(None), |f| inside(f).map(Some))) else {
             let mut where_: alloc::vec::Vec<u8> = b"Programs run from ".to_vec();
             where_.extend_from_slice(if prefix.is_empty() { b"the Programs volume" } else { prefix });
-            say(self, &[&where_, b": copy ", name, b" there"]);
+            fail(self, &[&where_, b": copy ", name, b" there"]);
             return;
         };
         let mut cmd = openwith::command(op, &inner);
@@ -319,6 +352,21 @@ impl Desktop {
         self.launch = Some(openwith::request_text(&cmd).into_bytes());
         self.running = Some(Box::new(prog.clone()));
         say(self, &[b"Starting ", name, b" (", openwith::layer_name(op).as_bytes(), b")"]);
+    }
+
+    /// Opens a desktop icon: Files, a folder in Files, or a file the way Files would.
+    pub fn open_icon(&mut self, it: &crate::deskicons::Icon) {
+        use crate::deskicons::{K_DIR, K_FILES, K_HOME};
+        match it.kind {
+            K_FILES => self.open(A_FILES),
+            K_HOME | K_DIR => {
+                crate::filemgr::navigate(&mut self.files, it.path(), true);
+                self.aw[A_FILES].dirty = true;
+                self.open(A_FILES);
+            }
+            _ => self.open_file(it.path()),
+        }
+        self.comp.damage_all();
     }
 
     /// Opens `path` (a LoOS path) in Notepad.
@@ -346,6 +394,71 @@ impl Desktop {
     }
 
     /// One line to the host log (serial on the kernel).
+    /// Sets the output volume (0..=100) and mute: kept in `audio.*`, sent to the device, shown in the tray.
+    pub fn set_volume(&mut self, volume: i32, muted: bool) {
+        let v = volume.clamp(0, 100);
+        cfg_set_int(&self.be, b"audio.volume\0", v);
+        cfg_set_bool(&self.be, b"audio.muted\0", muted);
+        self.be.audio_set(v, muted);
+        if (self.taskbar.volume, self.taskbar.muted) != (v, muted) {
+            self.taskbar.volume = v;
+            self.taskbar.muted = muted;
+            self.comp.damage_logical(crate::taskbar::rect(&self.comp));
+            self.comp.damage_logical(crate::taskbar::flyout_rect(&self.taskbar, &self.comp));
+        }
+    }
+
+    /// Reads the audio device and the battery for the tray. A device whose level changed elsewhere wins over ours.
+    pub fn poll_tray(&mut self) {
+        let t = &mut self.taskbar;
+        let before = (t.audio, t.volume, t.muted, t.battery, t.bat_pct, t.bat_charging, t.bat_min);
+        match self.be.audio_get() {
+            Some(_) if !t.audio => {
+                t.audio = true; // a device appeared: it gets our level
+                self.be.audio_set(t.volume, t.muted);
+            }
+            Some(a) => {
+                if (a.volume, a.muted) != (t.volume, t.muted) {
+                    t.volume = a.volume.clamp(0, 100);
+                    t.muted = a.muted;
+                    cfg_set_int(&self.be, b"audio.volume\0", t.volume);
+                    cfg_set_bool(&self.be, b"audio.muted\0", t.muted);
+                }
+            }
+            None => t.audio = false,
+        }
+        match self.be.power_get() {
+            Some(p) => {
+                t.battery = true;
+                t.bat_pct = p.percent.clamp(0, 100);
+                t.bat_charging = p.charging;
+                t.bat_min = p.minutes;
+            }
+            None => t.battery = false,
+        }
+        let low = t.battery && !t.bat_charging && t.bat_pct <= 10;
+        let pct = t.bat_pct;
+        let changed = before != (t.audio, t.volume, t.muted, t.battery, t.bat_pct, t.bat_charging, t.bat_min);
+        if low && !self.bat_warned {
+            self.bat_warned = true;
+            self.tell("Battery low", &alloc::format!("{pct}% left. Plug in your PC soon."));
+        } else if !low {
+            self.bat_warned = false;
+        }
+        if changed {
+            self.comp.damage_logical(crate::taskbar::rect(&self.comp));
+            self.comp.damage_logical(crate::taskbar::flyout_rect(&self.taskbar, &self.comp));
+        }
+    }
+
+    /// Something the user must see: logged, and shown as a toast (and kept in the notification center).
+    pub fn tell(&mut self, title: &str, body: &str) {
+        self.say(&alloc::format!("{title}: {body}"));
+        if self.mode == MODE_NORMAL {
+            crate::notify::system(&mut self.notify, title.as_bytes(), body.as_bytes());
+        }
+    }
+
     fn say(&self, msg: &str) {
         if let Some(log) = self.log {
             let mut line = alloc::vec::Vec::with_capacity(msg.len() + 1);
@@ -404,6 +517,9 @@ impl Desktop {
             1 => Rect::new(lw * 36 / 100, lh * 12 / 100, clampi(lw * 42 / 100, 560, 780), clampi(lh * 66 / 100, 440, 640)),
             _ => Rect::new(lw * 6 / 100, lh * 48 / 100, clampi(lw * 46 / 100, 620, 840), clampi(lh * 44 / 100, 320, 460)),
         };
+        if self.icons.show {
+            r.x = r.x.max(crate::deskicons::column_w(&self.icons)); // leave the icon column free, as Windows does
+        }
         if r.x + r.w > lw - 8 { r.x = lw - 8 - r.w }
         if r.y + r.h > lh - 8 { r.y = lh - 8 - r.h }
         r.x = r.x.max(0);
@@ -448,6 +564,7 @@ impl Desktop {
                 b"act:night" => cfg_set_int(b, b"ui.night\0", if crate::config::int(b, "ui.night") > 0 { 0 } else { 60 }),
                 b"act:motion" => cfg_set_bool(b, b"ui.reduce_motion\0", !crate::config::boolean(b, "ui.reduce_motion")),
                 b"act:network" => b.net_off_set(!b.net_off_get()),
+                b"act:icons" => crate::config::set(b, "desktop.icons", if self.icons.show { "0" } else { "1" }),
                 _ => return,
             }
         }
@@ -505,7 +622,7 @@ impl Desktop {
         let Ok(text) = core::str::from_utf8(&joined) else { return false };
         let key = crate::config::find("taskbar.pins").expect("taskbar.pins is in the schema");
         if crate::config::check(key, text).is_err() {
-            self.say("Too many pinned apps: unpin one first");
+            self.tell("Taskbar", "Too many pinned apps: unpin one first");
             return false;
         }
         crate::config::set(&self.be, "taskbar.pins", text);
@@ -546,6 +663,7 @@ impl Desktop {
             (b"Toggle night light", b"act:night", b"blue light warm eyes evening display"),
             (b"Toggle reduce motion", b"act:motion", b"animations accessibility"),
             (b"Toggle network (hard switch)", b"act:network", b"offline airplane block internet privacy"),
+            (b"Toggle desktop icons", b"act:icons", b"desktop icons wallpaper clean"),
         ] {
             add(inv, n, t, k, ITEM_SETTING);
         }
@@ -627,6 +745,9 @@ impl Desktop {
             ("/home/user/.config", true, 0, 1_700_000_400),
             ("/home/user/.config/loos-store", true, 0, 1_700_000_400),
             ("/home/user/Web", true, 0, 1_700_000_500),
+            ("/home/user/Desktop", true, 0, 1_700_000_600),
+            ("/home/user/Desktop/Projects", true, 0, 1_700_000_600),
+            ("/home/user/Desktop/Welcome.txt", false, 1337, 1_700_009_999),
             ("/etc", true, 0, 1_700_000_000),
             ("/etc/loos.conf", false, 220, 1_700_000_000),
         ] {
@@ -667,6 +788,7 @@ impl Desktop {
         m.put_file("/etc/apt/sources.list", b"# LoOS package sources. HTTPS only; local HTTP mirrors are allowed.\ndeb https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse\n");
         m.put_file("/Program Files/LoOS/README.txt", b"Windows programs installed here are run by the LoOS Windows layer.\n");
         m.put_file("/home/user/README.txt", README.as_bytes());
+        m.put_file("/home/user/Desktop/Welcome.txt", README.as_bytes());
         m.put_file("/home/user/Web/index.html", WEB_INDEX.as_bytes());
         m.put_file("/home/user/Web/guide.html", WEB_GUIDE.as_bytes());
         m.put_file("/home/user/Web/privacy.html", WEB_PRIVACY.as_bytes());
@@ -719,9 +841,14 @@ impl Desktop {
             );
         }
         self.taskbar.on_quick = Some(on_quick);
+        self.taskbar.volume = crate::config::int(&self.be, "audio.volume").clamp(0, 100);
+        self.taskbar.muted = crate::config::boolean(&self.be, "audio.muted");
         self.taskbar.on_net_toggle = Some(on_net_toggle);
         self.taskbar.on_pin = Some(on_pin);
         self.taskbar.user = me;
+        self.comp.backdrop = crate::compositor::Overlay { func: Some(icons_cb), user: me };
+        crate::notify::init(&mut self.notify, core::ptr::null_mut(), &mut self.comp);
+        crate::notify::install(&mut self.notify);
         let wall = unsafe { self.alloc_px(surf) };
         self.comp.set_wallpaper_cache(wall); // null is fine: the wallpaper is then drawn live
         self.settings.boot_scale = self.comp.scale_pct as i32; // what `ui.scale=0` (automatic) restores
@@ -730,6 +857,8 @@ impl Desktop {
             crate::filemgr::fm_init(&mut self.files, &self.be, c"/home/user".as_ptr());
             crate::taskmon::tm_init(&mut self.tasks, &self.be);
         }
+        self.icons.sel = -1;
+        crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp);
         self.files.open_file = Some(on_open_file);
         self.files.user = me;
         self.app[A_FILES] = &mut self.files as *mut _ as *mut c_void;
@@ -801,7 +930,7 @@ impl Desktop {
         }
         let (_, errs) = crate::config::load(&self.be, text);
         for e in errs {
-            self.say(&alloc::format!("config: line {}: {}", e.line, e.msg));
+            self.tell("Settings file", &alloc::format!("line {}: {}", e.line, e.msg));
         }
         self.settings.changes += 1;
         crate::settings::apply(&mut self.settings);
@@ -823,6 +952,10 @@ impl Desktop {
                 (*c).mouse_move(self.mx, self.my);
                 if shell_ui {
                     crate::wm::wm_after_mouse(wm);
+                    if self.buttons & 1 != 0 {
+                        let (lx, ly) = ((*c).logical(self.mx), (*c).logical(self.my));
+                        crate::deskicons::motion(&mut self.icons, &mut *c, lx, ly);
+                    }
                 }
             }
             let changed = buttons ^ self.buttons;
@@ -831,9 +964,30 @@ impl Desktop {
                     continue;
                 }
                 let down = buttons & b != 0;
+                if b == 1 && down && shell_ui && crate::snaplayouts::press(&mut *wm, self.mx, self.my) {
+                    continue; // a zone of the snap layouts panel
+                }
+                if b == 1 && shell_ui && crate::notify::mouse(&mut self.notify, self.mx, self.my, down) {
+                    continue; // a toast, the bell or the notification center
+                }
                 if !shell_ui || !crate::taskbar::taskbar_mouse(tb, c, self.mx, self.my, b as i32, down) {
                     if b == 2 && down && shell_ui && self.context_menu() {
                         continue;
+                    }
+                    let (lx, ly) = ((*c).logical(self.mx), (*c).logical(self.my));
+                    if b == 1 && down && shell_ui {
+                        if self.icons.rename != 0 {
+                            self.end_icon_rename(true); // clicking elsewhere keeps the typed name, as on Windows
+                        }
+                        if (*c).hit_test(self.mx, self.my).0 == crate::compositor::zone::NONE {
+                            let ctrl = (*c).kbd_mods & MOD_CTRL != 0;
+                            if let Some(it) = crate::deskicons::press(&mut self.icons, &mut *c, lx, ly, (*c).now_ms, ctrl) {
+                                self.open_icon(&it);
+                            }
+                        }
+                    }
+                    if b == 1 && !down && shell_ui && crate::deskicons::release(&mut self.icons, &mut *c, lx, ly) {
+                        crate::deskicons::save_positions(&self.icons, &self.be);
                     }
                     (*c).mouse_button(b as i32, down);
                     if shell_ui {
@@ -851,7 +1005,13 @@ impl Desktop {
         let (zone, win) = self.comp.hit_test(self.mx, self.my);
         let (x, y) = (self.comp.logical(self.mx), self.comp.logical(self.my));
         match zone {
-            crate::compositor::zone::NONE => self.open_desktop_menu(x, y),
+            crate::compositor::zone::NONE => match crate::deskicons::hit(&self.icons, &self.comp, x, y) {
+                -1 => self.open_desktop_menu(x, y),
+                i => {
+                    crate::deskicons::context(&mut self.icons, &mut self.comp, i);
+                    self.open_icon_menu(x, y);
+                }
+            },
             crate::compositor::zone::CLIENT => return false, // the window's own (Files asks for one itself)
             _ => self.open_window_menu(win, x, y),
         }
@@ -878,8 +1038,13 @@ impl Desktop {
     pub fn open_desktop_menu(&mut self, x: i32, y: i32) {
         use crate::menu::{CHECKED, SEP};
         let tiling = if self.wm.tiling { CHECKED } else { 0 };
-        let items: [(u16, &[u8], u8); 6] = [
-            (DM_PERSONALIZE, b"Personalize", 0),
+        let icons = if self.icons.show { CHECKED } else { 0 };
+        let size: &[u8] = match self.icons.size { 0 => b"Icon size: small", 2 => b"Icon size: large", _ => b"Icon size: medium" };
+        let items: [(u16, &[u8], u8); 9] = [
+            (DM_ICONS, b"Show desktop icons", icons),
+            (DM_ICON_SIZE, size, if self.icons.show { 0 } else { crate::menu::DISABLED }),
+            (DM_REFRESH, b"Refresh", 0),
+            (DM_PERSONALIZE, b"Personalize", SEP),
             (DM_LOOKS, b"Change the Look", 0),
             (DM_FILES, b"Open Files", SEP),
             (DM_TASKS, b"Task Manager", 0),
@@ -887,6 +1052,35 @@ impl Desktop {
             (DM_SHOW_DESKTOP, b"Show the desktop", 0),
         ];
         self.show_menu(crate::menu::KIND_DESKTOP, 0, x, y, &items);
+    }
+
+    /// The menu of the selected desktop icons.
+    pub fn open_icon_menu(&mut self, x: i32, y: i32) {
+        use crate::menu::{DISABLED, SEP};
+        let sel = self.icons.selected();
+        let files = sel.iter().filter(|i| !i.fixed()).count();
+        let one = if sel.len() == 1 && files == 1 { 0 } else { DISABLED };
+        let items: [(u16, &[u8], u8); 3] = [
+            (IM_OPEN, b"Open", 0),
+            (IM_RENAME, b"Rename", SEP | one),
+            (IM_DELETE, b"Move to Trash", if files > 0 { 0 } else { DISABLED }),
+        ];
+        self.show_menu(crate::menu::KIND_ICONS, 0, x, y, &items);
+    }
+
+    fn end_icon_rename(&mut self, commit: bool) {
+        let i = self.icons.rename;
+        if let Err(e) = crate::deskicons::end_rename(&mut self.icons, &self.be, &mut self.comp, commit) {
+            self.tell("Rename", e);
+            self.icons.rename = i; // keep editing so the name can be fixed
+        }
+    }
+
+    fn trash_icons(&mut self) {
+        let (done, failed) = crate::deskicons::trash_selected(&mut self.icons, &self.be, &mut self.comp);
+        if failed > 0 {
+            self.tell("Move to Trash", &alloc::format!("Moved {done}; {failed} could not be moved"));
+        }
     }
 
     /// The window menu (right click on the title bar, or Alt+Space for the focused window).
@@ -921,12 +1115,27 @@ impl Desktop {
                 DM_FILES => self.open(A_FILES),
                 DM_TASKS => self.open(A_TASKS),
                 DM_TILE => self.run_action(b"act:tiling"),
-                DM_SHOW_DESKTOP => {
-                    let ids: alloc::vec::Vec<i32> = crate::taskbar::collect(&self.comp).iter().copied().filter(|&i| i != 0).collect();
-                    for id in ids {
-                        self.comp.minimize(id);
+                DM_SHOW_DESKTOP => self.comp.toggle_show_desktop(),
+                DM_ICONS => self.run_action(b"act:icons"),
+                DM_ICON_SIZE => {
+                    crate::config::set(&self.be, "desktop.icon_size", ["1", "2", "0"][self.icons.size.clamp(0, 2) as usize]);
+                    self.settings.changes += 1;
+                }
+                DM_REFRESH => {
+                    crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp);
+                }
+                _ => {}
+            },
+            crate::menu::KIND_ICONS => match code {
+                IM_OPEN => {
+                    for it in self.icons.selected() {
+                        self.open_icon(&it);
                     }
                 }
+                IM_RENAME => {
+                    crate::deskicons::begin_rename(&mut self.icons, &mut self.comp);
+                }
+                IM_DELETE => self.trash_icons(),
                 _ => {}
             },
             crate::menu::KIND_WINDOW => {
@@ -959,8 +1168,41 @@ impl Desktop {
     }
 
     pub fn key(&mut self, key: u32, ch: u32, mods: u32, down: bool) {
+        // a rename under a desktop icon takes the keyboard until Enter or Esc
+        if self.icons.rename != 0 && self.mode == MODE_NORMAL {
+            if down {
+                use crate::deskicons::RenameKey;
+                match crate::deskicons::rename_key(&mut self.icons, &mut self.comp, key, if mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 { ch } else { 0 }) {
+                    RenameKey::Commit => self.end_icon_rename(true),
+                    RenameKey::Cancel => self.end_icon_rename(false),
+                    RenameKey::Used => {}
+                }
+            }
+            return;
+        }
         if self.shortcut(key, ch, mods, down) {
             return;
+        }
+        // with no window focused, the keyboard works the desktop icons
+        if down && self.mode == MODE_NORMAL && self.comp.focus == 0 && self.icons.show && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
+            use crate::compositor::{KEY_DELETE, KEY_ENTER, KEY_F1};
+            match key {
+                KEY_ENTER if self.icons.marked != 0 => {
+                    for it in self.icons.selected() {
+                        self.open_icon(&it);
+                    }
+                    return;
+                }
+                KEY_DELETE if self.icons.marked != 0 => return self.trash_icons(),
+                k if k == KEY_F1 + 1 => {
+                    crate::deskicons::begin_rename(&mut self.icons, &mut self.comp);
+                    return;
+                }
+                _ => {}
+            }
+            if crate::deskicons::arrow(&mut self.icons, &mut self.comp, key, mods & MOD_SHIFT != 0) {
+                return;
+            }
         }
         self.comp.key(key, down, mods);
         if down && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
@@ -1004,6 +1246,13 @@ impl Desktop {
         use crate::shortcuts as sc;
         if self.mode != MODE_NORMAL {
             return false;
+        }
+        if down && key == crate::compositor::KEY_ESC && self.wm.layouts.open {
+            crate::snaplayouts::close(&mut self.wm);
+            return true;
+        }
+        if crate::notify::key(&mut self.notify, key, down, mods) {
+            return true; // Super+N, and Esc or arrows in the notification center
         }
         let (c, tb) = (&mut self.comp as *mut Compositor, &mut self.taskbar as *mut ShellTaskbar);
         if key == KEY_ALT || key == KEY_SUPER {
@@ -1097,6 +1346,12 @@ impl Desktop {
                     self.open_window_menu(f, x, y);
                 }
             }
+            sc::SHOW_DESKTOP => c.toggle_show_desktop(),
+            sc::VOLUME_UP | sc::VOLUME_DOWN => {
+                let v = self.taskbar.volume + if a == sc::VOLUME_UP { 5 } else { -5 };
+                self.set_volume(v, false);
+            }
+            sc::MUTE => self.set_volume(self.taskbar.volume, !self.taskbar.muted),
             _ => {
                 let cmd = match a {
                     sc::SNAP_LEFT => Cmd::SnapLeft,
@@ -1118,6 +1373,19 @@ impl Desktop {
 
     pub fn tick(&mut self, now_ms: u32, hour: i32, minute: i32) {
         self.comp.now_ms = now_ms;
+        // new or removed files in the desktop folder show up on their own
+        if self.mode == MODE_NORMAL && crate::deskicons::poll(&mut self.icons, &self.be, &self.comp, now_ms) {
+            self.comp.damage_all();
+        }
+        if self.mode == MODE_NORMAL {
+            crate::notify::tick(&mut self.notify, now_ms as u64);
+            crate::preview::tick(&mut self.taskbar, &mut self.comp);
+            crate::snaplayouts::tick(&mut self.wm, self.mx, self.my);
+            if now_ms.wrapping_sub(self.tray_poll) as i32 >= 0 {
+                self.tray_poll = now_ms.wrapping_add(2000);
+                self.poll_tray();
+            }
+        }
         match self.mode {
             MODE_INSTALLER => {
                 let before = self.installer.page;
@@ -1220,6 +1488,9 @@ impl Desktop {
         }
         self.seen_changes = self.settings.changes;
         self.refresh_pins();
+        if crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp) {
+            self.comp.damage_all();
+        }
         let night = crate::look::apply_behavior(&self.be, &mut self.wm, &mut self.comp, &mut self.taskbar);
         if night != self.night {
             self.night = night;
@@ -1325,7 +1596,7 @@ pub unsafe extern "C" fn desktop_take_config(d: *mut Desktop, out: *mut c_char, 
     let d = unsafe { &mut *d };
     let Some(text) = d.take_config() else { return 0 };
     if text.len() + 1 > cap {
-        d.say("config: settings too large for the config area, not saved");
+        d.tell("Settings not saved", "They no longer fit the config area. Remove some custom keys.");
         return -1;
     }
     // SAFETY: out has cap bytes.

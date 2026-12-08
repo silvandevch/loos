@@ -447,7 +447,71 @@ impl Pkgd {
         let list = catalog::winget_installers(&mut t, &app).map_err(|e| alloc::format!("Winget manifest: {}", explain(&e)))?;
         let inst = catalog::choose_winget_installer(&list).cloned().ok_or_else(|| "the manifest has no x64 installer".to_string())?;
         let data = t.get(&inst.url, 64 << 20).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
-        if !loos_pkgstate::sha256::verify(&data, &inst.sha256) {
+        self.stage_winget(id, &inst, &data)
+    }
+
+    /// Unpacks a zip/MSIX/APPX payload under `base` (a Programs-relative directory) and returns the
+    /// relative path of the program to launch. An MSIX bundle's inner package is unpacked one level
+    /// deep, preferring the x64 payload over x86 and arm64.
+    fn unpack_app(&mut self, data: &[u8], base: &str, depth: u32) -> Option<String> {
+        let z = loos_msix::zip::Archive::open(data).ok()?;
+        let mut exe: Option<String> = None;
+        let mut manifest: Option<Vec<u8>> = None;
+        let mut nested: Option<(u8, String, Vec<u8>)> = None;
+        for e in z.entries() {
+            if e.name.ends_with('/') {
+                self.mkdirs(&alloc::format!("{base}/{}", e.name.trim_end_matches('/')));
+                continue;
+            }
+            let Ok(bytes) = z.read(&e.name) else { continue };
+            let rel = alloc::format!("{base}/{}", e.name);
+            let lower = e.name.to_ascii_lowercase();
+            if depth > 0 && [".msix", ".appx", ".msixbundle", ".appxbundle"].iter().any(|x| lower.ends_with(x)) {
+                let rank = if lower.contains("x64") || lower.contains("amd64") {
+                    2
+                } else if lower.contains("arm64") || lower.contains("x86") {
+                    0
+                } else {
+                    1
+                };
+                if nested.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+                    nested = Some((rank, e.name.clone(), bytes));
+                }
+                continue;
+            }
+            let _ = self.write_rel(&rel, &bytes, false);
+            if lower.ends_with("appxmanifest.xml") {
+                manifest = Some(bytes);
+                continue;
+            }
+            let helper = ["unins", "setup", "update", "crash", "vc_redist", "elevate"].iter().any(|h| lower.contains(h));
+            if !helper && lower.ends_with(".exe") && exe.as_ref().is_none_or(|p: &String| p.len() > rel.len()) {
+                exe = Some(rel);
+            }
+        }
+        // An MSIX declares its entry point; that beats guessing from the file list.
+        if let Some(m) = manifest {
+            if let Some(name) = declared_executable(&m) {
+                let rel = alloc::format!("{base}/{name}");
+                if self.rel_exists(&rel) {
+                    exe = Some(rel);
+                }
+            }
+        }
+        if exe.is_none() {
+            if let Some((_, name, bytes)) = nested {
+                let stem = name.rsplit('/').next().unwrap_or("package");
+                let stem: String = stem.chars().take_while(|c| *c != '.').collect();
+                exe = self.unpack_app(&bytes, &alloc::format!("{base}/{stem}"), depth - 1);
+            }
+        }
+        exe
+    }
+
+    /// Verifies, extracts or stages already-downloaded Winget installer bytes. Separated from the
+    /// network path so the checks and the generated launchers are testable offline.
+    fn stage_winget(&mut self, id: &str, inst: &catalog::WingetInstaller, data: &[u8]) -> Result<String, String> {
+        if !loos_pkgstate::sha256::verify(data, &inst.sha256) {
             return Err(alloc::format!("SHA-256 mismatch for {}; nothing was installed", inst.url));
         }
         let dir = alloc::format!("winget/{id}");
@@ -455,10 +519,10 @@ impl Pkgd {
         let file = inst.url.rsplit('/').next().unwrap_or("installer").split('?').next().unwrap_or("installer");
         let file = file.replace(['/', '\\', ':'], "_");
         let staged = alloc::format!("{dir}/{file}");
-        if !self.write_rel(&staged, &data, false) {
+        if !self.write_rel(&staged, data, false) {
             return Err("the Programs volume rejected the installer".into());
         }
-        // A zip/MSIX is a portable package: extract it and point .launch at an executable.
+        // A zip/MSIX is a portable package: extract it, then launch its main executable through Wine.
         let mut extracted = false;
         let lower_url = inst.url.to_ascii_lowercase();
         let archive = matches!(inst.kind.as_str(), "zip" | "msix" | "appx")
@@ -466,73 +530,86 @@ impl Pkgd {
             || lower_url.ends_with(".msix")
             || lower_url.ends_with(".appx")
             || data.starts_with(b"PK\x03\x04");
-        if archive {
-            if let Ok(z) = loos_msix::zip::Archive::open(&data) {
-                let base = alloc::format!("{dir}/app");
-                let mut exe: Option<String> = None;
-                for e in z.entries() {
-                    if e.name.ends_with('/') {
-                        self.mkdirs(&alloc::format!("{base}/{}", e.name.trim_end_matches('/')));
-                        continue;
-                    }
-                    if let Ok(bytes) = z.read(&e.name) {
-                        let rel = alloc::format!("{base}/{}", e.name);
-                        let _ = self.write_rel(&rel, &bytes, false);
-                        if exe.is_none() && e.name.to_ascii_lowercase().ends_with(".exe") {
-                            exe = Some(rel);
-                        }
-                    }
-                }
-                if let Some(exe) = exe {
-                    let _ = self.write_rel(&alloc::format!("{dir}/.launch"), exe.as_bytes(), false);
-                }
-                extracted = true;
+        if archive && loos_msix::zip::Archive::open(data).is_ok() {
+            let exe = self.unpack_app(data, &alloc::format!("{dir}/app"), 1);
+            if let Some(exe) = exe {
+                let exe_path = self.root_path(&exe);
+                let run = alloc::format!("{dir}/run.sh");
+                let text = alloc::format!(
+                    "#!/bin/sh\n# LoOS: {} through Wine, the Windows compatibility layer.\nexport WINEPREFIX=/home/.wine\nexport WINEDLLOVERRIDES=mscoree,mshtml=\nexport WINEDEBUG=-all\nfor w in /usr/bin/wine64 /usr/bin/wine; do\n  [ -x \"$w\" ] && exec \"$w\" \"{exe_path}\" \"$@\"\ndone\necho \"Wine is not available; the program is at {exe_path}\"\nexit 1\n",
+                    id
+                );
+                let _ = self.write_rel(&run, text.as_bytes(), true);
+                let _ = self.write_rel(&alloc::format!("{dir}/.launch"), run.as_bytes(), false);
             }
+            extracted = true;
         }
         let script = alloc::format!("{dir}/install.sh");
         let wine = if inst.kind == "msi" || inst.kind == "wix" { "msiexec" } else { "wine" };
         let silent = inst.silent.clone().unwrap_or_else(|| if inst.kind == "msi" || inst.kind == "wix" { "/qn".into() } else { "/S".into() });
         let call = if wine == "msiexec" { alloc::format!("msiexec /i \"$I\" {silent}") } else { alloc::format!("wine \"$I\" {silent}") };
+        let staged_path = self.root_path(&staged);
         let text = alloc::format!(
-            "#!/bin/sh\n# LoOS: verified Winget installer for {id}\nI=\"{staged}\"\nif command -v {wine} >/dev/null 2>&1; then\n  exec {call}\nfi\nif [ -x /usr/bin/{wine} ]; then\n  exec /usr/bin/{call}\nfi\necho \"Wine is not installed; the verified installer is at $I\"\n"
+            "#!/bin/sh\n# LoOS: verified Winget installer for {id}\nI=\"{staged_path}\"\nif command -v {wine} >/dev/null 2>&1; then\n  exec {call}\nfi\nif [ -x /usr/bin/{wine} ]; then\n  exec /usr/bin/{call}\nfi\necho \"Wine is not installed; the verified installer is at $I\"\n"
         );
         let _ = self.write_rel(&script, text.as_bytes(), true);
         let marker = if extracted { ".installed" } else { ".staged" };
         let _ = self.write_rel(&alloc::format!("{dir}/{marker}"), b"ok\n", false);
         self.status = alloc::format!(
             "winget {} {}: {} ({}), SHA-256 verified{}",
-            app.id,
+            id,
             inst.arch,
             file,
             if data.len() >= 1 << 20 { alloc::format!("{} MB", data.len() >> 20) } else { alloc::format!("{} KB", (data.len() + 1023) / 1024) },
-            if extracted { ", extracted" } else { ", installer staged" }
+            if extracted { ", extracted; Open runs it through Wine" } else { ", installer staged for Wine" }
         );
         Ok(self.status.clone())
     }
 
-    /// Stages a Flathub app: download its `flatpakref` and, when the Flatpak CLI is installed,
-    /// leave a script that adds the remote and installs the ref. The CLI needs the Flatpak runtime
-    /// and a TLS path; the Store reports the real result instead of faking a deployment.
-    pub fn install_flathub(&mut self, id: &str, _now: i64) -> Result<String, String> {
+    /// Installs a Flathub app: download its `flatpakref`, install the Flatpak CLI closure from the
+    /// Ubuntu index when it is missing, then leave an executable that adds the remote, installs the
+    /// app ref and runs it. Flatpak itself performs the OSTree install; LoOS' bwrap shim makes the
+    /// run non-sandboxed and this status line says so instead of implying confinement.
+    pub fn install_flathub(&mut self, id: &str, now: i64) -> Result<String, String> {
+        let mut t = WebTransport;
+        self.install_flathub_with(&mut t, id, now)
+    }
+
+    /// `install_flathub` with an injected transport, so the generated launcher is testable offline.
+    fn install_flathub_with(&mut self, t: &mut dyn Transport, id: &str, now: i64) -> Result<String, String> {
         self.ensure_root();
         let url = alloc::format!("https://dl.flathub.org/repo/appstream/{id}.flatpakref");
-        let mut t = WebTransport;
         let data = t.get(&url, 64 << 10).map_err(|e| alloc::format!("Flathub ref: {}", explain(&e)))?;
         let dir = "flatpak";
         self.mkdirs(dir);
-        let ref_file = alloc::format!("{dir}/{id}.flatpakref");
-        if !self.write_rel(&ref_file, &data, false) {
+        let ref_rel = alloc::format!("{dir}/{id}.flatpakref");
+        if !self.write_rel(&ref_rel, &data, false) {
             return Err("the Programs volume rejected the Flatpak ref".into());
         }
+        let mut installed_cli = false;
         if !self.rel_exists("usr/bin/flatpak") {
-            return Err("flatpakref downloaded, but the Flatpak CLI is not installed. Install Flatpak from the Ubuntu view first.".into());
+            self.install("flatpak", now)
+                .map_err(|e| alloc::format!("Flatpak CLI is required and its Ubuntu closure failed: {e}"))?;
+            installed_cli = true;
+            if !self.rel_exists("usr/bin/flatpak") {
+                return Err("flatpak installed, but /programs/usr/bin/flatpak is missing".into());
+            }
         }
-        let script = alloc::format!("{dir}/install-{id}.sh");
+        let fp = self.root_path("usr/bin/flatpak");
+        let r = self.root.clone();
+        let libs = alloc::format!("{r}/usr/lib/x86_64-linux-gnu:{r}/usr/lib:{r}/usr/libexec");
+        let ref_path = self.root_path(&ref_rel);
+        let script = alloc::format!("{dir}/{id}.sh");
         let text = alloc::format!(
-            "#!/bin/sh\nset -e\n/usr/bin/flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo\nexec /usr/bin/flatpak install --user --noninteractive /{ref_file}\n"
+            "#!/bin/sh\nset -e\nexport HOME=/home/user\nexport PATH={r}/usr/bin:/usr/bin:/bin\nexport LD_LIBRARY_PATH={libs}\nexport XDG_DATA_HOME=/home/user/.local/share\nFP=\"{fp}\"\n[ -x \"$FP\" ] || {{ echo \"flatpak missing\"; exit 1; }}\n\"$FP\" remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n\"$FP\" install --user --noninteractive \"{ref_path}\"\nexec \"$FP\" run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}\n"
         );
-        let _ = self.write_rel(&script, text.as_bytes(), true);
-        self.status = alloc::format!("Flathub {id}: ref downloaded; Open runs the Flatpak installer (non-sandboxed).");
+        if !self.write_rel(&script, text.as_bytes(), true) {
+            return Err("the Programs volume rejected the Flathub launcher".into());
+        }
+        self.status = alloc::format!(
+            "Flathub {id}: {}ref saved; Open installs the ref through Flatpak, then runs it (non-sandboxed bwrap shim).",
+            if installed_cli { "Flatpak CLI installed from Ubuntu, " } else { "" }
+        );
         Ok(self.status.clone())
     }
 
@@ -672,6 +749,7 @@ impl Pkgd {
         }
         self.rel_exists(&alloc::format!("winget/{name}/.staged"))
             || self.rel_exists(&alloc::format!("winget/{name}/.installed"))
+            || self.rel_exists(&alloc::format!("flatpak/{name}.sh"))
     }
 
     /// The installed binary to launch for `name`, as a `/programs/...` path.
@@ -709,8 +787,8 @@ impl Pkgd {
         if self.rel_exists(&alloc::format!("winget/{name}/install.sh")) {
             return Some(self.root_path(&alloc::format!("winget/{name}/install.sh")));
         }
-        if self.rel_exists(&alloc::format!("flatpak/install-{name}.sh")) {
-            return Some(self.root_path(&alloc::format!("flatpak/install-{name}.sh")));
+        if self.rel_exists(&alloc::format!("flatpak/{name}.sh")) {
+            return Some(self.root_path(&alloc::format!("flatpak/{name}.sh")));
         }
         if self.db.version(name).is_none() {
             return None;
@@ -794,6 +872,15 @@ pub struct AptHit {
     pub size: u64,
 }
 
+/// The first `Executable="..."` an AppxManifest declares: the app's entry point.
+fn declared_executable(manifest: &[u8]) -> Option<&str> {
+    let text = core::str::from_utf8(manifest).ok()?;
+    let at = text.find("Executable=\"")? + "Executable=\"".len();
+    let rest = &text[at..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 fn explain(e: &Error) -> String {
     match e {
         Error::SourceRejected(m) => (*m).into(),
@@ -863,6 +950,172 @@ mod tests {
         let d = Pkgd::new(&be as *const ShellBackend as *const c_void);
         assert!(d.status().contains("Ubuntu"));
         assert_eq!(d.packages(), 0);
+    }
+
+    struct RefOnly(Vec<String>);
+    impl Transport for RefOnly {
+        fn get(&mut self, url: &str, _max: usize) -> Result<Vec<u8>, loos_pkgd::Error> {
+            self.0.push(url.to_string());
+            Ok(b"[Flatpak Ref]\nName=org.test.App\nBranch=stable\n".to_vec())
+        }
+    }
+
+    /// A stored (uncompressed) ZIP with the given files, enough for the Winget portable path.
+    fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let off = out.len() as u32;
+            let crc = loos_msix::zip::crc32(data);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&off.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn winget_mem() -> MemBackend {
+        let mut m = MemBackend::new();
+        for (path, dir) in [("/programs", true), ("/programs/winget", true)] {
+            m.add_node(path, dir, 0, 1, 0);
+        }
+        m
+    }
+
+    #[test]
+    fn winget_portable_package_is_verified_extracted_and_launched_through_wine() {
+        let zip = stored_zip(&[
+            ("readme.txt", b"hello"),
+            ("Uninstall.exe", b"MZ unused"),
+            ("Tool.exe", b"MZ tool"),
+        ]);
+        let inst = catalog::WingetInstaller {
+            arch: "x64".into(),
+            kind: "zip".into(),
+            url: "https://example.invalid/Tool.zip".into(),
+            sha256: loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&zip)),
+            silent: None,
+        };
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let msg = d.stage_winget("Vendor.Tool", &inst, &zip).unwrap();
+        assert!(msg.contains("SHA-256 verified") && msg.contains("extracted"), "{msg}");
+        assert!(d.is_installed("Vendor.Tool"));
+        assert_eq!(d.launch("Vendor.Tool").as_deref(), Some("/programs/winget/Vendor.Tool/run.sh"));
+        let mut out = alloc::vec![0u8; 4096];
+        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs("/programs/winget/Vendor.Tool/run.sh").as_ptr(), out.as_mut_ptr().cast(), out.len()) };
+        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
+        // The uninstaller is skipped and the real program is the target.
+        assert!(text.contains("/programs/winget/Vendor.Tool/app/Tool.exe"), "{text}");
+        assert!(!text.contains("Uninstall"), "{text}");
+        assert!(text.contains("WINEPREFIX=/home/.wine"), "{text}");
+    }
+
+    #[test]
+    fn an_msixbundle_unpacks_the_x64_package() {
+        let manifest = br#"<Package><Applications><Application Executable="Main.exe" EntryPoint="App"/></Applications></Package>"#;
+        let inner_x64 = stored_zip(&[("AppxManifest.xml", manifest), ("z.exe", b"MZ helper"), ("Main.exe", b"MZ x64")]);
+        let inner_arm = stored_zip(&[("App.exe", b"MZ arm64")]);
+        let bundle = stored_zip(&[("App_x64.msix", &inner_x64), ("App_arm64.msix", &inner_arm)]);
+        let inst = catalog::WingetInstaller {
+            arch: "x64".into(),
+            kind: "msix".into(),
+            url: "https://example.invalid/App.msixbundle".into(),
+            sha256: loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&bundle)),
+            silent: None,
+        };
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        d.stage_winget("Vendor.App", &inst, &bundle).unwrap();
+        let launch = d.launch("Vendor.App").expect("launcher");
+        let mut out = alloc::vec![0u8; 4096];
+        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs(&launch).as_ptr(), out.as_mut_ptr().cast(), out.len()) };
+        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
+        // The declared entry point wins over the shortest .exe in the package.
+        assert!(text.contains("/app/App_x64/Main.exe"), "{text}");
+    }
+
+    #[test]
+    fn winget_installer_with_a_bad_hash_installs_nothing() {
+        let zip = stored_zip(&[("Tool.exe", b"MZ tool")]);
+        let inst = catalog::WingetInstaller {
+            arch: "x64".into(),
+            kind: "zip".into(),
+            url: "https://example.invalid/Tool.zip".into(),
+            sha256: "0".repeat(64),
+            silent: None,
+        };
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let err = d.stage_winget("Vendor.Tool", &inst, &zip).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert!(!d.is_installed("Vendor.Tool"));
+        assert_eq!(d.launch("Vendor.Tool"), None);
+    }
+
+    #[test]
+    fn flathub_install_writes_a_launcher_that_uses_the_programs_volume() {
+        let mut m = MemBackend::new();
+        for (path, dir) in [("/programs", true), ("/programs/usr", true), ("/programs/usr/bin", true), ("/programs/usr/bin/flatpak", false), ("/programs/flatpak", true)] {
+            m.add_node(path, dir, 0, 1, if dir { 0 } else { FSA_EXEC });
+        }
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let mut t = RefOnly(Vec::new());
+        let msg = d.install_flathub_with(&mut t, "org.test.App", 0).unwrap();
+        assert!(msg.contains("non-sandboxed"), "{msg}");
+        assert_eq!(t.0, ["https://dl.flathub.org/repo/appstream/org.test.App.flatpakref".to_string()]);
+        let launch = d.launch("org.test.App").expect("launcher");
+        assert_eq!(launch, "/programs/flatpak/org.test.App.sh");
+        let mut out = alloc::vec![0u8; 2048];
+        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs("/programs/flatpak/org.test.App.sh").as_ptr(), out.as_mut_ptr().cast(), out.len()) };
+        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
+        assert!(text.contains("/programs/usr/bin/flatpak"), "{text}");
+        assert!(text.contains("/programs/flatpak/org.test.App.flatpakref"), "{text}");
+        assert!(text.contains("LD_LIBRARY_PATH=/programs/usr/lib/x86_64-linux-gnu"), "{text}");
+        assert!(text.contains("run --user") && text.contains("org.test.App"), "{text}");
+        assert!(d.is_installed("org.test.App"));
     }
 
     #[test]

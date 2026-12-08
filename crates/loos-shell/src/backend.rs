@@ -10,13 +10,43 @@ pub type PermSet = unsafe extern "C" fn(*mut c_void, *const c_char, i32, bool) -
 pub type PermStateGet = unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> i32;
 pub type PermReset = unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> bool;
 
-/// Shell backend: `user` followed by 25 function pointers.
+/// Shell backend: `user` followed by [`F_COUNT`] function pointers (null: not provided).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ShellBackend {
     pub user: *mut c_void,
-    pub funcs: [*mut c_void; 25],
+    pub funcs: [*mut c_void; F_COUNT],
 }
+pub const F_COUNT: usize = 28;
+/// `audio_get(user, *mut AudioState) -> bool`: false when there is no output device.
+pub const F_AUDIO_GET: usize = 25;
+/// `audio_set(user, volume 0..=100, muted) -> bool`.
+pub const F_AUDIO_SET: usize = 26;
+/// `power_get(user, *mut PowerState) -> bool`: false when the machine has no battery.
+pub const F_POWER_GET: usize = 27;
+
+/// The default audio output.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioState {
+    pub volume: i32,
+    pub muted: bool,
+    pub device: [u8; 48],
+}
+/// The battery.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerState {
+    /// 0..=100.
+    pub percent: i32,
+    pub charging: bool,
+    pub on_ac: bool,
+    /// Estimated minutes left (to empty, or to full while charging); -1 unknown.
+    pub minutes: i32,
+}
+type AudioGet = unsafe extern "C" fn(*mut c_void, *mut AudioState) -> bool;
+type AudioSet = unsafe extern "C" fn(*mut c_void, i32, bool) -> bool;
+type PowerGet = unsafe extern "C" fn(*mut c_void, *mut PowerState) -> bool;
 
 pub const F_PERM_SET: usize = 8;
 pub const F_PERM_STATE_GET: usize = 9;
@@ -37,6 +67,22 @@ impl ShellBackend {
             // SAFETY: the backend installs the C function pointer with this exact signature.
             Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
+    }
+    pub fn audio_get(&self) -> Option<AudioState> {
+        let f = self.func::<AudioGet>(F_AUDIO_GET)?;
+        let mut s = AudioState { volume: 0, muted: false, device: [0; 48] };
+        // SAFETY: backend contract above.
+        unsafe { f(self.user, &mut s) }.then_some(s)
+    }
+    pub fn audio_set(&self, volume: i32, muted: bool) -> bool {
+        // SAFETY: backend contract above.
+        self.func::<AudioSet>(F_AUDIO_SET).is_some_and(|f| unsafe { f(self.user, volume.clamp(0, 100), muted) })
+    }
+    pub fn power_get(&self) -> Option<PowerState> {
+        let f = self.func::<PowerGet>(F_POWER_GET)?;
+        let mut s = PowerState { percent: 0, charging: false, on_ac: false, minutes: -1 };
+        // SAFETY: backend contract above.
+        unsafe { f(self.user, &mut s) }.then_some(s)
     }
     pub fn cfg_get(&self, key: &[u8], out: &mut [u8]) -> bool {
         match self.func::<CfgGet>(F_CFG_GET) {

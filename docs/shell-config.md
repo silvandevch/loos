@@ -63,6 +63,11 @@ wm.tiling=1
 | `ui.taskbar.top` | bool (0/1) | `0` | Personalize | Taskbar at the top of the screen. |
 | `ui.taskbar.size` | int 0..2 | `1` | Personalize | Taskbar size: 0 small, 1 medium, 2 large. |
 | `taskbar.pins` | text ≤95 bytes | `files,loos-browser.exe,loos-store.exe` | Taskbar button menu: Pin / Unpin | Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`, `loos-store.exe`) or program paths (`/programs/usr/bin/kcalc`). |
+| `audio.volume` | int 0..100 | `50` | Quick Settings, keys.volume_up/down | Output volume (%). Kept while there is no audio device. |
+| `audio.muted` | bool (0/1) | `0` | Quick Settings, keys.mute | Output muted. |
+| `desktop.icons` | bool (0/1) | `1` | Desktop menu, Start (Toggle desktop icons) | Show icons on the desktop: Files, Home, then the desktop folder's entries. |
+| `desktop.icon_size` | int 0..2 | `1` | Desktop menu | Desktop icon size: 0 small, 1 medium, 2 large. |
+| `desktop.folder` | text ≤95 bytes | `(empty)` | config only | Folder whose entries are desktop icons. Empty: `/home/user/Desktop`. |
 | `files.open_with` | text ≤95 bytes | `txt=notepad,md=notepad,log=notepad,ini=notepad,conf=notepad,json=notepad,csv=notepad` | Files: Open with | Document associations, comma separated `ext=handler`: `notepad` or a program path (`odt=/programs/usr/bin/kwrite`). Programs are recognised by their bytes and need no entry. |
 | `wm.tiling` | bool (0/1) | `0` | Behavior, Super+T | Master/stack tiling. |
 | `wm.gap` | int 0..24 | `6` | Behavior | Gap between tiles in px. |
@@ -98,5 +103,10 @@ wm.tiling=1
 | `monitor_right` | Super+Shift+Right | Move the window to the monitor on the right |
 | `tile` | Super+T | Tile windows on or off |
 | `on_top` | Ctrl+Super+T | Keep the window on top (again to release) |
+| `show_desktop` | Super+D | Show the desktop (again to bring the windows back) |
+| `volume_up` | Ctrl+Super+Up | Volume up |
+| `volume_down` | Ctrl+Super+Down | Volume down |
+| `mute` | Ctrl+Super+M | Mute or unmute |
 | (fixed) | Super+1 .. 8 | Go to desktop 1 .. 8 |
 | (fixed) | Super+Shift+1 .. 8 | Send the window to desktop 1 .. 8 |
+| (fixed) | Super+N | Notifications |

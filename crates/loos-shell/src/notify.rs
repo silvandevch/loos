@@ -4,7 +4,7 @@
 use crate::compositor::{
     Compositor, KEY_DELETE, KEY_DOWN, KEY_ESC, KEY_UP, MOD_SUPER,
 };
-use crate::draw::{mix, Rect};
+use crate::draw::Rect;
 use crate::ffi::{self, Fb};
 use core::ffi::{c_char, c_void};
 
@@ -377,11 +377,24 @@ pub fn set_center(n: &mut ShellNotify, open: bool) {
     dirty(n);
 }
 
-pub fn center_rect(c: &Compositor) -> Rect {
-    Rect::new(c.lw() - 380, 8, 372, c.lh() - 40 - 16)
+/// The free screen above (or below) the taskbar.
+fn work(c: &Compositor) -> Rect {
+    let tb = crate::taskbar::rect(c);
+    let top = if tb.y <= 0 { tb.h } else { 0 };
+    Rect::new(0, top, c.lw(), c.lh() - tb.h)
 }
+pub fn center_rect(c: &Compositor) -> Rect {
+    let w = work(c);
+    Rect::new(w.x + w.w - 380, w.y + 8, 372, w.h - 16)
+}
+/// The bell in the taskbar's tray (the taskbar leaves the room for it).
 pub fn bell_rect(c: &Compositor) -> Rect {
-    Rect::new(c.lw() - 150 + 70, c.lh() - 40 + 8, 24, 24)
+    crate::taskbar::bell_rect(c)
+}
+
+/// A message from the shell itself (it needs no permission): a toast, and an entry in the center.
+pub fn system(n: &mut ShellNotify, title: &[u8], body: &[u8]) -> u32 {
+    add_note(n, b"LoOS", title, body, NOTE_NORMAL, b"", 0)
 }
 
 fn ordered(n: &ShellNotify) -> [i32; NOTIFY_MAX] {
@@ -408,8 +421,10 @@ fn row_rect(c: &Compositor, row: i32, scroll: i32) -> Rect {
     let r = center_rect(c);
     Rect::new(r.x + 8, r.y + 76 + (row - scroll) * ROW_H, r.w - 16, ROW_H - 6)
 }
+/// Toasts stack up from the bottom right corner, over the taskbar's tray, as on Windows.
 fn toast_rect(c: &Compositor, slot: i32) -> Rect {
-    Rect::new(c.lw() - 340, 8 + slot * 84, 332, 76)
+    let w = work(c);
+    Rect::new(w.x + w.w - 348, w.y + w.h - 12 - (slot + 1) * 92 + 8, 336, 84)
 }
 
 pub fn mouse(n: &mut ShellNotify, x: i32, y: i32, down: bool) -> bool {
@@ -589,14 +604,25 @@ fn draw_note(c: &Compositor, fb: *mut Fb, clip: Rect, r: Rect, nt: &ShellNote, n
     text(fb, clip, r.x + 10, r.y + 6, bytes0(&nt.app), t.text_dim);
     let mut tm = [0u8; 12];
     age(now, nt.time_ms, &mut tm);
-    text(fb, clip, r.x + r.w - 30 - width(&tm), r.y + 6, &tm, t.text_dim);
-    text(fb, clip, r.x + r.w - 20, r.y + 4, b"x\0", t.text_dim);
+    text(fb, clip, r.x + r.w - 32 - width(&tm), r.y + 6, &tm, t.text_dim);
+    crate::preview::draw_x(fb, clip, Rect::new(r.x + r.w - 26, r.y + 4, 22, 22), t.text_dim);
     text(fb, clip, r.x + 10, r.y + 24, bytes0(&nt.title), t.text);
-    let mut l1 = [0u8; 44];
+    // the body on up to two lines, broken at a space, the rest ellipsized
     let body = bytes0(&nt.body);
-    let n = body.len().min(43);
-    l1[..n].copy_from_slice(&body[..n]);
-    text(fb, clip, r.x + 10, r.y + 44, &l1, t.text_dim);
+    let max = r.w - 20 - if nt.action[0] != 0 { 110 } else { 0 };
+    let f = crate::font_data::regular();
+    let mut cut = crate::text::fit(&f, 14, body, max);
+    if cut < body.len() {
+        cut = body[..cut].iter().rposition(|&b| b == b' ').map_or(cut, |k| k + 1);
+    }
+    let mut line = [0u8; 160];
+    let n = cut.min(line.len() - 1);
+    line[..n].copy_from_slice(&body[..n]);
+    text(fb, clip, r.x + 10, r.y + 44, &line, t.text_dim);
+    if cut < body.len() {
+        crate::taskbar::ellipsize(&mut line, &body[cut..], max);
+        text(fb, clip, r.x + 10, r.y + 62, &line, t.text_dim);
+    }
     if nt.action[0] != 0 {
         let b = Rect::new(r.x + r.w - 108, r.y + r.h - 30, 100, 24);
         unsafe { ffi::fb_fill_round(fb, clip, b, 5, t.accent) };
@@ -613,10 +639,23 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     let bell = bell_rect(c);
     let unread = unread(n);
     unsafe {
-        ffi::fb_fill_round(&mut view, lclip, bell, 6, if n.center_open { mix(t.surface_hi, t.accent, 100) } else { t.surface });
-        text(&mut view, lclip, bell.x + 8, bell.y + 4, if n.dnd { b"z\0" } else { b"!\0" }, if unread != 0 && !n.dnd { t.accent } else { t.text_dim });
+        if n.center_open {
+            ffi::fb_fill_round(&mut view, lclip, bell, 6, (t.text & 0x00FF_FFFF) | 0x2000_0000);
+        }
+        // a bell: dome, rim and clapper; struck through for Do not disturb
+        let ink = if unread != 0 && !n.dnd { t.text } else { t.text_dim };
+        let (cx, y) = (bell.x + bell.w / 2, bell.y + 5);
+        ffi::fb_fill_round(&mut view, lclip, Rect::new(cx - 5, y, 10, 11), 5, ink);
+        ffi::fb_fill(&mut view, lclip, Rect::new(cx - 5, y + 6, 10, 5), ink);
+        ffi::fb_fill_round(&mut view, lclip, Rect::new(cx - 7, y + 10, 14, 2), 1, ink);
+        ffi::fb_fill_round(&mut view, lclip, Rect::new(cx - 2, y + 13, 4, 3), 2, ink);
+        if n.dnd {
+            for k in 0..14 {
+                ffi::fb_fill(&mut view, lclip, Rect::new(cx - 7 + k, y + 15 - k, 2, 1), ink);
+            }
+        }
         if unread != 0 && !n.dnd {
-            ffi::fb_fill_round(&mut view, lclip, Rect::new(bell.x + 16, bell.y - 2, 10, 10), 5, t.danger);
+            ffi::fb_fill_round(&mut view, lclip, Rect::new(bell.x + bell.w - 9, bell.y + 2, 8, 8), 4, t.accent);
         }
     }
     let idx = ordered(n);

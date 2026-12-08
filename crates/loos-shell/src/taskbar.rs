@@ -15,7 +15,8 @@ use core::ffi::{c_char, c_void};
 
 const START_W: i32 = 40;
 const BTN_ICON: i32 = 44;
-const TRAY_W: i32 = 170;
+/// Room the tray may take (LED, NET, speaker, battery, bell, clock).
+const TRAY_W: i32 = 262;
 
 const QS_W: i32 = 360;
 const QS_H: i32 = 300;
@@ -35,6 +36,10 @@ pub const QS_MOTION: i32 = 5;
 pub const QS_ACCENT: i32 = 6;
 pub const QS_OPACITY: i32 = 7;
 pub const QS_SETTINGS: i32 = 8;
+/// Volume slider: value 0..=100.
+pub const QS_VOLUME: i32 = 9;
+/// Mute button: value 1 mute, 0 unmute.
+pub const QS_MUTE: i32 = 10;
 
 #[no_mangle]
 pub static mut shell_taskbar_h: i32 = 48;
@@ -84,6 +89,19 @@ pub struct ShellTaskbar {
     pub picked: (u8, i32, u16),
     /// Pin (true) or unpin the app with this window owner (host callback; it rewrites `taskbar.pins`).
     pub on_pin: Option<PinFn>,
+    /// Tray: audio output present, its volume (0..=100) and mute.
+    pub audio: bool,
+    pub volume: i32,
+    pub muted: bool,
+    /// Tray: a battery, its charge (%), charging, minutes left (-1 unknown).
+    pub battery: bool,
+    pub bat_pct: i32,
+    pub bat_charging: bool,
+    pub bat_min: i32,
+    /// The volume slider is being dragged.
+    pub vol_drag: bool,
+    /// Hover previews of a button's windows ([`crate::preview`]).
+    pub pv: crate::preview::Preview,
 }
 
 pub const MAX_PINS: usize = 10;
@@ -142,6 +160,9 @@ pub fn buttons(t: &ShellTaskbar, c: &Compositor) -> alloc::vec::Vec<Btn> {
     v
 }
 
+pub fn group_windows_pub(c: &Compositor, owner: u32) -> alloc::vec::Vec<i32> {
+    group_windows(c, owner)
+}
 fn group_windows(c: &Compositor, owner: u32) -> alloc::vec::Vec<i32> {
     collect(c).iter().copied().filter(|&id| id != 0 && c.get(id).is_some_and(|w| group_key(w) == owner)).collect()
 }
@@ -290,6 +311,15 @@ impl ShellTaskbar {
         menu: crate::menu::Menu::EMPTY,
         picked: (0, 0, 0),
         on_pin: None,
+        audio: false,
+        volume: 0,
+        muted: false,
+        battery: false,
+        bat_pct: 0,
+        bat_charging: false,
+        bat_min: -1,
+        vol_drag: false,
+        pv: crate::preview::Preview::EMPTY,
     };
 }
 
@@ -426,17 +456,42 @@ fn start_rect(c: &Compositor) -> Rect {
 pub fn start_rect_pub(c: &Compositor) -> Rect {
     start_rect(c)
 }
-fn net_toggle_rect(c: &Compositor) -> Rect {
+/// Tray layout, right to left: clock, bell, battery (only with one), speaker, NET, LED.
+struct Tray {
+    led: Rect,
+    net: Rect,
+    speaker: Rect,
+    battery: Option<Rect>,
+    bell: Rect,
+}
+fn tray(c: &Compositor) -> Tray {
     let b = rect(c);
-    Rect::new(c.lw() - TRAY_W + 24, b.y + 10, 40, taskbar_h() - 20)
+    let bat = !c.taskbar.is_null() && unsafe { (*(c.taskbar as *const ShellTaskbar)).battery };
+    let icon = |x: i32| Rect::new(x, b.y + (taskbar_h() - 28) / 2, 28, 28);
+    let bell = icon(c.lw() - 76 - 34);
+    let battery = bat.then(|| icon(bell.x - 30));
+    let speaker = icon(battery.map_or(bell.x, |r| r.x) - 30);
+    let net = Rect::new(speaker.x - 46, b.y + 10, 40, taskbar_h() - 20);
+    Tray { led: Rect::new(net.x - 18, b.y + taskbar_h() / 2 - 5, 10, 10), net, speaker, battery, bell }
+}
+fn net_toggle_rect(c: &Compositor) -> Rect {
+    tray(c).net
+}
+/// The notification bell, between the network switch and the clock ([`crate::notify`] draws and handles it).
+pub fn bell_rect(c: &Compositor) -> Rect {
+    tray(c).bell
 }
 fn clock_rect(c: &Compositor) -> Rect {
     let b = rect(c);
-    Rect::new(c.lw() - 70, b.y + 4, 66, taskbar_h() - 8)
+    Rect::new(c.lw() - 76, b.y + 4, 66, taskbar_h() - 8)
+}
+/// Show desktop: the sliver at the far right edge, as on Windows (pointer slammed into the corner hits it).
+fn peek_rect(c: &Compositor) -> Rect {
+    let b = rect(c);
+    Rect::new(c.lw() - 8, b.y, 8, taskbar_h())
 }
 fn led_rect(c: &Compositor) -> Rect {
-    let b = rect(c);
-    Rect::new(c.lw() - TRAY_W + 6, b.y + taskbar_h() / 2 - 5, 10, 10)
+    tray(c).led
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -455,6 +510,13 @@ fn hit_button(t: &ShellTaskbar, c: &Compositor, x: i32, y: i32) -> i32 {
     }
     if contains(clock_rect(c), x, y) {
         return -4;
+    }
+    if contains(peek_rect(c), x, y) {
+        return -5;
+    }
+    let tr = tray(c);
+    if contains(tr.speaker, x, y) || tr.battery.is_some_and(|r| contains(r, x, y)) {
+        return -6; // speaker and battery open Quick Settings, as on Windows
     }
     let n = button_count(t, c);
     for i in 0..n {
@@ -485,7 +547,7 @@ pub fn flyout_rect(t: &ShellTaskbar, c: &Compositor) -> Rect {
     if t.flyout == 0 {
         return Rect::new(0, 0, 0, 0);
     }
-    let (w, h) = if t.flyout == 1 { (QS_W, QS_H) } else { (CAL_W, CAL_H) };
+    let (w, h) = if t.flyout == 1 { (QS_W, qs_h(t)) } else { (CAL_W, CAL_H) };
     Rect::new(c.lw() - w - 12, if t.top { taskbar_h() + 12 } else { c.lh() - taskbar_h() - 12 - h }, w, h)
 }
 
@@ -500,6 +562,20 @@ fn qs_state(t: &ShellTaskbar, c: &Compositor, i: i32) -> bool {
         4 => t.labels,
         _ => c.reduce_motion,
     }
+}
+/// Quick Settings grows a volume row, and a battery line when there is one.
+fn qs_h(t: &ShellTaskbar) -> i32 {
+    QS_H + 52 + if t.battery { 30 } else { 0 }
+}
+fn qs_mute() -> Rect {
+    Rect::new(14, QS_H, 34, 34)
+}
+fn qs_slider() -> Rect {
+    Rect::new(60, QS_H + 8, QS_W - 60 - 60, 18)
+}
+fn slider_value(x: i32) -> i32 {
+    let s = qs_slider();
+    ((x - s.x) * 100 / s.w.max(1)).clamp(0, 100)
 }
 fn qs_tile(i: i32) -> Rect {
     Rect::new(16 + (i % 3) * 112, 16 + (i / 3) * 72, 104, 64)
@@ -534,6 +610,16 @@ fn flyout_click(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32) {
             // SAFETY: as above.
             unsafe { quick(QS_OPACITY, QS_OPAC[i as usize] as u32, t.user) };
         }
+    }
+    if contains(qs_mute(), x, y) {
+        // SAFETY: as above.
+        unsafe { quick(QS_MUTE, !t.muted as u32, t.user) };
+    }
+    let sl = qs_slider();
+    if contains(Rect::new(sl.x - 8, sl.y - 8, sl.w + 16, sl.h + 16), x, y) {
+        t.vol_drag = true;
+        // SAFETY: as above.
+        unsafe { quick(QS_VOLUME, slider_value(x) as u32, t.user) };
     }
     if contains(Rect::new(QS_W - 100, 160, 84, 24), x, y) {
         t.flyout = 0;
@@ -626,6 +712,39 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
             lb[n] = 0;
             text_ex(fb, clip, q.x + (q.w - width(sm, &lb[..n])) / 2, q.y + 8, &lb, if sel { th.accent_text } else { th.text }, sm);
         }
+        // volume: mute button, slider, value
+        let mb = qs_mute();
+        let mb = Rect::new(r.x + mb.x, r.y + mb.y, mb.w, mb.h);
+        unsafe { ffi::fb_fill_round(fb, clip, mb, 6, (th.text & 0x00FF_FFFF) | if t.muted { 0x3000_0000 } else { 0x1400_0000 }) };
+        draw_speaker(fb, clip, Rect::new(mb.x + 3, mb.y + 3, 28, 28), t, th);
+        let sl = qs_slider();
+        let sl = Rect::new(r.x + sl.x, r.y + sl.y, sl.w, sl.h);
+        let track = Rect::new(sl.x, sl.y + sl.h / 2 - 2, sl.w, 4);
+        let kx = sl.x + sl.w * t.volume.clamp(0, 100) / 100;
+        let on = if t.muted { th.text_dim } else { th.accent };
+        unsafe {
+            ffi::fb_fill_round(fb, clip, track, 2, (th.text & 0x00FF_FFFF) | 0x3000_0000);
+            ffi::fb_fill_round(fb, clip, Rect::new(sl.x, track.y, kx - sl.x, 4), 2, on);
+            ffi::fb_fill_round(fb, clip, Rect::new(kx - 8, sl.y + sl.h / 2 - 8, 16, 16), 8, on);
+            ffi::fb_fill_round(fb, clip, Rect::new(kx - 4, sl.y + sl.h / 2 - 4, 8, 8), 4, c.flyout_color());
+        }
+        let vs = alloc::format!("{}\0", t.volume.clamp(0, 100));
+        text_ex(fb, clip, r.x + QS_W - 16 - width(sm, &vs.as_bytes()[..vs.len() - 1]), sl.y + 1, vs.as_bytes(), th.text, sm);
+        if !t.audio {
+            text_ex(fb, clip, sl.x, sl.y + 22, b"No audio device: the level is kept for when there is one\0", th.text_dim, reg(11));
+        }
+        if t.battery {
+            let state = if t.bat_charging {
+                alloc::string::String::from("charging")
+            } else if t.bat_min >= 0 {
+                alloc::format!("{} h {:02} min left", t.bat_min / 60, t.bat_min % 60)
+            } else {
+                alloc::string::String::from("on battery")
+            };
+            let line = alloc::format!("Battery {}% \u{b7} {}\0", t.bat_pct, state);
+            draw_battery(fb, clip, Rect::new(r.x + 16, r.y + QS_H + 48, 28, 28), t, th);
+            text_ex(fb, clip, r.x + 50, r.y + QS_H + 54, line.as_bytes(), th.text, sm);
+        }
         return;
     }
     const MONTHS: [&[u8]; 12] = [
@@ -677,6 +796,20 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
 pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i32, down: bool) -> bool {
     let x = c.logical(x);
     let y = c.logical(y);
+    if t.vol_drag {
+        // the volume slider follows the pointer until the button goes up
+        if button == 1 && !down {
+            t.vol_drag = false;
+        } else if button == 0 && t.flyout == 1 {
+            if let Some(quick) = t.on_quick {
+                let fr = flyout_rect(t, c);
+                // SAFETY: host callback installed with a matching user pointer.
+                unsafe { quick(QS_VOLUME, slider_value(x - fr.x) as u32, t.user) };
+            }
+            c.damage_logical(flyout_rect(t, c));
+        }
+        return true;
+    }
     let hit = crate::menu::mouse(&mut t.menu, x, y, down);
     if menu_result(t, c, hit) {
         return true;
@@ -715,6 +848,18 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
         t.hover_btn = b;
         dirty(t);
     }
+    if button == 0 && crate::preview::hover(t, c, x, y, if in_bar { b } else { -1 }) {
+        return true;
+    }
+    if t.pv.shown && contains(crate::preview::panel(t, c), x, y) {
+        if down && button == 1 {
+            crate::preview::press(t, c, x, y);
+        }
+        return true;
+    }
+    if down && in_bar && t.pv.btn != 0 {
+        crate::preview::hide(t, c); // a click on the button itself acts on the window, as on Windows
+    }
     if !in_bar {
         return false;
     }
@@ -738,13 +883,15 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
             // SAFETY: host callback installed with a matching user pointer.
             unsafe { f(t.net_hard_off, t.user) };
         }
-    } else if b == -3 || b == -4 {
-        let want = if b == -3 { 1 } else { 2 };
+    } else if b == -3 || b == -4 || b == -6 {
+        let want = if b == -4 { 2 } else { 1 };
         t.flyout = if t.flyout == want { 0 } else { want };
         if !t.launcher.is_null() {
             launcher::close(unsafe { &mut *t.launcher });
         }
         c.damage_all();
+    } else if b == -5 {
+        c.toggle_show_desktop();
     } else if b >= 1 {
         if let Some(&bt) = buttons(t, c).get((b - 1) as usize) {
             click_button(t, c, bt);
@@ -820,6 +967,10 @@ pub fn draw_app_tile(fb: *mut Fb, clip: Rect, r: Rect, name: &[u8], radius: i32)
         ffi::fb_fill_round(fb, clip, r, radius, col);
         ffi::fb_fill_round(fb, clip, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), top, mix(col, 0xFF00_0000, 26));
         ffi::fb_fill_round(fb, clip, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h * 2 / 3), top, col);
+    }
+    if let Some(g) = crate::appicon::glyph_for(name) {
+        crate::appicon::draw(fb, clip, r, g, col);
+        return;
     }
     let mut m = [0u8; 2];
     m[0] = match name.first() {
@@ -904,6 +1055,18 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
             ffi::fb_stroke_round(fb, clip, tg, 6, 1, th.border);
         }
     }
+    let tr = tray(c);
+    let hot = |r: Rect| unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | 0x1800_0000) };
+    if t.hover_btn == -6 || t.flyout == 1 {
+        hot(tr.speaker);
+        if let Some(b) = tr.battery {
+            hot(b);
+        }
+    }
+    draw_speaker(fb, clip, tr.speaker, t, th);
+    if let Some(b) = tr.battery {
+        draw_battery(fb, clip, b, t, th);
+    }
     let sf = reg(12);
     text_ex(fb, clip, tg.x + (tg.w - width(sf, if off { b"OFF\0" } else { b"NET\0" })) / 2, tg.y + (tg.h - 12) / 2 - 1,
             if off { b"OFF\0" } else { b"NET\0" }, if off { 0xFFFF_FFFF } else { th.text_dim }, sf);
@@ -915,7 +1078,9 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         b'0' + (t.minute % 10) as u8,
         0,
     ];
-    let right = c.lw() - 12;
+    let right = c.lw() - 18;
+    let pk = peek_rect(c);
+    unsafe { ffi::fb_vline(fb, clip, pk.x, pk.y + 12, pk.h - 24, if t.hover_btn == -5 { th.text_dim } else { th.border }) };
     if t.day != 0 {
         let mut date = [0u8; 8];
         let mut k = 0;
@@ -943,6 +1108,61 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     }
 }
 
+/// A speaker with 0-3 waves for the volume; a cross when muted; struck through when there is no output device.
+fn draw_speaker(fb: *mut Fb, clip: Rect, r: Rect, t: &ShellTaskbar, th: &crate::draw::Theme) {
+    let ink = if t.audio { th.text } else { th.text_dim };
+    let (x, cy) = (r.x + 6, r.y + r.h / 2);
+    unsafe {
+        ffi::fb_fill_round(fb, clip, Rect::new(x, cy - 3, 4, 7), 1, ink);
+        for k in 0..5 {
+            // the cone widens step by step
+            ffi::fb_fill(fb, clip, Rect::new(x + 4 + k, cy - 3 - k, 1, 7 + 2 * k), ink);
+        }
+        if t.muted {
+            for k in 0..7 {
+                ffi::fb_fill(fb, clip, Rect::new(x + 12 + k, cy - 3 + k, 2, 1), ink);
+                ffi::fb_fill(fb, clip, Rect::new(x + 12 + k, cy + 3 - k, 2, 1), ink);
+            }
+            return;
+        }
+        if !t.audio {
+            // no device: one long stroke through the speaker
+            for k in 0..16 {
+                ffi::fb_fill(fb, clip, Rect::new(x - 1 + k, cy + 7 - k, 2, 1), ink);
+            }
+            return;
+        }
+        // waves: right halves of rings, one more per third of the volume
+        let waves = if t.volume == 0 { 0 } else { 1 + (t.volume - 1) / 34 };
+        let right = clip.intersect(Rect::new(x + 10, r.y, r.w, r.h));
+        for k in 0..waves {
+            let rr = 4 + k * 4;
+            ffi::fb_stroke_round(fb, right, Rect::new(x + 10 - rr, cy - rr, 2 * rr, 2 * rr + 1), rr, 1, ink);
+        }
+    }
+}
+
+/// A battery filled to its charge (red when low and not charging), with a bolt while charging.
+fn draw_battery(fb: *mut Fb, clip: Rect, r: Rect, t: &ShellTaskbar, th: &crate::draw::Theme) {
+    let body = Rect::new(r.x + 3, r.y + r.h / 2 - 6, 19, 12);
+    let low = t.bat_pct <= 15 && !t.bat_charging;
+    let fill = if low { th.danger } else if t.bat_charging { th.success } else { th.text };
+    unsafe {
+        ffi::fb_stroke_round(fb, clip, body, 3, 1, th.text);
+        ffi::fb_fill_round(fb, clip, Rect::new(body.x + body.w, body.y + 4, 2, 4), 1, th.text);
+        let w = ((body.w - 4) * t.bat_pct.clamp(0, 100) / 100).max(if t.bat_pct > 0 { 1 } else { 0 });
+        ffi::fb_fill_round(fb, clip, Rect::new(body.x + 2, body.y + 2, w, body.h - 4), 1, fill);
+        if t.bat_charging {
+            // bolt: two offset bars, outlined in the panel colour so it reads over the fill
+            let (bx, by) = (body.x + body.w / 2, body.y + 1);
+            for (dx, dy, h) in [(0, 0, 5), (-2, 4, 6)] {
+                ffi::fb_fill(fb, clip, Rect::new(bx + dx - 1, by + dy, 4, h), th.desktop);
+                ffi::fb_fill(fb, clip, Rect::new(bx + dx, by + dy, 2, h), 0xFFFF_FFFF);
+            }
+        }
+    }
+}
+
 fn pin_name(p: &Pin) -> &[u8] {
     let n = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
     &p.name[..n]
@@ -959,6 +1179,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     view.scale = c.scale_pct as i32;
     let lc = c.clip_logical(clip);
     draw(t, c, &mut view, lc);
+    crate::preview::draw(t, c, &mut view, lc);
     draw_flyout(t, c, &mut view, lc);
     if !t.launcher.is_null() {
         launcher::draw(unsafe { &*t.launcher }, c, &mut view, lc);
@@ -1076,7 +1297,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 2632);
+        assert_eq!(size_of::<ShellTaskbar>(), 2680);
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);
@@ -1213,6 +1434,73 @@ mod tests {
             let bs = btns(&d);
             assert_eq!((bs[3].pin, bs[3].count), (3, 2), "the pin and the running windows are one button");
             assert_eq!(&d.taskbar.pins[3].name[..5], b"kcalc");
+        }
+
+        #[test]
+        fn volume_works_without_a_device_and_follows_one_when_it_appears() {
+            let _g = crate::test_lock();
+            use crate::backend::{AudioState, PowerState};
+            use crate::compositor::{KEY_UP, MOD_CTRL, MOD_SUPER};
+            let (mut d, _b) = desk(1280, 720);
+            d.tick(10_000, 9, 41);
+            assert!(!d.taskbar.audio && !d.taskbar.battery, "the demo machine has neither");
+            assert!(tray(&d.comp).battery.is_none(), "no battery icon without a battery");
+            assert_eq!(d.taskbar.volume, 50);
+            d.key(KEY_UP, 0, MOD_CTRL | MOD_SUPER, true);
+            assert_eq!(d.taskbar.volume, 55);
+            assert_eq!(crate::config::get(&d.be, "audio.volume"), "55", "kept for later");
+            // a device and a battery appear
+            let m = d.mem.as_mut().unwrap();
+            m.audio = Some(AudioState { volume: 10, muted: false, device: [0; 48] });
+            m.power = Some(PowerState { percent: 80, charging: true, on_ac: true, minutes: -1 });
+            d.tick(12_100, 9, 41);
+            assert!(d.taskbar.audio && d.taskbar.battery && d.taskbar.bat_pct == 80);
+            assert_eq!(d.mem.as_ref().unwrap().audio.unwrap().volume, 55, "the device gets our level");
+            // the speaker opens Quick Settings; the slider and the mute button drive the device
+            let sp = tray(&d.comp).speaker;
+            press(&mut d, sp, 1);
+            assert_eq!(d.taskbar.flyout, 1);
+            let fr = flyout_rect(&d.taskbar, &d.comp);
+            let sl = qs_slider();
+            press(&mut d, Rect::new(fr.x + sl.x + sl.w / 4, fr.y + sl.y, 1, sl.h), 1);
+            assert_eq!(d.taskbar.volume, 25);
+            assert_eq!(d.mem.as_ref().unwrap().audio.unwrap().volume, 25);
+            let mb = qs_mute();
+            press(&mut d, Rect::new(fr.x + mb.x, fr.y + mb.y, mb.w, mb.h), 1);
+            assert!(d.taskbar.muted && d.mem.as_ref().unwrap().audio.unwrap().muted);
+            // another program changes the level: the tray follows
+            d.mem.as_mut().unwrap().audio = Some(AudioState { volume: 70, muted: false, device: [0; 48] });
+            d.tick(14_200, 9, 41);
+            assert_eq!((d.taskbar.volume, d.taskbar.muted), (70, false));
+        }
+
+        #[test]
+        fn a_low_battery_warns_once() {
+            let _g = crate::test_lock();
+            use crate::backend::PowerState;
+            let (mut d, _b) = desk(1280, 720);
+            d.mem.as_mut().unwrap().power = Some(PowerState { percent: 9, charging: false, on_ac: false, minutes: 25 });
+            d.tick(10_000, 9, 41);
+            assert_eq!(crate::notify::visible_toasts(&d.notify), 1);
+            d.tick(12_100, 9, 41);
+            assert_eq!(crate::notify::count(&d.notify), 1, "once per discharge");
+        }
+
+        #[test]
+        fn show_desktop_hides_and_brings_back_the_windows() {
+            let _g = crate::test_lock();
+            let (mut d, _b) = desk(1280, 720);
+            let shown = |d: &Desktop| (1..200).filter(|&id| d.comp.get(id).is_some_and(|w| d.comp.is_shown(w) && w.flags & crate::compositor::WF_NOTASKBAR == 0)).count();
+            let before = shown(&d);
+            assert!(before > 0);
+            let top = d.comp.focus;
+            d.key(b'd' as u32, b'd' as u32, crate::compositor::MOD_SUPER, true);
+            assert_eq!(shown(&d), 0, "Super+D hides every window");
+            let c = &d.comp;
+            let pk = peek_rect(c);
+            press(&mut d, pk, 1); // the corner brings them back
+            assert_eq!(shown(&d), before);
+            assert_eq!(d.comp.focus, top, "stacking and focus survive");
         }
 
         #[test]

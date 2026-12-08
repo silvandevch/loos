@@ -24,6 +24,7 @@ pub const KIND_TASKBAR: u8 = 1;
 pub const KIND_DESKTOP: u8 = 2;
 pub const KIND_WINDOW: u8 = 3;
 pub const KIND_FILES: u8 = 4;
+pub const KIND_ICONS: u8 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

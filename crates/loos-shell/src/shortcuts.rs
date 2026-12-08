@@ -35,8 +35,12 @@ pub const MONITOR_LEFT: usize = 10;
 pub const MONITOR_RIGHT: usize = 11;
 pub const TILE: usize = 12;
 pub const ON_TOP: usize = 13;
+pub const SHOW_DESKTOP: usize = 14;
+pub const VOLUME_UP: usize = 15;
+pub const VOLUME_DOWN: usize = 16;
+pub const MUTE: usize = 17;
 
-pub const ACTIONS: [Action; 14] = [
+pub const ACTIONS: [Action; 18] = [
     Action { id: "start", label: "Open or close Start", default: "Super" },
     Action { id: "palette", label: "Search apps, files and settings", default: "Ctrl+Space" },
     Action { id: "switch", label: "Switch windows, most recent first", default: "Alt+Tab" },
@@ -51,10 +55,14 @@ pub const ACTIONS: [Action; 14] = [
     Action { id: "monitor_right", label: "Move the window to the monitor on the right", default: "Super+Shift+Right" },
     Action { id: "tile", label: "Tile windows on or off", default: "Super+T" },
     Action { id: "on_top", label: "Keep the window on top (again to release)", default: "Ctrl+Super+T" },
+    Action { id: "show_desktop", label: "Show the desktop (again to bring the windows back)", default: "Super+D" },
+    Action { id: "volume_up", label: "Volume up", default: "Ctrl+Super+Up" },
+    Action { id: "volume_down", label: "Volume down", default: "Ctrl+Super+Down" },
+    Action { id: "mute", label: "Mute or unmute", default: "Ctrl+Super+M" },
 ];
 
 /// Fixed shortcuts (not rebindable), for the Behavior page.
-pub const FIXED: [(&str, &str); 2] = [("Super+1 .. 8", "Go to desktop 1 .. 8"), ("Super+Shift+1 .. 8", "Send the window to desktop 1 .. 8")];
+pub const FIXED: [(&str, &str); 3] = [("Super+1 .. 8", "Go to desktop 1 .. 8"), ("Super+Shift+1 .. 8", "Send the window to desktop 1 .. 8"), ("Super+N", "Notifications")];
 
 /// A key with its modifiers (`MOD_*` among Shift, Ctrl, Alt, Super). A bare `Super` is `KEY_SUPER` with no mods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

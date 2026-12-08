@@ -10,7 +10,7 @@ use loos_lin::fs::{normalize, Kind, LinFs, MemFs};
 use loos_shell::backend::{FsEntry, ShellBackend, FSA_EXEC};
 
 static mut FS: Option<MemFs> = None;
-static mut BACKEND: ShellBackend = ShellBackend { user: core::ptr::null_mut(), funcs: [core::ptr::null_mut(); 25] };
+static mut BACKEND: ShellBackend = ShellBackend { user: core::ptr::null_mut(), funcs: [core::ptr::null_mut(); loos_shell::backend::F_COUNT] };
 
 fn fs() -> Option<&'static mut MemFs> {
     // SAFETY: single-threaded desktop loop; no reference outlives one backend call or session.

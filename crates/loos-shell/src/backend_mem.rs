@@ -3,7 +3,7 @@
 //! services exist, and by every host test. Nothing here touches the network or the disk.
 #![allow(missing_docs)]
 
-use crate::backend::{FsEntry, FsVolume, FwRule, NetConn, PsProc, ShellBackend, FSA_EXEC};
+use crate::backend::{AudioState, FsEntry, FsVolume, FwRule, NetConn, PowerState, PsProc, ShellBackend, FSA_EXEC};
 use crate::ffi::c_bytes;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
@@ -46,6 +46,10 @@ pub struct MemBackend {
     proc_: Vec<PsProc>,
     file: Vec<File>,
     mounts: Vec<(Vec<u8>, ShellBackend)>,
+    /// The audio output, if any. None (the default): no device, as until LoOS has an audio driver.
+    pub audio: Option<AudioState>,
+    /// The battery, if any. None (the default): a desktop without one.
+    pub power: Option<PowerState>,
 }
 
 fn copy_str<const N: usize>(dst: &mut [u8; N], src: &[u8]) {
@@ -99,6 +103,8 @@ impl MemBackend {
             proc_: Vec::new(),
             file: Vec::new(),
             mounts: Vec::new(),
+            audio: None,
+            power: None,
         }
     }
 
@@ -116,7 +122,7 @@ impl MemBackend {
                 fp!(perm_apps), fp!(perm_get), fp!(perm_set), fp!(perm_state), fp!(perm_reset),
                 fp!(fs_list), fp!(fs_stat), fp!(fs_mkdir), fp!(fs_remove), fp!(fs_rename), fp!(fs_copy),
                 fp!(fs_read), fp!(fs_write), fp!(fs_volumes), fp!(ps_snapshot), fp!(ps_kill),
-                fp!(cfg_get), fp!(cfg_set), fp!(fs_set_exec),
+                fp!(cfg_get), fp!(cfg_set), fp!(fs_set_exec), fp!(audio_get), fp!(audio_set), fp!(power_get),
             ],
         }
     }
@@ -701,6 +707,34 @@ unsafe extern "C" fn cfg_set(u: *mut c_void, key: *const c_char, val: *const c_c
     unsafe { m(u) }.set_cfg(unsafe { c_bytes(key) }, unsafe { c_bytes(val) })
 }
 
+unsafe extern "C" fn audio_get(u: *mut c_void, out: *mut AudioState) -> bool {
+    match (unsafe { m(u) }.audio, unsafe { out.as_mut() }) {
+        (Some(a), Some(o)) => {
+            *o = a;
+            true
+        }
+        _ => false,
+    }
+}
+unsafe extern "C" fn audio_set(u: *mut c_void, volume: i32, muted: bool) -> bool {
+    match unsafe { m(u) }.audio.as_mut() {
+        Some(a) => {
+            a.volume = volume;
+            a.muted = muted;
+            true
+        }
+        None => false,
+    }
+}
+unsafe extern "C" fn power_get(u: *mut c_void, out: *mut PowerState) -> bool {
+    match (unsafe { m(u) }.power, unsafe { out.as_mut() }) {
+        (Some(p), Some(o)) => {
+            *o = p;
+            true
+        }
+        _ => false,
+    }
+}
 unsafe extern "C" fn fs_set_exec(u: *mut c_void, path: *const c_char, on: bool) -> bool {
     let m = unsafe { m(u) };
     let p = norm(unsafe { c_bytes(path) });

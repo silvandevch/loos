@@ -56,6 +56,80 @@ fn main() {
         save(&back, &format!("{out}/{}.ppm", if a.iter().any(|x| x == "--updates") { "store-updates" } else { "store" }));
         return;
     }
+    if a.iter().any(|x| x == "--hover") {
+        // preview.ppm: the Files button's hover preview; layouts.ppm: snap layouts on a maximize button
+        d.tick(1000, 9, 41);
+        let btns = loos_shell::taskbar::buttons(&d.taskbar, &d.comp);
+        let i = btns.iter().position(|b| b.count > 0).unwrap();
+        let r = loos_shell::taskbar::button_rect(&d.taskbar, &d.comp, i as i32);
+        d.pointer(r.x + r.w / 2 - d.mx, r.y + r.h / 2 - d.my, 0);
+        d.tick(1100, 9, 41);
+        d.tick(1600, 9, 41);
+        d.render_all();
+        save(&back, &format!("{out}/preview.ppm"));
+        let win = d.comp.focus;
+        let w = d.comp.get(win).copied().unwrap();
+        let (bx, by) = (w.rect.x + w.rect.w - d.comp.m.button_w * 3 / 2, w.rect.y + d.comp.m.title_h / 2);
+        d.pointer(bx - d.mx, by - d.my, 0);
+        d.tick(2000, 9, 41);
+        d.tick(2600, 9, 41);
+        let z = (d.wm.layouts.x + 12 + 2 * 88 + 60, d.wm.layouts.y + 30);
+        d.pointer(z.0 - d.mx, z.1 - d.my, 0);
+        d.tick(2700, 9, 41);
+        d.render_all();
+        save(&back, &format!("{out}/layouts.ppm"));
+        return;
+    }
+    if a.iter().any(|x| x == "--tray") {
+        // tray.ppm: speaker and battery in the tray with Quick Settings open; tray-none.ppm: a desktop without either
+        d.tick(1000, 9, 41);
+        d.taskbar.flyout = 1;
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/tray-none.ppm"));
+        let m = d.mem.as_mut().unwrap();
+        m.audio = Some(loos_shell::backend::AudioState { volume: 64, muted: false, device: [0; 48] });
+        m.power = Some(loos_shell::backend::PowerState { percent: 73, charging: false, on_ac: false, minutes: 142 });
+        d.tick(4000, 9, 41);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/tray.ppm"));
+        return;
+    }
+    if a.iter().any(|x| x == "--icons") {
+        // icons.ppm: a selection box in progress; icons-rename.ppm: renaming Welcome.txt; icons-menu.ppm: an icon's menu
+        for slot in [0, 1, 2] {
+            d.aw[slot].close();
+        }
+        d.comp.focus = 0;
+        d.tick(1000, 9, 41);
+        let go = |d: &mut Desktop, x: i32, y: i32, b: u32| d.pointer(x - d.mx, y - d.my, b);
+        go(&mut d, 150, 20, 0);
+        go(&mut d, 150, 20, 1);
+        go(&mut d, 30, 200, 1);
+        d.render_all();
+        save(&back, &format!("{out}/icons.ppm"));
+        go(&mut d, 30, 200, 0);
+        d.icons.sel = 3;
+        d.key(loos_shell::compositor::KEY_F1 + 1, 0, 0, true);
+        for ch in "Notes".chars() {
+            d.key(ch as u32, ch as u32, 0, true);
+        }
+        d.render_all();
+        save(&back, &format!("{out}/icons-rename.ppm"));
+        d.key(b'/' as u32, b'/' as u32, 0, true);
+        d.key(loos_shell::compositor::KEY_ENTER, 0, 0, true); // refused: shows a toast
+        d.tick(1100, 9, 41);
+        d.render_all();
+        save(&back, &format!("{out}/toast.ppm"));
+        d.key(loos_shell::compositor::KEY_ESC, 0, 0, true);
+        go(&mut d, 50, 300, 0);
+        go(&mut d, 50, 300, 2);
+        go(&mut d, 50, 300, 0);
+        d.render_all();
+        save(&back, &format!("{out}/icons-menu.ppm"));
+        return;
+    }
     if a.iter().any(|x| x == "--taskbar") {
         // start.ppm: Start with a sum typed and the power menu open; menu.ppm: a taskbar button's menu
         let r = loos_shell::launcher::rect(&d.comp);

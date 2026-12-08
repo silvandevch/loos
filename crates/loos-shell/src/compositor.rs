@@ -24,6 +24,8 @@ pub const WF_NOFOCUS: u32 = 64;
 pub const WF_STICKY: u32 = 128;
 pub const WF_SNAPPED: u32 = 256;
 pub const WF_NOTASKBAR: u32 = 512;
+/// Minimized by Show desktop; the next Show desktop restores it.
+pub const WF_PEEKED: u32 = 1024;
 
 pub type Zone = i32;
 pub mod zone {
@@ -245,6 +247,8 @@ pub struct Compositor {
     pub now_ms: u32,
     /// Focus counter stamped into [`Window::used`].
     pub use_seq: u32,
+    /// Drawn over the wallpaper and under every window (the desktop icons).
+    pub backdrop: Overlay,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -305,6 +309,7 @@ impl Compositor {
         self.on_change = None;
         self.on_change_user = core::ptr::null_mut();
         self.overlay = [Overlay::EMPTY; 4];
+        self.backdrop = Overlay::EMPTY;
         self.scale_pct = 100;
         self.reduce_motion = false;
         self.high_contrast = false;
@@ -717,7 +722,35 @@ impl Compositor {
         self.notify(id);
     }
 
+    /// Show desktop (Super+D, the taskbar's far-right corner): minimizes every shown taskbar window of this
+    /// desktop; when none is shown, restores the windows it hid, keeping their stacking order.
+    pub fn toggle_show_desktop(&mut self) {
+        let order = self.order;
+        let ids = &order[..self.nwin as usize];
+        let hide = |c: &Self, id: i32| c.get(id).is_some_and(|w| c.is_shown(w) && (w.flags & WF_NOTASKBAR) == 0);
+        if ids.iter().any(|&id| hide(self, id)) {
+            for &id in ids.iter().rev() {
+                if hide(self, id) {
+                    self.minimize(id);
+                    if let Some(w) = self.get_mut(id) {
+                        w.flags |= WF_PEEKED;
+                    }
+                }
+            }
+        } else {
+            for &id in ids {
+                let peeked = self.get(id).is_some_and(|w| (w.flags & WF_PEEKED) != 0 && ((w.flags & WF_STICKY) != 0 || w.desktop == self.cur_desktop));
+                if peeked {
+                    self.restore(id);
+                }
+            }
+        }
+    }
+
     pub fn restore(&mut self, id: i32) {
+        if let Some(w) = self.get_mut(id) {
+            w.flags &= !WF_PEEKED;
+        }
         let Some(w) = self.get(id).copied() else { return };
         if (w.flags & WF_MINIMIZED) != 0 {
             if let Some(w) = self.get_mut(id) {
@@ -1580,6 +1613,10 @@ fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         c.stat_culled += 1;
     } else {
         paint_wallpaper(c, fb, clip);
+        if let Some(f) = c.backdrop.func {
+            // SAFETY: host-installed, valid for the compositor's lifetime.
+            unsafe { f(c as *mut Compositor, fb, clip, c.backdrop.user) };
+        }
     }
     let (hz, hz_win) = c.hit_test(c.mouse_x, c.mouse_y);
     for i in start..c.nwin as usize {
@@ -1927,7 +1964,7 @@ mod tests {
         assert_eq!(size_of::<Window>(), 1728);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 222312);
+        assert_eq!(size_of::<Compositor>(), 222328);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);

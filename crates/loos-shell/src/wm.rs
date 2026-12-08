@@ -63,6 +63,8 @@ pub struct ShellWm {
     pub preview_mon: i32,
     pub was_grab: i32,
     pub master_pct: i32,
+    /// The snap layouts panel on a maximize button ([`crate::snaplayouts`]).
+    pub layouts: crate::snaplayouts::Layouts,
 }
 
 // Re-exported under the C enum names.
@@ -718,6 +720,9 @@ pub unsafe extern "C" fn wm_retile(wm: *mut ShellWm) {
 pub unsafe extern "C" fn wm_draw_preview(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
     if let (Some(c), Some(wm)) = (unsafe { c.as_mut() }, unsafe { (user as *const ShellWm).as_ref() }) {
         draw_preview(c, fb, clip, wm);
+        let mut view = unsafe { *fb };
+        view.scale = c.scale_pct as i32;
+        crate::snaplayouts::draw(wm, c, &mut view, c.clip_logical(clip));
     }
 }
 
@@ -748,7 +753,7 @@ mod tests {
     #[test]
     fn layout_matches_c() {
         assert_eq!(size_of::<Monitor>(), 36);
-        assert_eq!(size_of::<ShellWm>(), 192);
+        assert_eq!(size_of::<ShellWm>(), 216);
         assert_eq!(offset_of!(ShellWm, mon), 8);
         assert_eq!(offset_of!(ShellWm, nmon), 152);
         assert_eq!(offset_of!(ShellWm, focus_mode), 156);

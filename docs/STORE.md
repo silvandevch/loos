@@ -25,8 +25,8 @@ Live views:
 |---|---|---|
 | **Ubuntu packages** | signed apt index, ≈70k packages (noble `main` + `universe`) | verified `.deb` + dependency closure |
 | **Snap Store** | `api.snapcraft.io/v2/snaps/find` search | SHA3-384 + SquashFS extraction (non-sandboxed) |
-| **Flathub** | `flathub.org/api/v2/appstream` id list + per-app metadata | browse-only in this build |
-| **Winget** | Microsoft's own `source.msix` → `Public/index.db` (16,709 packages) | browse-only in this build |
+| **Flathub** | `flathub.org/api/v2/appstream` id list + per-app metadata | `flatpakref`, Ubuntu `flatpak` closure when missing, CLI install + run (non-sandboxed shim) |
+| **Winget** | Microsoft's own `source.msix` → `Public/index.db` (16,709 packages) | manifest + SHA-256 installer; archives extracted, installers staged for Wine |
 
 The Winget view reads the same SQLite index the Winget client uses (`loos-pkgd::sqlite` +
 `wingetidx`), not a scraped page. Snap and Flathub use their public JSON APIs. Nothing in the
@@ -84,8 +84,26 @@ One mirror operation runs at a time; the Store paints “Contacting the mirror..
 
 The Snap view is also a real installer: Snap Store metadata, SHA3-384 verification, SquashFS
 extraction into `/programs/snap/<name>` and the default app command. It is non-sandboxed until
-AppArmor and full confinement exist. Flathub and Winget are searchable catalogues in this
-build; their installers are the next step and the UI says so instead of pretending.
+AppArmor and full confinement exist.
+
+**Flathub installs run the real Flatpak client.** Pressing Install downloads the app's
+`https://dl.flathub.org/repo/appstream/<id>.flatpakref`; if the Flatpak CLI is not in the
+Programs volume yet, the Store first installs its Ubuntu dependency closure (verified `.debs`
+from the apt index) and only then writes the launcher. The launcher adds the `flathub` remote,
+runs `flatpak install --user` on the saved ref and `flatpak run` on the app id. Flatpak performs
+the OSTree deployment itself; LoOS' `bwrap` replaces bubblewrap with a shim that performs no
+mount, user or PID isolation, so the app runs **unsandboxed** and with `--no-session-bus`. The
+status line and the detail panel say this rather than implying confinement.
+
+**Winget downloads and verifies the real installer.** The index row carries its repository
+path, so the Store fetches `manifests/.../<Id>.installer.yaml` from `microsoft/winget-pkgs`,
+picks the `x64` entry (`neutral`, then `x86`), downloads `InstallerUrl`, and refuses the
+package unless the bytes match `InstallerSha256`. A zip/MSIX/APPX payload is extracted under
+`/programs/winget/<id>/app` and `run.sh` launches the main executable through Wine. An MSI or
+EXE installer is kept at `/programs/winget/<id>/` with an `install.sh` that calls
+`msiexec`/`wine` with the manifest's silent switches; if Wine is absent the script says so and
+changes nothing. Windows software therefore lands on disk exactly as verified by Microsoft's
+published hash, but a GUI installer cannot be completed without Wine's runtime.
 
 Native built-ins are preinstalled and `Open` launches them through the desktop.
 Windows and macOS entries are still local-library transactions until their runtime launch
@@ -103,10 +121,12 @@ checks. A key that is not in the bundled Ubuntu archive keyring is refused; unsi
 (~19 MiB `Packages.gz`) and ordinary `.deb` files are supported. The browser's 4 MiB page
 cap does not apply to `pkgd`.
 
-**Runtimes:** The Ubuntu view can install the `flatpak` and `snapd` packages from the index,
-but starting Flatpak sandboxes or snaps needs kernel facilities LoOS does not have yet
-(squashfs mounts, user/mount namespaces, bubblewrap/AppArmor). The Store does not pretend
-those runtimes work. See [PACKAGING.md](PACKAGING.md).
+**Runtimes:** A Flathub action installs `flatpak` from the Ubuntu index when it is missing.
+`boot/flatpak_test.sh` proves a real Flatpak runtime and app launching inside LoOS through the
+non-sandboxed `bwrap` shim; the Store's launcher drives the same CLI, fetches the app ref and
+writes the deployment under `~/.local/share/flatpak`. Snaps are extracted and their binaries
+run directly. Neither runtime is confined: there is no seccomp filter, AppArmor profile,
+mount/user/PID namespace, portal or session bus. See [PACKAGING.md](PACKAGING.md).
 
 ## Adding an app
 

@@ -44,6 +44,7 @@ win-notepad|$wine|$wenv|/usr/bin/wine64 notepad|l o o s
 win-dxdiag|$wine|$wenv|/usr/bin/wine64 dxdiag|tab tab
 win-firefox|$wine $winapps/firefox=/home/.wine/drive_c/firefox|$wenv $ffwin|/usr/bin/wine64 /home/.wine/drive_c/firefox/firefox.exe -no-remote -wait-for-browser about:blank|ctrl-l l o o s
 win-winecfg|$wine|$wenv|/usr/bin/wine64 winecfg|tab tab
+win-cavestory|$wine $root/out/win-apps/CaveStory=/home/.wine/drive_c/CaveStory $root/tests/lin/run-caves.sh=/home/run-caves.sh|$wenv|/home/run-caves.sh|ret
 win-doom|$wine $root/out/win-apps/doom=/home/.wine/drive_c/doom $root/tests/lin/run-doom.sh=/home/run-doom.sh|$wenv|/home/run-doom.sh|ret ret
 vkcube|/usr/bin/vkcube /usr/lib64/libvulkan.so.1 /usr/lib64/libvulkan_lvp.so /usr/share/vulkan/icd.d/lvp_icd.x86_64.json|VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json|/usr/bin/vkcube --wsi wayland|
 EOF

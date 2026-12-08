@@ -1454,7 +1454,12 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, "Contacting the catalogue...", t.text, 12, true);
+        let busy_text = match hit.origin {
+            Origin::Winget => "Downloading and verifying the installer...",
+            Origin::Flathub => "Fetching the ref and the Flatpak runtime...",
+            _ => "Contacting the catalogue...",
+        };
+        txt(ui, r.x + 30, r.y + 12, busy_text, t.text, 12, true);
     } else if installed {
         if let Some(path) = launch {
             if ui::button(ui, r, b"Open") {
@@ -1466,7 +1471,9 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
             fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
             stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
             dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
-            let state: &str = if hit.origin == Origin::Winget { "Staged" } else { "Installed" };
+            // The files are on the Programs volume; a Winget installer still needs Wine to run and a
+            // Flathub ref is deployed by the Flatpak CLI on the first Open.
+            let state: &str = if matches!(hit.origin, Origin::Winget | Origin::Flathub) { "Staged" } else { "Installed" };
             txt(ui, r.x + 30, r.y + 12, state, t.text, 13, true);
             if matches!(hit.origin, Origin::Ubuntu | Origin::Snap)
                 && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove")
@@ -1497,7 +1504,7 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         Origin::Ubuntu => b"Downloads the signed package and every non-base dependency, verifies each .deb, and writes it to the Programs volume.",
         Origin::Snap => b"Downloads the published snap, verifies SHA3-384, and extracts SquashFS into the Programs volume.",
         Origin::Winget => b"Fetches the Winget manifest, verifies the installer's SHA-256, then extracts or stages it for Wine.",
-        Origin::Flathub => b"Downloads the Flathub ref; the Flatpak CLI performs the OSTree install when it is present.",
+        Origin::Flathub => b"Downloads the ref and installs Flatpak from Ubuntu when needed; Open installs the app and runs it unsandboxed.",
         Origin::Loos => b"A native LoOS app.",
     };
     let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
