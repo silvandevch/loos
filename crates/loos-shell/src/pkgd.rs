@@ -601,7 +601,7 @@ impl Pkgd {
         let ref_path = self.root_path(&ref_rel);
         let script = alloc::format!("{dir}/{id}.sh");
         let text = alloc::format!(
-            "#!/bin/sh\nset -e\nexport HOME=/home/user\nexport PATH={r}/usr/bin:/usr/bin:/bin\nexport LD_LIBRARY_PATH={libs}\nexport XDG_DATA_HOME=/home/user/.local/share\nFP=\"{fp}\"\n[ -x \"$FP\" ] || {{ echo \"flatpak missing\"; exit 1; }}\n\"$FP\" remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n\"$FP\" install --user --noninteractive \"{ref_path}\"\nexec \"$FP\" run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}\n"
+            "#!/bin/sh\nset -e\nexport HOME=/home/user\nexport PATH=/usr/bin:/bin:{r}/usr/bin\nexport LD_LIBRARY_PATH={libs}\nexport XDG_DATA_HOME=/home/user/.local/share\nFP=\"{fp}\"\n[ -x \"$FP\" ] || {{ echo \"flatpak missing\"; exit 1; }}\n\"$FP\" remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n\"$FP\" install --user --noninteractive \"{ref_path}\"\nexec \"$FP\" run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}\n"
         );
         if !self.write_rel(&script, text.as_bytes(), true) {
             return Err("the Programs volume rejected the Flathub launcher".into());
