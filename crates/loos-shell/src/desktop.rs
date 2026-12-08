@@ -34,9 +34,15 @@ const DM_SHOW_DESKTOP: u16 = 6;
 const DM_ICONS: u16 = 7;
 const DM_ICON_SIZE: u16 = 8;
 const DM_REFRESH: u16 = 9;
+const DM_NEW_FOLDER: u16 = 10;
+const DM_NEW_TEXT: u16 = 11;
+const DM_SORT: u16 = 12;
+const PM_RESTART: u16 = 1;
+const PM_OFF: u16 = 2;
 const IM_OPEN: u16 = 1;
 const IM_RENAME: u16 = 2;
 const IM_DELETE: u16 = 3;
+const IM_WALLPAPER: u16 = 4;
 // window menu codes
 const WM_MAXIMIZE: u16 = 1;
 const WM_MINIMIZE: u16 = 2;
@@ -119,6 +125,11 @@ pub struct Desktop {
     pub tray_poll: u32,
     /// The low-battery warning was shown for this discharge.
     pub bat_warned: bool,
+    /// The volume indicator and clipboard history ([`crate::popups`]).
+    pub pops: crate::popups::Popups,
+    /// The picture wallpaper, fitted to the screen (`comp.wall_image` points into it), and what it was made from.
+    pub wall_px: Option<Box<alloc::vec::Vec<u32>>>,
+    pub wall_sig: u64,
     /// Toasts and the notification center ([`crate::notify`]).
     pub notify: crate::notify::ShellNotify,
     /// A program the kernel should start (`openwith::request_text`), taken by `desktop_take_launch`.
@@ -200,6 +211,13 @@ unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user:
     let mut view = unsafe { *fb };
     view.scale = c.scale_pct as i32;
     crate::deskicons::draw(&d.icons, c, &mut view, c.clip_logical(clip));
+}
+
+unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
+    let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
+    let mut view = unsafe { *fb };
+    view.scale = c.scale_pct as i32;
+    crate::popups::draw(&d.pops, &d.taskbar, c, &mut view, c.clip_logical(clip));
 }
 
 unsafe extern "C" fn on_pin(owner: u32, pin: bool, user: *mut c_void) {
@@ -452,6 +470,141 @@ impl Desktop {
     }
 
     /// Something the user must see: logged, and shown as a toast (and kept in the notification center).
+    /// Loads the picture wallpaper when style 4 is chosen and its file, fit, screen or desktop colour changed.
+    /// A file that cannot be shown falls back to the glow gradient, and a notification says why.
+    pub fn sync_wallpaper(&mut self) {
+        let mode = crate::config::int(&self.be, "ui.wallpaper");
+        let path = crate::config::get(&self.be, "ui.wallpaper_image");
+        let fit = crate::config::int(&self.be, "ui.wallpaper_fit");
+        let (w, h) = (self.comp.screen_w, self.comp.screen_h);
+        let mut st = crate::backend::FsEntry::EMPTY;
+        let mut zp = alloc::vec::Vec::from(path.as_bytes());
+        zp.push(0);
+        let found = mode == 4 && !path.is_empty() && self.be.fs_stat(zp.as_ptr() as *const c_char, &mut st) && !st.is_dir;
+        let mut sig = 0xcbf2_9ce4_8422_2325u64;
+        let parts = [mode as u64, fit as u64, w as u64, h as u64, self.comp.theme.desktop as u64, st.size, st.mtime as u64, found as u64];
+        for b in path.bytes().map(|b| b as u64).chain(parts) {
+            sig = (sig ^ b).wrapping_mul(0x100_0000_01b3);
+        }
+        if sig == self.wall_sig {
+            return;
+        }
+        self.wall_sig = sig;
+        self.comp.wall_image = core::ptr::null();
+        self.wall_px = None;
+        self.comp.wall_gen = self.comp.wall_gen.wrapping_add(1);
+        self.comp.damage_all();
+        if mode != 4 || w <= 0 || h <= 0 {
+            return;
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let why = if path.is_empty() {
+            Err("no picture is chosen")
+        } else if !found {
+            Err("the file was not found")
+        } else if st.size > 64 << 20 {
+            Err("the file is over 64 MB")
+        } else {
+            let mut buf = alloc::vec![0u8; st.size as usize];
+            let n = self.be.fs_read(zp.as_ptr() as *const c_char, buf.as_mut_ptr() as *mut c_char, buf.len());
+            buf.truncate(n.max(0) as usize);
+            crate::image::decode(&buf)
+        };
+        match why {
+            Ok(img) => {
+                let px = Box::new(crate::image::fit(&img, w, h, fit, self.comp.theme.desktop));
+                self.comp.wall_image = px.as_ptr();
+                self.wall_px = Some(px);
+            }
+            Err(e) => {
+                let body = if path.is_empty() { alloc::format!("Pick a picture in Settings: {e}.") } else { alloc::format!("{name} can't be shown: {e}.") };
+                self.tell("Wallpaper", &body);
+            }
+        }
+    }
+
+    /// Super+M, Super+Shift+M and Super+Home: minimize every window, bring minimized ones back, or minimize all
+    /// but the active one (pressed again, the others come back).
+    fn minimize_many(&mut self, a: usize) {
+        use crate::compositor::{WF_MINIMIZED, WF_NOTASKBAR};
+        use crate::shortcuts as sc;
+        let c = &mut self.comp;
+        let ids: alloc::vec::Vec<i32> = c.order[..c.nwin as usize].to_vec();
+        let here = |c: &Compositor, id: i32| c.get(id).is_some_and(|w| w.flags & WF_NOTASKBAR == 0 && (w.desktop == c.cur_desktop || w.flags & crate::compositor::WF_STICKY != 0));
+        let shown = |c: &Compositor, id: i32| here(c, id) && c.get(id).is_some_and(|w| w.flags & WF_MINIMIZED == 0);
+        let keep = if a == sc::MINIMIZE_OTHERS { c.focus } else { 0 };
+        if a == sc::RESTORE_ALL || (a == sc::MINIMIZE_OTHERS && !ids.iter().any(|&id| id != keep && shown(c, id))) {
+            for &id in &ids {
+                if here(c, id) && !shown(c, id) {
+                    c.restore(id);
+                }
+            }
+            if keep != 0 {
+                c.raise(keep);
+                c.focus(keep);
+            }
+        } else {
+            for &id in ids.iter().rev() {
+                if id != keep && shown(c, id) {
+                    c.minimize(id);
+                }
+            }
+        }
+        c.damage_all();
+    }
+
+    /// Saves the screen as `Pictures/Screenshots/Screenshot (n).png` and says where.
+    pub fn screenshot(&mut self) {
+        if self.fb.px.is_null() {
+            return;
+        }
+        self.render_all();
+        let (w, h) = (self.fb.w, self.fb.h);
+        // SAFETY: the back buffer holds w*h pixels while the desktop lives.
+        let px = unsafe { core::slice::from_raw_parts(self.fb.px, (w * h) as usize) };
+        let png = crate::image::encode_png(w, h, px);
+        for d in [c"/home/user/Pictures", c"/home/user/Pictures/Screenshots"] {
+            self.be.fs_mkdir(d.as_ptr());
+        }
+        let mut st = crate::backend::FsEntry::EMPTY;
+        let name = (1..10_000)
+            .map(|n| alloc::format!("Screenshot ({n}).png"))
+            .find(|n| !self.be.fs_stat(alloc::format!("/home/user/Pictures/Screenshots/{n}\0").as_ptr() as *const c_char, &mut st))
+            .unwrap_or_default();
+        let path = alloc::format!("/home/user/Pictures/Screenshots/{name}");
+        if self.be.fs_write(alloc::format!("{path}\0").as_ptr() as *const c_char, png.as_ptr() as *const c_char, png.len()) {
+            crate::clipboard::set(path.as_bytes());
+            self.tell("Screenshot saved", &alloc::format!("Pictures/Screenshots/{name} (its path is on the clipboard)"));
+        } else {
+            self.tell("Screenshot", "Pictures/Screenshots can't be written to.");
+        }
+    }
+
+    /// Puts clipboard-history entry `i` back on the clipboard and pastes it into the focused window (Ctrl+V).
+    pub fn paste_history(&mut self, i: usize) {
+        let Some(t) = crate::clipboard::history().into_iter().nth(i) else { return };
+        crate::clipboard::set(&t);
+        if self.comp.focus != 0 {
+            self.comp.key(b'v' as u32, true, MOD_CTRL);
+            self.comp.key(b'v' as u32, false, MOD_CTRL);
+        }
+    }
+
+    /// "Set as desktop background": picture wallpaper from `path`, kept in Settings.
+    pub fn set_wallpaper_file(&mut self, path: &[u8]) {
+        let Ok(p) = core::str::from_utf8(path) else { return };
+        if crate::config::check(crate::config::find("ui.wallpaper_image").unwrap(), p).is_err() {
+            self.tell("Wallpaper", "The picture's path is too long; move it to a shorter one, such as /home/user/Pictures.");
+            return;
+        }
+        crate::config::set(&self.be, "ui.wallpaper_image", p);
+        self.settings.spec.wallpaper = 4;
+        crate::theme::spec_store(&self.settings.spec, &self.be);
+        crate::settings::show_wall_path(&mut self.settings, path);
+        crate::settings::changed(&mut self.settings);
+        self.sync_look();
+    }
+
     pub fn tell(&mut self, title: &str, body: &str) {
         self.say(&alloc::format!("{title}: {body}"));
         if self.mode == MODE_NORMAL {
@@ -849,10 +1002,12 @@ impl Desktop {
         self.comp.backdrop = crate::compositor::Overlay { func: Some(icons_cb), user: me };
         crate::notify::init(&mut self.notify, core::ptr::null_mut(), &mut self.comp);
         crate::notify::install(&mut self.notify);
+        self.comp.add_overlay(pops_cb, me);
         let wall = unsafe { self.alloc_px(surf) };
         self.comp.set_wallpaper_cache(wall); // null is fine: the wallpaper is then drawn live
         self.settings.boot_scale = self.comp.scale_pct as i32; // what `ui.scale=0` (automatic) restores
         crate::settings::init(&mut self.settings, &self.be, &mut self.comp, &mut self.taskbar);
+        self.sync_wallpaper();
         unsafe {
             crate::filemgr::fm_init(&mut self.files, &self.be, c"/home/user".as_ptr());
             crate::taskmon::tm_init(&mut self.tasks, &self.be);
@@ -952,6 +1107,7 @@ impl Desktop {
                 (*c).mouse_move(self.mx, self.my);
                 if shell_ui {
                     crate::wm::wm_after_mouse(wm);
+                    crate::popups::clip_hover(&mut self.pops, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
                     if self.buttons & 1 != 0 {
                         let (lx, ly) = ((*c).logical(self.mx), (*c).logical(self.my));
                         crate::deskicons::motion(&mut self.icons, &mut *c, lx, ly);
@@ -964,6 +1120,15 @@ impl Desktop {
                     continue;
                 }
                 let down = buttons & b != 0;
+                if b == 1 && down && shell_ui {
+                    let (taken, act) = crate::popups::clip_press(&mut self.pops, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
+                    if let crate::popups::ClipAct::Paste(i) = act {
+                        self.paste_history(i);
+                    }
+                    if taken {
+                        continue; // the clipboard history
+                    }
+                }
                 if b == 1 && down && shell_ui && crate::snaplayouts::press(&mut *wm, self.mx, self.my) {
                     continue; // a zone of the snap layouts panel
                 }
@@ -1040,10 +1205,14 @@ impl Desktop {
         let tiling = if self.wm.tiling { CHECKED } else { 0 };
         let icons = if self.icons.show { CHECKED } else { 0 };
         let size: &[u8] = match self.icons.size { 0 => b"Icon size: small", 2 => b"Icon size: large", _ => b"Icon size: medium" };
-        let items: [(u16, &[u8], u8); 9] = [
+        let on = if self.icons.show { 0 } else { crate::menu::DISABLED };
+        let items: [(u16, &[u8], u8); 12] = [
             (DM_ICONS, b"Show desktop icons", icons),
-            (DM_ICON_SIZE, size, if self.icons.show { 0 } else { crate::menu::DISABLED }),
+            (DM_ICON_SIZE, size, on),
+            (DM_SORT, b"Sort by name", on),
             (DM_REFRESH, b"Refresh", 0),
+            (DM_NEW_FOLDER, b"New folder", SEP | on),
+            (DM_NEW_TEXT, b"New text document", on),
             (DM_PERSONALIZE, b"Personalize", SEP),
             (DM_LOOKS, b"Change the Look", 0),
             (DM_FILES, b"Open Files", SEP),
@@ -1060,8 +1229,10 @@ impl Desktop {
         let sel = self.icons.selected();
         let files = sel.iter().filter(|i| !i.fixed()).count();
         let one = if sel.len() == 1 && files == 1 { 0 } else { DISABLED };
-        let items: [(u16, &[u8], u8); 3] = [
+        let pic = if one == 0 && crate::image::is_picture(sel[0].path()) { 0 } else { DISABLED };
+        let items: [(u16, &[u8], u8); 4] = [
             (IM_OPEN, b"Open", 0),
+            (IM_WALLPAPER, b"Set as desktop background", pic),
             (IM_RENAME, b"Rename", SEP | one),
             (IM_DELETE, b"Move to Trash", if files > 0 { 0 } else { DISABLED }),
         ];
@@ -1121,9 +1292,22 @@ impl Desktop {
                     crate::config::set(&self.be, "desktop.icon_size", ["1", "2", "0"][self.icons.size.clamp(0, 2) as usize]);
                     self.settings.changes += 1;
                 }
+                DM_SORT => {
+                    crate::deskicons::sort_by_name(&mut self.icons, &self.be, &self.comp);
+                }
+                DM_NEW_FOLDER | DM_NEW_TEXT => {
+                    if let Err(e) = crate::deskicons::create_new(&mut self.icons, &self.be, &mut self.comp, code == DM_NEW_FOLDER) {
+                        self.tell("New", e);
+                    }
+                }
                 DM_REFRESH => {
                     crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp);
                 }
+                _ => {}
+            },
+            crate::menu::KIND_POWER => match code {
+                PM_RESTART => self.power = POWER_RESTART,
+                PM_OFF => self.power = POWER_OFF,
                 _ => {}
             },
             crate::menu::KIND_ICONS => match code {
@@ -1136,6 +1320,11 @@ impl Desktop {
                     crate::deskicons::begin_rename(&mut self.icons, &mut self.comp);
                 }
                 IM_DELETE => self.trash_icons(),
+                IM_WALLPAPER => {
+                    if let Some(it) = self.icons.selected().first() {
+                        self.set_wallpaper_file(it.path());
+                    }
+                }
                 _ => {}
             },
             crate::menu::KIND_WINDOW => {
@@ -1156,6 +1345,11 @@ impl Desktop {
             crate::menu::KIND_FILES if code == crate::filemgr::FMM_OPEN_TEXT => {
                 if let Some(p) = crate::filemgr::cursor_file(&self.files) {
                     self.open_in_notepad(nul(&p));
+                }
+            }
+            crate::menu::KIND_FILES if code == crate::filemgr::FMM_WALLPAPER => {
+                if let Some(p) = crate::filemgr::cursor_file(&self.files) {
+                    self.set_wallpaper_file(crate::filemgr::bytes0(&p));
                 }
             }
             crate::menu::KIND_FILES => {
@@ -1180,10 +1374,22 @@ impl Desktop {
             }
             return;
         }
+        // clipboard history takes the keyboard while open (its own shortcut still closes it)
+        if self.pops.clip_open && self.mode == MODE_NORMAL && mods & MOD_SUPER == 0 {
+            if down {
+                if let crate::popups::ClipAct::Paste(i) = crate::popups::clip_key(&mut self.pops, &mut self.comp, key) {
+                    self.paste_history(i);
+                }
+            }
+            return;
+        }
         if self.shortcut(key, ch, mods, down) {
             return;
         }
         // with no window focused, the keyboard works the desktop icons
+        if down && self.mode == MODE_NORMAL && self.comp.focus == 0 && self.icons.show && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == MOD_CTRL && (key == b'a' as u32 || key == b'A' as u32) {
+            return crate::deskicons::select_all(&mut self.icons, &mut self.comp);
+        }
         if down && self.mode == MODE_NORMAL && self.comp.focus == 0 && self.icons.show && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
             use crate::compositor::{KEY_DELETE, KEY_ENTER, KEY_F1};
             match key {
@@ -1337,6 +1543,44 @@ impl Desktop {
             sc::CLOSE => {
                 if c.focus != 0 {
                     c.request_close(c.focus);
+                } else {
+                    // on the desktop itself: the power choices, as Alt+F4 on the Windows desktop
+                    let (x, y) = (c.lw() / 2 - 90, c.lh() / 2 - 60);
+                    self.show_menu(crate::menu::KIND_POWER, 0, x, y, &[(PM_RESTART, b"Restart", 0), (PM_OFF, b"Shut down", 0)]);
+                }
+            }
+            sc::OPEN_FILES => self.open(A_FILES),
+            sc::OPEN_SETTINGS => self.open(A_SETTINGS),
+            sc::OPEN_TASKS => self.open(A_TASKS),
+            sc::RUN => {
+                if !self.launcher.open {
+                    crate::launcher::open(&mut self.launcher);
+                }
+                c.damage_all();
+            }
+            sc::MINIMIZE_ALL | sc::RESTORE_ALL | sc::MINIMIZE_OTHERS => self.minimize_many(a),
+            sc::DESKTOP_PREV | sc::DESKTOP_NEXT => {
+                let n = c.cur_desktop + if a == sc::DESKTOP_NEXT { 1 } else { -1 };
+                if (0..self.wm.ndesktops).contains(&n) {
+                    command(&mut self.wm, Cmd::Desktop(n));
+                }
+            }
+            sc::SCREENSHOT => self.screenshot(),
+            sc::DND => {
+                let on = !self.notify.dnd;
+                crate::notify::set_dnd(&mut self.notify, on);
+                self.comp.damage_all();
+            }
+            sc::QUICK_SETTINGS => {
+                self.taskbar.flyout = if self.taskbar.flyout == 1 { 0 } else { 1 };
+                c.damage_all();
+            }
+            sc::TALL => {
+                if let Some(w) = c.get(c.focus).copied() {
+                    let mon = crate::wm::monitor_at(&self.wm, w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
+                    let a = crate::wm::monitor_work_area(&self.wm, mon);
+                    self.comp.set_rect(w.id, Rect::new(w.rect.x, a.y, w.rect.w, a.h));
+                    self.comp.damage_all();
                 }
             }
             sc::WINDOW_MENU => {
@@ -1350,8 +1594,19 @@ impl Desktop {
             sc::VOLUME_UP | sc::VOLUME_DOWN => {
                 let v = self.taskbar.volume + if a == sc::VOLUME_UP { 5 } else { -5 };
                 self.set_volume(v, false);
+                crate::popups::show_osd(&mut self.pops, &mut self.comp);
             }
-            sc::MUTE => self.set_volume(self.taskbar.volume, !self.taskbar.muted),
+            sc::MUTE => {
+                self.set_volume(self.taskbar.volume, !self.taskbar.muted);
+                crate::popups::show_osd(&mut self.pops, &mut self.comp);
+            }
+            sc::CLIP_HISTORY => {
+                if self.pops.clip_open {
+                    crate::popups::close_clip(&mut self.pops, &mut self.comp);
+                } else {
+                    crate::popups::open_clip(&mut self.pops, &mut self.comp);
+                }
+            }
             _ => {
                 let cmd = match a {
                     sc::SNAP_LEFT => Cmd::SnapLeft,
@@ -1380,6 +1635,7 @@ impl Desktop {
         if self.mode == MODE_NORMAL {
             crate::notify::tick(&mut self.notify, now_ms as u64);
             crate::preview::tick(&mut self.taskbar, &mut self.comp);
+            crate::popups::tick(&mut self.pops, &mut self.comp);
             crate::snaplayouts::tick(&mut self.wm, self.mx, self.my);
             if now_ms.wrapping_sub(self.tray_poll) as i32 >= 0 {
                 self.tray_poll = now_ms.wrapping_add(2000);
@@ -1491,6 +1747,7 @@ impl Desktop {
         if crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp) {
             self.comp.damage_all();
         }
+        self.sync_wallpaper();
         let night = crate::look::apply_behavior(&self.be, &mut self.wm, &mut self.comp, &mut self.taskbar);
         if night != self.night {
             self.night = night;
@@ -1870,6 +2127,137 @@ pub(crate) mod tests {
         assert_eq!(d.night, 0);
         let looks = (0..d.inv.n as usize).filter(|&i| nul(&d.inv.item[i].target).starts_with(b"look:")).count();
         assert_eq!(looks, crate::look::LOOKS.len());
+    }
+
+    #[test]
+    fn window_and_app_shortcuts() {
+        use crate::compositor::{KEY_ESC, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP, MOD_SHIFT, WF_MINIMIZED};
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        d.tick(10_000, 9, 41);
+        let press = |d: &mut Desktop, k: u32, m: u32| {
+            d.key(k, 0, m, true);
+            d.key(k, 0, m, false);
+        };
+        let minimized = |d: &Desktop| (0..d.comp.nwin as usize).filter(|&i| d.comp.get(d.comp.order[i]).is_some_and(|w| w.flags & WF_MINIMIZED != 0)).count();
+        let n = d.comp.nwin as usize;
+        // Super+M, Super+Shift+M
+        press(&mut d, b'm' as u32, MOD_SUPER);
+        assert_eq!(minimized(&d), n);
+        press(&mut d, b'm' as u32, MOD_SUPER | MOD_SHIFT);
+        assert_eq!(minimized(&d), 0);
+        // Super+Home keeps the active one, and again brings the rest back
+        let f = d.comp.focus;
+        press(&mut d, KEY_HOME, MOD_SUPER);
+        assert_eq!(minimized(&d), n - 1);
+        assert!(d.comp.get(f).unwrap().flags & WF_MINIMIZED == 0);
+        press(&mut d, KEY_HOME, MOD_SUPER);
+        assert_eq!(minimized(&d), 0);
+        // Super+Shift+Up: full height
+        let f = d.comp.focus;
+        press(&mut d, KEY_UP, MOD_SUPER | MOD_SHIFT);
+        let w = d.comp.get(f).unwrap().rect;
+        let a = crate::wm::monitor_work_area(&d.wm, 0);
+        assert_eq!((w.y, w.h), (a.y, a.h));
+        // apps: Super+E, Super+I, Ctrl+Shift+Esc focus them
+        d.aw[A_FILES].close();
+        press(&mut d, b'e' as u32, MOD_SUPER);
+        assert!(d.aw[A_FILES].is_open());
+        press(&mut d, KEY_ESC, MOD_CTRL | MOD_SHIFT);
+        assert_eq!(d.comp.focus, d.aw[A_TASKS].win);
+        // virtual desktops
+        press(&mut d, KEY_RIGHT, MOD_CTRL | MOD_SUPER);
+        assert_eq!(d.comp.cur_desktop, 1);
+        press(&mut d, KEY_LEFT, MOD_CTRL | MOD_SUPER);
+        press(&mut d, KEY_LEFT, MOD_CTRL | MOD_SUPER);
+        assert_eq!(d.comp.cur_desktop, 0, "stops at the first");
+        // Super+A Quick Settings, Ctrl+Super+N Do not disturb (Super+N still opens the center)
+        press(&mut d, b'a' as u32, MOD_SUPER);
+        assert_eq!(d.taskbar.flyout, 1);
+        press(&mut d, b'n' as u32, MOD_CTRL | MOD_SUPER);
+        assert!(d.notify.dnd);
+        // Alt+F4 with no window: the power menu
+        d.comp.focus = 0;
+        press(&mut d, crate::compositor::KEY_F4, crate::compositor::MOD_ALT);
+        assert!(d.taskbar.menu.open && d.taskbar.menu.kind == crate::menu::KIND_POWER);
+        d.taskbar.picked = (crate::menu::KIND_POWER, 0, PM_OFF);
+        d.take_pick();
+        assert_eq!(d.power, POWER_OFF);
+    }
+
+    #[test]
+    fn desktop_new_sort_select_all_and_screenshot() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        d.tick(10_000, 9, 41);
+        let pick = |d: &mut Desktop, code: u16| {
+            d.taskbar.picked = (crate::menu::KIND_DESKTOP, 0, code);
+            d.take_pick();
+        };
+        let before = d.icons.n;
+        pick(&mut d, DM_NEW_FOLDER);
+        pick(&mut d, DM_NEW_FOLDER);
+        pick(&mut d, DM_NEW_TEXT);
+        assert_eq!(d.icons.n, before + 3);
+        let names: alloc::vec::Vec<_> = d.icons.items[..d.icons.n as usize].iter().map(|i| alloc::string::String::from_utf8_lossy(i.name()).into_owned()).collect();
+        for n in ["New folder", "New folder (2)", "New Text Document.txt"] {
+            assert!(names.iter().any(|x| x == n), "{names:?}");
+        }
+        assert!(d.icons.rename != 0, "the new one is being named");
+        d.key(crate::compositor::KEY_ESC, 0, 0, true);
+        // sort by name: list order (Files, Home, folders, then files)
+        d.icons.items[2].slot = 40;
+        crate::deskicons::save_positions(&d.icons, &d.be);
+        pick(&mut d, DM_SORT);
+        let slots: alloc::vec::Vec<i32> = d.icons.items[..d.icons.n as usize].iter().map(|i| i.slot).collect();
+        assert_eq!(slots, (0..d.icons.n).collect::<alloc::vec::Vec<_>>());
+        // Ctrl+A on the desktop
+        d.comp.focus = 0;
+        d.key(b'a' as u32, 0, MOD_CTRL, true);
+        assert_eq!(d.icons.selected().len(), d.icons.n as usize);
+        // Super+Shift+S: a PNG that decodes back to the screen
+        d.key(b's' as u32, 0, MOD_SUPER | crate::compositor::MOD_SHIFT, true);
+        let mut buf = alloc::vec![0u8; 4 << 20];
+        let n = d.be.fs_read(c"/home/user/Pictures/Screenshots/Screenshot (1).png".as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len());
+        assert!(n > 0);
+        let img = crate::image::decode(&buf[..n as usize]).unwrap();
+        assert_eq!((img.w, img.h), (1280, 720));
+        let px = unsafe { core::slice::from_raw_parts(d.fb.px, 1280 * 720) };
+        assert!(img.px.iter().zip(px).all(|(a, b)| a & 0xFF_FFFF == b & 0xFF_FFFF));
+        d.key(b's' as u32, 0, MOD_SUPER | crate::compositor::MOD_SHIFT, true);
+        assert!(d.be.fs_read(c"/home/user/Pictures/Screenshots/Screenshot (2).png".as_ptr(), buf.as_mut_ptr() as *mut c_char, 8) > 0, "a new name each time");
+    }
+
+    #[test]
+    fn a_picture_becomes_the_wallpaper_and_a_bad_one_says_why() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        let jpg = include_bytes!("../testdata/grad420.jpg");
+        d.be.fs_mkdir(c"/home/user/Pictures".as_ptr());
+        assert!(d.be.fs_write(c"/home/user/Pictures/w.jpg".as_ptr(), jpg.as_ptr() as *const c_char, jpg.len()));
+        assert!(d.be.fs_write(c"/home/user/Pictures/bad.png".as_ptr(), b"\x89PNG\r\n\x1a\nno".as_ptr() as *const c_char, 10));
+        assert!(d.comp.wall_image.is_null());
+        d.set_wallpaper_file(b"/home/user/Pictures/w.jpg");
+        assert_eq!(d.comp.style.wallpaper, 4);
+        assert_eq!(crate::config::get(&d.be, "ui.wallpaper_image"), "/home/user/Pictures/w.jpg");
+        assert!(!d.comp.wall_image.is_null());
+        let want = crate::image::fit(&crate::image::decode(jpg).unwrap(), 1280, 720, 0, d.comp.theme.desktop);
+        assert!(**d.wall_px.as_ref().unwrap() == want);
+        let gen = d.comp.wall_gen;
+        // the same settings again load nothing; another fit does
+        d.sync_wallpaper();
+        assert_eq!(d.comp.wall_gen, gen);
+        crate::config::set(&d.be, "ui.wallpaper_fit", "3");
+        d.sync_wallpaper();
+        assert_ne!(d.comp.wall_gen, gen);
+        assert_eq!(d.wall_px.as_ref().unwrap()[0], d.comp.theme.desktop | 0xFF00_0000, "centred: bars in the desktop colour");
+        // an unreadable picture: back to the gradient, and a notification
+        let before = crate::notify::count(&d.notify);
+        d.set_wallpaper_file(b"/home/user/Pictures/bad.png");
+        assert!(d.comp.wall_image.is_null() && d.wall_px.is_none());
+        assert_eq!(crate::notify::count(&d.notify), before + 1);
+        // the gradient is drawn where the picture would be (no crash on a null picture in style 4)
+        d.tick(10_000, 9, 41);
     }
 
     #[test]

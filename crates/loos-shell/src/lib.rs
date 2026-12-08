@@ -36,6 +36,7 @@ pub mod menu;
 pub mod notify;
 pub mod openwith;
 pub mod perms;
+pub mod popups;
 pub mod preview;
 pub mod pkgd;
 pub mod raster;

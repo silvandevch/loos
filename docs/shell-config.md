@@ -50,7 +50,9 @@ wm.tiling=1
 | `ui.glow` | int 0..150 | `100` | Personalize | Wallpaper glow strength (%). 0: flat gradient, cheapest to draw. |
 | `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Taskbar opacity (%). Flyouts over windows stay opaque. |
 | `ui.icons` | int 0..2 | `0` | Personalize | App tile shape: 0 rounded, 1 circle, 2 square. |
-| `ui.wallpaper` | int 0..3 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour. |
+| `ui.wallpaper` | int 0..4 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`). |
+| `ui.wallpaper_image` | text ≤63 bytes | `(empty)` | Personalize; Files and desktop menu: Set as desktop background | Picture file for wallpaper 4: PNG, JPEG (baseline or progressive) or BMP. Empty or unreadable: the glow gradient, with a notification saying why. |
+| `ui.wallpaper_fit` | int 0..4 | `0` | Personalize | How the picture covers the screen: 0 fill (crop), 1 fit (bars in the desktop colour), 2 stretch, 3 centre, 4 tile. |
 | `ui.guard` | bool (0/1) | `1` | Personalize | Contrast guard: keep text at least 4.5:1 against its background. |
 | `ui.c.<token>` | `#RRGGBB` or empty | `(empty)` | Personalize | Override one theme colour token. Empty: from the palette. |
 | `keys.<action>` | shortcut, `none` or empty | `(empty)` | Behavior (listed) | Shortcut for one shell action. Empty: the built-in one (table below); `none`: off. |
@@ -107,6 +109,20 @@ wm.tiling=1
 | `volume_up` | Ctrl+Super+Up | Volume up |
 | `volume_down` | Ctrl+Super+Down | Volume down |
 | `mute` | Ctrl+Super+M | Mute or unmute |
+| `clipboard` | Super+V | Clipboard history: paste something copied earlier |
+| `files` | Super+E | Open Files |
+| `settings` | Super+I | Open Settings |
+| `task_manager` | Ctrl+Shift+Esc | Open Task Manager |
+| `run` | Super+R | Run: Start with the search ready |
+| `minimize_all` | Super+M | Minimize all windows |
+| `restore_all` | Super+Shift+M | Restore minimized windows |
+| `minimize_others` | Super+Home | Minimize all but the active window (again to bring them back) |
+| `desktop_prev` | Ctrl+Super+Left | Previous virtual desktop |
+| `desktop_next` | Ctrl+Super+Right | Next virtual desktop |
+| `screenshot` | Super+Shift+S | Screenshot to Pictures/Screenshots |
+| `quick_settings` | Super+A | Quick Settings |
+| `tall` | Super+Shift+Up | Stretch the window to the full screen height |
+| `dnd` | Ctrl+Super+N | Do not disturb on or off |
 | (fixed) | Super+1 .. 8 | Go to desktop 1 .. 8 |
 | (fixed) | Super+Shift+1 .. 8 | Send the window to desktop 1 .. 8 |
 | (fixed) | Super+N | Notifications |

@@ -104,6 +104,9 @@ pub struct ShellSettings {
     pub changes: i32,
     /// Scale chosen at boot (command line or automatic from the resolution): what `ui.scale=0` means. 0: keep the current scale.
     pub boot_scale: i32,
+    /// Personalize: the picture wallpaper's path being edited.
+    pub p_wall: [u8; 64],
+    pub p_wall_caret: i32,
 }
 
 pub(crate) fn bytes0(a: &[u8]) -> &[u8] {
@@ -210,6 +213,7 @@ pub fn init(s: &mut ShellSettings, b: *const ShellBackend, c: *mut crate::compos
     s.p_io_caret = 0;
     s.changes = 0;
     let b = be(s);
+    show_wall_path(s, crate::config::get(b, "ui.wallpaper_image").as_bytes());
     if !b.cfg_get(b"updates.mirror\0", &mut s.mirror) { s.mirror[0] = 0; }
     s.mirror_caret = bytes0(&s.mirror).len() as i32;
     apply(s);
@@ -504,6 +508,14 @@ fn page_access(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     ui::label(u, c.x, c.y + 256, b"Full keyboard navigation is always on. Ctrl+Space opens the command palette.", t.text_dim);
 }
 
+/// Puts `path` in the Personalize picture field.
+pub fn show_wall_path(s: &mut ShellSettings, path: &[u8]) {
+    s.p_wall = [0; 64];
+    let n = path.len().min(63);
+    s.p_wall[..n].copy_from_slice(&path[..n]);
+    s.p_wall_caret = n as i32;
+}
+
 fn pers_commit(s: &mut ShellSettings) {
     theme::spec_store(&s.spec, be(s));
     changed(s);
@@ -658,17 +670,33 @@ fn page_personalize(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     v = if s.spec.opacity != 0 { s.spec.opacity } else { 92 };
     if pers_slider(u, c.x, y(top + 366, s), half - 80, b"Panel opacity %", &mut v, 40, 100) { s.spec.opacity = v; pers_commit(s); }
     const SHAPES: [&[u8]; 3] = [b"Rounded\0", b"Circle\0", b"Square\0"];
-    const WALLS: [&[u8]; 4] = [b"Glow\0", b"Gradient\0", b"Aurora\0", b"Solid\0"];
+    const WALLS: [&[u8]; 5] = [b"Glow\0", b"Gradient\0", b"Aurora\0", b"Solid\0", b"Picture\0"];
     let mut shp = s.spec.icons;
     let mut wal = s.spec.wallpaper;
     for i in 0..3 {
         if ui::radio(u, Rect::new(x2 + i * (half / 3), y(top + 372, s), half / 3 - 4, 26), SHAPES[i as usize], &mut shp, i) { s.spec.icons = i; pers_commit(s); }
     }
     ui::label(u, c.x, y(top + 414, s), b"Wallpaper", t.text_dim);
-    for i in 0..4 {
-        if ui::radio(u, Rect::new(c.x + i * (c.w / 4), y(top + 436, s), c.w / 4 - 4, 26), WALLS[i as usize], &mut wal, i) { s.spec.wallpaper = i; pers_commit(s); }
+    for i in 0..5 {
+        if ui::radio(u, Rect::new(c.x + i * (c.w / 5), y(top + 436, s), c.w / 5 - 4, 26), WALLS[i as usize], &mut wal, i) { s.spec.wallpaper = i; pers_commit(s); }
     }
-    let cy = top + 482;
+    // the picture: a path (Files and the desktop also offer "Set as desktop background") and how it covers the screen
+    ui::textfield(u, Rect::new(c.x, y(top + 470, s), half - 96, 26), &mut s.p_wall, &mut s.p_wall_caret, b"/home/user/Pictures/photo.jpg");
+    if ui::button(u, Rect::new(c.x + half - 90, y(top + 470, s), 80, 26), b"Use") {
+        let p = bytes0(&s.p_wall).to_vec();
+        crate::config::set(be(s), "ui.wallpaper_image", core::str::from_utf8(&p).unwrap_or(""));
+        s.spec.wallpaper = 4;
+        pers_commit(s);
+    }
+    let mut fit = crate::config::int(be(s), "ui.wallpaper_fit");
+    for (i, name) in [&b"Fill\0"[..], b"Fit\0", b"Stretch\0", b"Center\0", b"Tile\0"].iter().enumerate() {
+        let i = i as i32;
+        if ui::radio(u, Rect::new(x2 + i * (half / 5), y(top + 470, s), half / 5 - 4, 26), name, &mut fit, i) {
+            crate::backend::cfg_set_int(be(s), b"ui.wallpaper_fit\0", i);
+            changed(s);
+        }
+    }
+    let cy = top + 514;
     ui::label(u, c.x, y(cy, s), b"Colors (click to select, type a hex value to override)", t.text_dim);
     let res = theme::resolve(&s.spec);
     let colors = [res.desktop, res.surface, res.surface_hi, res.border, res.text, res.text_dim, res.accent, res.accent_text, res.danger, res.title_inactive];
@@ -838,7 +866,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 4888); // + boot_scale (no C code uses this struct any more)
+        assert_eq!(size_of::<ShellSettings>(), 4952); // + boot_scale, p_wall (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);

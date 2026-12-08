@@ -1,5 +1,5 @@
-//! Picture decoding for wallpapers: PNG (all colour types and bit depths, Adam7 too), baseline JPEG (Huffman,
-//! any sampling, restart markers; progressive is refused with a reason) and BMP (24 and 32 bit). Integer maths
+//! Picture decoding for wallpapers: PNG (all colour types and bit depths, Adam7 too), JPEG (baseline and
+//! progressive Huffman, any sampling, restart markers) and BMP (24 and 32 bit). Integer maths
 //! only: the kernel has no FPU state for the shell. Output is 0xFFRRGGBB; alpha is dropped (a wallpaper is opaque).
 //! Also [`fit`], which scales a picture onto the screen the way Windows' "Choose a fit" does.
 use alloc::vec;
@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 /// Largest side accepted, and largest pixel count (a 16k x 8k panorama), to bound memory.
 pub const MAX_SIDE: u32 = 16384;
-pub const MAX_PIXELS: u64 = 16384 * 8192;
+pub const MAX_PIXELS: u64 = 50_000_000;
 
 #[derive(Debug)]
 pub struct Image {
@@ -19,6 +19,48 @@ pub struct Image {
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 /// Decodes by content (the file name does not matter).
+/// Whether a file name looks like a picture [`decode`] reads (by its extension).
+pub fn is_picture(name: &[u8]) -> bool {
+    let ext = name.rsplit(|&b| b == b'.').next().unwrap_or(b"");
+    name.contains(&b'.') && [&b"png"[..], b"jpg", b"jpeg", b"jpe", b"bmp"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+/// Encodes opaque `w`x`h` 0xRRGGBB pixels as an RGB PNG (screenshots).
+pub fn encode_png(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
+    let (w, h) = (w.max(0) as usize, h.max(0) as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for row in px.chunks_exact(w.max(1)).take(h) {
+        raw.push(0); // filter: none
+        for &p in row {
+            raw.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        }
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    png_chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = !0u32;
+    for &b in &out[start..] {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
 pub fn decode(b: &[u8]) -> Result<Image> {
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(b)
@@ -213,7 +255,7 @@ fn bmp(b: &[u8]) -> Result<Image> {
     Ok(Image { w, h: h as i32, px })
 }
 
-// ---------------------------------------------------------------- JPEG (baseline)
+// ---------------------------------------------------------------- JPEG (baseline and progressive)
 
 const ZIGZAG: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50,
@@ -314,21 +356,6 @@ fn extend(v: i32, s: u32) -> i32 {
     if s == 0 { 0 } else if v < (1 << (s - 1)) { v - (1 << s) + 1 } else { v }
 }
 
-#[derive(Clone, Default)]
-struct Comp {
-    id: u8,
-    h: usize,
-    v: usize,
-    tq: usize,
-    td: usize,
-    ta: usize,
-    /// Blocks across and down in this component's plane, and the plane itself.
-    bw: usize,
-    bh: usize,
-    plane: Vec<u8>,
-    pred: i32,
-}
-
 /// Integer 8x8 inverse DCT (the LLM factorisation with 12-bit constants) writing clamped samples.
 fn idct(c: &[i32; 64], out: &mut [u8], stride: usize) {
     let mut v = [0i32; 64];
@@ -390,14 +417,40 @@ fn idct(c: &[i32; 64], out: &mut [u8], stride: usize) {
     }
 }
 
+#[derive(Clone, Default)]
+struct Comp {
+    id: u8,
+    h: usize,
+    v: usize,
+    tq: usize,
+    td: usize,
+    ta: usize,
+    /// Blocks across and down in this component's plane.
+    bw: usize,
+    bh: usize,
+    /// Quantized coefficients, 64 per block in natural order; kept across scans (progressive files refine them).
+    coef: Vec<i16>,
+    pred: i32,
+}
+
+/// One scan's parameters: spectral range and successive-approximation bits.
+#[derive(Clone, Copy)]
+struct ScanP {
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+}
+
 fn jpeg(b: &[u8]) -> Result<Image> {
     let mut q = [[0i32; 64]; 4];
     let mut dc: [Huff; 4] = Default::default();
     let mut ac: [Huff; 4] = Default::default();
     let mut comps: Vec<Comp> = Vec::new();
     let (mut w, mut h, mut hmax, mut vmax, mut restart) = (0usize, 0usize, 1usize, 1usize, 0usize);
+    let mut progressive = false;
     let mut i = 2;
-    let mut decoded = false;
+    let mut scans = 0;
     while i + 4 <= b.len() {
         if b[i] != 0xFF {
             i += 1;
@@ -414,7 +467,8 @@ fn jpeg(b: &[u8]) -> Result<Image> {
         let len = ((b[i + 2] as usize) << 8) | b[i + 3] as usize;
         let Some(seg) = b.get(i + 4..i + 2 + len) else { return Err("the JPEG is cut short") };
         match m {
-            0xC0 | 0xC1 => {
+            0xC0 | 0xC1 | 0xC2 => {
+                progressive = m == 0xC2;
                 if seg[0] != 8 {
                     return Err("only 8-bit JPEG pictures are supported");
                 }
@@ -438,17 +492,17 @@ fn jpeg(b: &[u8]) -> Result<Image> {
                 let (mx, my) = (w.div_ceil(8 * hmax), h.div_ceil(8 * vmax));
                 for c in comps.iter_mut() {
                     (c.bw, c.bh) = (mx * c.h, my * c.v);
-                    c.plane = vec![0; c.bw * 8 * c.bh * 8];
+                    c.coef = vec![0; c.bw * c.bh * 64];
                 }
             }
-            0xC2 | 0xC6 | 0xCA => return Err("progressive JPEG pictures are not supported yet: save it as baseline JPEG or PNG"),
-            0xC3 | 0xC5 | 0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err("this kind of JPEG is not supported"),
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err("lossless and arithmetic-coded JPEG pictures are not supported"),
             0xDB => {
                 let mut k = 0;
                 while k < seg.len() {
                     let (pq, tq) = (seg[k] >> 4, (seg[k] & 3) as usize);
                     for z in 0..64 {
-                        q[tq][z] = if pq == 0 { seg[k + 1 + z] as i32 } else { ((seg[k + 1 + 2 * z] as i32) << 8) | seg[k + 2 + 2 * z] as i32 };
+                        let v = if pq == 0 { seg.get(k + 1 + z).map(|&v| v as i32) } else { seg.get(k + 2 + 2 * z).map(|&lo| ((seg[k + 1 + 2 * z] as i32) << 8) | lo as i32) };
+                        q[tq][ZIGZAG[z] as usize] = v.ok_or("the JPEG data is damaged")?;
                     }
                     k += 1 + 64 * if pq == 0 { 1 } else { 2 };
                 }
@@ -471,6 +525,9 @@ fn jpeg(b: &[u8]) -> Result<Image> {
                     return Err("the JPEG data is damaged");
                 }
                 let ns = seg[0] as usize;
+                if seg.len() < 4 + 2 * ns {
+                    return Err("the JPEG data is damaged");
+                }
                 let mut sc = Vec::new();
                 for k in 0..ns {
                     let (id, t) = (seg[1 + 2 * k], seg[2 + 2 * k]);
@@ -479,9 +536,18 @@ fn jpeg(b: &[u8]) -> Result<Image> {
                     comps[ci].ta = (t & 3) as usize;
                     sc.push(ci);
                 }
+                let t = &seg[1 + 2 * ns..];
+                let p = if progressive {
+                    ScanP { ss: t[0] as usize, se: (t[1] as usize).min(63), ah: (t[2] >> 4) as u32, al: (t[2] & 15) as u32 }
+                } else {
+                    ScanP { ss: 0, se: 63, ah: 0, al: 0 }
+                };
+                if p.ss > p.se || (p.ss == 0 && p.se != 0 && progressive) || (p.ss > 0 && ns != 1) {
+                    return Err("the JPEG data is damaged");
+                }
                 let data = &b[i + 2 + len..];
-                let used = scan(data, &mut comps, &sc, &q, &dc, &ac, restart, w, h, hmax, vmax)?;
-                decoded = true;
+                let used = scan(data, &mut comps, &sc, p, &dc, &ac, restart, w, h, hmax, vmax)?;
+                scans += 1;
                 i += 2 + len + used;
                 continue;
             }
@@ -489,18 +555,41 @@ fn jpeg(b: &[u8]) -> Result<Image> {
         }
         i += 2 + len;
     }
-    if !decoded {
+    if scans == 0 {
         return Err("the JPEG has no picture data");
     }
+    // dequantize and transform every block into its plane
+    let planes: Vec<Vec<u8>> = comps
+        .iter()
+        .map(|c| {
+            let stride = c.bw * 8;
+            let mut plane = vec![0u8; stride * c.bh * 8];
+            let qt = &q[c.tq];
+            let mut blk = [0i32; 64];
+            for by in 0..c.bh {
+                for bx in 0..c.bw {
+                    let src = &c.coef[(by * c.bw + bx) * 64..][..64];
+                    for k in 0..64 {
+                        blk[k] = src[k] as i32 * qt[k];
+                    }
+                    idct(&blk, &mut plane[by * 8 * stride + bx * 8..], stride);
+                }
+            }
+            plane
+        })
+        .collect();
     let mut px = vec![0u32; w * h];
     for y in 0..h {
         for x in 0..w {
-            let s = |c: &Comp| c.plane[(y * c.v / vmax) * c.bw * 8 + x * c.h / hmax] as i32;
+            let s = |k: usize| {
+                let c = &comps[k];
+                planes[k][(y * c.v / vmax) * c.bw * 8 + x * c.h / hmax] as i32
+            };
             px[y * w + x] = if comps.len() == 1 {
-                let g = s(&comps[0]) as u8;
+                let g = s(0) as u8;
                 rgb(g, g, g)
             } else {
-                let (yy, cb, cr) = (s(&comps[0]) << 16, s(&comps[1]) - 128, s(&comps[2]) - 128);
+                let (yy, cb, cr) = (s(0) << 16, s(1) - 128, s(2) - 128);
                 let r = (yy + 91_881 * cr + 32768) >> 16;
                 let g = (yy - 22_554 * cb - 46_802 * cr + 32768) >> 16;
                 let bl = (yy + 116_130 * cb + 32768) >> 16;
@@ -511,50 +600,121 @@ fn jpeg(b: &[u8]) -> Result<Image> {
     Ok(Image { w: w as i32, h: h as i32, px })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan(
-    data: &[u8], comps: &mut [Comp], sc: &[usize], q: &[[i32; 64]; 4], dc: &[Huff; 4], ac: &[Huff; 4], restart: usize, w: usize, h: usize,
-    hmax: usize, vmax: usize,
-) -> Result<usize> {
-    let mut bits = Bits { b: data, i: 0, acc: 0, n: 0, hit_marker: false };
-    for &ci in sc {
-        comps[ci].pred = 0;
+/// Decodes one block's share of a scan into its coefficients (baseline is one scan of `0..=63`, `ah = al = 0`).
+fn block(bits: &mut Bits, c: &mut Comp, dc: &[Huff; 4], ac: &[Huff; 4], p: ScanP, eobrun: &mut u32, bx: usize, by: usize) -> Result<()> {
+    if bx >= c.bw || by >= c.bh {
+        return Ok(());
     }
-    let mut block = |bits: &mut Bits, c: &mut Comp, bx: usize, by: usize| -> Result<()> {
-        let mut coef = [0i32; 64];
-        let s = bits.decode(&dc[c.td])? as u32;
-        c.pred += extend(bits.bits(s), s);
-        let qt = &q[c.tq];
-        coef[0] = c.pred * qt[0];
-        let mut k = 1;
-        while k < 64 {
+    let base = (by * c.bw + bx) * 64;
+    let coef = &mut c.coef[base..base + 64];
+    if p.ss == 0 {
+        if p.ah == 0 {
+            let s = bits.decode(&dc[c.td])? as u32;
+            c.pred += extend(bits.bits(s), s);
+            coef[0] = (c.pred << p.al) as i16;
+        } else if bits.bits(1) == 1 {
+            coef[0] |= (1 << p.al) as i16;
+        }
+        if p.se == 0 {
+            return Ok(());
+        }
+    }
+    let ss = p.ss.max(1);
+    if p.ah == 0 {
+        // first pass over these frequencies
+        if *eobrun > 0 {
+            *eobrun -= 1;
+            return Ok(());
+        }
+        let mut k = ss;
+        while k <= p.se {
             let rs = bits.decode(&ac[c.ta])?;
-            let (r, s) = ((rs >> 4) as usize, (rs & 15) as u32);
+            let (r, s) = ((rs >> 4) as u32, (rs & 15) as u32);
             if s == 0 {
-                if r != 15 {
+                if r < 15 {
+                    *eobrun = (1 << r) - 1 + bits.bits(r) as u32;
                     break;
                 }
                 k += 16;
                 continue;
             }
-            k += r;
+            k += r as usize;
             if k > 63 {
                 return Err("the JPEG data is damaged");
             }
-            coef[ZIGZAG[k] as usize] = extend(bits.bits(s), s) * qt[k];
+            coef[ZIGZAG[k] as usize] = (extend(bits.bits(s), s) << p.al) as i16;
             k += 1;
         }
-        let stride = c.bw * 8;
-        if bx < c.bw && by < c.bh {
-            idct(&coef, &mut c.plane[by * 8 * stride + bx * 8..], stride);
+        return Ok(());
+    }
+    // refinement: one more bit for coefficients already non-zero, new ones of magnitude 1
+    let (p1, m1) = (1i16 << p.al, -1i16 << p.al);
+    let mut refine = |bits: &mut Bits, v: &mut i16| {
+        if bits.bits(1) == 1 && (*v & p1) == 0 {
+            *v += if *v >= 0 { p1 } else { m1 };
         }
-        Ok(())
     };
+    let mut k = ss;
+    if *eobrun == 0 {
+        while k <= p.se {
+            let rs = bits.decode(&ac[c.ta])?;
+            let (mut r, s) = ((rs >> 4) as i32, (rs & 15) as u32);
+            let mut val = 0i16;
+            if s == 0 {
+                if r < 15 {
+                    *eobrun = (1 << r) + bits.bits(r as u32) as u32;
+                    break;
+                }
+            } else {
+                val = if bits.bits(1) == 1 { p1 } else { m1 };
+            }
+            while k <= p.se {
+                let z = ZIGZAG[k] as usize;
+                if coef[z] != 0 {
+                    refine(bits, &mut coef[z]);
+                } else {
+                    if r == 0 {
+                        if val != 0 {
+                            coef[z] = val;
+                        }
+                        k += 1;
+                        break;
+                    }
+                    r -= 1;
+                }
+                k += 1;
+            }
+        }
+    }
+    if *eobrun > 0 {
+        while k <= p.se {
+            let z = ZIGZAG[k] as usize;
+            if coef[z] != 0 {
+                refine(bits, &mut coef[z]);
+            }
+            k += 1;
+        }
+        *eobrun -= 1;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    data: &[u8], comps: &mut [Comp], sc: &[usize], p: ScanP, dc: &[Huff; 4], ac: &[Huff; 4], restart: usize, w: usize, h: usize, hmax: usize,
+    vmax: usize,
+) -> Result<usize> {
+    let mut bits = Bits { b: data, i: 0, acc: 0, n: 0, hit_marker: false };
+    let mut eobrun = 0u32;
+    for &ci in sc {
+        comps[ci].pred = 0;
+    }
     let mut done = 0usize;
-    let mut next_restart = |bits: &mut Bits, comps: &mut [Comp], done: &mut usize| {
-        *done += 1;
-        if restart != 0 && *done % restart == 0 {
+    let mut next = |bits: &mut Bits, comps: &mut [Comp], eobrun: &mut u32| {
+        done += 1;
+        if restart != 0 && done % restart == 0 {
             bits.restart();
+            *eobrun = 0;
             for &ci in sc {
                 comps[ci].pred = 0;
             }
@@ -566,8 +726,8 @@ fn scan(
         let (cw, chh) = ((w * comps[ci].h).div_ceil(hmax), (h * comps[ci].v).div_ceil(vmax));
         for by in 0..chh.div_ceil(8) {
             for bx in 0..cw.div_ceil(8) {
-                block(&mut bits, &mut comps[ci], bx, by)?;
-                next_restart(&mut bits, comps, &mut done);
+                block(&mut bits, &mut comps[ci], dc, ac, p, &mut eobrun, bx, by)?;
+                next(&mut bits, comps, &mut eobrun);
             }
         }
     } else {
@@ -578,11 +738,11 @@ fn scan(
                     let (hs, vs) = (comps[ci].h, comps[ci].v);
                     for v in 0..vs {
                         for hh in 0..hs {
-                            block(&mut bits, &mut comps[ci], mx_ * hs + hh, my_ * vs + v)?;
+                            block(&mut bits, &mut comps[ci], dc, ac, p, &mut eobrun, mx_ * hs + hh, my_ * vs + v)?;
                         }
                     }
                 }
-                next_restart(&mut bits, comps, &mut done);
+                next(&mut bits, comps, &mut eobrun);
             }
         }
     }
@@ -809,6 +969,7 @@ mod tests {
             (&include_bytes!("../testdata/grad420.jpg")[..], &include_bytes!("../testdata/grad420.rgb")[..]),
             (&include_bytes!("../testdata/grey.jpg")[..], &include_bytes!("../testdata/grey.rgb")[..]),
             (&include_bytes!("../testdata/restart444.jpg")[..], &include_bytes!("../testdata/restart444.rgb")[..]),
+            (&include_bytes!("../testdata/progressive.jpg")[..], &include_bytes!("../testdata/progressive.rgb")[..]),
         ] {
             let img = decode(jpg).unwrap();
             assert_eq!(img.px.len() * 3, rgbf.len());
@@ -821,7 +982,7 @@ mod tests {
             // chroma is upsampled by nearest neighbour here and smoothly by ImageMagick
             assert!(worst <= 24, "max channel error {worst}");
         }
-        assert!(decode(include_bytes!("../testdata/progressive.jpg")).unwrap_err().contains("progressive"));
+
     }
 
     #[test]

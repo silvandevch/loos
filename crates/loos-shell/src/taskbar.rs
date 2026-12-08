@@ -854,6 +854,8 @@ pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i
     if t.pv.shown && contains(crate::preview::panel(t, c), x, y) {
         if down && button == 1 {
             crate::preview::press(t, c, x, y);
+        } else if down && button == 4 {
+            crate::preview::middle(t, c, x, y);
         }
         return true;
     }
@@ -1109,7 +1111,7 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
 }
 
 /// A speaker with 0-3 waves for the volume; a cross when muted; struck through when there is no output device.
-fn draw_speaker(fb: *mut Fb, clip: Rect, r: Rect, t: &ShellTaskbar, th: &crate::draw::Theme) {
+pub(crate) fn draw_speaker(fb: *mut Fb, clip: Rect, r: Rect, t: &ShellTaskbar, th: &crate::draw::Theme) {
     let ink = if t.audio { th.text } else { th.text_dim };
     let (x, cy) = (r.x + 6, r.y + r.h / 2);
     unsafe {

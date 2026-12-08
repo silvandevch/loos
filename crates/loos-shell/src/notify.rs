@@ -515,7 +515,7 @@ pub fn key(n: &mut ShellNotify, key: u32, down: bool, mods: u32) -> bool {
     if !down {
         return false;
     }
-    if key == b'n' as u32 && (mods & MOD_SUPER) != 0 {
+    if key == b'n' as u32 && (mods & (MOD_SUPER | crate::compositor::MOD_CTRL)) == MOD_SUPER {
         let v = !n.center_open;
         set_center(n, v);
         return true;

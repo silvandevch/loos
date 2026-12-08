@@ -80,6 +80,36 @@ fn main() {
         save(&back, &format!("{out}/layouts.ppm"));
         return;
     }
+    if a.iter().any(|x| x == "--popups") {
+        // popups.ppm: clipboard history (Super+V) with the volume indicator
+        for t in [&b"https://loos.dev/docs/shell"[..], b"cargo +1.97.1 test -p loos-shell", b"Meeting notes\n- ship wallpapers\n- clipboard", b"42"] {
+            loos_shell::clipboard::set(t);
+        }
+        loos_shell::clipboard::toggle_pin(2);
+        d.tick(1000, 9, 41);
+        d.key(b'v' as u32, b'v' as u32, loos_shell::compositor::MOD_SUPER, true);
+        d.key(loos_shell::compositor::KEY_DOWN, 0, 0, true);
+        d.key(loos_shell::compositor::KEY_UP, 0, loos_shell::compositor::MOD_CTRL | loos_shell::compositor::MOD_SUPER, true);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/popups.ppm"));
+        return;
+    }
+    if let Some(i) = a.iter().position(|x| x == "--wall") {
+        // wall.ppm: a picture wallpaper (`--wall <file>`), loaded through "Set as desktop background"
+        let pic = std::fs::read(&a[i + 1]).unwrap();
+        let m = d.mem.as_mut().unwrap();
+        m.add_node("/home/user/Pictures", true, 0, 0, 0);
+        assert!(m.put_file("/home/user/Pictures/wall.jpg", &pic));
+        d.aw[1].close();
+        d.aw[2].close();
+        d.set_wallpaper_file(b"/home/user/Pictures/wall.jpg");
+        d.tick(1000, 9, 41);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/wall.ppm"));
+        return;
+    }
     if a.iter().any(|x| x == "--tray") {
         // tray.ppm: speaker and battery in the tray with Quick Settings open; tray-none.ppm: a desktop without either
         d.tick(1000, 9, 41);

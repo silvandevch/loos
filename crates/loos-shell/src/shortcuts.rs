@@ -39,8 +39,22 @@ pub const SHOW_DESKTOP: usize = 14;
 pub const VOLUME_UP: usize = 15;
 pub const VOLUME_DOWN: usize = 16;
 pub const MUTE: usize = 17;
+pub const CLIP_HISTORY: usize = 18;
+pub const OPEN_FILES: usize = 19;
+pub const OPEN_SETTINGS: usize = 20;
+pub const OPEN_TASKS: usize = 21;
+pub const RUN: usize = 22;
+pub const MINIMIZE_ALL: usize = 23;
+pub const RESTORE_ALL: usize = 24;
+pub const MINIMIZE_OTHERS: usize = 25;
+pub const DESKTOP_PREV: usize = 26;
+pub const DESKTOP_NEXT: usize = 27;
+pub const SCREENSHOT: usize = 28;
+pub const QUICK_SETTINGS: usize = 29;
+pub const TALL: usize = 30;
+pub const DND: usize = 31;
 
-pub const ACTIONS: [Action; 18] = [
+pub const ACTIONS: [Action; 32] = [
     Action { id: "start", label: "Open or close Start", default: "Super" },
     Action { id: "palette", label: "Search apps, files and settings", default: "Ctrl+Space" },
     Action { id: "switch", label: "Switch windows, most recent first", default: "Alt+Tab" },
@@ -59,6 +73,20 @@ pub const ACTIONS: [Action; 18] = [
     Action { id: "volume_up", label: "Volume up", default: "Ctrl+Super+Up" },
     Action { id: "volume_down", label: "Volume down", default: "Ctrl+Super+Down" },
     Action { id: "mute", label: "Mute or unmute", default: "Ctrl+Super+M" },
+    Action { id: "clipboard", label: "Clipboard history: paste something copied earlier", default: "Super+V" },
+    Action { id: "files", label: "Open Files", default: "Super+E" },
+    Action { id: "settings", label: "Open Settings", default: "Super+I" },
+    Action { id: "task_manager", label: "Open Task Manager", default: "Ctrl+Shift+Esc" },
+    Action { id: "run", label: "Run: Start with the search ready", default: "Super+R" },
+    Action { id: "minimize_all", label: "Minimize all windows", default: "Super+M" },
+    Action { id: "restore_all", label: "Restore minimized windows", default: "Super+Shift+M" },
+    Action { id: "minimize_others", label: "Minimize all but the active window (again to bring them back)", default: "Super+Home" },
+    Action { id: "desktop_prev", label: "Previous virtual desktop", default: "Ctrl+Super+Left" },
+    Action { id: "desktop_next", label: "Next virtual desktop", default: "Ctrl+Super+Right" },
+    Action { id: "screenshot", label: "Screenshot to Pictures/Screenshots", default: "Super+Shift+S" },
+    Action { id: "quick_settings", label: "Quick Settings", default: "Super+A" },
+    Action { id: "tall", label: "Stretch the window to the full screen height", default: "Super+Shift+Up" },
+    Action { id: "dnd", label: "Do not disturb on or off", default: "Ctrl+Super+N" },
 ];
 
 /// Fixed shortcuts (not rebindable), for the Behavior page.

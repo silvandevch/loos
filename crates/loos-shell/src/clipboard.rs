@@ -5,6 +5,12 @@ use alloc::vec::Vec;
 
 static mut TEXT: Option<Vec<u8>> = None;
 static mut GEN: u32 = 0;
+/// Recent clipboard texts, newest first (Super+V), at most [`HISTORY_MAX`], each at most [`ITEM_MAX`] bytes.
+static mut HIST: Vec<Vec<u8>> = Vec::new();
+/// Pinned entries: kept by "Clear all" and never pushed out.
+static mut PINNED: Vec<Vec<u8>> = Vec::new();
+pub const HISTORY_MAX: usize = 25;
+pub const ITEM_MAX: usize = 64 * 1024;
 
 /// Puts text on the clipboard (empty text clears it).
 pub fn set(text: &[u8]) {
@@ -12,6 +18,71 @@ pub fn set(text: &[u8]) {
     unsafe {
         *core::ptr::addr_of_mut!(TEXT) = (!text.is_empty()).then(|| text.to_vec());
         *core::ptr::addr_of_mut!(GEN) = (*core::ptr::addr_of!(GEN)).wrapping_add(1);
+        if !text.is_empty() && text.len() <= ITEM_MAX && !text.iter().all(u8::is_ascii_whitespace) {
+            let h = &mut *core::ptr::addr_of_mut!(HIST);
+            h.retain(|t| t != text); // copying it again moves it to the top
+            h.insert(0, text.to_vec());
+            let pins = &*core::ptr::addr_of!(PINNED);
+            while h.len() > HISTORY_MAX {
+                // the oldest unpinned entry goes
+                let Some(i) = h.iter().rposition(|t| !pins.contains(t)) else { break };
+                h.remove(i);
+            }
+        }
+    }
+}
+
+/// The history, newest first.
+pub fn history() -> Vec<Vec<u8>> {
+    // SAFETY: as in `set`.
+    unsafe { (*core::ptr::addr_of!(HIST)).clone() }
+}
+
+/// Forgets history entry `i` (the clipboard itself keeps its value).
+pub fn forget(i: usize) {
+    // SAFETY: as in `set`.
+    let h = unsafe { &mut *core::ptr::addr_of_mut!(HIST) };
+    if i < h.len() {
+        let t = h.remove(i);
+        // SAFETY: as in `set`.
+        unsafe { (*core::ptr::addr_of_mut!(PINNED)).retain(|p| *p != t) };
+    }
+}
+
+/// Forgets the history except pinned entries; `pins_too` forgets those as well.
+pub fn forget_all_but_pinned(pins_too: bool) {
+    // SAFETY: as in `set`.
+    unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(PINNED);
+        if pins_too {
+            pins.clear();
+        }
+        (*core::ptr::addr_of_mut!(HIST)).retain(|t| pins.contains(t));
+    }
+}
+
+/// Forgets everything, pins included.
+pub fn forget_all() {
+    forget_all_but_pinned(true);
+}
+
+/// Whether history entry text `t` is pinned.
+pub fn is_pinned(t: &[u8]) -> bool {
+    // SAFETY: as in `set`.
+    unsafe { (*core::ptr::addr_of!(PINNED)).iter().any(|p| p == t) }
+}
+
+/// Pins or unpins history entry `i`.
+pub fn toggle_pin(i: usize) {
+    // SAFETY: as in `set`.
+    unsafe {
+        let Some(t) = (&*core::ptr::addr_of!(HIST)).get(i).cloned() else { return };
+        let pins = &mut *core::ptr::addr_of_mut!(PINNED);
+        if let Some(k) = pins.iter().position(|p| *p == t) {
+            pins.remove(k);
+        } else {
+            pins.push(t);
+        }
     }
 }
 

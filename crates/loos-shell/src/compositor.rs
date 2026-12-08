@@ -249,6 +249,10 @@ pub struct Compositor {
     pub use_seq: u32,
     /// Drawn over the wallpaper and under every window (the desktop icons).
     pub backdrop: Overlay,
+    /// The picture wallpaper (style 4), screen_w*screen_h pixels already fitted, owned by the host; null: none.
+    pub wall_image: *const u32,
+    /// Bumped whenever `wall_image` changes, so the cached wallpaper is redrawn.
+    pub wall_gen: u32,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -364,7 +368,7 @@ impl Compositor {
         n.glow_pct = n.glow_pct.clamp(0, 150);
         n.opacity_pct = if n.opacity_pct <= 0 { 92 } else { n.opacity_pct.clamp(40, 100) };
         n.icon_shape = if !(0..=2).contains(&n.icon_shape) { 0 } else { n.icon_shape };
-        n.wallpaper = if !(0..=3).contains(&n.wallpaper) { 0 } else { n.wallpaper };
+        n.wallpaper = if !(0..=4).contains(&n.wallpaper) { 0 } else { n.wallpaper };
         self.style = n;
         metrics_for(&mut self.m, &self.style, self.scale_pct);
         self.damage_all();
@@ -1308,6 +1312,18 @@ fn paint_wallpaper_live(c: &Compositor, fb: *mut Fb, clip: Rect) {
         unsafe { ffi::fb_fill(fb, v, v, t.desktop) };
         return;
     }
+    if c.style.wallpaper == 4 && !c.wall_image.is_null() {
+        let stride = unsafe { (*fb).stride } as usize;
+        let dst = unsafe { fb_px(fb) };
+        // SAFETY: the host keeps screen_w*screen_h pixels alive while the pointer is set.
+        let src = unsafe { core::slice::from_raw_parts(c.wall_image, (c.screen_w * c.screen_h) as usize) };
+        for y in v.y..v.y + v.h {
+            let s = (y * c.screen_w + v.x) as usize;
+            let d = y as usize * stride + v.x as usize;
+            dst[d..d + v.w as usize].copy_from_slice(&src[s..s + v.w as usize]);
+        }
+        return;
+    }
     let d = t.desktop;
     let lum = ((d >> 16) & 255) + ((d >> 8) & 255) + (d & 255);
     let light = lum > 384;
@@ -1402,7 +1418,7 @@ fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
     }
     let t = &c.theme;
     let mut key = 2_166_136_261u32;
-    let parts = [t.desktop, t.accent, c.style.glow_pct as u32, c.screen_w as u32, c.screen_h as u32, c.high_contrast as u32, c.style.wallpaper as u32];
+    let parts = [t.desktop, t.accent, c.style.glow_pct as u32, c.screen_w as u32, c.screen_h as u32, c.high_contrast as u32, c.style.wallpaper as u32, c.wall_gen];
     for p in parts {
         key = (key ^ p).wrapping_mul(16_777_619);
     }
@@ -1964,7 +1980,7 @@ mod tests {
         assert_eq!(size_of::<Window>(), 1728);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 222328);
+        assert_eq!(size_of::<Compositor>(), 222344);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);

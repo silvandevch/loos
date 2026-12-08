@@ -1319,7 +1319,7 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
 }
 
 fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
-    if s.apt_job.is_some() || s.snap_name_job.is_some() || s.pkg_refresh || s.model.installing.is_some() {
+    if s.apt_job.is_some() || s.snap_name_job.is_some() || s.winget_job.is_some() || s.flathub_job.is_some() || s.pkg_refresh || s.model.installing.is_some() {
         return;
     }
     match hit.origin {
@@ -1372,6 +1372,16 @@ fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
             s.toast(format!("Contacting cdn.winget.microsoft.com for {}...", hit.name), now);
         }
         Origin::Flathub => {
+            if let Some(p) = s.pkg.as_ref() {
+                if p.is_installed(&hit.id) {
+                    if let Some(path) = p.launch(&hit.id) {
+                        let n = path.len().min(s.launch.len() - 1);
+                        s.launch[..n].copy_from_slice(path.as_bytes());
+                        s.launch[n] = 0;
+                    }
+                    return;
+                }
+            }
             s.flathub_job = Some(hit.id.clone());
             s.flathub_job_at = now.wrapping_add(300);
             s.toast(format!("Contacting dl.flathub.org for {}...", hit.name), now);

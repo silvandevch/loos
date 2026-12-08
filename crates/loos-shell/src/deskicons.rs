@@ -464,6 +464,51 @@ pub fn context(d: &mut DeskIcons, c: &mut Compositor, i: i32) {
 }
 
 /// Starts renaming the focused icon (not Files or Home).
+/// Ctrl+A: every icon.
+pub fn select_all(d: &mut DeskIcons, c: &mut Compositor) {
+    let all = if d.n >= 64 { u64::MAX } else { (1u64 << d.n.max(0)) - 1 };
+    set_marked(d, c, all);
+    if d.sel < 0 && d.n > 0 {
+        d.sel = 0;
+    }
+}
+
+/// "Sort by name": forgets the saved spots, so icons line up in list order (folders first, then by name).
+pub fn sort_by_name(d: &mut DeskIcons, be: &ShellBackend, c: &Compositor) {
+    be.fs_remove(z(POSITIONS.as_bytes()).as_ptr() as *const c_char);
+    refresh(d, be, c);
+    save_positions(d, be);
+}
+
+/// "New > Folder" / "New > Text document": creates it in the desktop folder under a free name, selects it and
+/// starts renaming it, as on Windows. Err says why it could not be made.
+pub fn create_new(d: &mut DeskIcons, be: &ShellBackend, c: &mut Compositor, folder: bool) -> Result<(), &'static str> {
+    let dir = cstr(&d.folder).to_vec();
+    be.fs_mkdir(z(&dir).as_ptr() as *const c_char);
+    let (stem, ext) = if folder { ("New folder", "") } else { ("New Text Document", ".txt") };
+    let mut path = Vec::new();
+    for k in 1..100 {
+        let name = if k == 1 { alloc::format!("{stem}{ext}") } else { alloc::format!("{stem} ({k}){ext}") };
+        path = dir.clone();
+        path.push(b'/');
+        path.extend_from_slice(name.as_bytes());
+        let mut st = FsEntry::EMPTY;
+        if !be.fs_stat(z(&path).as_ptr() as *const c_char, &mut st) {
+            break;
+        }
+    }
+    let ok = if folder { be.fs_mkdir(z(&path).as_ptr() as *const c_char) } else { be.fs_write(z(&path).as_ptr() as *const c_char, b"".as_ptr() as *const c_char, 0) };
+    if !ok {
+        return Err("The desktop folder can't be written to.");
+    }
+    refresh(d, be, c);
+    let Some(i) = (0..d.n).find(|&i| d.items[i as usize].path() == path.as_slice()) else { return Err("The desktop is full.") };
+    d.sel = i;
+    save_positions(d, be);
+    begin_rename(d, c);
+    Ok(())
+}
+
 pub fn begin_rename(d: &mut DeskIcons, c: &mut Compositor) -> bool {
     if d.sel < 0 || d.sel >= d.n || d.items[d.sel as usize].fixed() {
         return false;

@@ -290,7 +290,7 @@ fn clamp_spec(s: &mut ThemeSpec) {
     s.glow = clampi(s.glow, 0, 150);
     s.opacity = clampi(s.opacity, 40, 100);
     s.icons = clampi(s.icons, 0, 2);
-    s.wallpaper = clampi(s.wallpaper, 0, 3);
+    s.wallpaper = clampi(s.wallpaper, 0, 4);
     if s.base < 0 || s.base as usize >= TB_COUNT {
         s.base = TB_DARK;
     }

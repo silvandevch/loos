@@ -77,7 +77,9 @@ pub const KEYS: &[Key] = &[
     k("ui.glow", Kind::Int(0, 150), "100", "Personalize", "Wallpaper glow strength (%). 0: flat gradient, cheapest to draw."),
     k("ui.opacity", Kind::Int(40, 100), "92", "Personalize, Quick Settings", "Taskbar opacity (%). Flyouts over windows stay opaque."),
     k("ui.icons", Kind::Int(0, 2), "0", "Personalize", "App tile shape: 0 rounded, 1 circle, 2 square."),
-    k("ui.wallpaper", Kind::Int(0, 3), "0", "Personalize", "Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour."),
+    k("ui.wallpaper", Kind::Int(0, 4), "0", "Personalize", "Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`)."),
+    k("ui.wallpaper_image", Kind::Text(63), "", "Personalize; Files and desktop menu: Set as desktop background", "Picture file for wallpaper 4: PNG, JPEG (baseline or progressive) or BMP. Empty or unreadable: the glow gradient, with a notification saying why."),
+    k("ui.wallpaper_fit", Kind::Int(0, 4), "0", "Personalize", "How the picture covers the screen: 0 fill (crop), 1 fit (bars in the desktop colour), 2 stretch, 3 centre, 4 tile."),
     k("ui.guard", Kind::Bool, "1", "Personalize", "Contrast guard: keep text at least 4.5:1 against its background."),
     k("ui.c.<token>", Kind::Color, "", "Personalize", "Override one theme colour token. Empty: from the palette."),
     // ---- keyboard shortcuts

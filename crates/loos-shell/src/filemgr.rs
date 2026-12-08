@@ -82,6 +82,8 @@ pub const FMM_NEWDIR: u16 = 7;
 pub const FMM_REFRESH: u16 = 8;
 /// "Open in Notepad": the desktop handles it (it owns Notepad), see `cursor_file`.
 pub const FMM_OPEN_TEXT: u16 = 9;
+/// "Set as desktop background": the desktop handles it, see `cursor_file`.
+pub const FMM_WALLPAPER: u16 = 10;
 
 /// The item menu for the last right click: (code, label, flags) for [`crate::menu::open`].
 pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)> {
@@ -91,6 +93,7 @@ pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)>
         alloc::vec![
             (FMM_OPEN, &b"Open"[..], 0),
             (FMM_OPEN_TEXT, b"Open in Notepad", if cursor_file(f).is_some() { 0 } else { DISABLED }),
+            (FMM_WALLPAPER, b"Set as desktop background", if cursor_file(f).is_some_and(|p| crate::image::is_picture(bytes0(&p))) { 0 } else { DISABLED }),
             (FMM_CUT, b"Cut", SEP),
             (FMM_COPY, b"Copy", 0),
             (FMM_PASTE, b"Paste", paste),

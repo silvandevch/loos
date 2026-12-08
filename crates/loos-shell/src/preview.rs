@@ -145,6 +145,17 @@ pub fn press(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32) -> bool {
     true
 }
 
+/// A middle press (logical px): closes the card's window, as on Windows. True when it hit a card.
+pub fn middle(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32) -> bool {
+    if !t.pv.shown {
+        return false;
+    }
+    let Some(&(w, _)) = cards(t, c).iter().find(|(_, r)| contains(*r, x, y)) else { return false };
+    c.request_close(w);
+    damage(t, c);
+    true
+}
+
 pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     let p = panel(t, c);
     if p.is_empty() || !Rect::new(p.x - 24, p.y - 24, p.w + 48, p.h + 48).overlaps(clip) {

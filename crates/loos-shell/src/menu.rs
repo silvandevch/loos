@@ -25,6 +25,7 @@ pub const KIND_DESKTOP: u8 = 2;
 pub const KIND_WINDOW: u8 = 3;
 pub const KIND_FILES: u8 = 4;
 pub const KIND_ICONS: u8 = 5;
+pub const KIND_POWER: u8 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
