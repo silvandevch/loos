@@ -16,7 +16,7 @@ use crate::inventory::{ShellInventory, ShellItem, ITEM_SETTING};
 use crate::launcher::ShellLauncher;
 use crate::session::{ShellAccounts, ShellLogin, ShellSession};
 use crate::settings::ShellSettings;
-use crate::taskbar::{ShellTaskbar, QS_MUTE, QS_SETTINGS, QS_VOLUME};
+use crate::taskbar::{ShellTaskbar, QS_BRIGHTNESS, QS_MUTE, QS_SETTINGS, QS_VOLUME};
 use crate::taskmon::ShellTaskmon;
 use crate::ui::UiCtx;
 use crate::wm::ShellWm;
@@ -116,6 +116,11 @@ pub struct Desktop {
     pub evdev_mods: u32,
     /// Super is held and no other key was pressed since: releasing it opens Start (Super+arrow must not).
     pub super_alone: bool,
+    /// Lock key states the shell tracks for their indicator (Num Lock starts on, as the driver's does).
+    pub caps_on: bool,
+    /// The media popup and the session it shows.
+    pub media: crate::media::Media,
+    pub num_off: bool,
     /// The `[shell]` text last handed to the host by [`Desktop::take_config`]. Boxed so all-zero is `None`
     /// (guaranteed for `Option<Box<_>>`; a zeroed `Option<Vec<_>>` is not `None`: Vec keeps its niche in the capacity).
     pub cfg_saved: Option<Box<alloc::vec::Vec<u8>>>,
@@ -123,6 +128,8 @@ pub struct Desktop {
     pub icons: crate::deskicons::DeskIcons,
     /// When the tray next asks the backend for audio and battery.
     pub tray_poll: u32,
+    /// When the Task Manager next re-reads real processes and sockets.
+    pub tm_poll: u32,
     /// The low-battery warning was shown for this discharge.
     pub bat_warned: bool,
     /// The volume indicator and clipboard history ([`crate::popups`]).
@@ -198,6 +205,8 @@ unsafe extern "C" fn on_quick(action: i32, value: u32, user: *mut c_void) {
         d.open(A_SETTINGS);
     } else if action == QS_VOLUME {
         d.set_volume(value as i32, false); // moving the slider unmutes, as on Windows
+    } else if action == QS_BRIGHTNESS {
+        d.set_brightness(value as i32);
     } else if action == QS_MUTE {
         d.set_volume(d.taskbar.volume, value != 0);
     } else {
@@ -218,6 +227,10 @@ unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: 
     let mut view = unsafe { *fb };
     view.scale = c.scale_pct as i32;
     crate::popups::draw(&d.pops, &d.taskbar, c, &mut view, c.clip_logical(clip));
+    crate::media::draw(&d.media, c, &mut view, c.clip_logical(clip));
+    if d.pops.keys_open {
+        crate::keysheet::draw(&d.be, c, &mut view, c.clip_logical(clip));
+    }
 }
 
 unsafe extern "C" fn on_pin(owner: u32, pin: bool, user: *mut c_void) {
@@ -423,6 +436,16 @@ impl Desktop {
             self.taskbar.muted = muted;
             self.comp.damage_logical(crate::taskbar::rect(&self.comp));
             self.comp.damage_logical(crate::taskbar::flyout_rect(&self.taskbar, &self.comp));
+        }
+    }
+
+    /// Screen brightness (10..=100 %), kept in `display.brightness`. The whole screen is redrawn at the new level.
+    pub fn set_brightness(&mut self, pct: i32) {
+        let v = pct.clamp(10, 100);
+        cfg_set_int(&self.be, b"display.brightness\0", v);
+        if self.taskbar.brightness != v {
+            self.taskbar.brightness = v;
+            self.comp.damage_all();
         }
     }
 
@@ -859,6 +882,9 @@ impl Desktop {
         if self.surf[slot].is_null() || self.app[slot].is_null() {
             return;
         }
+        if slot == A_TASKS {
+            crate::taskmon::refresh(&mut self.tasks);
+        }
         let (c, px, app, cw, ch) = (&mut self.comp as *mut Compositor, self.surf[slot], self.app[slot], self.fb.w, self.fb.h);
         // SAFETY: the compositor, surface and app all live as long as the desktop.
         unsafe { self.aw[slot].open(c, title, rect, 0, owner, px, cw, ch, frame, app) };
@@ -880,7 +906,8 @@ impl Desktop {
         }
     }
 
-    /// The in-memory backend filled with demo volumes, files and processes until the real services exist.
+    /// The in-memory backend filled with demo volumes and files until the real services exist; processes and
+    /// network connections come only from real snapshots a host provides (nothing is invented here).
     fn seed_backend(&mut self) {
         let mut m = Box::new(MemBackend::new());
         m.add_volume("/", "LoOS (System)", "btrfs", 500 << 30, 320 << 30, false);
@@ -945,10 +972,6 @@ impl Desktop {
         m.put_file("/home/user/Web/index.html", WEB_INDEX.as_bytes());
         m.put_file("/home/user/Web/guide.html", WEB_GUIDE.as_bytes());
         m.put_file("/home/user/Web/privacy.html", WEB_PRIVACY.as_bytes());
-        m.add_proc(1, 0, "system", 12, 18 << 20, 5);
-        m.add_proc(4, 1, "loos-shell", 4, 42 << 20, 12);
-        m.add_proc(9, 4, "loos-notepad.exe", 2, 16 << 20, 0);
-        m.add_proc(12, 1, "loos-netd", 3, 9 << 20, 1);
         for a in ["loos-notepad.exe", "calc.exe", "loos-browser.exe"] {
             m.add_app(a);
         }
@@ -996,6 +1019,7 @@ impl Desktop {
         self.taskbar.on_quick = Some(on_quick);
         self.taskbar.volume = crate::config::int(&self.be, "audio.volume").clamp(0, 100);
         self.taskbar.muted = crate::config::boolean(&self.be, "audio.muted");
+        self.taskbar.brightness = crate::config::int(&self.be, "display.brightness").clamp(10, 100);
         self.taskbar.on_net_toggle = Some(on_net_toggle);
         self.taskbar.on_pin = Some(on_pin);
         self.taskbar.user = me;
@@ -1108,6 +1132,7 @@ impl Desktop {
                 if shell_ui {
                     crate::wm::wm_after_mouse(wm);
                     crate::popups::clip_hover(&mut self.pops, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
+                    crate::media::hover(&mut self.media, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
                     if self.buttons & 1 != 0 {
                         let (lx, ly) = ((*c).logical(self.mx), (*c).logical(self.my));
                         crate::deskicons::motion(&mut self.icons, &mut *c, lx, ly);
@@ -1115,6 +1140,12 @@ impl Desktop {
                 }
             }
             let changed = buttons ^ self.buttons;
+            if shell_ui && self.pops.keys_open && changed & buttons != 0 {
+                self.pops.keys_open = false; // a click closes the shortcut sheet
+                (*c).damage_all();
+                self.buttons = buttons;
+                return;
+            }
             for b in [1u32, 2, 4] {
                 if changed & b == 0 {
                     continue;
@@ -1127,6 +1158,13 @@ impl Desktop {
                     }
                     if taken {
                         continue; // the clipboard history
+                    }
+                    let (taken, cmd) = crate::media::press(&mut self.media, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
+                    if let Some(cmd) = cmd {
+                        self.media_command(cmd);
+                    }
+                    if taken {
+                        continue; // the media popup
                     }
                 }
                 if b == 1 && down && shell_ui && crate::snaplayouts::press(&mut *wm, self.mx, self.my) {
@@ -1374,6 +1412,12 @@ impl Desktop {
             }
             return;
         }
+        // the shortcut sheet closes on any key (modifiers alone do nothing, so Super+/ can toggle it)
+        if self.pops.keys_open && self.mode == MODE_NORMAL && down && key != crate::compositor::KEY_SUPER && key != crate::compositor::KEY_ALT {
+            self.pops.keys_open = false;
+            self.comp.damage_all();
+            return;
+        }
         // clipboard history takes the keyboard while open (its own shortcut still closes it)
         if self.pops.clip_open && self.mode == MODE_NORMAL && mods & MOD_SUPER == 0 {
             if down {
@@ -1513,6 +1557,12 @@ impl Desktop {
             self.run_shortcut(a, mods);
             return true;
         }
+        if self.hardware_key(key, mods) {
+            return true;
+        }
+        if key == crate::compositor::KEY_CAPSLOCK || key == crate::compositor::KEY_NUMLOCK {
+            return false;
+        }
         // fixed: Super+digit goes to a desktop, with Shift sends the window there
         if mods & MOD_SUPER != 0 && mods & (MOD_CTRL | MOD_ALT) == 0 && (b'1' as u32..b'1' as u32 + self.wm.ndesktops as u32).contains(&key) {
             let n = (key - b'1' as u32) as i32;
@@ -1520,6 +1570,58 @@ impl Desktop {
             return true;
         }
         false
+    }
+
+    /// The keyboard's own media, launch and power keys (fixed, as on every desktop). Rebindable shortcuts come first,
+    /// so a user can still bind one of these keys to something else.
+    fn hardware_key(&mut self, key: u32, mods: u32) -> bool {
+        use crate::compositor::*;
+        use crate::shortcuts as sc;
+        let action = match key {
+            KEY_VOLUME_UP => sc::VOLUME_UP,
+            KEY_VOLUME_DOWN => sc::VOLUME_DOWN,
+            KEY_MUTE => sc::MUTE,
+            KEY_BRIGHTNESS_UP => sc::BRIGHTNESS_UP,
+            KEY_BRIGHTNESS_DOWN => sc::BRIGHTNESS_DOWN,
+            KEY_PRTSC => sc::SCREENSHOT,
+            KEY_SEARCH => sc::PALETTE,
+            KEY_COMPUTER => sc::OPEN_FILES,
+            KEY_CALCULATOR => { self.open(A_CALC); return true; }
+            KEY_HOMEPAGE => { self.open(A_BROWSER); return true; }
+            KEY_POWER | KEY_SLEEP => { self.power_menu(); return true; }
+            KEY_PLAY_PAUSE => { self.media_command(crate::backend::MEDIA_PLAY_PAUSE); return true; }
+            KEY_MEDIA_NEXT => { self.media_command(crate::backend::MEDIA_NEXT); return true; }
+            KEY_MEDIA_PREV => { self.media_command(crate::backend::MEDIA_PREV); return true; }
+            KEY_MEDIA_STOP => { self.media_command(crate::backend::MEDIA_STOP); return true; }
+            KEY_DELETE if mods & (MOD_CTRL | MOD_ALT) == MOD_CTRL | MOD_ALT => { self.open(A_TASKS); return true; }
+            KEY_CAPSLOCK | KEY_NUMLOCK => {
+                let on = if key == KEY_CAPSLOCK { self.caps_on = !self.caps_on; self.caps_on } else { self.num_off = !self.num_off; !self.num_off };
+                let name: &[u8] = if key == KEY_CAPSLOCK { b"Caps Lock " } else { b"Num Lock " };
+                let msg = [name, if on { b"on" } else { b"off" }].concat();
+                crate::popups::show_osd_text(&mut self.pops, &mut self.comp, &msg);
+                return false; // the key still reaches the window
+            }
+            _ => return false,
+        };
+        self.run_shortcut(action, mods);
+        true
+    }
+
+    /// Sends a play/pause, next, previous or stop to the current player and shows the media popup.
+    pub fn media_command(&mut self, cmd: i32) {
+        self.be.media_cmd(cmd);
+        self.show_media();
+    }
+    /// Re-reads what is playing and shows the media popup.
+    pub fn show_media(&mut self) {
+        crate::media::poll(&mut self.media, &self.be);
+        crate::media::show(&mut self.media, &mut self.comp);
+    }
+
+    /// Restart / Shut down, centred (Alt+F4 on the bare desktop, the power key).
+    fn power_menu(&mut self) {
+        let (x, y) = (self.comp.lw() / 2 - 90, self.comp.lh() / 2 - 60);
+        self.show_menu(crate::menu::KIND_POWER, 0, x, y, &[(PM_RESTART, b"Restart", 0), (PM_OFF, b"Shut down", 0)]);
     }
 
     /// Runs a registry action ([`crate::shortcuts`]).
@@ -1544,14 +1646,22 @@ impl Desktop {
                 if c.focus != 0 {
                     c.request_close(c.focus);
                 } else {
-                    // on the desktop itself: the power choices, as Alt+F4 on the Windows desktop
-                    let (x, y) = (c.lw() / 2 - 90, c.lh() / 2 - 60);
-                    self.show_menu(crate::menu::KIND_POWER, 0, x, y, &[(PM_RESTART, b"Restart", 0), (PM_OFF, b"Shut down", 0)]);
+                    self.power_menu(); // on the desktop itself, as Alt+F4 on the Windows desktop
                 }
             }
             sc::OPEN_FILES => self.open(A_FILES),
             sc::OPEN_SETTINGS => self.open(A_SETTINGS),
             sc::OPEN_TASKS => self.open(A_TASKS),
+            sc::OPEN_TERMINAL => self.open(A_TERM),
+            sc::OPEN_NOTEPAD => self.open(A_NOTEPAD),
+            sc::CENTER => {
+                if let Some(w) = c.get(c.focus).copied() {
+                    let mon = crate::wm::monitor_at(&self.wm, w.rect.x + w.rect.w / 2, w.rect.y + w.rect.h / 2);
+                    let a = crate::wm::monitor_work_area(&self.wm, mon);
+                    self.comp.set_rect(w.id, Rect::new(a.x + (a.w - w.rect.w) / 2, a.y + (a.h - w.rect.h) / 2, w.rect.w, w.rect.h));
+                    self.comp.damage_all();
+                }
+            }
             sc::RUN => {
                 if !self.launcher.open {
                     crate::launcher::open(&mut self.launcher);
@@ -1595,6 +1705,25 @@ impl Desktop {
                 let v = self.taskbar.volume + if a == sc::VOLUME_UP { 5 } else { -5 };
                 self.set_volume(v, false);
                 crate::popups::show_osd(&mut self.pops, &mut self.comp);
+                self.be.sound(crate::backend::SOUND_VOLUME); // hear the new level, as on Windows and macOS
+            }
+            sc::BRIGHTNESS_UP | sc::BRIGHTNESS_DOWN => {
+                let v = self.taskbar.brightness + if a == sc::BRIGHTNESS_UP { 10 } else { -10 };
+                self.set_brightness(v);
+                crate::popups::show_osd_brightness(&mut self.pops, &mut self.comp);
+            }
+            sc::MEDIA => {
+                if crate::media::shown(&self.media) {
+                    self.media.until = 0;
+                    self.media.hover = false;
+                    self.comp.damage_all();
+                } else {
+                    self.show_media();
+                }
+            }
+            sc::KEY_SHEET => {
+                self.pops.keys_open = !self.pops.keys_open;
+                self.comp.damage_all();
             }
             sc::MUTE => {
                 self.set_volume(self.taskbar.volume, !self.taskbar.muted);
@@ -1636,10 +1765,14 @@ impl Desktop {
             crate::notify::tick(&mut self.notify, now_ms as u64);
             crate::preview::tick(&mut self.taskbar, &mut self.comp);
             crate::popups::tick(&mut self.pops, &mut self.comp);
+            crate::media::tick(&mut self.media, &mut self.comp);
             crate::snaplayouts::tick(&mut self.wm, self.mx, self.my);
             if now_ms.wrapping_sub(self.tray_poll) as i32 >= 0 {
-                self.tray_poll = now_ms.wrapping_add(2000);
+                self.tray_poll = now_ms.wrapping_add(if crate::media::shown(&self.media) { 1000 } else { 2000 });
                 self.poll_tray();
+                if crate::media::poll(&mut self.media, &self.be) && crate::media::shown(&self.media) {
+                    self.comp.damage_logical(crate::media::rect(&self.comp)); // the position moves on
+                }
             }
         }
         match self.mode {
@@ -1670,6 +1803,12 @@ impl Desktop {
         // The Store animates an install; keep its window repainting until the transaction ends.
         if self.aw[A_STORE].is_open() && !self.app[A_STORE].is_null() && unsafe { crate::apps::store::loos_store_busy(self.app[A_STORE]) } {
             self.aw[A_STORE].dirty = true;
+        }
+        // Real processes and sockets change on their own; re-read once a second while the Task Manager is open.
+        if self.mode == MODE_NORMAL && self.aw[A_TASKS].is_open() && !self.app[A_TASKS].is_null() && now_ms.wrapping_sub(self.tm_poll) as i32 >= 0 {
+            self.tm_poll = now_ms.wrapping_add(1000);
+            crate::taskmon::refresh(&mut self.tasks);
+            self.aw[A_TASKS].dirty = true;
         }
         for i in 0..NAPPS {
             if self.aw[i].is_open() {
@@ -1729,12 +1868,14 @@ impl Desktop {
         self.comp.render(&mut self.fb);
         let r = clip_to_fb(r, &self.fb);
         crate::look::night_tint(&mut self.fb, r, self.night);
+        crate::look::dim(&mut self.fb, r, self.taskbar.brightness);
         r
     }
     pub fn render_all(&mut self) {
         self.comp.render_full(&mut self.fb);
         let all = Rect::new(0, 0, self.fb.w, self.fb.h);
         crate::look::night_tint(&mut self.fb, all, self.night);
+        crate::look::dim(&mut self.fb, all, self.taskbar.brightness);
     }
 
     /// Re-reads the behaviour keys (`wm.*`, `ui.night`, ...) when Settings reports a change.
@@ -1751,6 +1892,11 @@ impl Desktop {
         let night = crate::look::apply_behavior(&self.be, &mut self.wm, &mut self.comp, &mut self.taskbar);
         if night != self.night {
             self.night = night;
+            self.comp.damage_all();
+        }
+        let b = crate::config::int(&self.be, "display.brightness").clamp(10, 100);
+        if b != self.taskbar.brightness {
+            self.taskbar.brightness = b;
             self.comp.damage_all();
         }
     }
@@ -1978,6 +2124,24 @@ pub unsafe extern "C" fn desktop_login_done(d: *const Desktop, user_out: *mut c_
         }
     }
     true
+}
+/// The sound card: its name for the tray, its level setter (called now with the saved level, then on every change)
+/// and the volume-change chime.
+#[no_mangle]
+pub unsafe extern "C" fn desktop_set_audio(d: *mut Desktop, device: *const c_char, set: Option<unsafe extern "C" fn(i32, bool)>, chime: Option<unsafe extern "C" fn()>) {
+    let Some(d) = (unsafe { d.as_mut() }) else { return };
+    let Some(m) = d.mem.as_mut() else { return };
+    let mut a = crate::backend::AudioState { volume: d.taskbar.volume, muted: d.taskbar.muted, device: [0; 48] };
+    let name = unsafe { crate::ffi::c_bytes(device) };
+    let n = name.len().min(47);
+    a.device[..n].copy_from_slice(&name[..n]);
+    m.audio = Some(a);
+    m.audio_set_hook = set;
+    m.chime_hook = chime;
+    if let Some(f) = set {
+        unsafe { f(a.volume, a.muted) }; // the card starts at the level the user left
+    }
+    d.poll_tray();
 }
 /// Sets the real size of the installed system partition (volume 0 in the file manager).
 #[no_mangle]

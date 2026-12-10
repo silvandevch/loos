@@ -53,8 +53,15 @@ pub const SCREENSHOT: usize = 28;
 pub const QUICK_SETTINGS: usize = 29;
 pub const TALL: usize = 30;
 pub const DND: usize = 31;
+pub const CENTER: usize = 32;
+pub const OPEN_TERMINAL: usize = 33;
+pub const OPEN_NOTEPAD: usize = 34;
+pub const BRIGHTNESS_UP: usize = 35;
+pub const BRIGHTNESS_DOWN: usize = 36;
+pub const KEY_SHEET: usize = 37;
+pub const MEDIA: usize = 38;
 
-pub const ACTIONS: [Action; 32] = [
+pub const ACTIONS: [Action; 39] = [
     Action { id: "start", label: "Open or close Start", default: "Super" },
     Action { id: "palette", label: "Search apps, files and settings", default: "Ctrl+Space" },
     Action { id: "switch", label: "Switch windows, most recent first", default: "Alt+Tab" },
@@ -87,10 +94,31 @@ pub const ACTIONS: [Action; 32] = [
     Action { id: "quick_settings", label: "Quick Settings", default: "Super+A" },
     Action { id: "tall", label: "Stretch the window to the full screen height", default: "Super+Shift+Up" },
     Action { id: "dnd", label: "Do not disturb on or off", default: "Ctrl+Super+N" },
+    Action { id: "center", label: "Center the window on its screen", default: "Super+C" },
+    Action { id: "terminal", label: "Open LoCmd", default: "Ctrl+Alt+T" },
+    Action { id: "notepad", label: "Open Notepad", default: "Ctrl+Alt+N" },
+    Action { id: "brightness_up", label: "Brightness up", default: "Ctrl+Super+PgUp" },
+    Action { id: "brightness_down", label: "Brightness down", default: "Ctrl+Super+PgDn" },
+    Action { id: "key_sheet", label: "Show all keyboard shortcuts", default: "Super+/" },
+    Action { id: "media", label: "What is playing: the media controls", default: "Ctrl+Super+P" },
 ];
 
 /// Fixed shortcuts (not rebindable), for the Behavior page.
-pub const FIXED: [(&str, &str); 3] = [("Super+1 .. 8", "Go to desktop 1 .. 8"), ("Super+Shift+1 .. 8", "Send the window to desktop 1 .. 8"), ("Super+N", "Notifications")];
+pub const FIXED: [(&str, &str); 13] = [
+    ("Super+1 .. 8", "Go to desktop 1 .. 8"),
+    ("Super+Shift+1 .. 8", "Send the window to desktop 1 .. 8"),
+    ("Super+N", "Notifications"),
+    ("Volume keys, Mute", "Volume up / down, mute"),
+    ("Brightness keys", "Brightness up / down"),
+    ("Play/Pause, Next, Previous, Stop", "Control what is playing"),
+    ("Print Screen", "Screenshot"),
+    ("Search key", "Search apps, files and settings"),
+    ("My Computer, Calculator, Home keys", "Open Files, Calculator, Browser"),
+    ("Power, Sleep keys", "Restart or Shut down"),
+    ("Ctrl+Alt+Delete", "Task Manager"),
+    ("Caps Lock, Num Lock", "Show whether they are on"),
+    ("Menu key, Shift+F10", "The item menu in Files"),
+];
 
 /// A key with its modifiers (`MOD_*` among Shift, Ctrl, Alt, Super). A bare `Super` is `KEY_SUPER` with no mods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +237,18 @@ pub fn check(v: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn action_constants_name_their_entries() {
+        for (i, id) in [
+            (START, "start"), (CLOSE, "close"), (VOLUME_UP, "volume_up"), (MUTE, "mute"), (SCREENSHOT, "screenshot"),
+            (DND, "dnd"), (CENTER, "center"), (OPEN_TERMINAL, "terminal"), (OPEN_NOTEPAD, "notepad"),
+            (BRIGHTNESS_UP, "brightness_up"), (BRIGHTNESS_DOWN, "brightness_down"), (KEY_SHEET, "key_sheet"), (MEDIA, "media"),
+        ] {
+            assert_eq!(ACTIONS[i].id, id);
+        }
+    }
+
     use super::*;
 
     #[test]

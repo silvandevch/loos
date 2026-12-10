@@ -4,6 +4,7 @@ use crate::route::{prefix_match, Route, RouteTable};
 use crate::tcp::{self, Seg, State, Tcb};
 use crate::wire::*;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -52,6 +53,21 @@ struct TcpSock {
     listen_port: Option<u16>,
     parent: Option<usize>,
     accepted: bool,
+}
+
+/// One live socket for status reports.
+#[derive(Clone, Debug)]
+pub struct ConnInfo {
+    /// "TCP" or "UDP".
+    pub proto: &'static str,
+    /// Remote address as text; "-" for listening / unconnected sockets.
+    pub remote: String,
+    /// Remote port; 0 for listening / unconnected sockets.
+    pub port: u16,
+    /// Socket state ("Listen", "Established", "Open", ...).
+    pub state: &'static str,
+    /// Local port.
+    pub local_port: u16,
 }
 
 /// The network stack. Drive it with [`Stack::rx`], [`Stack::poll`] and [`Stack::pop_tx`].
@@ -650,6 +666,40 @@ impl Stack {
         self.sock(h)?.close();
         self.pump();
         Ok(())
+    }
+
+    /// Every live socket (TCP connections and listeners, bound UDP sockets); closed TCP sockets are left out.
+    pub fn connections(&self) -> Vec<ConnInfo> {
+        fn state_name(s: State) -> &'static str {
+            match s {
+                State::Closed => "Closed",
+                State::Listen => "Listen",
+                State::SynSent => "SynSent",
+                State::SynRcvd => "SynRcvd",
+                State::Established => "Established",
+                State::FinWait1 => "FinWait1",
+                State::FinWait2 => "FinWait2",
+                State::CloseWait => "CloseWait",
+                State::Closing => "Closing",
+                State::LastAck => "LastAck",
+                State::TimeWait => "TimeWait",
+            }
+        }
+        let mut out = Vec::new();
+        for s in &self.tcp {
+            let st = s.tcb.state;
+            if st == State::Closed {
+                continue;
+            }
+            // Only listeners have no peer address yet; a SynRcvd child of a listener already has a real remote.
+            let listener = s.listen_port.is_some() && st == State::Listen;
+            let (remote, port) = if listener { (String::from("-"), 0) } else { (s.tcb.remote.0.to_string(), s.tcb.remote.1) };
+            out.push(ConnInfo { proto: "TCP", remote, port, state: state_name(st), local_port: s.tcb.local.1 });
+        }
+        for u in self.udp.iter().flatten() {
+            out.push(ConnInfo { proto: "UDP", remote: String::from("-"), port: 0, state: "Open", local_port: u.port });
+        }
+        out
     }
 
     /// Connection state.

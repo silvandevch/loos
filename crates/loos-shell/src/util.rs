@@ -16,7 +16,7 @@ fn put(out: &mut [u8], s: &[u8]) -> usize {
     s.len()
 }
 
-fn put_u64(out: &mut [u8], mut v: u64) -> usize {
+pub(crate) fn put_u64(out: &mut [u8], mut v: u64) -> usize {
     let mut tmp = [0u8; 20];
     let mut n = 0;
     if v == 0 {

@@ -17,13 +17,50 @@ pub struct ShellBackend {
     pub user: *mut c_void,
     pub funcs: [*mut c_void; F_COUNT],
 }
-pub const F_COUNT: usize = 28;
+pub const F_COUNT: usize = 31;
 /// `audio_get(user, *mut AudioState) -> bool`: false when there is no output device.
 pub const F_AUDIO_GET: usize = 25;
 /// `audio_set(user, volume 0..=100, muted) -> bool`.
 pub const F_AUDIO_SET: usize = 26;
 /// `power_get(user, *mut PowerState) -> bool`: false when the machine has no battery.
 pub const F_POWER_GET: usize = 27;
+/// `media_get(user, *mut MediaState) -> bool`: false when nothing has a media session (no player is open).
+pub const F_MEDIA_GET: usize = 28;
+/// `media_cmd(user, MEDIA_*) -> bool`: play/pause, next, previous, stop for the current session.
+pub const F_MEDIA_CMD: usize = 29;
+
+/// `sound(user, SOUND_*)`: a short system sound on the output, if there is one.
+pub const F_SOUND: usize = 30;
+/// The volume-change chime.
+pub const SOUND_VOLUME: i32 = 1;
+
+pub const MEDIA_PLAY_PAUSE: i32 = 1;
+pub const MEDIA_NEXT: i32 = 2;
+pub const MEDIA_PREV: i32 = 3;
+pub const MEDIA_STOP: i32 = 4;
+
+/// What is playing: the current media session of whichever player has one (all-zero: nothing).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaState {
+    pub playing: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    /// NUL-terminated.
+    pub title: [u8; 64],
+    pub artist: [u8; 64],
+    /// The player ("LoOS Music", "Firefox").
+    pub app: [u8; 32],
+    /// Position and length in seconds; length -1 when unknown (a stream).
+    pub pos_s: i32,
+    pub len_s: i32,
+}
+impl MediaState {
+    pub const EMPTY: Self = Self { playing: false, can_prev: false, can_next: false, title: [0; 64], artist: [0; 64], app: [0; 32], pos_s: 0, len_s: -1 };
+}
+type MediaGet = unsafe extern "C" fn(*mut c_void, *mut MediaState) -> bool;
+type MediaCmd = unsafe extern "C" fn(*mut c_void, i32) -> bool;
+type Sound = unsafe extern "C" fn(*mut c_void, i32);
 
 /// The default audio output.
 #[repr(C)]
@@ -67,6 +104,22 @@ impl ShellBackend {
             // SAFETY: the backend installs the C function pointer with this exact signature.
             Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
+    }
+    pub fn media_get(&self) -> Option<MediaState> {
+        let f = self.func::<MediaGet>(F_MEDIA_GET)?;
+        let mut s = MediaState::EMPTY;
+        // SAFETY: backend contract: fills `s` and says whether there is a session.
+        unsafe { f(self.user, &mut s) }.then_some(s)
+    }
+    pub fn sound(&self, which: i32) {
+        if let Some(f) = self.func::<Sound>(F_SOUND) {
+            // SAFETY: backend contract.
+            unsafe { f(self.user, which) }
+        }
+    }
+    pub fn media_cmd(&self, cmd: i32) -> bool {
+        // SAFETY: backend contract.
+        self.func::<MediaCmd>(F_MEDIA_CMD).is_some_and(|f| unsafe { f(self.user, cmd) })
     }
     pub fn audio_get(&self) -> Option<AudioState> {
         let f = self.func::<AudioGet>(F_AUDIO_GET)?;

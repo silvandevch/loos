@@ -97,6 +97,7 @@ pub const KEYS: &[Key] = &[
     k("taskbar.pins", Kind::Text(95), "files,loos-browser.exe,loos-store.exe", "Taskbar button menu: Pin / Unpin", "Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`, `loos-store.exe`) or program paths (`/programs/usr/bin/kcalc`)."),
     // ---- window manager
     k("audio.volume", Kind::Int(0, 100), "50", "Quick Settings, keys.volume_up/down", "Output volume (%). Kept while there is no audio device."),
+    k("display.brightness", Kind::Int(10, 100), "100", "Quick Settings, keys.brightness_up/down", "Screen brightness (%). The shell dims what it draws, so it works on every display."),
     k("audio.muted", Kind::Bool, "0", "Quick Settings, keys.mute", "Output muted."),
     k("desktop.icons", Kind::Bool, "1", "Desktop menu, Start (Toggle desktop icons)", "Show icons on the desktop: Files, Home, then the desktop folder's entries."),
     k("desktop.icon_size", Kind::Int(0, 2), "1", "Desktop menu", "Desktop icon size: 0 small, 1 medium, 2 large."),

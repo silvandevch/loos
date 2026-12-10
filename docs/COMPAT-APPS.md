@@ -17,6 +17,7 @@ This registry tracks the application ports and their LoOS runtime status.
 | LoCmd | NT command processor, extended for LoOS | `apps/loos-cmd/` | no | ☐ | Linux MinGW-w64 build; network clients/probes removed |
 | LoNotepad | Windows 11 | `apps/loos-notepad/` | no | ◐ | Linux MinGW-w64 build. Boots in QEMU (`boot/gui_test.sh`): window, menu bar + drop-downs, Edit control, typing, File>Open (`shots/notepad_open.png`) and Save As (`shots/notepad_save.png`) against the in-memory guest volume. Missing: real dialog UI (open/save answer from `loos.gui.open/save=`), clipboard, printing, persistence to disk |
 | LoTaskMgr | Windows 7 / early 10 | `apps/loos-taskmgr/` | no | ☐ | Linux MinGW-w64 build; online lookups and unsupported shell/firewall actions removed |
+| CircleCraft | LoOS native game | `apps/circlecraft/` | no | ☐ | Linux MinGW-w64 build (`CircleCraft.exe`); 3D circle-block sandbox on the OpenGL 1.x subset (immediate mode + depth, no textures/lighting) |
 
 Columns:
 - **Origin (era):** which Windows version the app came from (drives the

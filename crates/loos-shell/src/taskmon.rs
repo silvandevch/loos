@@ -4,7 +4,7 @@
 use crate::backend::{NetConn, PsProc, ShellBackend};
 use crate::compositor::KEY_ESC;
 use crate::draw::Rect;
-use crate::ffi::{self, Fb};
+use crate::ffi;
 use crate::ui::{self, UiCtx};
 use crate::util;
 use core::ffi::c_void;
@@ -16,6 +16,15 @@ pub const TM_SORT_CPU: i32 = 2;
 pub const TM_SORT_MEM: i32 = 3;
 pub const TM_SORT_THREADS: i32 = 4;
 pub const TM_SORT_SOCKETS: i32 = 5;
+
+/// `PsProc.cpu_x10` when per-process CPU time cannot be measured (rendered `n/a`, not counted).
+pub const CPU_UNKNOWN: u32 = u32::MAX;
+/// `PsProc.io_read` / `PsProc.io_write` when disk I/O per process cannot be measured.
+pub const IO_UNKNOWN: u64 = u64::MAX;
+/// `PsProc.handles` when the number of open handles cannot be measured.
+pub const HANDLES_UNKNOWN: u32 = u32::MAX;
+/// `PsProc.mem` when per-process memory cannot be measured.
+pub const MEM_UNKNOWN: u64 = u64::MAX;
 
 #[repr(C)]
 pub struct ShellTaskmon {
@@ -40,16 +49,36 @@ pub struct ShellTaskmon {
     pub total_cpu_x10: u32,
     pub total_mem: u64,
     pub total_sockets: u32,
+    /// Real total kernel-allocator memory when the host provides it; 0 means unknown.
+    pub mem_total: u64,
+    /// Real recent memory-pressure samples (percent of `mem_total`); newest last. Empty until a real total is known.
+    pub mem_history: [u32; 32],
+    pub mem_history_n: u32,
 }
 
-const EMPTY_PROC: PsProc = PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0 };
+const EMPTY_PROC: PsProc = PsProc {
+    pid: 0,
+    ppid: 0,
+    name: [0; 32],
+    threads: 0,
+    handles: 0,
+    sockets: 0,
+    mem: 0,
+    cpu_x10: 0,
+    io_read: 0,
+    io_write: 0,
+};
 
 fn bytes0(a: &[u8]) -> &[u8] {
     let n = a.iter().position(|&b| b == 0).unwrap_or(a.len());
     &a[..n]
 }
 fn lc(c: u8) -> u8 {
-    if c.is_ascii_uppercase() { c + 32 } else { c }
+    if c.is_ascii_uppercase() {
+        c + 32
+    } else {
+        c
+    }
 }
 fn ci_cmp(a: &[u8], b: &[u8]) -> i32 {
     let n = a.len().min(b.len());
@@ -59,7 +88,13 @@ fn ci_cmp(a: &[u8], b: &[u8]) -> i32 {
             return x as i32 - y as i32;
         }
     }
-    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+    if a.len() == b.len() {
+        0
+    } else if a.len() < b.len() {
+        -1
+    } else {
+        1
+    }
 }
 fn ci_contains(h: &[u8], n: &[u8]) -> bool {
     if n.is_empty() {
@@ -78,17 +113,55 @@ fn ci_contains(h: &[u8], n: &[u8]) -> bool {
 
 fn cmp_proc(t: &ShellTaskmon, a: &PsProc, b: &PsProc) -> i32 {
     let mut c = match t.sort {
-        TM_SORT_PID => if a.pid < b.pid { -1 } else { (a.pid > b.pid) as i32 },
-        TM_SORT_CPU => if a.cpu_x10 < b.cpu_x10 { -1 } else { (a.cpu_x10 > b.cpu_x10) as i32 },
-        TM_SORT_MEM => if a.mem < b.mem { -1 } else { (a.mem > b.mem) as i32 },
-        TM_SORT_THREADS => if a.threads < b.threads { -1 } else { (a.threads > b.threads) as i32 },
-        TM_SORT_SOCKETS => if a.sockets < b.sockets { -1 } else { (a.sockets > b.sockets) as i32 },
+        TM_SORT_PID => {
+            if a.pid < b.pid {
+                -1
+            } else {
+                (a.pid > b.pid) as i32
+            }
+        }
+        TM_SORT_CPU => {
+            if a.cpu_x10 < b.cpu_x10 {
+                -1
+            } else {
+                (a.cpu_x10 > b.cpu_x10) as i32
+            }
+        }
+        TM_SORT_MEM => {
+            if a.mem < b.mem {
+                -1
+            } else {
+                (a.mem > b.mem) as i32
+            }
+        }
+        TM_SORT_THREADS => {
+            if a.threads < b.threads {
+                -1
+            } else {
+                (a.threads > b.threads) as i32
+            }
+        }
+        TM_SORT_SOCKETS => {
+            if a.sockets < b.sockets {
+                -1
+            } else {
+                (a.sockets > b.sockets) as i32
+            }
+        }
         _ => ci_cmp(bytes0(&a.name), bytes0(&b.name)),
     };
     if c == 0 {
-        c = if a.pid < b.pid { -1 } else { (a.pid > b.pid) as i32 };
+        c = if a.pid < b.pid {
+            -1
+        } else {
+            (a.pid > b.pid) as i32
+        };
     }
-    if t.desc { -c } else { c }
+    if t.desc {
+        -c
+    } else {
+        c
+    }
 }
 
 fn visible(t: &ShellTaskmon, i: usize) -> bool {
@@ -207,9 +280,25 @@ pub fn refresh(t: &mut ShellTaskmon) {
             }
         }
         t.p[i].sockets = s;
-        t.total_cpu_x10 += t.p[i].cpu_x10;
-        t.total_mem += t.p[i].mem;
+        if t.p[i].cpu_x10 != CPU_UNKNOWN {
+            t.total_cpu_x10 += t.p[i].cpu_x10;
+        }
+        if t.p[i].mem != MEM_UNKNOWN {
+            t.total_mem += t.p[i].mem;
+        }
         t.total_sockets += s;
+    }
+    // Real memory history, sampled once per refresh; percentage only when a real total is known.
+    if t.mem_total != 0 {
+        let pct = (t.total_mem.saturating_mul(100) / t.mem_total).min(100) as u32;
+        if (t.mem_history_n as usize) < t.mem_history.len() {
+            t.mem_history[t.mem_history_n as usize] = pct;
+            t.mem_history_n += 1;
+        } else {
+            t.mem_history.copy_within(1.., 0);
+            let last = t.mem_history.len() - 1;
+            t.mem_history[last] = pct;
+        }
     }
     build_view(t);
 }
@@ -236,6 +325,9 @@ pub fn init(t: &mut ShellTaskmon, be: *const ShellBackend) {
     t.total_cpu_x10 = 0;
     t.total_mem = 0;
     t.total_sockets = 0;
+    t.mem_total = 0;
+    t.mem_history = [0; 32];
+    t.mem_history_n = 0;
     refresh(t);
 }
 
@@ -271,27 +363,73 @@ pub fn kill_selected(t: &mut ShellTaskmon) -> bool {
     if !be.ps_kill(pid) {
         let mut b = [0u8; 96];
         let mut k = 0;
-        for &c in b"Cannot end " { b[k] = c; k += 1; }
-        for &c in bytes0(&name) { b[k] = c; k += 1; }
-        for &c in b" (" { b[k] = c; k += 1; }
-        let mut tmp = [0u8; 12]; let mut d = 0; let mut v = pid;
-        if v == 0 { tmp[0] = b'0'; d = 1; }
-        while v != 0 { tmp[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
-        for i in (0..d).rev() { b[k] = tmp[i]; k += 1; }
-        for &c in b"): protected or already gone" { b[k] = c; k += 1; }
+        for &c in b"Cannot end " {
+            b[k] = c;
+            k += 1;
+        }
+        for &c in bytes0(&name) {
+            b[k] = c;
+            k += 1;
+        }
+        for &c in b" (" {
+            b[k] = c;
+            k += 1;
+        }
+        let mut tmp = [0u8; 12];
+        let mut d = 0;
+        let mut v = pid;
+        if v == 0 {
+            tmp[0] = b'0';
+            d = 1;
+        }
+        while v != 0 {
+            tmp[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+        }
+        for i in (0..d).rev() {
+            b[k] = tmp[i];
+            k += 1;
+        }
+        for &c in b"): protected or already gone" {
+            b[k] = c;
+            k += 1;
+        }
         put(&mut t.status, &b[..k]);
         return false;
     }
     let mut b = [0u8; 96];
     let mut k = 0;
-    for &c in b"Ended " { b[k] = c; k += 1; }
-    for &c in bytes0(&name) { b[k] = c; k += 1; }
-    for &c in b" (" { b[k] = c; k += 1; }
-    let mut tmp = [0u8; 12]; let mut d = 0; let mut v = pid;
-    if v == 0 { tmp[0] = b'0'; d = 1; }
-    while v != 0 { tmp[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
-    for i in (0..d).rev() { b[k] = tmp[i]; k += 1; }
-    b[k] = b')'; k += 1;
+    for &c in b"Ended " {
+        b[k] = c;
+        k += 1;
+    }
+    for &c in bytes0(&name) {
+        b[k] = c;
+        k += 1;
+    }
+    for &c in b" (" {
+        b[k] = c;
+        k += 1;
+    }
+    let mut tmp = [0u8; 12];
+    let mut d = 0;
+    let mut v = pid;
+    if v == 0 {
+        tmp[0] = b'0';
+        d = 1;
+    }
+    while v != 0 {
+        tmp[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+    }
+    for i in (0..d).rev() {
+        b[k] = tmp[i];
+        k += 1;
+    }
+    b[k] = b')';
+    k += 1;
     put(&mut t.status, &b[..k]);
     refresh(t);
     true
@@ -300,7 +438,9 @@ pub fn kill_selected(t: &mut ShellTaskmon) -> bool {
 pub fn proc_sockets(t: &ShellTaskmon, pid: u32, out: &mut [NetConn]) -> i32 {
     let mut n = 0;
     for i in 0..t.nconns as usize {
-        if n >= out.len() { break; }
+        if n >= out.len() {
+            break;
+        }
         if t.conns[i].pid == pid {
             out[n] = t.conns[i];
             n += 1;
@@ -312,86 +452,256 @@ pub fn proc_sockets(t: &ShellTaskmon, pid: u32, out: &mut [NetConn]) -> i32 {
 fn num_str(out: &mut [u8], mut v: u32) {
     let mut tmp = [0u8; 12];
     let mut n = 0;
-    if v == 0 { tmp[0] = b'0'; n = 1; }
-    while v != 0 { tmp[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
-    for i in (0..n).rev() { out[n - 1 - i] = tmp[i]; }
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while v != 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    for i in (0..n).rev() {
+        out[n - 1 - i] = tmp[i];
+    }
     out[n] = 0;
 }
 
-/// Right edges (from the row's right side) of the PID, CPU, Memory, Threads and Sockets columns
-/// in a row `w` px wide, and how many of them show: the rightmost go first so the name keeps 170 px.
-fn columns(w: i32) -> ([i32; 5], usize) {
-    const FULL: [i32; 5] = [400, 320, 220, 130, 20];
-    let mut k = 5;
-    while k > 1 && w - (FULL[0] - FULL[k - 1] + 20) - 70 < 190 {
-        k -= 1;
-    }
-    let shift = FULL[k - 1] - 20;
-    let mut e = [0; 5];
-    for i in 0..k {
-        e[i] = FULL[i] - shift;
-    }
-    (e, k)
+// ---------------------------------------------------------------- cyberpunk dashboard rendering
+
+const TM_BG: u32 = 0xFF0D_0D0D;
+const TM_PANEL: u32 = 0xFF1A_1A1A;
+const TM_PANEL_ALT: u32 = 0xFF16_1616;
+const TM_BORDER: u32 = 0xFF2A_2A2A;
+const TM_TEXT: u32 = 0xFFE0_E0E0;
+const TM_DIM: u32 = 0xFF88_8888;
+const TM_CPU: u32 = 0xFF39_FF88;
+const TM_MEM: u32 = 0xFFA8_55F7;
+const TM_GPU: u32 = 0xFFF9_7316;
+const TM_DISK: u32 = 0xFF3B_82F6;
+const TM_DANGER: u32 = 0xFFFF_4D4D;
+const TM_SELECTED: u32 = 0xFF0F_2A1B;
+const NA: &[u8] = b"n/a";
+
+fn draw(u: &mut UiCtx, x: i32, y: i32, s: &[u8], c: u32, size: i32, bold: bool) {
+    let mut b = [0u8; 192];
+    put(&mut b, bytes0(s));
+    let face = if bold {
+        core::ptr::addr_of!(crate::font_data::loos_font_semibold)
+    } else {
+        core::ptr::addr_of!(crate::font_data::loos_font_regular)
+    };
+    // SAFETY: b is NUL-terminated; u is a live frame context.
+    unsafe {
+        ffi::fb_text_ex(
+            u.fb,
+            u.clip,
+            x,
+            y,
+            b.as_ptr() as *const core::ffi::c_char,
+            c,
+            crate::font::ShellFont { face, size },
+        )
+    };
 }
 
-unsafe extern "C" fn row_proc(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
-    let (Some(u), Some(t)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellTaskmon).as_mut() }) else { return };
-    let p = t.p[t.view[i as usize] as usize];
-    let th = unsafe { &*u.theme };
-    let tc = th.text;
-    let dc = th.text_dim;
-    let indent = t.depth[i as usize] * 16;
-    if t.tree && t.filter[0] == 0 {
-        let mut has_kids = false;
-        for k in 0..t.n as usize {
-            if t.p[k].ppid == p.pid && t.p[k].pid != p.pid {
-                has_kids = true;
-            }
-        }
-        unsafe {
-            if indent != 0 {
-                // elbow from the parent's column into this row
-                let ex = row.x + indent - 10;
-                ffi::fb_fill(user_of(u), u.clip, Rect::new(ex, row.y, 1, 11), th.border);
-                ffi::fb_fill(user_of(u), u.clip, Rect::new(ex, row.y + 10, 9, 1), th.border);
-            }
-            if has_kids {
-                // disclosure caret pointing down: rows of 7, 5, 3, 1 px
-                for k in 0..4 {
-                    ffi::fb_fill(user_of(u), u.clip, Rect::new(row.x + indent + 3 + k, row.y + 8 + k, 7 - 2 * k, 1), th.text_dim);
-                }
-            }
-        }
-    }
-    ui::label(u, row.x + 14 + indent, row.y + 3, bytes0(&p.name), tc);
-    let (e, k) = columns(row.w);
-    for col in 0..k {
-        let mut c = [0u8; 24];
-        let mut col_c = dc;
-        match col {
-            0 => num_str(&mut c, p.pid),
-            1 => {
-                util::pct10(p.cpu_x10, &mut c);
-                if p.cpu_x10 >= 500 { col_c = th.danger; }
-            }
-            2 => util::size(p.mem, &mut c),
-            3 => num_str(&mut c, p.threads),
-            _ => {
-                num_str(&mut c, p.sockets);
-                if p.sockets != 0 { col_c = th.warning; }
-            }
-        }
-        ui::label_right(u, row.x + row.w - e[col], row.y + 3, bytes0(&c), col_c);
+fn text_w(s: &[u8], size: i32, bold: bool) -> i32 {
+    if bold {
+        crate::text::width(&crate::font_data::semibold(), size, bytes0(s))
+    } else {
+        crate::text::width(&crate::font_data::regular(), size, bytes0(s))
     }
 }
 
-fn user_of(u: &UiCtx) -> *mut Fb {
-    u.fb
+fn draw_fit(u: &mut UiCtx, x: i32, y: i32, w: i32, s: &[u8], c: u32, size: i32, bold: bool) {
+    if w <= 0 {
+        return;
+    }
+    let mut out = [0u8; 192];
+    let font = if bold {
+        crate::font_data::semibold()
+    } else {
+        crate::font_data::regular()
+    };
+    crate::text::ellipsize(&mut out, bytes0(s), w, &font, size);
+    draw(u, x, y, bytes0(&out), c, size, bold);
+}
+
+fn fill(u: &mut UiCtx, r: Rect, c: u32) {
+    if !r.is_empty() {
+        unsafe { ffi::fb_fill(u.fb, u.clip, r, c) }
+    }
+}
+fn fill_round(u: &mut UiCtx, r: Rect, rad: i32, c: u32) {
+    if !r.is_empty() {
+        unsafe { ffi::fb_fill_round(u.fb, u.clip, r, rad, c) }
+    }
+}
+fn frame_round(u: &mut UiCtx, r: Rect, c: u32) {
+    if !r.is_empty() {
+        unsafe { ffi::fb_frame(u.fb, u.clip, r, c) }
+    }
+}
+fn panel(u: &mut UiCtx, r: Rect, border: u32) {
+    fill_round(u, r, 8, TM_PANEL);
+    frame_round(u, r, border);
+}
+fn hline(u: &mut UiCtx, x: i32, y: i32, len: i32, c: u32) {
+    unsafe { ffi::fb_hline(u.fb, u.clip, x, y, len, c) }
+}
+fn vline(u: &mut UiCtx, x: i32, y: i32, len: i32, c: u32) {
+    unsafe { ffi::fb_vline(u.fb, u.clip, x, y, len, c) }
+}
+
+fn pill(u: &mut UiCtx, r: Rect, pct: i32, c: u32, known: bool) {
+    if r.is_empty() {
+        return;
+    }
+    fill_round(u, r, r.h / 2, 0xFF24_2424);
+    if known {
+        let k = pct.clamp(0, 100);
+        if k > 0 {
+            fill_round(
+                u,
+                Rect::new(r.x, r.y, (r.w * k / 100).max(1), r.h),
+                r.h / 2,
+                c,
+            );
+        }
+    }
+}
+
+fn append(dst: &mut [u8], src: &[u8]) {
+    let k = dst
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(dst.len().saturating_sub(1));
+    let room = dst.len().saturating_sub(1 + k);
+    let n = src.len().min(room);
+    dst[k..k + n].copy_from_slice(&src[..n]);
+    dst[k + n] = 0;
+}
+
+fn proc_cols(w: i32) -> [i32; 6] {
+    let pid = 52;
+    let cpu = if w > 620 { 78 } else { 62 };
+    let mem = if w > 620 { 82 } else { 68 };
+    let gpu = if w > 760 { 66 } else { 54 };
+    let disk = if w > 760 { 66 } else { 54 };
+    let app = (w - pid - cpu - mem - gpu - disk).max(100);
+    [app, cpu, mem, gpu, disk, pid]
+}
+
+fn metric_cell(u: &mut UiCtx, r: Rect, value: &[u8], pct: i32, known: bool, c: u32) {
+    if r.is_empty() {
+        return;
+    }
+    let vy = if r.h >= 30 { r.y + 4 } else { r.y + 3 };
+    draw_fit(
+        u,
+        r.x + 5,
+        vy,
+        r.w - 10,
+        value,
+        if known { TM_TEXT } else { TM_DIM },
+        12,
+        true,
+    );
+    if r.h >= 28 {
+        pill(
+            u,
+            Rect::new(r.x + 5, r.y + r.h - 10, (r.w - 10).max(1), 4),
+            pct,
+            c,
+            known,
+        );
+    }
+}
+
+fn render_spark(u: &mut UiCtx, r: Rect, samples: &[u32], n: u32, c: u32) {
+    if r.is_empty() {
+        return;
+    }
+    let n = (n as usize).min(samples.len());
+    if n == 0 {
+        let tw = text_w(NA, 11, false);
+        draw(
+            u,
+            r.x + (r.w - tw) / 2,
+            r.y + r.h / 2 - 5,
+            NA,
+            TM_DIM,
+            11,
+            false,
+        );
+        return;
+    }
+    let count = n.min(24);
+    let skip = n - count;
+    hline(u, r.x, r.y + r.h - 1, r.w, 0xFF24_2424);
+    hline(u, r.x, r.y + r.h / 2, r.w, 0xFF20_2020);
+    let col_w = (r.w / count as i32).max(1);
+    let gap = if col_w > 3 { 1 } else { 0 };
+    for i in 0..count {
+        let v = samples[skip + i].min(100);
+        let bh = (r.h * v as i32 / 100).max(if v > 0 { 1 } else { 0 });
+        if bh > 0 {
+            fill(
+                u,
+                Rect::new(
+                    r.x + i as i32 * col_w,
+                    r.y + r.h - bh,
+                    (col_w - gap).max(1),
+                    bh,
+                ),
+                c,
+            );
+        }
+    }
+}
+
+fn render_metric(
+    u: &mut UiCtx,
+    r: Rect,
+    name: &[u8],
+    value: &[u8],
+    accent: u32,
+    chart: i32,
+    samples: &[u32],
+    samples_n: u32,
+) {
+    panel(u, r, TM_BORDER);
+    fill_round(u, Rect::new(r.x + 14, r.y + 13, 22, 22), 11, 0xFF24_2424);
+    let icon = match chart {
+        1 => b"C".as_slice(),
+        2 => b"M".as_slice(),
+        3 => b"G".as_slice(),
+        _ => b"D".as_slice(),
+    };
+    let tw = text_w(icon, 11, true);
+    draw(u, r.x + 25 - tw / 2, r.y + 17, icon, accent, 11, true);
+    draw(u, r.x + 43, r.y + 17, name, TM_DIM, 12, false);
+    let value_size = if r.w > 190 { 23 } else { 19 };
+    draw_fit(
+        u,
+        r.x + 14,
+        r.y + 39,
+        r.w - 28,
+        value,
+        TM_TEXT,
+        value_size,
+        true,
+    );
+    let chart_r = Rect::new(r.x + 14, r.y + r.h - 27, r.w - 28, 17);
+    if chart == 2 {
+        render_spark(u, chart_r, samples, samples_n, accent);
+    } else {
+        render_spark(u, chart_r, &[], 0, accent);
+    }
 }
 
 pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
-    let th = unsafe { *u.theme };
-    ui::clear(u, th.surface);
+    fill(u, Rect::new(0, 0, w, h), TM_BG);
     let modal = t.confirm_kill;
     let mut parked = [crate::ui::KeyInput::EMPTY; crate::ui::UI_KEYQ];
     let mut np = 0;
@@ -407,146 +717,654 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         u.released = false;
         u.wheel = 0;
     }
-    // Summary: dim caption, bright value, pairs that do not fit before the Tree toggle are dropped.
-    let mut c0 = [0u8; 12];
-    let mut c1 = [0u8; 16];
-    let mut c2 = [0u8; 24];
-    let mut c3 = [0u8; 12];
-    num_str(&mut c0, t.n.max(0) as u32);
-    util::pct10(t.total_cpu_x10.min(1000), &mut c1);
-    util::size(t.total_mem, &mut c2);
-    num_str(&mut c3, t.total_sockets);
-    let fw = |s: &[u8]| crate::text::width(&crate::font_data::regular(), 14, s);
-    let mut x = 12;
-    for (cap, val) in [(&b"Processes"[..], bytes0(&c0)), (b"CPU", bytes0(&c1)), (b"Memory", bytes0(&c2)), (b"Sockets", bytes0(&c3))] {
-        let end = x + fw(cap) + 6 + fw(val);
-        if end > w - 372 {
-            break;
-        }
-        ui::label(u, x, 12, cap, th.text_dim);
-        ui::label(u, x + fw(cap) + 6, 12, val, th.text);
-        x = end + 22;
-    }
-    let tree_before = t.tree;
-    ui::toggle(u, Rect::new(w - 360, 8, 150, 26), b"Tree", &mut t.tree);
-    if tree_before != t.tree {
-        build_view(t);
-    }
+
+    let pad = 16;
+    let top = 50;
+    // ---- top bar
+    hline(u, 0, top - 1, w, TM_BORDER);
+    fill_round(u, Rect::new(pad, 11, 28, 28), 7, 0xFF12_2A1E);
+    // stylized pulse, not a copied product logo
+    hline(u, pad + 5, 26, 4, TM_CPU);
+    hline(u, pad + 9, 21, 4, TM_CPU);
+    hline(u, pad + 13, 27, 4, TM_CPU);
+    hline(u, pad + 17, 16, 4, TM_CPU);
+    hline(u, pad + 21, 24, 4, TM_CPU);
+    draw(u, pad + 38, 18, b"LOOS TASK MANAGER", TM_TEXT, 14, true);
+    vline(u, pad + 154, 16, 18, TM_BORDER);
+    draw(u, pad + 164, 20, b"Kernel / System", TM_DIM, 12, false);
+    fill_round(u, Rect::new(pad + 164 + 92, 24, 6, 6), 3, TM_CPU);
+    draw(u, pad + 164 + 104, 19, b"Live", TM_CPU, 12, true);
+
+    let search_w = ((w / 3).clamp(180, 420))
+        .min((w - 2 * pad - 120).max(120))
+        .max(120);
+    let search_x = ((w - search_w) / 2)
+        .max(pad + 300)
+        .min(w - pad - search_w - 80);
+    let search = Rect::new(search_x, 9, search_w, 32);
+    fill_round(u, search, 16, 0xFF0A_0A0A);
+    frame_round(u, search, TM_BORDER);
     let before = t.filter;
-    ui::textfield(u, Rect::new(w - 200, 6, 190, 28), &mut t.filter, &mut t.filter_caret, b"Search");
+    let field = Rect::new(search.x + 42, search.y + 1, search.w - 52, search.h - 2);
+    // Search icon + real query input.
+    let sx0 = search.x + 15;
+    let sy0 = search.y + 14;
+    unsafe {
+        ffi::fb_stroke_round(
+            u.fb,
+            u.clip,
+            Rect::new(sx0 - 4, sy0 - 4, 9, 9),
+            4,
+            1,
+            TM_DIM,
+        )
+    };
+    fill(u, Rect::new(sx0 + 4, sy0 + 4, 3, 1), TM_DIM);
+    ui::textfield(
+        u,
+        field,
+        &mut t.filter,
+        &mut t.filter_caret,
+        b"Search processes",
+    );
     if before != t.filter {
         build_view(t);
     }
-    let top = 44;
-    // Details take a third of the height, up to 170 px (four sockets), so short windows keep list rows.
-    let bottom = h - (h / 3).clamp(64, 170);
-    let hdr = Rect::new(8, top, w - 16, 24);
-    const NAMES: [&[u8]; 6] = [b"Name\0", b"PID\0", b"CPU\0", b"Memory\0", b"Threads\0", b"Sockets\0"];
-    let (e, k) = columns(w - 16);
-    for i in 0..=k {
-        let mut lb = [0u8; 24];
-        let mut n = 0;
-        for &c in bytes0(NAMES[i]) { lb[n] = c; n += 1; }
-        if t.sort == i as i32 {
-            for &c in if t.desc { " \u{2193}".as_bytes() } else { " \u{2191}".as_bytes() } { lb[n] = c; n += 1; }
+
+    let rx = w - pad - 28;
+    let refresh_r = Rect::new(rx - 52, 9, 28, 30);
+    if ui::icon_button(u, refresh_r, b"R", b"Refresh") {
+        refresh(t);
+    }
+    let _ = ui::icon_button(u, Rect::new(rx - 24, 9, 28, 30), b"D", b"Dashboard"); // visual utility slot; disabled
+    let _ = ui::icon_button(u, Rect::new(rx, 9, 28, 30), b"S", b"Settings"); // visual utility slot; disabled
+
+    // ---- subnavigation
+    let sub = top;
+    hline(u, 0, sub + 42, w, TM_BORDER);
+    let tabs = [
+        &b"Activity"[..],
+        &b"Resources"[..],
+        &b"Startup"[..],
+        &b"Services"[..],
+    ];
+    let mut x = pad;
+    for (i, label) in tabs.iter().enumerate() {
+        let selected_tab = i == 0;
+        let tw = text_w(label, 13, selected_tab);
+        let c = if selected_tab { TM_CPU } else { TM_DIM };
+        let icon = match i {
+            1 => b"R".as_slice(),
+            2 => b"U".as_slice(),
+            3 => b"S".as_slice(),
+            _ => b"A".as_slice(),
+        };
+        draw(u, x, top + 13, icon, c, 12, selected_tab);
+        draw(u, x + 17, top + 13, label, c, 13, selected_tab);
+        if selected_tab {
+            hline(u, x, top + 38, tw + 17, TM_CPU);
+            hline(u, x, top + 39, tw + 17, TM_CPU);
         }
-        lb[n] = 0;
-        if i == 0 { ui::label(u, 30, top + 4, bytes0(&lb), th.text_dim); }
-        else { ui::label_right(u, w - 8 - e[i - 1], top + 4, bytes0(&lb), th.text_dim); }
+        x += tw + 48;
+    }
+    let tree_before = t.tree;
+    let tree_w = 72;
+    ui::toggle(
+        u,
+        Rect::new(w - pad - tree_w, top + 7, tree_w, 26),
+        b"Tree",
+        &mut t.tree,
+    ); // too cramped on narrow windows; still one toggle
+    if tree_before != t.tree {
+        build_view(t);
+    }
+
+    // ---- metric cards
+    let metric_y = top + 52;
+    let metric_h = if h > 620 { 104 } else { 94 };
+    let card_gap = 12;
+    let card_w = ((w - 2 * pad - 3 * card_gap) / 4).max(120);
+    let mut mx = pad;
+    let nproc = t.n.max(0);
+    let any_cpu = (0..t.n.max(0) as usize).any(|i| t.p[i].cpu_x10 != CPU_UNKNOWN);
+    let mut cpu_val = [0u8; 16];
+    if any_cpu {
+        util::pct10(t.total_cpu_x10.min(1000), &mut cpu_val);
+    } else {
+        put(&mut cpu_val, NA);
+    }
+    let mut mem_used = [0u8; 24];
+    util::size(t.total_mem, &mut mem_used);
+    let mem_used = mem_used;
+    let mut mem_val = [0u8; 32];
+    put(&mut mem_val, bytes0(&mem_used));
+    if t.mem_total != 0 {
+        let mut tot = [0u8; 24];
+        util::size(t.mem_total, &mut tot);
+        append(&mut mem_val, b" / ");
+        append(&mut mem_val, bytes0(&tot));
+    }
+    render_metric(
+        u,
+        Rect::new(mx, metric_y, card_w, metric_h),
+        b"CPU",
+        bytes0(&cpu_val),
+        TM_CPU,
+        1,
+        &[],
+        0,
+    );
+    mx += card_w + card_gap;
+    render_metric(
+        u,
+        Rect::new(mx, metric_y, card_w, metric_h),
+        b"Memory",
+        bytes0(&mem_val),
+        TM_MEM,
+        2,
+        &t.mem_history,
+        t.mem_history_n,
+    );
+    mx += card_w + card_gap;
+    render_metric(
+        u,
+        Rect::new(mx, metric_y, card_w, metric_h),
+        b"GPU",
+        NA,
+        TM_GPU,
+        3,
+        &[],
+        0,
+    );
+    mx += card_w + card_gap;
+    render_metric(
+        u,
+        Rect::new(mx, metric_y, card_w, metric_h),
+        b"Disk",
+        NA,
+        TM_DISK,
+        4,
+        &[],
+        0,
+    );
+
+    // ---- main process list + details
+    let content_y = metric_y + metric_h + 14;
+    let footer_h = 30;
+    let main_h = (h - content_y - footer_h - pad).max(80);
+    let sidebar_w = if w >= 1000 {
+        ((w * 30) / 100).clamp(300, 430)
+    } else {
+        0
+    };
+    let list_w = w - 2 * pad - if sidebar_w != 0 { sidebar_w + pad } else { 0 };
+    let list_x = pad;
+    let list_y = content_y;
+    let list_r = Rect::new(list_x, list_y + 26, list_w.max(180), (main_h - 26).max(40));
+    let hdr = Rect::new(list_x, list_y, list_w.max(180), 24);
+    panel(
+        u,
+        Rect::new(list_x, list_y, list_w.max(180), main_h),
+        TM_BORDER,
+    );
+
+    let cols = proc_cols(list_r.w - 4);
+    let names: [&[u8]; 6] = [b"Application", b"CPU", b"Memory", b"GPU", b"Disk", b"PID"];
+    let mut cx = list_x + 8;
+    let mut i = 0;
+    while i < 6 {
+        let sort_for = match i {
+            0 => TM_SORT_NAME,
+            1 => TM_SORT_CPU,
+            2 => TM_SORT_MEM,
+            5 => TM_SORT_PID,
+            _ => -1,
+        };
+        let mut lb = [0u8; 32];
+        put(&mut lb, names[i]);
+        if sort_for >= 0 && t.sort == sort_for {
+            append(
+                &mut lb,
+                if t.desc {
+                    " \u{2193}".as_bytes()
+                } else {
+                    " \u{2191}".as_bytes()
+                },
+            );
+        }
+        let c = if sort_for >= 0 && t.sort == sort_for {
+            TM_CPU
+        } else {
+            TM_DIM
+        };
+        if i == 0 {
+            draw(u, cx + 18, list_y + 7, bytes0(&lb), c, 11, true);
+        } else {
+            draw_fit(u, cx, list_y + 7, cols[i] - 4, bytes0(&lb), c, 11, true);
+        }
+        cx += cols[i];
+        i += 1;
     }
     if u.pressed && ui::hovered(u, hdr) {
-        let mut pick = 0;
-        for i in 1..=k {
-            if u.mx > w - 8 - e[i - 1] - 70 {
-                pick = i;
-            }
+        // Keep existing sortable columns; GPU and Disk are shown as n/a and cannot be sorted.
+        let app_w = cols[0];
+        let pick = if u.mx < list_x + app_w + 8 {
+            TM_SORT_NAME
+        } else if u.mx < list_x + app_w + cols[1] + 8 {
+            TM_SORT_CPU
+        } else if u.mx < list_x + app_w + cols[1] + cols[2] + 8 {
+            TM_SORT_MEM
+        } else if u.mx > hdr.x + hdr.w - cols[5] {
+            TM_SORT_PID
+        } else {
+            -1
+        };
+        if pick >= 0 {
+            set_sort(t, pick);
         }
-        set_sort(t, pick as i32);
     }
-    unsafe { ffi::fb_hline(u.fb, u.clip, 8, top + 24, w - 16, th.border) };
-    ui::list(u, Rect::new(8, top + 26, w - 16, bottom - top - 26), b"procs", t.nview, 22, Some(row_proc), t as *mut ShellTaskmon as *mut c_void, &mut t.sel, &mut t.scroll);
+    hline(u, list_x + 1, list_y + 24, list_w.max(180) - 2, TM_BORDER);
+    ui::list(
+        u,
+        list_r,
+        b"procs",
+        t.nview,
+        28,
+        Some(render_row_proc),
+        t as *mut ShellTaskmon as *mut c_void,
+        &mut t.sel,
+        &mut t.scroll,
+    );
     if t.nview != 0 && t.sel < t.nview {
         t.selected_pid = t.p[t.view[t.sel as usize] as usize].pid;
     }
+
     let sel = selected(t);
-    let dy = bottom + 10;
-    unsafe { ffi::fb_hline(u.fb, u.clip, 8, dy - 4, w - 16, th.border) };
-    if let Some(si) = sel {
-        let p = t.p[si];
-        let mut io1 = [0u8; 24];
-        let mut io2 = [0u8; 24];
-        util::size(p.io_read, &mut io1);
-        util::size(p.io_write, &mut io2);
-        let mut line = [0u8; 192];
-        let mut n = 0;
-        let push = |s: &[u8], line: &mut [u8; 192], n: &mut usize| {
-            for &c in s { if *n < 191 { line[*n] = c; *n += 1; } }
-        };
-        push(bytes0(&p.name), &mut line, &mut n);
-        push(b"  pid ", &mut line, &mut n);
-        let mut t2 = [0u8; 12]; num_str(&mut t2, p.pid); push(bytes0(&t2), &mut line, &mut n);
-        push(b"  parent ", &mut line, &mut n); num_str(&mut t2, p.ppid); push(bytes0(&t2), &mut line, &mut n);
-        push(b"  handles ", &mut line, &mut n); num_str(&mut t2, p.handles); push(bytes0(&t2), &mut line, &mut n);
-        push(b"  disk read ", &mut line, &mut n); push(bytes0(&io1), &mut line, &mut n);
-        push(b"  write ", &mut line, &mut n); push(bytes0(&io2), &mut line, &mut n);
-        let mut fit = [0u8; 192];
-        crate::text::ellipsize(&mut fit, bytes0(&line), w - 12 - 152, &crate::font_data::regular(), 14);
-        ui::label(u, 12, dy, bytes0(&fit), th.text);
-        let mut sk = [NetConn::EMPTY; 8];
-        let ns = proc_sockets(t, p.pid, &mut sk);
-        if ns == 0 {
-            ui::label(u, 12, dy + 24, b"No open sockets.", th.text_dim);
+    if sidebar_w != 0 {
+        let sx = list_x + list_w + pad;
+        let sy = content_y;
+        let sh = main_h;
+        let sw = sidebar_w;
+        panel(u, Rect::new(sx, sy, sw, sh), TM_BORDER);
+        if let Some(si) = sel {
+            let p = t.p[si];
+            let name = bytes0(&p.name);
+            let nm = if name.is_empty() { NA } else { name };
+            let inner = sx + 14;
+            let iw = sw - 28;
+            fill_round(u, Rect::new(inner, sy + 14, 42, 42), 8, TM_CPU);
+            let initial = &nm[..nm.len().min(1)];
+            let lw = text_w(initial, 18, true);
+            draw(u, inner + 21 - lw / 2, sy + 26, initial, TM_BG, 18, true);
+            draw_fit(u, inner + 52, sy + 17, iw - 52, nm, TM_TEXT, 16, true);
+            fill_round(u, Rect::new(inner + 52, sy + 37, 6, 6), 3, TM_CPU);
+            draw(u, inner + 63, sy + 34, b"Running", TM_DIM, 12, false);
+            let chart_y = sy + 70;
+            let chart_w = (iw - 8) / 2;
+            let chart_h = 86;
+            panel(u, Rect::new(inner, chart_y, chart_w, chart_h), TM_BORDER);
+            panel(
+                u,
+                Rect::new(inner + chart_w + 8, chart_y, chart_w, chart_h),
+                TM_BORDER,
+            );
+            draw(u, inner + 8, chart_y + 8, b"CPU", TM_DIM, 11, true);
+            draw(u, inner + 8, chart_y + 27, NA, TM_DIM, 17, true);
+            render_spark(
+                u,
+                Rect::new(inner + 8, chart_y + 57, chart_w - 16, 18),
+                &[],
+                0,
+                TM_CPU,
+            );
+            let mut memv = [0u8; 24];
+            let mem_known = p.mem != MEM_UNKNOWN;
+            if mem_known {
+                util::size(p.mem, &mut memv);
+            } else {
+                put(&mut memv, NA);
+            }
+            let memx = inner + chart_w + 16;
+            draw(u, memx, chart_y + 8, b"Memory", TM_DIM, 11, true);
+            draw_fit(
+                u,
+                memx,
+                chart_y + 25,
+                chart_w - 16,
+                bytes0(&memv),
+                TM_TEXT,
+                15,
+                true,
+            );
+            let mem_scale = if t.mem_total != 0 {
+                t.mem_total
+            } else {
+                t.total_mem
+            };
+            let mem_pct = if mem_known && mem_scale != 0 {
+                (p.mem.saturating_mul(100) / mem_scale).min(100) as i32
+            } else {
+                0
+            };
+            pill(
+                u,
+                Rect::new(memx, chart_y + 61, chart_w - 16, 5),
+                mem_pct,
+                TM_MEM,
+                mem_known && mem_scale != 0,
+            );
+            let details_y = chart_y + chart_h + 14;
+            let mut num = [0u8; 24];
+            num_str(&mut num, nproc as u32);
+            draw(u, inner, details_y, b"Process count", TM_DIM, 11, false);
+            draw(
+                u,
+                inner + iw - 40,
+                details_y,
+                bytes0(&num),
+                TM_TEXT,
+                11,
+                true,
+            );
+            num_str(&mut num, p.threads);
+            draw(u, inner, details_y + 17, b"Threads", TM_DIM, 11, false);
+            draw(
+                u,
+                inner + iw - 40,
+                details_y + 17,
+                bytes0(&num),
+                TM_TEXT,
+                11,
+                true,
+            );
+            num_str(&mut num, p.ppid);
+            draw(u, inner, details_y + 34, b"Parent PID", TM_DIM, 11, false);
+            draw(
+                u,
+                inner + iw - 40,
+                details_y + 34,
+                bytes0(&num),
+                TM_TEXT,
+                11,
+                true,
+            );
+            let pid_socks_known = (0..t.nconns.max(0) as usize).any(|k| t.conns[k].pid == p.pid);
+            let sockets_known = t.total_sockets == 0 || pid_socks_known;
+            let mut sockv = [0u8; 12];
+            if sockets_known {
+                num_str(&mut sockv, p.sockets);
+            } else {
+                put(&mut sockv, NA);
+            }
+            draw(u, inner, details_y + 51, b"Sockets", TM_DIM, 11, false);
+            draw(
+                u,
+                inner + iw - 40,
+                details_y + 51,
+                bytes0(&sockv),
+                TM_TEXT,
+                11,
+                true,
+            );
+            let path_y = details_y + 72;
+            draw(u, inner, path_y, b"Executable path", TM_DIM, 11, false);
+            let has_path = name.iter().any(|&c| c == b'/');
+            draw_fit(
+                u,
+                inner,
+                path_y + 17,
+                iw,
+                if has_path { nm } else { NA },
+                TM_TEXT,
+                11,
+                false,
+            );
+            let btn_y = sy + sh - 48;
+            let bw = (iw - 8) / 2;
+            if ui::button(u, Rect::new(inner, btn_y, bw, 32), b"Inspect") {
+                refresh(t);
+            }
+            let end_r = Rect::new(inner + bw + 8, btn_y, bw, 32);
+            if ui::button(u, end_r, b"End Process") {
+                t.confirm_kill = true;
+            }
+            frame_round(u, end_r, TM_DANGER);
+            // Detail charts use only real currently measured values; unmeasured GPU/CPU history remains n/a.
+        } else {
+            let tw = text_w(b"Select a process.", 13, false);
+            draw(
+                u,
+                sx + (sw - tw) / 2,
+                sy + sh / 2,
+                b"Select a process.",
+                TM_DIM,
+                13,
+                false,
+            );
         }
-        let room = ((h - 8 - (dy + 24)) / 18).clamp(0, 4);
-        for i in 0..ns.min(room) as usize {
-            let mut s = [0u8; 96];
-            let mut n = 0;
-            let push = |x: &[u8], s: &mut [u8; 96], n: &mut usize| { for &c in x { if *n < 95 { s[*n] = c; *n += 1; } } };
-            push(bytes0(&sk[i].proto), &mut s, &mut n);
-            push(b" ", &mut s, &mut n);
-            push(bytes0(&sk[i].remote), &mut s, &mut n);
-            push(b":", &mut s, &mut n);
-            let mut t2 = [0u8; 12]; num_str(&mut t2, sk[i].port as u32); push(bytes0(&t2), &mut s, &mut n);
-            push(b"  ", &mut s, &mut n);
-            push(bytes0(&sk[i].state), &mut s, &mut n);
-            ui::label(u, 12, dy + 24 + i as i32 * 18, bytes0(&s), unsafe { (*u.theme).warning });
-        }
-        if ui::button_accent(u, Rect::new(w - 140, dy + 4, 128, 30), b"End task") {
-            t.confirm_kill = true;
-        }
-    } else {
-        ui::label(u, 12, dy, b"Select a process.", th.text_dim);
     }
-    ui::label(u, 12, h - 24, bytes0(&t.status), th.text_dim);
+
+    // ---- footer
+    let fy = h - footer_h;
+    hline(u, 0, fy, w, TM_BORDER);
+    let mut count = [0u8; 32];
+    num_str(&mut count, nproc as u32);
+    append(&mut count, b" processes");
+    draw(u, pad, fy + 9, bytes0(&count), TM_DIM, 11, false);
+    // total_sockets is a real count of live sockets; per-process attribution is separate.
+    let mut socks = [0u8; 32];
+    num_str(&mut socks, t.total_sockets);
+    append(&mut socks, b" sockets");
+    let cw = text_w(bytes0(&count), 11, false);
+    draw(u, pad + cw + 18, fy + 9, bytes0(&socks), TM_DIM, 11, false);
+    if bytes0(&t.status).is_empty() {
+        let lw = text_w(b"Updated: live", 11, false);
+        draw(u, w - pad - lw, fy + 9, b"Updated: live", TM_DIM, 11, false);
+    } else {
+        draw_fit(
+            u,
+            w / 2,
+            fy + 9,
+            w / 2 - pad - 80,
+            bytes0(&t.status),
+            TM_DIM,
+            11,
+            false,
+        );
+        let lw = text_w(b"Updated: live", 11, false);
+        draw(u, w - pad - lw, fy + 9, b"Updated: live", TM_DIM, 11, false);
+    }
+
     if modal {
         u.keys[..np].copy_from_slice(&parked[..np]);
         u.nkeys = np as i32;
         u.pressed = pp;
         u.released = pr;
         u.wheel = pw;
-        let m = Rect::new(w / 2 - 220, h / 2 - 50, 440, 100);
-        unsafe {
-            ffi::fb_fill_round(u.fb, u.clip, Rect::new(m.x - 2, m.y - 2, m.w + 4, m.h + 4), 10, th.border);
-            ffi::fb_fill_round(u.fb, u.clip, m, 8, th.surface_hi);
-        }
+        let m = Rect::new(w / 2 - 230, h / 2 - 52, 460, 104);
+        fill(u, Rect::new(0, 0, w, h), 0xAA00_0000); // dim + opaque inner replaces simple overlay border
+        fill_round(u, m, 9, TM_PANEL);
+        frame_round(u, m, TM_DANGER);
         let k = selected(t);
         let mut line = [0u8; 192];
         let mut n = 0;
-        let push = |s: &[u8], line: &mut [u8; 192], n: &mut usize| { for &c in s { if *n < 191 { line[*n] = c; *n += 1; } } };
+        let push = |s: &[u8], line: &mut [u8; 192], n: &mut usize| {
+            for &c in s {
+                if *n < 191 {
+                    line[*n] = c;
+                    *n += 1;
+                }
+            }
+        };
         push(b"End ", &mut line, &mut n);
-        if let Some(i) = k { push(bytes0(&t.p[i].name), &mut line, &mut n); } else { push(b"?", &mut line, &mut n); }
+        if let Some(i) = k {
+            push(bytes0(&t.p[i].name), &mut line, &mut n);
+        } else {
+            push(b"?", &mut line, &mut n);
+        }
         push(b" (", &mut line, &mut n);
-        let mut t2 = [0u8; 12]; num_str(&mut t2, k.map_or(0, |i| t.p[i].pid)); push(bytes0(&t2), &mut line, &mut n);
+        let mut t2 = [0u8; 12];
+        num_str(&mut t2, k.map_or(0, |i| t.p[i].pid));
+        push(bytes0(&t2), &mut line, &mut n);
         push(b")? Unsaved data in it is lost.", &mut line, &mut n);
-        ui::label(u, m.x + 16, m.y + 16, bytes0(&line), th.text);
-        if ui::button_accent(u, Rect::new(m.x + 16, m.y + 56, 120, 30), b"End task") {
+        draw_fit(
+            u,
+            m.x + 16,
+            m.y + 17,
+            m.w - 32,
+            bytes0(&line[..n]),
+            TM_TEXT,
+            13,
+            true,
+        );
+        if ui::button_accent(u, Rect::new(m.x + 16, m.y + 58, 130, 30), b"End Process") {
             kill_selected(t);
             t.confirm_kill = false;
         }
-        if ui::button(u, Rect::new(m.x + 144, m.y + 56, 120, 30), b"Cancel") || ui::take_key(u, KEY_ESC, 0) {
+        if ui::button(u, Rect::new(m.x + 158, m.y + 58, 130, 30), b"Cancel")
+            || ui::take_key(u, KEY_ESC, 0)
+        {
             t.confirm_kill = false;
         }
+        // re-render frame on next pump after state change
     }
+}
+
+unsafe extern "C" fn render_row_proc(
+    u: *mut UiCtx,
+    row: Rect,
+    i: i32,
+    sel: bool,
+    user: *mut c_void,
+) {
+    let (Some(u), Some(t)) = (unsafe { u.as_mut() }, unsafe {
+        (user as *mut ShellTaskmon).as_mut()
+    }) else {
+        return;
+    };
+    let p = t.p[t.view[i as usize] as usize];
+    let nm = bytes0(&p.name);
+    let name = if nm.is_empty() { NA } else { nm };
+    let bg = if sel {
+        TM_SELECTED
+    } else if i % 2 == 1 {
+        TM_PANEL_ALT
+    } else {
+        TM_PANEL
+    };
+    fill(u, row, bg);
+    hline(u, row.x, row.y + row.h - 1, row.w, TM_BORDER);
+    if sel {
+        frame_round(
+            u,
+            Rect::new(row.x + 1, row.y + 1, row.w - 2, row.h - 3),
+            TM_CPU,
+        );
+        fill(u, Rect::new(row.x, row.y + 1, 3, row.h - 2), TM_CPU);
+    }
+    let indent = (t.depth[i as usize] * 12).min(48);
+    let app_x = row.x + 8 + indent;
+    let cols = proc_cols(row.w - 4);
+    let has_kids = t.tree
+        && t.filter[0] == 0
+        && (0..t.n as usize).any(|k| t.p[k].ppid == p.pid && t.p[k].pid != p.pid);
+    if has_kids {
+        draw(u, app_x, row.y + 8, b">", TM_DIM, 11, true);
+    }
+    let icon_x = app_x + if has_kids { 12 } else { 0 };
+    fill_round(
+        u,
+        Rect::new(icon_x, row.y + 6, 16, 16),
+        4,
+        if sel { TM_CPU } else { 0xFF30_3030 },
+    );
+    let icon_src = if nm.is_empty() { NA } else { nm };
+    let initial = &icon_src[..icon_src.len().min(1)];
+    let lw = text_w(initial, 10, true);
+    draw(
+        u,
+        icon_x + 8 - lw / 2,
+        row.y + 8,
+        initial,
+        if sel { TM_BG } else { TM_TEXT },
+        10,
+        true,
+    );
+    let name_x = icon_x + 23;
+    let name_w = (row.x + 8 + cols[0] - name_x - 4).max(24);
+    draw_fit(u, name_x, row.y + 8, name_w, name, TM_TEXT, 12, sel);
+    let mut cx = row.x + 8 + cols[0];
+    let mut cpu = [0u8; 24];
+    let cpu_known = p.cpu_x10 != CPU_UNKNOWN;
+    let cpu_pct = if cpu_known {
+        (p.cpu_x10 / 10) as i32
+    } else {
+        0
+    };
+    if cpu_known {
+        util::pct10(p.cpu_x10, &mut cpu);
+    } else {
+        put(&mut cpu, NA);
+    }
+    metric_cell(
+        u,
+        Rect::new(cx, row.y + 1, cols[1], row.h - 2),
+        bytes0(&cpu),
+        cpu_pct,
+        cpu_known,
+        TM_CPU,
+    );
+    cx += cols[1];
+    let mut mem = [0u8; 24];
+    let mem_known = p.mem != MEM_UNKNOWN;
+    if mem_known {
+        util::size(p.mem, &mut mem);
+    } else {
+        put(&mut mem, NA);
+    }
+    let mem_scale = if t.mem_total != 0 {
+        t.mem_total
+    } else {
+        t.total_mem
+    };
+    let mem_pct = if mem_known && mem_scale != 0 {
+        (p.mem.saturating_mul(100) / mem_scale).min(100) as i32
+    } else {
+        0
+    };
+    metric_cell(
+        u,
+        Rect::new(cx, row.y + 1, cols[2], row.h - 2),
+        bytes0(&mem),
+        mem_pct,
+        mem_known && mem_scale != 0,
+        TM_MEM,
+    );
+    cx += cols[2];
+    let mut na = [0u8; 4];
+    put(&mut na, NA);
+    metric_cell(
+        u,
+        Rect::new(cx, row.y + 1, cols[3], row.h - 2),
+        bytes0(&na),
+        0,
+        false,
+        TM_GPU,
+    );
+    cx += cols[3];
+    metric_cell(
+        u,
+        Rect::new(cx, row.y + 1, cols[4], row.h - 2),
+        bytes0(&na),
+        0,
+        false,
+        TM_DISK,
+    );
+    cx += cols[4];
+    let mut pid = [0u8; 12];
+    num_str(&mut pid, p.pid);
+    let px = cx + (cols[5] - text_w(bytes0(&pid), 12, false)) / 2;
+    draw(u, px, row.y + 8, bytes0(&pid), TM_DIM, 12, false);
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -584,8 +1402,15 @@ pub unsafe extern "C" fn tm_kill_selected(t: *mut ShellTaskmon) -> bool {
     unsafe { t.as_mut() }.map_or(false, kill_selected)
 }
 #[no_mangle]
-pub unsafe extern "C" fn tm_proc_sockets(t: *const ShellTaskmon, pid: u32, out: *mut NetConn, max: i32) -> i32 {
-    let Some(t) = (unsafe { t.as_ref() }) else { return 0 };
+pub unsafe extern "C" fn tm_proc_sockets(
+    t: *const ShellTaskmon,
+    pid: u32,
+    out: *mut NetConn,
+    max: i32,
+) -> i32 {
+    let Some(t) = (unsafe { t.as_ref() }) else {
+        return 0;
+    };
     if out.is_null() || max <= 0 {
         return 0;
     }
@@ -619,7 +1444,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskmon>(), 9416);
+        assert_eq!(size_of::<ShellTaskmon>(), 9560);
         assert_eq!(offset_of!(ShellTaskmon, p), 8);
         assert_eq!(offset_of!(ShellTaskmon, n), 5640);
         assert_eq!(offset_of!(ShellTaskmon, view), 5644);

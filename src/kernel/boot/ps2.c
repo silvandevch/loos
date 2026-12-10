@@ -48,6 +48,27 @@ void ps2_init(void)
 static const char plain[] = "\0\0331234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
 static const char shifted[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
 
+/* Extended (E0) make codes -> shell keys (crates/loos-shell/src/compositor.rs KEY_*). */
+static const uint16_t ext_keys[][2] = {
+    {0x48, 0x100}, {0x50, 0x101}, {0x4b, 0x102}, {0x4d, 0x103}, {0x47, 0x104}, {0x4f, 0x105}, {0x49, 0x106}, {0x51, 0x107},
+    {0x52, 0x108}, {0x53, 127}, {0x1c, 13}, {0x5b, 0x140}, {0x5c, 0x140}, {0x5d, 0x142}, {0x37, 0x143},
+    {0x20, 0x150}, {0x2e, 0x151}, {0x30, 0x152}, {0x22, 0x153}, {0x24, 0x154}, {0x10, 0x155}, {0x19, 0x156},
+    {0x21, 0x157}, {0x6b, 0x158}, {0x65, 0x159}, {0x32, 0x15a}, {0x6a, 0x15b}, {0x69, 0x15c}, {0x6c, 0x15d},
+    {0x5e, 0x15e}, {0x5f, 0x15f},
+};
+/* Keypad 0x47..0x53 with Num Lock off: Home Up PgUp - Left 5 Right + End Down PgDn Ins Del. */
+static const uint16_t pad_nav[13] = { 0x104, 0x100, 0x106, '-', 0x102, 0, 0x103, '+', 0x105, 0x101, 0x107, 0x108, 127 };
+static const char pad_num[] = "789-456+1230.";
+
+static int caps, num = 1, scroll;
+static int pause_skip;                                       /* bytes left of the E1 1D 45 E1 9D C5 Pause sequence */
+
+static void set_leds(void)
+{
+    if (wait_write()) outb(PS2_DATA, 0xed);                  /* the 0xFA acks arrive as scan bytes and are ignored */
+    if (wait_write()) outb(PS2_DATA, (uint8_t)((scroll ? 1 : 0) | (num ? 2 : 0) | (caps ? 4 : 0)));
+}
+
 int ps2_poll(struct kin *out)
 {
     static int shift, ctrl, alt, super;
@@ -65,30 +86,47 @@ int ps2_poll(struct kin *out)
             out->buttons = pkt[0] & 7;
             return 1;
         }
-        if (b == 0xe0) { ext = 1; continue; }
-        int down = !(b & 0x80); uint8_t code = b & 0x7f;
-        int e = ext; ext = 0;
+        if (b == 0xfa || b == 0xfe) continue;                /* acks for set_leds */
         uint32_t key = 0, ch = 0;
+        int down;
+        if (pause_skip) { pause_skip--; continue; }
+        if (b == 0xe1) { pause_skip = 5; key = 0x144; down = 1; goto emit; }   /* Pause has no break code */
+        if (b == 0xe0) { ext = 1; continue; }
+        down = !(b & 0x80); uint8_t code = b & 0x7f;
+        int e = ext; ext = 0;
+        if (e && (code == 0x2a || code == 0x36)) continue;  /* fake shifts around E0 keys */
         if (!e && (code == 0x2a || code == 0x36)) { shift = down; continue; }
         if (code == 0x1d) { ctrl = down; continue; }          /* both ctrl keys (right one is E0 1D) */
         if (code == 0x38) { alt = down; key = 0x141; }        /* Alt is reported too: the window switcher acts on its release */
+        else if (e && code == 0x35) { key = '/'; ch = down ? '/' : 0; }   /* keypad / */
         else if (e) {
-            switch (code) {
-            case 0x48: key = 0x100; break; case 0x50: key = 0x101; break; case 0x4b: key = 0x102; break; case 0x4d: key = 0x103; break;
-            case 0x47: key = 0x104; break; case 0x4f: key = 0x105; break; case 0x49: key = 0x106; break; case 0x51: key = 0x107; break;
-            case 0x53: key = 127; break; case 0x5b: case 0x5c: key = 0x140; super = down; break;
-            default: continue;
-            }
-        } else if (code >= 0x3b && code <= 0x44) key = 0x120u + (code - 0x3b);
+            for (unsigned i = 0; i < sizeof ext_keys / sizeof ext_keys[0]; i++) if (ext_keys[i][0] == code) key = ext_keys[i][1];
+            if (!key) continue;
+            if (key == 0x140) super = down;
+        }
+        else if (code == 0x3a) { key = 0x145; if (down) { caps = !caps; set_leds(); } }
+        else if (code == 0x45) { key = 0x146; if (down) { num = !num; set_leds(); } }
+        else if (code == 0x46) { key = 0x147; if (down) { scroll = !scroll; set_leds(); } }
+        else if (code == 0x37) { key = '*'; ch = '*'; }        /* keypad * */
+        else if (code >= 0x47 && code <= 0x53) {               /* keypad */
+            int i = code - 0x47;
+            if (num && !shift) { key = ch = (uint8_t)pad_num[i]; }
+            else if (pad_nav[i]) { key = pad_nav[i]; if (key == '-' || key == '+') ch = key; }
+            else continue;
+        }
+        else if (code >= 0x3b && code <= 0x44) key = 0x120u + (code - 0x3b);
         else if (code == 0x57 || code == 0x58) key = 0x120u + 10 + (code - 0x57);
         else if (code >= 0x02 && code <= 0x39) {
-            char c = shift ? shifted[code] : plain[code];
+            int up = shift;
+            if (caps && plain[code] >= 'a' && plain[code] <= 'z') up = !up;   /* Caps Lock flips letters only */
+            char c = up ? shifted[code] : plain[code];
             if (!c) continue;
             ch = (uint8_t)c;
             key = (uint8_t)plain[code];                   /* key events carry the unshifted symbol */
             if (key == '\r') key = 13;
             if (ch == '\r' || ch == '\b' || ch == '\t' || ch == 27) ch = 0;   /* editing keys are keys, not characters */
         } else continue;
+    emit:
         out->type = KIN_KEY; out->key = key; out->ch = ch; out->down = down;
         out->mods = (shift ? 1u : 0) | (ctrl ? 2u : 0) | (alt ? 4u : 0) | (super ? 8u : 0);
         return 1;
@@ -117,13 +155,17 @@ int ps2_poll_raw(struct kraw *out)
             return 1;
         }
         if (b == 0xe0) { ext = 1; continue; }
-        if (b == 0xe1) continue;                                 /* Pause: ignored */
+        if (b == 0xfa || b == 0xfe) continue;                   /* acks for set_leds */
+        if (pause_skip) { pause_skip--; continue; }
+        if (b == 0xe1) { pause_skip = 5; out->type = KIN_KEY; out->key = 119; out->down = 1; return 1; }   /* Pause */
         int e = ext; ext = 0;
         uint8_t code = b & 0x7f;
         uint32_t ev = code;
         if (e) {
             static const uint8_t emap[][2] = { {0x1c, 96}, {0x1d, 97}, {0x35, 98}, {0x38, 100}, {0x47, 102}, {0x48, 103}, {0x49, 104},
-                {0x4b, 105}, {0x4d, 106}, {0x4f, 107}, {0x50, 108}, {0x51, 109}, {0x52, 110}, {0x53, 111}, {0x5b, 125}, {0x5c, 126}, {0x5d, 127} };
+                {0x4b, 105}, {0x4d, 106}, {0x4f, 107}, {0x50, 108}, {0x51, 109}, {0x52, 110}, {0x53, 111}, {0x5b, 125}, {0x5c, 126}, {0x5d, 127},
+                {0x37, 99}, {0x20, 113}, {0x2e, 114}, {0x30, 115}, {0x22, 164}, {0x24, 166}, {0x10, 165}, {0x19, 163}, {0x21, 140},
+                {0x6b, 157}, {0x65, 217}, {0x32, 172}, {0x6a, 158}, {0x69, 159}, {0x6c, 155}, {0x5e, 116}, {0x5f, 142} };
             ev = 0;
             for (unsigned i = 0; i < sizeof emap / sizeof emap[0]; i++) if (emap[i][0] == code) ev = emap[i][1];
             if (!ev) continue;                                   /* fake shifts (E0 2A) and unknown keys */

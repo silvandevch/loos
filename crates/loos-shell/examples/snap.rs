@@ -110,6 +110,46 @@ fn main() {
         save(&back, &format!("{out}/wall.ppm"));
         return;
     }
+    if a.iter().any(|x| x == "--bright") {
+        // bright.ppm: brightness lowered by key, with its indicator and Quick Settings; keys.ppm: the shortcut sheet
+        use loos_shell::compositor::*;
+        d.tick(1000, 9, 41);
+        for _ in 0..3 { d.key(KEY_BRIGHTNESS_DOWN, 0, 0, true); }
+        d.taskbar.flyout = 1;
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/bright.ppm"));
+        d.taskbar.flyout = 0;
+        d.set_brightness(100);
+        d.key(b'/' as u32, b'/' as u32, MOD_SUPER, true);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/keys.ppm"));
+        return;
+    }
+    if a.iter().any(|x| x == "--media") {
+        // media-none.ppm: the popup with no player; media.ppm: a playing session, play/pause hovered
+        use loos_shell::compositor::*;
+        d.tick(1000, 9, 41);
+        d.key(KEY_PLAY_PAUSE, 0, 0, true);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/media-none.ppm"));
+        let mut s = loos_shell::backend::MediaState::EMPTY;
+        let put = |dst: &mut [u8], t: &str| dst[..t.len()].copy_from_slice(t.as_bytes());
+        put(&mut s.title, "Clair de Lune (Suite bergamasque)");
+        put(&mut s.artist, "Claude Debussy");
+        put(&mut s.app, "LoOS Music");
+        (s.can_prev, s.can_next, s.pos_s, s.len_s) = (true, true, 83, 301);
+        d.mem.as_mut().unwrap().media = Some(s);
+        d.key(KEY_PLAY_PAUSE, 0, 0, true);
+        let b = loos_shell::media::button(&d.comp, 1);
+        loos_shell::media::hover(&mut d.media, &mut d.comp, b.x + 5, b.y + 5);
+        d.comp.damage_all();
+        d.render_all();
+        save(&back, &format!("{out}/media.ppm"));
+        return;
+    }
     if a.iter().any(|x| x == "--tray") {
         // tray.ppm: speaker and battery in the tray with Quick Settings open; tray-none.ppm: a desktop without either
         d.tick(1000, 9, 41);

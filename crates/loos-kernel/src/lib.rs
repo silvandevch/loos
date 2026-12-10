@@ -702,6 +702,19 @@ impl ObjectManager {
         }
     }
 
+    /// Every live process, no handle or query access needed; names, images and per-process resources are not tracked.
+    pub fn live_processes(&self) -> Vec<ProcessInfo> {
+        let mut out = Vec::new();
+        for slot in &self.objects {
+            if let Some(ObjectKind::Process(p)) = slot.object.as_ref() {
+                if !p.terminated {
+                    out.push(ProcessInfo { id: p.id, parent: p.parent, terminated: p.terminated, exit_status: p.exit_status, thread_count: p.threads.len() });
+                }
+            }
+        }
+        out
+    }
+
     /// Returns thread state after checking query access.
     pub fn thread_info(&self, handle: Handle) -> Result<ThreadInfo, Error> {
         match self.object(self.require(handle, access::QUERY)?)? {

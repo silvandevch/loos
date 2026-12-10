@@ -66,6 +66,7 @@ wm.tiling=1
 | `ui.taskbar.size` | int 0..2 | `1` | Personalize | Taskbar size: 0 small, 1 medium, 2 large. |
 | `taskbar.pins` | text ≤95 bytes | `files,loos-browser.exe,loos-store.exe` | Taskbar button menu: Pin / Unpin | Pinned apps, comma separated: Start targets (`files`, `settings`, `loos-cmd.exe`, `calc.exe`, `loos-notepad.exe`, `loos-taskmgr.exe`, `loos-browser.exe`, `loos-store.exe`) or program paths (`/programs/usr/bin/kcalc`). |
 | `audio.volume` | int 0..100 | `50` | Quick Settings, keys.volume_up/down | Output volume (%). Kept while there is no audio device. |
+| `display.brightness` | int 10..100 | `100` | Quick Settings, keys.brightness_up/down | Screen brightness (%). The shell dims what it draws, so it works on every display. |
 | `audio.muted` | bool (0/1) | `0` | Quick Settings, keys.mute | Output muted. |
 | `desktop.icons` | bool (0/1) | `1` | Desktop menu, Start (Toggle desktop icons) | Show icons on the desktop: Files, Home, then the desktop folder's entries. |
 | `desktop.icon_size` | int 0..2 | `1` | Desktop menu | Desktop icon size: 0 small, 1 medium, 2 large. |
@@ -123,6 +124,23 @@ wm.tiling=1
 | `quick_settings` | Super+A | Quick Settings |
 | `tall` | Super+Shift+Up | Stretch the window to the full screen height |
 | `dnd` | Ctrl+Super+N | Do not disturb on or off |
+| `center` | Super+C | Center the window on its screen |
+| `terminal` | Ctrl+Alt+T | Open LoCmd |
+| `notepad` | Ctrl+Alt+N | Open Notepad |
+| `brightness_up` | Ctrl+Super+PgUp | Brightness up |
+| `brightness_down` | Ctrl+Super+PgDn | Brightness down |
+| `key_sheet` | Super+/ | Show all keyboard shortcuts |
+| `media` | Ctrl+Super+P | What is playing: the media controls |
 | (fixed) | Super+1 .. 8 | Go to desktop 1 .. 8 |
 | (fixed) | Super+Shift+1 .. 8 | Send the window to desktop 1 .. 8 |
 | (fixed) | Super+N | Notifications |
+| (fixed) | Volume keys, Mute | Volume up / down, mute |
+| (fixed) | Brightness keys | Brightness up / down |
+| (fixed) | Play/Pause, Next, Previous, Stop | Control what is playing |
+| (fixed) | Print Screen | Screenshot |
+| (fixed) | Search key | Search apps, files and settings |
+| (fixed) | My Computer, Calculator, Home keys | Open Files, Calculator, Browser |
+| (fixed) | Power, Sleep keys | Restart or Shut down |
+| (fixed) | Ctrl+Alt+Delete | Task Manager |
+| (fixed) | Caps Lock, Num Lock | Show whether they are on |
+| (fixed) | Menu key, Shift+F10 | The item menu in Files |

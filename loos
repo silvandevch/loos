@@ -70,7 +70,7 @@ cmd_source_build() {
         cmake --build --preset host-clang || return $?
         ctest --preset host-clang || return $?
     elif [ "$preset" = windows-mingw ]; then
-        cmake --build --preset windows-mingw --target localc locmd lonotepad lotaskmgr || return $?
+        cmake --build --preset windows-mingw --target localc locmd lonotepad lotaskmgr locirclecraft || return $?
     elif [ "$preset" = windows-msvc ]; then
         cmake --build --preset windows-msvc || return $?
     fi

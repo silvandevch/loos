@@ -40,6 +40,8 @@ pub const QS_SETTINGS: i32 = 8;
 pub const QS_VOLUME: i32 = 9;
 /// Mute button: value 1 mute, 0 unmute.
 pub const QS_MUTE: i32 = 10;
+/// Brightness slider: value 10..=100.
+pub const QS_BRIGHTNESS: i32 = 11;
 
 #[no_mangle]
 pub static mut shell_taskbar_h: i32 = 48;
@@ -100,6 +102,9 @@ pub struct ShellTaskbar {
     pub bat_min: i32,
     /// The volume slider is being dragged.
     pub vol_drag: bool,
+    /// Screen brightness (10..=100) and its slider being dragged.
+    pub brightness: i32,
+    pub bri_drag: bool,
     /// Hover previews of a button's windows ([`crate::preview`]).
     pub pv: crate::preview::Preview,
 }
@@ -319,6 +324,8 @@ impl ShellTaskbar {
         bat_charging: false,
         bat_min: -1,
         vol_drag: false,
+        brightness: 100,
+        bri_drag: false,
         pv: crate::preview::Preview::EMPTY,
     };
 }
@@ -565,7 +572,7 @@ fn qs_state(t: &ShellTaskbar, c: &Compositor, i: i32) -> bool {
 }
 /// Quick Settings grows a volume row, and a battery line when there is one.
 fn qs_h(t: &ShellTaskbar) -> i32 {
-    QS_H + 52 + if t.battery { 30 } else { 0 }
+    QS_H + 52 + BRI_ROW + if t.battery { 30 } else { 0 }
 }
 fn qs_mute() -> Rect {
     Rect::new(14, QS_H, 34, 34)
@@ -573,6 +580,45 @@ fn qs_mute() -> Rect {
 fn qs_slider() -> Rect {
     Rect::new(60, QS_H + 8, QS_W - 60 - 60, 18)
 }
+const BRI_ROW: i32 = 44;
+fn qs_bright_icon() -> Rect {
+    Rect::new(14, QS_H + BRI_ROW, 34, 34)
+}
+fn qs_bright_slider() -> Rect {
+    Rect::new(60, QS_H + BRI_ROW + 8, QS_W - 60 - 60, 18)
+}
+/// The brightness the slider gives at `x` (it never goes fully dark).
+fn bright_value(x: i32) -> i32 {
+    slider_value(x).max(10)
+}
+
+/// A sun: a disc with eight rays, for brightness.
+pub fn draw_sun(fb: *mut Fb, clip: Rect, r: Rect, col: u32) {
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    let rad = r.w.min(r.h) / 5;
+    unsafe { ffi::fb_fill_circle(fb, clip, cx, cy, rad, col) };
+    const D: [(i32, i32); 8] = [(10, 0), (7, 7), (0, 10), (-7, 7), (-10, 0), (-7, -7), (0, -10), (7, -7)];
+    let (a, b) = (rad + r.w / 10, rad + r.w / 4);
+    for (dx, dy) in D {
+        for k in a..=b {
+            let (x, y) = (cx + dx * k / 10, cy + dy * k / 10);
+            unsafe { ffi::fb_fill(fb, clip, Rect::new(x - 1, y - 1, 2, 2), col) };
+        }
+    }
+}
+
+/// A slider track with its filled part and knob (Quick Settings).
+fn draw_slider(fb: *mut Fb, clip: Rect, sl: Rect, v: i32, on: u32, th: &crate::draw::Theme, knob_hole: u32) {
+    let track = Rect::new(sl.x, sl.y + sl.h / 2 - 2, sl.w, 4);
+    let kx = sl.x + sl.w * v.clamp(0, 100) / 100;
+    unsafe {
+        ffi::fb_fill_round(fb, clip, track, 2, (th.text & 0x00FF_FFFF) | 0x3000_0000);
+        ffi::fb_fill_round(fb, clip, Rect::new(sl.x, track.y, kx - sl.x, 4), 2, on);
+        ffi::fb_fill_round(fb, clip, Rect::new(kx - 8, sl.y + sl.h / 2 - 8, 16, 16), 8, on);
+        ffi::fb_fill_round(fb, clip, Rect::new(kx - 4, sl.y + sl.h / 2 - 4, 8, 8), 4, knob_hole);
+    }
+}
+
 fn slider_value(x: i32) -> i32 {
     let s = qs_slider();
     ((x - s.x) * 100 / s.w.max(1)).clamp(0, 100)
@@ -620,6 +666,12 @@ fn flyout_click(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32) {
         t.vol_drag = true;
         // SAFETY: as above.
         unsafe { quick(QS_VOLUME, slider_value(x) as u32, t.user) };
+    }
+    let bs = qs_bright_slider();
+    if contains(Rect::new(bs.x - 8, bs.y - 8, bs.w + 16, bs.h + 16), x, y) {
+        t.bri_drag = true;
+        // SAFETY: as above.
+        unsafe { quick(QS_BRIGHTNESS, bright_value(x) as u32, t.user) };
     }
     if contains(Rect::new(QS_W - 100, 160, 84, 24), x, y) {
         t.flyout = 0;
@@ -719,20 +771,21 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         draw_speaker(fb, clip, Rect::new(mb.x + 3, mb.y + 3, 28, 28), t, th);
         let sl = qs_slider();
         let sl = Rect::new(r.x + sl.x, r.y + sl.y, sl.w, sl.h);
-        let track = Rect::new(sl.x, sl.y + sl.h / 2 - 2, sl.w, 4);
-        let kx = sl.x + sl.w * t.volume.clamp(0, 100) / 100;
         let on = if t.muted { th.text_dim } else { th.accent };
-        unsafe {
-            ffi::fb_fill_round(fb, clip, track, 2, (th.text & 0x00FF_FFFF) | 0x3000_0000);
-            ffi::fb_fill_round(fb, clip, Rect::new(sl.x, track.y, kx - sl.x, 4), 2, on);
-            ffi::fb_fill_round(fb, clip, Rect::new(kx - 8, sl.y + sl.h / 2 - 8, 16, 16), 8, on);
-            ffi::fb_fill_round(fb, clip, Rect::new(kx - 4, sl.y + sl.h / 2 - 4, 8, 8), 4, c.flyout_color());
-        }
+        draw_slider(fb, clip, sl, t.volume, on, th, c.flyout_color());
         let vs = alloc::format!("{}\0", t.volume.clamp(0, 100));
         text_ex(fb, clip, r.x + QS_W - 16 - width(sm, &vs.as_bytes()[..vs.len() - 1]), sl.y + 1, vs.as_bytes(), th.text, sm);
         if !t.audio {
             text_ex(fb, clip, sl.x, sl.y + 22, b"No audio device: the level is kept for when there is one\0", th.text_dim, reg(11));
         }
+        // brightness: sun, slider, value
+        let bi = qs_bright_icon();
+        draw_sun(fb, clip, Rect::new(r.x + bi.x + 3, r.y + bi.y + 3, 28, 28), th.text);
+        let bs = qs_bright_slider();
+        let bs = Rect::new(r.x + bs.x, r.y + bs.y, bs.w, bs.h);
+        draw_slider(fb, clip, bs, t.brightness, th.accent, th, c.flyout_color());
+        let bv = alloc::format!("{}\0", t.brightness.clamp(0, 100));
+        text_ex(fb, clip, r.x + QS_W - 16 - width(sm, &bv.as_bytes()[..bv.len() - 1]), bs.y + 1, bv.as_bytes(), th.text, sm);
         if t.battery {
             let state = if t.bat_charging {
                 alloc::string::String::from("charging")
@@ -742,8 +795,8 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
                 alloc::string::String::from("on battery")
             };
             let line = alloc::format!("Battery {}% \u{b7} {}\0", t.bat_pct, state);
-            draw_battery(fb, clip, Rect::new(r.x + 16, r.y + QS_H + 48, 28, 28), t, th);
-            text_ex(fb, clip, r.x + 50, r.y + QS_H + 54, line.as_bytes(), th.text, sm);
+            draw_battery(fb, clip, Rect::new(r.x + 16, r.y + QS_H + 48 + BRI_ROW, 28, 28), t, th);
+            text_ex(fb, clip, r.x + 50, r.y + QS_H + 54 + BRI_ROW, line.as_bytes(), th.text, sm);
         }
         return;
     }
@@ -796,15 +849,17 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
 pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i32, down: bool) -> bool {
     let x = c.logical(x);
     let y = c.logical(y);
-    if t.vol_drag {
-        // the volume slider follows the pointer until the button goes up
+    if t.vol_drag || t.bri_drag {
+        // a slider follows the pointer until the button goes up
         if button == 1 && !down {
             t.vol_drag = false;
+            t.bri_drag = false;
         } else if button == 0 && t.flyout == 1 {
             if let Some(quick) = t.on_quick {
                 let fr = flyout_rect(t, c);
+                let (what, v) = if t.bri_drag { (QS_BRIGHTNESS, bright_value(x - fr.x)) } else { (QS_VOLUME, slider_value(x - fr.x)) };
                 // SAFETY: host callback installed with a matching user pointer.
-                unsafe { quick(QS_VOLUME, slider_value(x - fr.x) as u32, t.user) };
+                unsafe { quick(what, v as u32, t.user) };
             }
             c.damage_logical(flyout_rect(t, c));
         }
@@ -1299,7 +1354,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 2680);
+        assert_eq!(size_of::<ShellTaskbar>(), 2688); // Rust-only: no C code allocates it
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);

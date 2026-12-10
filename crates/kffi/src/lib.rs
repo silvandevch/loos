@@ -13,6 +13,7 @@ pub mod support;
 mod compat;
 mod lin;
 mod smp;
+mod sound;
 mod sys;
 #[cfg(target_os = "none")]
 mod win;

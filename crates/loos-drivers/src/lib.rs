@@ -12,6 +12,7 @@ pub mod ahci;
 pub mod display;
 pub mod e1000;
 pub mod gpu;
+pub mod hda;
 pub mod hw;
 pub mod input;
 pub mod nvme;

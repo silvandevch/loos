@@ -123,7 +123,7 @@ pub extern "C" fn loos_net_selftest() -> u32 {
 // ---------------------------------------------------------------------------------- real hardware
 
 /// MMIO window over a mapped BAR.
-struct RawMmio(*mut u8);
+pub(crate) struct RawMmio(pub(crate) *mut u8);
 
 impl Mmio for RawMmio {
     fn read32(&mut self, off: usize) -> u32 {
@@ -153,10 +153,10 @@ impl Mmio for RawMmio {
 }
 
 /// Physically contiguous, identity-visible DMA memory owned by the driver.
-struct RawDma {
-    virt: *mut u8,
-    phys: u64,
-    len: usize,
+pub(crate) struct RawDma {
+    pub(crate) virt: *mut u8,
+    pub(crate) phys: u64,
+    pub(crate) len: usize,
 }
 
 impl DmaArena for RawDma {
@@ -667,4 +667,98 @@ impl loos_winrt::ws2::NetOps for KNet {
     fn dns_server(&self) -> [u8; 4] {
         NET.get().as_ref().map_or([10, 0, 2, 3], |n| n.cfg.dns.to_be_bytes())
     }
+}
+
+// ---------------------------------------------------------------- taskmanager: real process + socket snapshot
+
+fn fill(dst: &mut [u8], src: &str) {
+    let b = src.as_bytes();
+    let n = b.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&b[..n]);
+}
+
+extern "C" {
+    fn kalloc_used() -> u64;
+    fn kalloc_total() -> u64;
+}
+
+/// Real running processes for the Task Manager. LoOS runs the kernel, shell and apps in one kernel process; this
+/// reports it with what the kernel can truthfully measure. Fields the kernel cannot measure are marked unknown,
+/// never invented. Returns 0 when `out` cannot hold anything.
+#[no_mangle]
+pub unsafe extern "C" fn loos_ps_snapshot(_user: *mut core::ffi::c_void, out: *mut loos_shell::backend::PsProc, max: i32) -> i32 {
+    use loos_shell::taskmon::{CPU_UNKNOWN, HANDLES_UNKNOWN, IO_UNKNOWN, MEM_UNKNOWN};
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let mem = unsafe { kalloc_used() };
+    let sockets = NET.get().as_ref().map_or(0, |n| n.stack.connections().len() as u32);
+    // SAFETY: caller provides `max` writable entries.
+    let o = unsafe { core::slice::from_raw_parts_mut(out, max as usize) };
+    // What is truly running: every live process in the kernel executive. Names, per-process CPU, disk I/O,
+    // handles and GPU usage are not tracked; fields that cannot be measured are marked unknown, never invented.
+    let real = match unsafe { (*crate::EXEC.0.get()).as_ref() } { Some(m) => m.live_processes(), None => alloc::vec::Vec::new() };
+    let mut n = 0usize;
+    if real.is_empty() {
+        // Stage-0 always runs a kernel process; report it even before executive init, but claim nothing extra.
+        let mut p = loos_shell::backend::PsProc { pid: 1, ppid: 0, name: [0; 32], threads: 1, handles: HANDLES_UNKNOWN, sockets, mem, cpu_x10: CPU_UNKNOWN, io_read: IO_UNKNOWN, io_write: IO_UNKNOWN };
+        fill(&mut p.name, "loos-kernel");
+        o[0] = p;
+        return 1;
+    }
+    for info in real.iter().filter(|p| p.id <= u32::MAX as u64) {
+        if n >= o.len() { break; }
+        let pid = info.id as u32;
+        let ppid = info.parent.unwrap_or(0).min(u32::MAX as u64) as u32;
+        let proc_mem = if pid == 1 { mem } else { MEM_UNKNOWN };
+        let mut p = loos_shell::backend::PsProc { pid, ppid, name: [0; 32], threads: info.thread_count as u32, handles: HANDLES_UNKNOWN, sockets: 0, mem: proc_mem, cpu_x10: CPU_UNKNOWN, io_read: IO_UNKNOWN, io_write: IO_UNKNOWN }; // sockets are re-counted only from attributed connections; ownership is not tracked
+        if pid == 1 { fill(&mut p.name, "loos-kernel"); }
+        o[n] = p; n += 1;
+    }
+    n as i32
+}
+
+/// Live sockets on the real network stack (proto, remote, port, state); which process opened a socket is not tracked.
+#[no_mangle]
+pub unsafe extern "C" fn loos_net_query(_user: *mut core::ffi::c_void, out: *mut loos_shell::backend::NetConn, max: i32) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let conns = match NET.get().as_ref() {
+        Some(n) => n.stack.connections(),
+        None => return 0,
+    };
+    let o = unsafe { core::slice::from_raw_parts_mut(out, max as usize) };
+    let n = conns.len().min(o.len());
+    for (slot, c) in o[..n].iter_mut().zip(conns.iter()) {
+        *slot = loos_shell::backend::NetConn::EMPTY;
+        fill(&mut slot.proto, c.proto);
+        fill(&mut slot.remote, &c.remote);
+        fill(&mut slot.state, c.state);
+        slot.port = c.port;
+        slot.pid = 0; // not attributed to a process
+    }
+    n as i32
+}
+
+/// End a real process. The system process itself is protected; unknown or already-finished processes are refused.
+#[no_mangle]
+pub unsafe extern "C" fn loos_ps_kill(_user: *mut core::ffi::c_void, pid: u32) -> bool {
+    if pid == 0 || pid == 1 { return false; }
+    let Some(m) = (unsafe { (*crate::EXEC.0.get()).as_mut() }) else { return false };
+    let Ok(h) = m.open_process(u64::from(pid)) else { return false };
+    let ok = m.terminate_process(h, 0).is_ok();
+    let _ = m.close(h);
+    ok
+}
+
+/// Route the Task Manager's process + socket queries at the real kernel snapshot instead of any placeholder data.
+#[no_mangle]
+pub unsafe extern "C" fn loos_install_kernel_ps(d: *mut loos_shell::desktop::Desktop) {
+    let Some(d) = (unsafe { d.as_mut() }) else { return };
+    let fp = |f: *const ()| f as *mut core::ffi::c_void;
+    d.be.funcs[loos_shell::backend::F_PS_SNAPSHOT] = fp(loos_ps_snapshot as *const ());
+    d.be.funcs[loos_shell::backend::F_NET_QUERY] = fp(loos_net_query as *const ());
+    d.be.funcs[loos_shell::backend::F_PS_KILL] = fp(loos_ps_kill as *const ());
+    d.tasks.mem_total = unsafe { kalloc_total() };
 }

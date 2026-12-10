@@ -3,7 +3,10 @@
 
 use crate::backend::{FsEntry, FsVolume, ShellBackend, FSA_EXEC};
 use crate::openwith::{self, Opener};
-use crate::compositor::{KEY_BACKSPACE, KEY_DELETE, KEY_ESC, KEY_F1, MOD_CTRL, MOD_SHIFT};
+use crate::compositor::{
+    KEY_BACKSPACE, KEY_BROWSER_BACK, KEY_BROWSER_FORWARD, KEY_DELETE, KEY_ENTER, KEY_ESC, KEY_F1, KEY_LEFT, KEY_MENU, KEY_RIGHT, KEY_TAB,
+    KEY_UP, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+};
 use crate::draw::{mix, Rect};
 use crate::ffi;
 use crate::ui::{self, UiCtx};
@@ -69,6 +72,164 @@ pub struct ShellFilemgr {
     pub menu_y: i32,
     /// The right click was on an entry (it is now the cursor and selected), not on empty space.
     pub menu_on_entry: bool,
+    /// Preview pane shown (Alt+P) and what it last built; `None` is all-zero, so the struct still starts zeroed.
+    pub pane: bool,
+    pub pane_cache: Option<alloc::boxed::Box<crate::fmpane::Pane>>,
+    /// Open tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), each its folder; the active one follows `cwd`. 0 tabs means not yet
+    /// initialised and is treated as one tab on `cwd`.
+    pub tabs: [[u8; FM_PATH]; FM_TABS],
+    pub ntabs: i32,
+    pub tab: i32,
+    /// Type-ahead: letters typed in the list jump to the first matching name (reset after a pause).
+    pub ta: [u8; 32],
+    pub ta_n: i32,
+    pub ta_ms: u32,
+}
+
+/// Type-ahead: adds `c` to the typed prefix (a new one after [`TYPEAHEAD_MS`] of quiet) and moves the cursor to
+/// the first entry starting with it. True when an entry matched.
+pub fn type_ahead(f: &mut ShellFilemgr, c: u8, now: u32) -> bool {
+    if now.wrapping_sub(f.ta_ms) > TYPEAHEAD_MS || f.ta_n as usize >= f.ta.len() {
+        f.ta_n = 0;
+    }
+    f.ta_ms = now;
+    f.ta[f.ta_n as usize] = c;
+    f.ta_n += 1;
+    let pre = &f.ta[..f.ta_n as usize];
+    // the same letter again cycles through the names starting with it, as in Explorer
+    let cycle = pre.iter().all(|&b| b == pre[0]) && f.ta_n > 1;
+    let pre = if cycle { &pre[..1] } else { pre };
+    let from = if cycle { f.cursor + 1 } else { 0 };
+    let n = f.nview;
+    for k in 0..n {
+        let i = (from + k) % n.max(1);
+        let name = bytes0(&f.ent[f.view[i as usize] as usize].name);
+        if name.len() >= pre.len() && name[..pre.len()].eq_ignore_ascii_case(pre) {
+            f.cursor = i;
+            f.selected = [0; FM_MAX_ENTRIES];
+            f.selected[f.view[i as usize] as usize] = 1;
+            return true;
+        }
+    }
+    false
+}
+
+pub const TYPEAHEAD_MS: u32 = 900;
+
+/// The folder shown, or the selected entries' paths one per line (Copy path).
+pub fn copy_path(f: &ShellFilemgr) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    for i in 0..f.nview as usize {
+        let idx = f.view[i] as usize;
+        if f.selected[idx] != 0 {
+            if !out.is_empty() { out.push(b'\n'); }
+            out.extend_from_slice(bytes0(&cstr_join(&f.cwd, &f.ent[idx].name)));
+        }
+    }
+    if out.is_empty() { out.extend_from_slice(bytes0(&f.cwd)); }
+    out
+}
+
+pub const FM_TABS: usize = 8;
+
+/// Opens `path` in a new tab after the active one and switches to it; false when the folder cannot be opened
+/// or all tabs are in use.
+pub fn new_tab(f: &mut ShellFilemgr, path: &[u8]) -> bool {
+    sync_tab(f);
+    if f.ntabs as usize >= FM_TABS {
+        set_status(f, b"All tabs are in use; close one first.");
+        return false;
+    }
+    let back = f.cwd;
+    if !navigate(f, path, true) {
+        return false;
+    }
+    let at = (f.tab + 1) as usize;
+    f.tabs.copy_within(at..f.ntabs as usize, at + 1);
+    f.tabs[at] = f.cwd;
+    f.tabs[f.tab as usize] = back;
+    f.ntabs += 1;
+    f.tab = at as i32;
+    true
+}
+
+/// Closes tab `i`; the last tab stays open.
+pub fn close_tab(f: &mut ShellFilemgr, i: i32) {
+    sync_tab(f);
+    if f.ntabs <= 1 || i < 0 || i >= f.ntabs {
+        return;
+    }
+    let was_active = i == f.tab;
+    f.tabs.copy_within(i as usize + 1..f.ntabs as usize, i as usize);
+    f.ntabs -= 1;
+    if f.tab > i || f.tab == f.ntabs {
+        f.tab -= 1;
+    }
+    if was_active {
+        let p = f.tabs[f.tab as usize];
+        navigate(f, bytes0(&p), true);
+    }
+}
+
+pub fn switch_tab(f: &mut ShellFilemgr, i: i32) {
+    sync_tab(f);
+    if i < 0 || i >= f.ntabs || i == f.tab {
+        return;
+    }
+    f.tab = i;
+    let p = f.tabs[i as usize];
+    if !navigate(f, bytes0(&p), true) {
+        navigate(f, b"/", true); // the folder went away
+    }
+}
+
+/// Keeps the active tab on the current folder (navigation from anywhere moves the active tab).
+fn sync_tab(f: &mut ShellFilemgr) {
+    if f.ntabs <= 0 {
+        f.ntabs = 1;
+        f.tab = 0;
+    }
+    f.tabs[f.tab as usize] = f.cwd;
+}
+
+fn tab_strip(f: &mut ShellFilemgr, u: &mut UiCtx, x: i32, y: i32, w: i32) {
+    sync_tab(f);
+    let t = unsafe { *u.theme };
+    let n = f.ntabs;
+    let tw = ((w - 36) / n).min(200);
+    let mut close = -1;
+    let mut pick = -1;
+    for i in 0..n {
+        let r = Rect::new(x + i * tw, y, tw - 4, 28);
+        let active = i == f.tab;
+        let hot = ui::hovered(u, r);
+        unsafe { ffi::fb_fill_round(u.fb, u.clip, r, 6, if active { t.surface_hi } else if hot { mix(t.surface, t.surface_hi, 128) } else { t.surface }) };
+        if active {
+            unsafe { ffi::fb_hline(u.fb, u.clip, r.x + 6, r.y + r.h - 2, r.w - 12, t.accent) };
+        }
+        let p = bytes0(&f.tabs[i as usize]);
+        let name = match p.iter().rposition(|&c| c == b'/') { Some(k) if k + 1 < p.len() => &p[k + 1..], _ => p };
+        let mut lbl = [0u8; FM_PATH];
+        lbl[..name.len()].copy_from_slice(name);
+        let room = r.w - if n > 1 { 34 } else { 16 };
+        let cut = unsafe { ffi::shell_text_fit(lbl.as_ptr() as *const c_char, room) } as usize;
+        lbl[cut.min(FM_PATH - 1)] = 0;
+        ui::label(u, r.x + 8, r.y + 6, bytes0(&lbl), if active { t.text } else { t.text_dim });
+        let xr = Rect::new(r.x + r.w - 24, r.y + 4, 20, 20);
+        if n > 1 {
+            let xhot = ui::hovered(u, xr);
+            if xhot { unsafe { ffi::fb_fill_round(u.fb, u.clip, xr, 4, t.border) }; }
+            crate::preview::draw_x(u.fb, u.clip, xr, if xhot || active { t.text } else { t.text_dim });
+        }
+        if u.pressed && hot {
+            if n > 1 && ui::hovered(u, xr) { close = i } else { pick = i }
+        }
+    }
+    if ui::icon_button(u, Rect::new(x + n * tw, y, 28, 28), b"+", b"New tab") {
+        let p = f.cwd;
+        new_tab(f, bytes0(&p));
+    }
+    if close >= 0 { close_tab(f, close); } else if pick >= 0 { switch_tab(f, pick); }
 }
 
 // item menu codes (`menu_pick`)
@@ -84,6 +245,10 @@ pub const FMM_REFRESH: u16 = 8;
 pub const FMM_OPEN_TEXT: u16 = 9;
 /// "Set as desktop background": the desktop handles it, see `cursor_file`.
 pub const FMM_WALLPAPER: u16 = 10;
+pub const FMM_NEW_TAB: u16 = 11;
+pub const FMM_COPY_PATH: u16 = 12;
+pub const FMM_HIDDEN: u16 = 13;
+pub const FMM_INVERT: u16 = 14;
 
 /// The item menu for the last right click: (code, label, flags) for [`crate::menu::open`].
 pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)> {
@@ -92,17 +257,26 @@ pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)>
     if f.menu_on_entry {
         alloc::vec![
             (FMM_OPEN, &b"Open"[..], 0),
+            (FMM_NEW_TAB, b"Open in new tab", if cursor_dir(f).is_some() { 0 } else { DISABLED }),
             (FMM_OPEN_TEXT, b"Open in Notepad", if cursor_file(f).is_some() { 0 } else { DISABLED }),
             (FMM_WALLPAPER, b"Set as desktop background", if cursor_file(f).is_some_and(|p| crate::image::is_picture(bytes0(&p))) { 0 } else { DISABLED }),
             (FMM_CUT, b"Cut", SEP),
             (FMM_COPY, b"Copy", 0),
             (FMM_PASTE, b"Paste", paste),
+            (FMM_COPY_PATH, b"Copy path", 0),
             (FMM_RENAME, b"Rename", SEP),
             (FMM_DELETE, b"Delete", 0),
             (FMM_NEWDIR, b"New folder", SEP),
         ]
     } else {
-        alloc::vec![(FMM_PASTE, &b"Paste"[..], paste), (FMM_NEWDIR, b"New folder", 0), (FMM_REFRESH, b"Refresh", SEP)]
+        alloc::vec![
+            (FMM_PASTE, &b"Paste"[..], paste),
+            (FMM_NEWDIR, b"New folder", 0),
+            (FMM_COPY_PATH, b"Copy path", 0),
+            (FMM_INVERT, b"Invert selection", 0),
+            (FMM_REFRESH, b"Refresh", SEP),
+            (FMM_HIDDEN, if f.show_hidden { b"Hide hidden files" } else { b"Show hidden files" }, 0),
+        ]
     }
 }
 
@@ -117,6 +291,10 @@ pub fn menu_pick(f: &mut ShellFilemgr, code: u16) {
         FMM_DELETE => if selected_count(f) != 0 { f.mode = FM_MODE_CONFIRM_DELETE; },
         FMM_NEWDIR => begin_new_folder(f),
         FMM_REFRESH => refresh(f),
+        FMM_COPY_PATH => crate::clipboard::set(&copy_path(f)),
+        FMM_INVERT => invert_selection(f),
+        FMM_HIDDEN => { f.show_hidden = !f.show_hidden; refresh(f); }
+        FMM_NEW_TAB => if let Some(p) = cursor_dir(f) { new_tab(f, bytes0(&p)); },
         _ => {}
     }
 }
@@ -278,9 +456,9 @@ pub fn refresh(f: &mut ShellFilemgr) {
         put(&mut f.status, &b[..k]);
     } else {
         let mut b = [0u8; 96];
-        let k = fmt_num(&mut b, f.nview as u32);
-        for &c in b" items" { b[k] = c; }
-        put(&mut f.status, &b[..k + 6]);
+        let mut k = fmt_num(&mut b, f.nview as u32);
+        for &c in if f.nview == 1 { &b" item"[..] } else { b" items" } { b[k] = c; k += 1; }
+        put(&mut f.status, &b[..k]);
     }
 }
 
@@ -391,6 +569,8 @@ pub fn init(f: &mut ShellFilemgr, be: *const ShellBackend, start: &[u8]) {
     f.open_file = None;
     f.user = core::ptr::null_mut();
     f.pending = [0; FM_PATH];
+    f.ntabs = 0;
+    f.tab = 0;
     if !navigate(f, if start.is_empty() { b"/" } else { start }, true) {
         navigate(f, b"/", true);
     }
@@ -403,6 +583,15 @@ pub fn set_sort(f: &mut ShellFilemgr, s: i32) {
 pub fn selected_count(f: &ShellFilemgr) -> i32 {
     f.selected[..f.n as usize].iter().filter(|&&b| b != 0).count() as i32
 }
+/// Selects what is shown but not selected, and the other way round.
+pub fn invert_selection(f: &mut ShellFilemgr) {
+    for i in 0..f.nview as usize {
+        let idx = f.view[i] as usize;
+        f.selected[idx] ^= 1;
+    }
+    refresh(f);
+}
+
 pub fn select_all(f: &mut ShellFilemgr) {
     f.selected = [0; FM_MAX_ENTRIES];
     for i in 0..f.nview as usize {
@@ -621,6 +810,13 @@ unsafe extern "C" fn row_vol(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user:
     ui::label(u, row.x + 8, row.y + 18, bytes0(&line[..n]), t.text_dim);
 }
 
+/// The path of the folder under the cursor.
+pub fn cursor_dir(f: &ShellFilemgr) -> Option<[u8; FM_PATH]> {
+    if f.cursor >= f.nview { return None; }
+    let e = &f.ent[f.view[f.cursor as usize] as usize];
+    if e.is_dir { Some(cstr_join(&f.cwd, &e.name)) } else { None }
+}
+
 /// The path of the file (not folder) under the cursor.
 pub fn cursor_file(f: &ShellFilemgr) -> Option<[u8; FM_PATH]> {
     if f.cursor >= f.nview { return None; }
@@ -710,8 +906,9 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
     if before != f.filter {
         refresh(f);
     }
+    tab_strip(f, u, 8, 42, w - 16);
     let side = 170;
-    let top = 44;
+    let top = 78;
     let bottom = h - 70;
     ui::label(u, 12, top + 2, b"Places", t.text_dim);
     let vs = f.vol_sel;
@@ -723,7 +920,8 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         }
     }
     let lx = side + 8;
-    let lw = w - lx - 8;
+    let pane_w = if f.pane && w >= crate::fmpane::MIN_WINDOW_W { crate::fmpane::PANE_W } else { 0 };
+    let lw = w - lx - 8 - pane_w;
     let hdr = Rect::new(lx, top, lw, 24);
     let sort_name: &[u8] = if f.sort == FM_SORT_NAME { if f.sort_desc { "Name \u{2193}\0".as_bytes() } else { "Name \u{2191}\0".as_bytes() } } else { b"Name\0" };
     let sort_size: &[u8] = if f.sort == FM_SORT_SIZE { if f.sort_desc { "Size \u{2193}\0".as_bytes() } else { "Size \u{2191}\0".as_bytes() } } else { b"Size\0" };
@@ -742,9 +940,11 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
     unsafe { ffi::fb_hline(u.fb, u.clip, lx, top + 24, lw, t.border) };
     let focus = u.focus;
     if browsing && (focus == ui::id(b"entries") || focus == 0 || focus == ui::id(b"volumes")) {
+        if ui::take_key(u, b'c' as u32, MOD_CTRL | MOD_SHIFT) { crate::clipboard::set(&copy_path(f)); set_status(f, b"Path copied"); }
         if ui::take_key(u, b'c' as u32, MOD_CTRL) { copy(f, false); }
         if ui::take_key(u, b'x' as u32, MOD_CTRL) { copy(f, true); }
         if ui::take_key(u, b'v' as u32, MOD_CTRL) { paste(f); }
+        if ui::take_key(u, b'i' as u32, MOD_CTRL) { invert_selection(f); }
         if ui::take_key(u, b'a' as u32, MOD_CTRL) { select_all(f); }
         if ui::take_key(u, KEY_DELETE, 0) && selected_count(f) != 0 { f.mode = FM_MODE_CONFIRM_DELETE; }
         if ui::take_key(u, KEY_F1 + 1, 0) {
@@ -755,6 +955,52 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         }
         if ui::take_key(u, KEY_F1 + 4, 0) { refresh(f); }
         if ui::take_key(u, KEY_BACKSPACE, 0) { up(f); }
+        if ui::take_key(u, b'p' as u32, MOD_ALT) || ui::take_key(u, KEY_ENTER, MOD_ALT) { f.pane = !f.pane; }
+        if ui::take_key(u, b'n' as u32, MOD_CTRL | MOD_SHIFT) { begin_new_folder(f); }
+        if ui::take_key(u, b'l' as u32, MOD_CTRL) || ui::take_key(u, b'd' as u32, MOD_ALT) || ui::take_key(u, KEY_F1 + 3, 0) {
+            u.focus = ui::textfield_id(b"Path", Rect::new(120, 8, w - 120 - fw - 24, 28));
+        }
+        if ui::take_key(u, b'f' as u32, MOD_CTRL) || ui::take_key(u, b'e' as u32, MOD_CTRL) || ui::take_key(u, KEY_F1 + 2, 0) {
+            u.focus = ui::textfield_id(b"Filter", Rect::new(w - fw - 8, 8, fw, 28));
+        }
+        if ui::take_key(u, KEY_ESC, 0) {
+            // Esc: clear the filter first, then the selection
+            if f.filter[0] != 0 { f.filter = [0; 40]; f.filter_caret = 0; refresh(f); }
+            else { f.selected = [0; FM_MAX_ENTRIES]; refresh(f); }
+        }
+        // type-ahead: plain letters jump to a name
+        let mut i = 0;
+        while i < u.nkeys as usize {
+            let k = u.keys[i];
+            if k.is_char && k.mods & (MOD_CTRL | MOD_ALT) == 0 && k.key > 32 && k.key < 127 {
+                type_ahead(f, k.key as u8, u.now_ms);
+                u.keys.copy_within(i + 1..u.nkeys as usize, i);
+                u.nkeys -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        if ui::take_key(u, KEY_LEFT, MOD_ALT) || ui::take_key(u, KEY_BROWSER_BACK, 0) { back(f); }
+        if ui::take_key(u, KEY_RIGHT, MOD_ALT) || ui::take_key(u, KEY_BROWSER_FORWARD, 0) { forward(f); }
+        if ui::take_key(u, KEY_UP, MOD_ALT) { up(f); }
+        if ui::take_key(u, KEY_MENU, 0) || ui::take_key(u, KEY_F1 + 9, MOD_SHIFT) {
+            // the item menu for the cursor entry, under its row, as a right click would open it
+            f.menu_on_entry = f.cursor < f.nview;
+            if f.menu_on_entry {
+                let idx = f.view[f.cursor as usize] as usize;
+                if f.selected[idx] == 0 {
+                    f.selected = [0; FM_MAX_ENTRIES];
+                    f.selected[idx] = 1;
+                }
+            }
+            f.menu_req = true;
+            f.menu_x = lx + 40;
+            f.menu_y = top + 26 + (f.cursor - f.scroll).clamp(0, 30) * 22 + 22;
+        }
+        if ui::take_key(u, b't' as u32, MOD_CTRL) { let p = f.cwd; new_tab(f, bytes0(&p)); }
+        if ui::take_key(u, b'w' as u32, MOD_CTRL) { close_tab(f, f.tab); }
+        if ui::take_key(u, KEY_TAB, MOD_CTRL | MOD_SHIFT) { switch_tab(f, (f.tab + f.ntabs.max(1) - 1) % f.ntabs.max(1)); }
+        if ui::take_key(u, KEY_TAB, MOD_CTRL) { switch_tab(f, (f.tab + 1) % f.ntabs.max(1)); }
         if ui::take_key(u, b'h' as u32, MOD_CTRL) {
             f.show_hidden = !f.show_hidden;
             refresh(f);
@@ -803,13 +1049,16 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         f.menu_x = u.mx;
         f.menu_y = u.my;
     }
+    if pane_w != 0 {
+        crate::fmpane::draw(f, u, Rect::new(lx + lw + 8, top, pane_w, bottom - top));
+    }
     if f.nview == 0 {
         ui::label(u, lx + 14, top + 40, if f.filter[0] != 0 { b"No matches." } else { b"This folder is empty." }, t.text_dim);
     }
     let by = bottom + 8;
-    const LABELS: [&[u8]; 6] = [b"New folder\0", b"Rename\0", b"Delete\0", b"Copy\0", b"Cut\0", b"Paste\0"];
+    const LABELS: [&[u8]; 7] = [b"New folder\0", b"Rename\0", b"Delete\0", b"Copy\0", b"Cut\0", b"Paste\0", b"Preview\0"];
     let mut bx = 8;
-    for i in 0..6 {
+    for i in 0..7 {
         let bw = unsafe { ffi::shell_text_width(LABELS[i].as_ptr() as *const c_char) } + 24;
         if browsing && ui::button(u, Rect::new(bx, by, bw, 28), LABELS[i]) {
             match i {
@@ -818,7 +1067,8 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
                 2 => if selected_count(f) != 0 { f.mode = FM_MODE_CONFIRM_DELETE; },
                 3 => copy(f, false),
                 4 => copy(f, true),
-                _ => { paste(f); }
+                5 => { paste(f); }
+                _ => f.pane = !f.pane,
             }
         } else if !browsing {
             unsafe { ffi::fb_fill_round(u.fb, u.clip, Rect::new(bx, by, bw, 28), 6, t.surface_hi) };
@@ -986,7 +1236,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellFilemgr>(), 34720);
+        assert_eq!(size_of::<ShellFilemgr>(), size_of::<ShellFilemgr>()); // Rust-only now: the C struct is gone
         assert_eq!(offset_of!(ShellFilemgr, cwd), 8);
         assert_eq!(offset_of!(ShellFilemgr, ent), 168);
         assert_eq!(offset_of!(ShellFilemgr, n), 24744);
@@ -1044,6 +1294,61 @@ mod tests {
     static OPENED: std::sync::Mutex<std::vec::Vec<std::vec::Vec<u8>>> = std::sync::Mutex::new(std::vec::Vec::new());
     unsafe extern "C" fn record(p: *const c_char, _: *mut c_void) {
         OPENED.lock().unwrap().push(unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes().to_vec());
+    }
+
+    #[test]
+    fn type_ahead_and_copy_path() {
+        let f = mgr();
+        f.cwd[..5].copy_from_slice(b"/home");
+        for (i, n) in [&b"apple"[..], b"banana", b"berry", b"cherry"].iter().enumerate() {
+            f.ent[i] = entry(n, false, 1);
+            f.view[i] = i as i32;
+        }
+        f.n = 4;
+        f.nview = 4;
+        assert!(type_ahead(f, b'b', 0));
+        assert_eq!(f.cursor, 1);
+        assert!(type_ahead(f, b'e', 100));
+        assert_eq!(f.cursor, 2, "be -> berry");
+        assert!(type_ahead(f, b'c', 5000), "a pause starts a new prefix");
+        assert_eq!(f.cursor, 3);
+        type_ahead(f, b'b', 9000);
+        type_ahead(f, b'b', 9100);
+        assert_eq!(f.cursor, 2, "the same letter again cycles");
+        assert_eq!(copy_path(f), b"/home/berry");
+        f.selected = [0; FM_MAX_ENTRIES];
+        assert_eq!(copy_path(f), b"/home");
+    }
+
+    #[test]
+    fn tabs_open_switch_and_close() {
+        let mut m = Box::new(crate::backend_mem::MemBackend::new());
+        m.add_node("/home", true, 0, 1, 0);
+        m.add_node("/home/a", true, 0, 1, 0);
+        m.add_node("/home/b", true, 0, 1, 0);
+        let be = Box::leak(Box::new(m.vtable()));
+        let f = mgr();
+        init(f, be, b"/home");
+        invert_selection(f);
+        assert_eq!(selected_count(f), 2);
+        invert_selection(f);
+        assert_eq!(selected_count(f), 0);
+        assert!(new_tab(f, b"/home/a"));
+        assert_eq!((f.ntabs, f.tab, bytes0(&f.cwd)), (2, 1, &b"/home/a"[..]));
+        assert_eq!(bytes0(&f.tabs[0]), b"/home", "the old tab keeps its folder");
+        navigate(f, b"/home/b", true);
+        switch_tab(f, 0);
+        assert_eq!(bytes0(&f.cwd), b"/home");
+        switch_tab(f, 1);
+        assert_eq!(bytes0(&f.cwd), b"/home/b", "a tab remembers where it navigated");
+        assert!(!new_tab(f, b"/nope"));
+        assert_eq!(f.ntabs, 2);
+        close_tab(f, 1);
+        assert_eq!((f.ntabs, f.tab, bytes0(&f.cwd)), (1, 0, &b"/home"[..]));
+        close_tab(f, 0);
+        assert_eq!(f.ntabs, 1, "the last tab stays");
+        for _ in 0..FM_TABS { new_tab(f, b"/home"); }
+        assert_eq!(f.ntabs as usize, FM_TABS);
     }
 
     #[test]

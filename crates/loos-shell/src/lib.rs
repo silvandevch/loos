@@ -24,14 +24,17 @@ pub mod ffi;
 pub mod font;
 pub mod image;
 pub mod filemgr;
+pub mod fmpane;
 /// Generated Inter outline tables and the `loos_font_*` C statics.
 pub mod font_data;
 pub mod hosted;
 pub mod installer;
 pub mod inventory;
+pub mod keysheet;
 pub mod launcher;
 pub mod look;
 pub mod looks_ui;
+pub mod media;
 pub mod menu;
 pub mod notify;
 pub mod openwith;

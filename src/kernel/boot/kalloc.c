@@ -5,6 +5,7 @@
 
 static uint64_t cur, end;
 static uint64_t hcur, hend;   /* largest usable range above 4 GiB that the live page tables identity-map */
+static uint64_t cur0, hcur0;  /* start of those ranges (before anything was allocated) */
 
 static uint64_t read_cr3(void) { uint64_t v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
 
@@ -18,7 +19,7 @@ void kalloc_init(const struct loos_bootinfo *bi)
         uint64_t e = m[i].base + m[i].length;
         if (e > 0x100000000ull) e = 0x100000000ull;
         if (e <= b || e - b <= best) continue;
-        best = e - b; cur = b; end = e;
+        best = e - b; cur = b; end = e; cur0 = b;
     }
     /* RAM above 4 GiB: the loader identity-maps it with 2 MiB pages as far as its table arena allowed,
      * so only the mapped prefix of a range is used. */
@@ -34,7 +35,7 @@ void kalloc_init(const struct loos_bootinfo *bi)
             mapped = (mapped & ~(ps - 1)) + ps;
         }
         if (mapped > e) mapped = e;
-        if (mapped > b && mapped - b > hbest) { hbest = mapped - b; hcur = b; hend = mapped; }
+        if (mapped > b && mapped - b > hbest) { hbest = mapped - b; hcur = b; hend = mapped; hcur0 = b; }
     }
 }
 
@@ -57,3 +58,7 @@ void *kalloc(uint64_t size, uint64_t align)
 }
 
 uint64_t kalloc_free(void) { return (end - cur) + (hend - hcur); }
+
+/* Size and occupancy of the kernel-allocator arena (RAM outside it may still be in use). */
+uint64_t kalloc_total(void) { return (end - cur0) + (hend - hcur0); }
+uint64_t kalloc_used(void) { return (cur - cur0) + (hcur - hcur0); }

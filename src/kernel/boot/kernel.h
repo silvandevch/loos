@@ -44,6 +44,8 @@ void kalloc_init(const struct loos_bootinfo *bi);
 void *kalloc(uint64_t size, uint64_t align);        /* NULL when out of memory */
 void *kalloc_high(uint64_t size, uint64_t align);   /* prefers RAM above 4 GiB; falls back to kalloc */
 uint64_t kalloc_free(void);
+uint64_t kalloc_total(void);                        /* bytes in the kernel-allocator arena */
+uint64_t kalloc_used(void);                         /* bytes handed out by kalloc + kalloc_high */
 
 /* ktime.c */
 void time_init(void);
@@ -103,6 +105,15 @@ int install_read_config(char *out, size_t cap);                 /* installed-sys
 const struct shell_inst_backend *install_backend(void);
 int install_unattended(int disk, const char *user, const char *pass, const char *host);
 int install_is_boot_media(int disk);                          /* 1 for the running installation media's disk */
+
+/* snd.c: Intel HD Audio output (Rust driver), polled */
+int snd_probe(void);                                   /* 1 when a card with an output path is running */
+int snd_present(void);
+const char *snd_name(void);                            /* "Speakers (HD Audio 1af4:0022)" */
+void snd_poll(void);                                   /* keep the output ring filled: every frame */
+void snd_volume(int pct, int muted);
+void snd_chime(void);                                  /* the volume-change sound */
+void snd_selftest(void);                               /* loos.soundtest */
 
 /* ps2.c */
 enum { KIN_KEY = 1, KIN_MOUSE = 2 };

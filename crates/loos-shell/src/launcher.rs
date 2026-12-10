@@ -1,7 +1,9 @@
 //! Start menu / launcher (C `launcher.c`): fuzzy local search, pinned grid, results and footer.
 #![allow(missing_docs)]
 
-use crate::compositor::{Compositor, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_UP};
+use crate::compositor::{
+    Compositor, KEY_BACKSPACE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_LEFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
+};
 use crate::draw::{mix, Rect};
 use crate::ffi::{self, Fb};
 use crate::font::ShellFont;
@@ -238,11 +240,112 @@ pub fn close(l: &mut ShellLauncher) {
 /// sums, so they search as usual.
 pub fn answer(l: &ShellLauncher) -> Option<alloc::string::String> {
     let q = core::str::from_utf8(&l.query[..l.nq as usize]).ok()?;
+    if let Some(v) = convert(q).or_else(|| radix(q)).or_else(|| percent_of(q)) {
+        return Some(v);
+    }
     let ops = q.bytes().skip(1).any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'x' | b'X'));
     if !ops || !q.bytes().any(|c| c.is_ascii_digit()) || q.bytes().any(|c| c.is_ascii_alphabetic() && c != b'x' && c != b'X') {
         return None;
     }
     crate::apps::calc::eval(q).ok().map(crate::apps::calc::format)
+}
+
+/// Units Start converts between: (names, dimension, factor to the dimension's base as numerator / denominator).
+const UNITS: [(&[&str], u8, i64, i64); 26] = [
+    (&["mm", "millimeter", "millimeters"], 0, 1, 1000),
+    (&["cm", "centimeter", "centimeters"], 0, 1, 100),
+    (&["m", "meter", "meters", "metre", "metres"], 0, 1, 1),
+    (&["km", "kilometer", "kilometers"], 0, 1000, 1),
+    (&["in", "inch", "inches"], 0, 254, 10000),
+    (&["ft", "foot", "feet"], 0, 3048, 10000),
+    (&["yd", "yard", "yards"], 0, 9144, 10000),
+    (&["mi", "mile", "miles"], 0, 1609344, 1000),
+    (&["g", "gram", "grams"], 1, 1, 1),
+    (&["kg", "kilogram", "kilograms"], 1, 1000, 1),
+    (&["oz", "ounce", "ounces"], 1, 28349523, 1000000),
+    (&["lb", "lbs", "pound", "pounds"], 1, 45359237, 100000),
+    (&["b", "byte", "bytes"], 2, 1, 1),
+    (&["kb", "kilobyte", "kilobytes"], 2, 1000, 1),
+    (&["mb", "megabyte", "megabytes"], 2, 1000000, 1),
+    (&["gb", "gigabyte", "gigabytes"], 2, 1000000000, 1),
+    (&["kib"], 2, 1024, 1),
+    (&["mib"], 2, 1048576, 1),
+    (&["gib"], 2, 1073741824, 1),
+    (&["s", "sec", "second", "seconds"], 3, 1, 1),
+    (&["min", "minute", "minutes"], 3, 60, 1),
+    (&["h", "hr", "hour", "hours"], 3, 3600, 1),
+    (&["day", "days"], 3, 86400, 1),
+    (&["ml", "milliliter", "milliliters"], 4, 1, 1000),
+    (&["l", "liter", "liters", "litre", "litres"], 4, 1, 1),
+    (&["gal", "gallon", "gallons"], 4, 3785411784, 1000000000),
+];
+
+fn unit(name: &str) -> Option<(u8, i64, i64)> {
+    let n = name.to_ascii_lowercase();
+    UNITS.iter().find(|u| u.0.contains(&n.as_str())).map(|u| (u.1, u.2, u.3))
+}
+
+/// "5 km to mi", "100 f in c", "2 gib in mb": the converted value with its unit.
+pub fn convert(q: &str) -> Option<alloc::string::String> {
+    let w: alloc::vec::Vec<&str> = q.split_whitespace().collect();
+    // "5km to mi" as well as "5 km to mi"
+    let (num, from, rest) = match w.as_slice() {
+        [n, f, kw, t] if kw.eq_ignore_ascii_case("to") || kw.eq_ignore_ascii_case("in") => (*n, *f, *t),
+        [nf, kw, t] if kw.eq_ignore_ascii_case("to") || kw.eq_ignore_ascii_case("in") => {
+            let k = nf.find(|c: char| c.is_ascii_alphabetic() || c == '\u{b0}')?;
+            (&nf[..k], &nf[k..], *t)
+        }
+        _ => return None,
+    };
+    if num.is_empty() || !num.bytes().all(|c| c.is_ascii_digit() || c == b'.' || c == b'-') {
+        return None;
+    }
+    let temp = |u: &str| match u.trim_start_matches('\u{b0}').to_ascii_lowercase().as_str() {
+        "c" | "celsius" => Some(b'c'),
+        "f" | "fahrenheit" => Some(b'f'),
+        "k" | "kelvin" => Some(b'k'),
+        _ => None,
+    };
+    let expr = if let (Some(a), Some(b)) = (temp(from), temp(rest)) {
+        // through Celsius
+        let c = match a { b'c' => alloc::format!("({num})"), b'f' => alloc::format!("(({num})-32)*5/9"), _ => alloc::format!("(({num})-273.15)") };
+        match b { b'c' => c, b'f' => alloc::format!("{c}*9/5+32"), _ => alloc::format!("{c}+273.15") }
+    } else {
+        let (da, na, ea) = unit(from)?;
+        let (db, nb, eb) = unit(rest)?;
+        if da != db { return None; }
+        alloc::format!("({num})*{na}*{eb}/({ea}*{nb})")
+    };
+    let v = crate::apps::calc::eval(&expr).ok()?;
+    Some(alloc::format!("{} {}", crate::apps::calc::format(v), rest))
+}
+
+/// "0x1f" -> 31, "255 in hex" / "to bin" / "to oct": integer bases.
+pub fn radix(q: &str) -> Option<alloc::string::String> {
+    let q = q.trim();
+    if let Some(h) = q.strip_prefix("0x").or_else(|| q.strip_prefix("0X")) {
+        return u64::from_str_radix(h, 16).ok().map(|v| alloc::format!("{v}"));
+    }
+    if let Some(b) = q.strip_prefix("0b") {
+        return u64::from_str_radix(b, 2).ok().map(|v| alloc::format!("{v}"));
+    }
+    let w: alloc::vec::Vec<&str> = q.split_whitespace().collect();
+    let [n, kw, base] = w.as_slice() else { return None };
+    if !(kw.eq_ignore_ascii_case("in") || kw.eq_ignore_ascii_case("to")) { return None; }
+    let v: u64 = n.parse().ok()?;
+    match base.to_ascii_lowercase().as_str() {
+        "hex" => Some(alloc::format!("0x{v:X}")),
+        "bin" | "binary" => Some(alloc::format!("0b{v:b}")),
+        "oct" | "octal" => Some(alloc::format!("0o{v:o}")),
+        _ => None,
+    }
+}
+
+/// "15% of 80" -> 12.
+pub fn percent_of(q: &str) -> Option<alloc::string::String> {
+    let (p, of) = q.split_once("% of ").or_else(|| q.split_once("%of "))?;
+    let v = crate::apps::calc::eval(&alloc::format!("({})*({})/100", p.trim(), of.trim())).ok()?;
+    Some(crate::apps::calc::format(v))
 }
 
 /// Power actions, also searchable from Start (`power:` targets, run by the host's launch callback).
@@ -303,12 +406,30 @@ pub fn char_event(l: &mut ShellLauncher, cp: u32) -> bool {
     true
 }
 
-pub fn key(l: &mut ShellLauncher, key: u32, _mods: u32) -> bool {
+pub fn key(l: &mut ShellLauncher, key: u32, mods: u32) -> bool {
     if !l.open {
         return false;
     }
+    let n = if l.nq != 0 { l.nhit } else { grid_count(l) };
     match key {
+        // Esc clears what was typed first, then closes
+        KEY_ESC if l.nq != 0 => {
+            l.query.fill(0);
+            l.nq = 0;
+            search(l);
+        }
         KEY_ESC => close(l),
+        KEY_BACKSPACE if mods & crate::compositor::MOD_CTRL != 0 => {
+            // Ctrl+Backspace: the last word
+            let q = &l.query[..l.nq as usize];
+            let t = q.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+            l.nq = q[..t].iter().rposition(|&c| c == b' ').map_or(0, |i| i + 1) as i32;
+            l.query[l.nq as usize..].fill(0);
+            search(l);
+        }
+        KEY_HOME | KEY_PGUP if n > 0 => l.sel = 0,
+        KEY_END | KEY_PGDN if n > 0 => l.sel = n - 1,
+        KEY_TAB if mods & crate::compositor::MOD_SHIFT != 0 && n > 0 => l.sel = (l.sel + n - 1) % n,
         KEY_BACKSPACE => {
             if l.nq > 0 {
                 l.nq -= 1;
@@ -645,6 +766,22 @@ pub unsafe extern "C" fn fuzzy_score(q: *const c_char, name: *const c_char, kw: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn conversions_bases_and_percentages() {
+        assert!(convert("5 km to mi").unwrap().starts_with("3.1068"));
+        assert_eq!(convert("100 c to f").as_deref(), Some("212 f"));
+        assert_eq!(convert("32F in C").as_deref(), Some("0 C"));
+        assert_eq!(convert("1 gib in mib").as_deref(), Some("1024 mib"));
+        assert_eq!(convert("90 min to h").as_deref(), Some("1.5 h"));
+        assert_eq!(convert("5 kg to km"), None, "different kinds");
+        assert_eq!(convert("hello to you"), None);
+        assert_eq!(radix("0x1F").as_deref(), Some("31"));
+        assert_eq!(radix("255 in hex").as_deref(), Some("0xFF"));
+        assert_eq!(radix("5 to bin").as_deref(), Some("0b101"));
+        assert_eq!(percent_of("15% of 80").as_deref(), Some("12"));
+    }
+
     use super::*;
     use crate::inventory;
     use alloc::boxed::Box;

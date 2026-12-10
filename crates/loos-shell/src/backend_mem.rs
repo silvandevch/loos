@@ -48,6 +48,13 @@ pub struct MemBackend {
     mounts: Vec<(Vec<u8>, ShellBackend)>,
     /// The audio output, if any. None (the default): no device, as until LoOS has an audio driver.
     pub audio: Option<AudioState>,
+    /// A media session (None: no player has one) and the last command sent to it.
+    pub media: Option<crate::backend::MediaState>,
+    pub media_last_cmd: i32,
+    /// The sound card's level setter and chime (the kernel's `desktop_set_audio`); sounds played, for tests.
+    pub audio_set_hook: Option<unsafe extern "C" fn(i32, bool)>,
+    pub chime_hook: Option<unsafe extern "C" fn()>,
+    pub sounds: u32,
     /// The battery, if any. None (the default): a desktop without one.
     pub power: Option<PowerState>,
 }
@@ -104,6 +111,11 @@ impl MemBackend {
             file: Vec::new(),
             mounts: Vec::new(),
             audio: None,
+            media: None,
+            media_last_cmd: 0,
+            audio_set_hook: None,
+            chime_hook: None,
+            sounds: 0,
             power: None,
         }
     }
@@ -123,6 +135,7 @@ impl MemBackend {
                 fp!(fs_list), fp!(fs_stat), fp!(fs_mkdir), fp!(fs_remove), fp!(fs_rename), fp!(fs_copy),
                 fp!(fs_read), fp!(fs_write), fp!(fs_volumes), fp!(ps_snapshot), fp!(ps_kill),
                 fp!(cfg_get), fp!(cfg_set), fp!(fs_set_exec), fp!(audio_get), fp!(audio_set), fp!(power_get),
+                fp!(media_get), fp!(media_cmd), fp!(sound),
             ],
         }
     }
@@ -717,14 +730,52 @@ unsafe extern "C" fn audio_get(u: *mut c_void, out: *mut AudioState) -> bool {
     }
 }
 unsafe extern "C" fn audio_set(u: *mut c_void, volume: i32, muted: bool) -> bool {
-    match unsafe { m(u) }.audio.as_mut() {
+    let me = unsafe { m(u) };
+    let hook = me.audio_set_hook;
+    match me.audio.as_mut() {
         Some(a) => {
             a.volume = volume;
             a.muted = muted;
+            if let Some(f) = hook {
+                // SAFETY: the kernel's setter, installed with the device.
+                unsafe { f(volume, muted) };
+            }
             true
         }
         None => false,
     }
+}
+unsafe extern "C" fn sound(u: *mut c_void, which: i32) {
+    let me = unsafe { m(u) };
+    if me.audio.is_none() || which != crate::backend::SOUND_VOLUME {
+        return;
+    }
+    me.sounds += 1;
+    if let Some(f) = me.chime_hook {
+        // SAFETY: as above.
+        unsafe { f() };
+    }
+}
+unsafe extern "C" fn media_get(u: *mut c_void, out: *mut crate::backend::MediaState) -> bool {
+    match (unsafe { m(u) }.media, unsafe { out.as_mut() }) {
+        (Some(s), Some(o)) => {
+            *o = s;
+            true
+        }
+        _ => false,
+    }
+}
+/// A stand-in player: play/pause flips, stop pauses at 0, next/previous restart the track.
+unsafe extern "C" fn media_cmd(u: *mut c_void, cmd: i32) -> bool {
+    let me = unsafe { m(u) };
+    me.media_last_cmd = cmd;
+    let Some(s) = me.media.as_mut() else { return false };
+    match cmd {
+        crate::backend::MEDIA_PLAY_PAUSE => s.playing = !s.playing,
+        crate::backend::MEDIA_STOP => { s.playing = false; s.pos_s = 0; }
+        _ => s.pos_s = 0,
+    }
+    true
 }
 unsafe extern "C" fn power_get(u: *mut c_void, out: *mut PowerState) -> bool {
     match (unsafe { m(u) }.power, unsafe { out.as_mut() }) {

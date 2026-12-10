@@ -218,6 +218,8 @@ void kmain(const struct loos_bootinfo *bi)
     int safe_mode = cmdline_get(bi, "safemode") != 0;           /* one CPU, no splash, 100% scale */
     install_set_bootinfo(bi);
     int ndisks = blk_init();
+    snd_probe();
+    if (cmdline_get(bi, "loos.soundtest")) snd_selftest();
     uint32_t crashed = bugcheck_boot_report();
     int scale = cmdline_int(cmdline_get(bi, "scale"));
     struct video vid; int have_video = 0;

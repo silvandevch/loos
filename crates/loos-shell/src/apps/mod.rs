@@ -145,6 +145,12 @@ impl Ui {
         // SAFETY: live ui_ctx.
         unsafe { ui_blur(self.u) }
     }
+    /// Whether the left button is held and the frame time in ms (drag selection, double clicks).
+    pub(crate) fn mouse_down(&self) -> (bool, u32) {
+        // SAFETY: the apps' UiCtx is the shell's `ui::UiCtx` seen opaquely; it is live for this frame.
+        let u = unsafe { &*(self.u as *const crate::ui::UiCtx) };
+        (u.down, u.now_ms)
+    }
     pub(crate) fn focus(&self, id: u32) {
         // SAFETY: live ui_ctx.
         unsafe { ui_focus(self.u, id) }
@@ -234,11 +240,20 @@ pub struct Notepad {
     path_caret: i32,
     focus_text: bool,
     status: String,
+    /// The bar under the toolbar: 0 none, [`BAR_FIND`] or [`BAR_GOTO`].
+    bar: u8,
+    bar_buf: [u8; 64],
+    bar_caret: i32,
+    last_click: u32,
+    dragging: bool,
 }
+
+const BAR_FIND: u8 = 1;
+const BAR_GOTO: u8 = 2;
 
 #[no_mangle]
 pub extern "C" fn loos_notepad_new(be: *const c_void, path: *const c_char) -> *mut Notepad {
-    let mut n = Box::new(Notepad { be: BeHost(be), ed: editor::Editor::default(), path: [0; 160], path_caret: 0, focus_text: true, status: String::new() });
+    let mut n = Box::new(Notepad { be: BeHost(be), ed: editor::Editor::default(), path: [0; 160], path_caret: 0, focus_text: true, status: String::new(), bar: 0, bar_buf: [0; 64], bar_caret: 0, last_click: 0, dragging: false });
     if !path.is_null() {
         // SAFETY: caller passes a NUL-terminated path.
         let p = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
@@ -286,6 +301,86 @@ impl Notepad {
     }
 }
 
+impl Notepad {
+    fn bar_text(&self) -> String {
+        let len = self.bar_buf.iter().position(|&b| b == 0).unwrap_or(0);
+        String::from_utf8_lossy(&self.bar_buf[..len]).into_owned()
+    }
+    fn open_bar(&mut self, which: u8) {
+        self.bar = which;
+        if which == BAR_FIND {
+            if let Some(sel) = self.ed.selected_text().filter(|s| !s.contains('\n') && s.len() < 63) {
+                self.bar_buf = [0; 64];
+                self.bar_buf[..sel.len()].copy_from_slice(sel.as_bytes());
+            }
+        } else {
+            self.bar_buf = [0; 64];
+        }
+        self.bar_caret = self.bar_buf.iter().position(|&b| b == 0).unwrap_or(0) as i32;
+    }
+    fn find(&mut self) {
+        let q = self.bar_text();
+        self.status = if self.ed.find_next(&q) { String::new() } else { alloc::format!("Cannot find \"{q}\"") };
+    }
+    /// Keyboard shortcuts of the text area; false when `k` is not one.
+    fn shortcut(&mut self, k: u32, mods: u32, page: usize) -> bool {
+        use editor::mods::SHIFT;
+        let k = if (b'A' as u32..=b'Z' as u32).contains(&k) { k + 32 } else { k };
+        let ch = char::from_u32(k).unwrap_or('\0');
+        if mods & MOD_CTRL == 0 {
+            match k {
+                _ if k == crate::compositor::KEY_F1 + 8 => self.ed.sort_lines(),
+                crate::compositor::KEY_INSERT => {
+                    self.ed.overwrite = !self.ed.overwrite;
+                }
+                _ if k == crate::compositor::KEY_F1 + 2 => {
+                    if self.bar_text().is_empty() { self.open_bar(BAR_FIND) } else { self.find() }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        match ch {
+            's' => self.save(),
+            'a' => self.ed.select_all(),
+            'c' => {
+                let text = self.ed.selected_text().unwrap_or_else(|| alloc::format!("{}\n", self.ed.lines[self.ed.row]));
+                crate::clipboard::set(text.as_bytes());
+                self.status = "Copied".into();
+            }
+            'x' => {
+                let text = self.ed.cut();
+                crate::clipboard::set(text.as_bytes());
+            }
+            'v' => {
+                let text = crate::clipboard::get().unwrap_or_default();
+                let text: String = String::from_utf8_lossy(&text).chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect();
+                self.ed.paste(&text);
+            }
+            'z' if mods & SHIFT != 0 => { self.ed.redo(); }
+            'z' => { if !self.ed.undo() { self.status = "Nothing to undo".into() } }
+            'y' => { self.ed.redo(); }
+            'd' => self.ed.duplicate_line(),
+            'k' if mods & SHIFT != 0 => self.ed.delete_lines(),
+            'l' => self.ed.select_line(),
+            'u' => self.ed.change_case(mods & SHIFT != 0),
+            'j' => self.ed.join_lines(),
+            'f' => self.open_bar(BAR_FIND),
+            'g' => self.open_bar(BAR_GOTO),
+            'n' => { self.ed = editor::Editor::default(); self.status = "New document".into() }
+            'o' => { self.focus_text = true; self.status = "Type a path and press Enter".into() }
+            _ => {
+                if mods & crate::compositor::MOD_ALT == 0 && matches!(k, editor::key::LEFT | editor::key::RIGHT | editor::key::HOME | editor::key::END | editor::key::BACKSPACE | editor::key::DELETE | editor::key::UP | editor::key::DOWN) {
+                    self.ed.key_mods(k, mods, page);
+                    return true;
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
     // SAFETY: app is a Notepad from loos_notepad_new; u is live for this frame.
@@ -296,66 +391,118 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
     let field = Rect::new(8, 8, w - 8 - 3 * 76 - 8, 28);
     let ph = cs("File path, e.g. /home/user/notes.txt");
     let (mx, my, pressed, wheel) = ui.pointer();
+    let (down, now) = ui.mouse_down();
     if pressed && field.y + field.h > my { n.focus_text = true }
+    if n.focus_text && n.bar == 0 { ui.focus(Ui::textfield_id("File path, e.g. /home/user/notes.txt", field)) }
     // SAFETY: path buffer is 160 bytes, NUL-terminated.
-    if unsafe { ui_textfield(u, field, n.path.as_mut_ptr().cast(), n.path.len(), &mut n.path_caret, ph.as_ptr()) } { n.open() }
+    if unsafe { ui_textfield(u, field, n.path.as_mut_ptr().cast(), n.path.len(), &mut n.path_caret, ph.as_ptr()) } { n.open(); n.focus_text = false; ui.blur() }
     let bx = field.x + field.w + 8;
     if ui.button(Rect::new(bx, 8, 70, 28), "Open", false) { n.open() }
     if ui.button(Rect::new(bx + 76, 8, 70, 28), "Save", true) { n.save() }
     if ui.button(Rect::new(bx + 152, 8, 70, 28), "New", false) { n.ed = editor::Editor::default(); n.status = "New document".into() }
+    /* find / go to line bar */
+    let mut top = 44;
+    if n.bar != 0 {
+        let label = if n.bar == BAR_FIND { "Find:" } else { "Go to line:" };
+        ui.text(12, top + 5, label, t.text_dim);
+        let lw = Ui::width(label) + 20;
+        let ph = if n.bar == BAR_FIND { "Text to find (Enter or F3: next)" } else { "Line number" };
+        let fr = Rect::new(lw, top, 260, 28);
+        ui.focus(Ui::textfield_id(ph, fr));
+        n.focus_text = false;
+        if ui.textfield(fr, &mut n.bar_buf, &mut n.bar_caret, ph) {
+            if n.bar == BAR_FIND {
+                n.find();
+            } else {
+                match n.bar_text().trim().parse::<usize>() {
+                    Ok(l) => { n.ed.goto_line(l); n.bar = 0; }
+                    Err(_) => n.status = "Type a line number".into(),
+                }
+            }
+        }
+        if n.bar == BAR_FIND && ui.button(Rect::new(lw + 268, top, 70, 28), "Next", false) { n.find() }
+        if ui.button(Rect::new(lw + 344, top, 70, 28), "Close", false) || ui.take_key(27, 0) { n.bar = 0; ui.blur() }
+        top += 36;
+    }
     /* text area */
-    let area = Rect::new(0, 44, w, h - 44 - 26);
+    let area = Rect::new(0, top, w, h - top - 26);
     ui.fill(area, t.surface_hi);
     let page = (area.h / LINE).max(1) as usize;
-    if pressed && area.y <= my && my < area.y + area.h {
+    let in_area = area.y <= my && my < area.y + area.h;
+    let pos_at = |ed: &editor::Editor| {
+        let row = ((ed.top as i32 + (my - area.y - 6) / LINE).max(0) as usize).min(ed.lines.len() - 1);
+        (row, Ui::index_at(&ed.lines[row], mx - 12))
+    };
+    if pressed && in_area {
         n.focus_text = false;
+        n.bar = 0;
         ui.blur();
-        n.ed.row = ((n.ed.top as i32 + (my - area.y - 6) / LINE).max(0) as usize).min(n.ed.lines.len() - 1);
-        n.ed.col = Ui::index_at(&n.ed.lines[n.ed.row], mx - 12);
+        let (row, col) = pos_at(&n.ed);
+        let shift = unsafe { (*(u as *const crate::ui::UiCtx)).mods } & editor::mods::SHIFT != 0;
+        if shift {
+            // Shift+click extends the selection
+            n.ed.anchor.get_or_insert((n.ed.row, n.ed.col));
+        } else {
+            n.ed.anchor = Some((row, col));
+        }
+        (n.ed.row, n.ed.col) = (row, col);
+        if now.wrapping_sub(n.last_click) < 400 {
+            n.ed.select_word(); // double click
+            n.last_click = 0;
+        } else {
+            n.last_click = now;
+            n.dragging = true;
+        }
+    } else if n.dragging && down {
+        (n.ed.row, n.ed.col) = pos_at(&n.ed);
+        n.ed.scroll_to_caret(page);
+    } else if !down {
+        n.dragging = false;
     }
-    if wheel != 0 {
+    if wheel != 0 && in_area {
         n.ed.top = (n.ed.top as i32 - wheel * 3).clamp(0, n.ed.lines.len() as i32 - 1) as usize;
     }
     while let Some((k, mods, is_char)) = ui.input() {
         if n.focus_text { continue }
-        let ctrl = mods & MOD_CTRL != 0 && !is_char;
-        if ctrl && (k == 's' as u32 || k == 'S' as u32) {
-            n.save();
-        } else if ctrl && k == 'c' as u32 {
-            // no selection yet: copy the line the caret is on (with its line break, like most editors)
-            let mut line = n.ed.lines[n.ed.row].clone().into_bytes();
-            line.push(b'\n');
-            crate::clipboard::set(&line);
-            n.status = "Line copied".into();
-        } else if ctrl && k == 'v' as u32 {
-            let text = crate::clipboard::get().unwrap_or_default();
-            for c in String::from_utf8_lossy(&text).chars() {
-                match c {
-                    '\n' => n.ed.key(editor::key::ENTER, page),
-                    '\r' => {}
-                    c if !c.is_control() || c == '\t' => n.ed.insert(c),
-                    _ => {}
-                }
-            }
+        if !is_char && n.shortcut(k, mods, page) {
         } else if is_char {
+            if mods & MOD_CTRL != 0 { continue }
             if let Some(c) = char::from_u32(k).filter(|c| !c.is_control()) { n.ed.insert(c) }
         } else {
-            n.ed.key(k, page);
+            n.ed.key_mods(k, mods, page);
         }
         n.ed.scroll_to_caret(page);
     }
+    let sel = n.ed.selection();
     for (i, line) in n.ed.lines.iter().enumerate().skip(n.ed.top).take(page) {
         let y = area.y + 6 + (i - n.ed.top) as i32 * LINE;
+        if let Some(((r0, c0), (r1, c1))) = sel.filter(|s| s.0 .0 <= i && i <= s.1 .0) {
+            let a = if i == r0 { c0 } else { 0 };
+            let b = if i == r1 { c1 } else { line.len() };
+            let (x0, x1) = (12 + Ui::width(&line[..a]), 12 + Ui::width(&line[..b]) + if i < r1 { 6 } else { 0 });
+            ui.fill(Rect::new(x0, y - 2, (x1 - x0).max(0), LINE), crate::draw::mix(t.surface_hi, t.accent, 90));
+        }
         ui.text(12, y, line, t.text);
         if i == n.ed.row && !n.focus_text {
             let cx = 12 + Ui::width(&line[..n.ed.col]);
-            ui.fill(Rect::new(cx, y, 2, 16), t.accent);
+            ui.fill(Rect::new(cx, y, if n.ed.overwrite { 8 } else { 2 }, 16), t.accent);
         }
     }
     /* status bar */
     let sb = Rect::new(0, h - 26, w, 26);
     ui.fill(sb, t.surface);
-    let st = alloc::format!("Ln {}, Col {}   {}   UTF-8   {}", n.ed.row + 1, n.ed.col + 1, if n.ed.dirty { "Modified" } else { "Saved" }, n.status);
+    let selinfo = n.ed.selected_text().map_or(String::new(), |s| alloc::format!(" ({} selected)", s.chars().count()));
+    let st = alloc::format!(
+        "Ln {}, Col {}{}   {} lines, {} words   {}   {}   UTF-8   {}",
+        n.ed.row + 1,
+        n.ed.lines[n.ed.row][..n.ed.col].chars().count() + 1,
+        selinfo,
+        n.ed.lines.len(),
+        n.ed.words(),
+        if n.ed.overwrite { "OVR" } else { "INS" },
+        if n.ed.dirty { "Modified" } else { "Saved" },
+        n.status
+    );
     ui.text(12, sb.y + 5, &st, t.text_dim);
 }
 
@@ -390,21 +537,33 @@ pub unsafe extern "C" fn loos_term_frame(app: *mut c_void, u: *mut UiCtx, w: i32
     ui.fill(ui.clip, BG);
     let (_, _, _, wheel) = ui.pointer();
     s.scroll = (s.scroll + wheel * 3).max(0);
-    while let Some((k, _mods, is_char)) = ui.input() {
+    let rows = ((h - 12) / LINE).max(1) as usize;
+    while let Some((k, mods, is_char)) = ui.input() {
+        let ctrl = mods & MOD_CTRL != 0;
+        match k {
+            editor::key::PGUP if !is_char => { s.scroll += rows as i32 - 1; continue }
+            editor::key::PGDN if !is_char => { s.scroll = (s.scroll - rows as i32 + 1).max(0); continue }
+            _ => {}
+        }
         s.scroll = 0;
         if is_char {
-            if let Some(c) = char::from_u32(k).filter(|c| !c.is_control()) { s.t.input.push(c) }
+            if ctrl { continue }
+            if let Some(c) = char::from_u32(k).filter(|c| !c.is_control()) { s.t.type_char(c) }
+            continue;
+        }
+        let k = if (b'A' as u32..=b'Z' as u32).contains(&k) { k + 32 } else { k };
+        if ctrl && k == b'v' as u32 {
+            let text = crate::clipboard::get().unwrap_or_default();
+            s.t.paste(&String::from_utf8_lossy(&text));
             continue;
         }
         match k {
             editor::key::ENTER => s.t.enter(&s.be),
-            editor::key::BACKSPACE => { s.t.input.pop(); }
             editor::key::UP => s.t.recall(-1),
             editor::key::DOWN => s.t.recall(1),
-            _ => {}
+            _ => { s.t.edit_key(k, ctrl, &s.be); }
         }
     }
-    let rows = ((h - 12) / LINE).max(1) as usize;
     let total = s.t.out.len() + 1;
     s.scroll = s.scroll.min(total.saturating_sub(rows) as i32);
     let first = total.saturating_sub(rows + s.scroll as usize);
@@ -415,7 +574,8 @@ pub unsafe extern "C" fn loos_term_frame(app: *mut c_void, u: *mut UiCtx, w: i32
     }
     if first + rows >= total {
         let p = s.t.prompt() + &s.t.input;
-        let x = 8 + ui.text(8, y, &p, 0xFFFFFFFF);
+        ui.text(8, y, &p, 0xFFFFFFFF);
+        let x = 8 + Ui::width(&(s.t.prompt() + &s.t.input[..s.t.caret]));
         ui.fill(Rect::new(x + 1, y + 13, 9, 2), FG);                       /* underline caret */
     }
 }
@@ -426,11 +586,13 @@ pub unsafe extern "C" fn loos_term_frame(app: *mut c_void, u: *mut UiCtx, w: i32
 pub struct Calculator {
     expr: String,
     result: String,
+    /// The last few finished sums ("12+3 = 15"), newest first, shown above the display.
+    history: Vec<String>,
 }
 
 #[no_mangle]
 pub extern "C" fn loos_calc_new() -> *mut Calculator {
-    Box::into_raw(Box::new(Calculator { expr: String::new(), result: "0".into() }))
+    Box::into_raw(Box::new(Calculator { expr: String::new(), result: "0".into(), history: Vec::new() }))
 }
 
 impl Calculator {
@@ -440,12 +602,21 @@ impl Calculator {
             "\u{232b}" => { self.expr.pop(); }
             "=" => {
                 self.result = match calc::eval(&self.expr) {
-                    Ok(v) => { let r = calc::format(v); self.expr = r.clone(); r }
+                    Ok(v) => {
+                        let r = calc::format(v);
+                        if self.expr != r {
+                            self.history.insert(0, alloc::format!("{} = {}", self.expr, r));
+                            self.history.truncate(3);
+                        }
+                        self.expr = r.clone();
+                        r
+                    }
                     Err(calc::CalcError::DivZero) => "Cannot divide by zero".into(),
                     Err(_) => "Invalid input".into(),
                 };
             }
             "\u{b1}" => self.expr = alloc::format!("-({})", self.expr),
+            "CE" => self.expr.clear(),
             k => self.expr.push_str(k),
         }
     }
@@ -457,7 +628,19 @@ pub unsafe extern "C" fn loos_calc_frame(app: *mut c_void, u: *mut UiCtx, w: i32
     let (c, ui) = unsafe { (&mut *(app as *mut Calculator), Ui::new(u, w, h)) };
     let t = ui.t;
     ui.fill(ui.clip, t.surface);
-    while let Some((k, _, is_char)) = ui.input() {
+    while let Some((k, mods, is_char)) = ui.input() {
+        if !is_char && mods & MOD_CTRL != 0 {
+            match k | 0x20 {
+                0x63 => crate::clipboard::set(c.result.as_bytes()), // Ctrl+C: the result
+                0x76 => {
+                    // Ctrl+V: the clipboard's digits and operators
+                    let text = crate::clipboard::get().unwrap_or_default();
+                    c.expr.extend(text.iter().map(|&b| b as char).filter(|ch| "0123456789+-*/%().".contains(*ch)));
+                }
+                _ => {}
+            }
+            continue;
+        }
         match (is_char, k) {
             (true, k) => match char::from_u32(k) {
                 Some(ch @ ('0'..='9' | '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.')) => c.expr.push(ch),
@@ -467,12 +650,21 @@ pub unsafe extern "C" fn loos_calc_frame(app: *mut c_void, u: *mut UiCtx, w: i32
             (false, editor::key::ENTER) => c.press("="),
             (false, editor::key::BACKSPACE) => c.press("\u{232b}"),
             (false, 27) => c.press("C"),
+            (false, editor::key::DELETE) => c.press("CE"),
+            // Up brings back the last finished sum's expression to edit
+            (false, editor::key::UP) => if let Some(e) = c.history.first().and_then(|h| h.split(" = ").next()) { c.expr = e.into() },
+            (false, k) if k == crate::compositor::KEY_F1 + 8 => c.press("\u{b1}"), // F9 negates, as on Windows
             _ => {}
         }
     }
     let disp = Rect::new(12, 12, w - 24, 76);
     ui.round(disp, 8, t.surface_hi);
-    let e = if c.expr.is_empty() { "0" } else { &c.expr };
+    // right after "=", the top line shows the finished sum ("12+3 = 15") instead of repeating the result
+    let e = match c.history.first() {
+        Some(last) if c.expr == c.result => last.as_str(),
+        _ if c.expr.is_empty() => "0",
+        _ => &c.expr,
+    };
     ui.text(disp.x + disp.w - 12 - Ui::width(e), disp.y + 12, e, t.text_dim);
     ui.text(disp.x + disp.w - 12 - Ui::width(&c.result), disp.y + 44, &c.result, t.text);
     const KEYS: [&str; 20] = ["C", "(", ")", "/", "7", "8", "9", "*", "4", "5", "6", "-", "1", "2", "3", "+", "\u{b1}", "0", ".", "="];

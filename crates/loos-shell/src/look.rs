@@ -210,6 +210,24 @@ pub fn store_tiling(be: &ShellBackend, on: bool, gap: i32, master: i32) {
 
 /// Night light: warms the dirty rectangle of the final image by scaling green and blue down. `strength` is 0..=100.
 /// Done once on the way out so it covers every window and the wallpaper without touching any app.
+/// Software brightness: scales the pixels in `r` to `pct` % (100 leaves them).
+pub fn dim(fb: &mut Fb, r: Rect, pct: i32) {
+    if pct >= 100 || pct <= 0 || fb.px.is_null() || r.is_empty() {
+        return;
+    }
+    let k = (pct as u32 * 256) / 100;
+    let r = r.intersect(Rect::new(0, 0, fb.w, fb.h));
+    for y in r.y..r.y + r.h {
+        // SAFETY: the rectangle is clipped to the framebuffer, whose rows are `stride` pixels apart.
+        let row = unsafe { core::slice::from_raw_parts_mut(fb.px.add((y * fb.stride + r.x) as usize), r.w.max(0) as usize) };
+        for p in row {
+            let v = *p;
+            let (rr, g, b) = (((v >> 16) & 0xFF) * k >> 8, ((v >> 8) & 0xFF) * k >> 8, (v & 0xFF) * k >> 8);
+            *p = (v & 0xFF00_0000) | rr << 16 | g << 8 | b;
+        }
+    }
+}
+
 pub fn night_tint(fb: &mut Fb, r: Rect, strength: i32) {
     if strength <= 0 || fb.px.is_null() || r.is_empty() {
         return;

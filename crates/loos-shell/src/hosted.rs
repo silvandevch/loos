@@ -225,6 +225,35 @@ pub fn evdev_to_shell(code: u32, shift: bool) -> (u32, u32) {
         111 => KEY_DELETE,
         96 => KEY_ENTER,
         125 | 126 => KEY_SUPER,
+        110 => KEY_INSERT,
+        127 => KEY_MENU,
+        99 => KEY_PRTSC,
+        119 => KEY_PAUSE,
+        58 => KEY_CAPSLOCK,
+        69 => KEY_NUMLOCK,
+        70 => KEY_SCROLLLOCK,
+        113 => KEY_MUTE,
+        114 => KEY_VOLUME_DOWN,
+        115 => KEY_VOLUME_UP,
+        164 => KEY_PLAY_PAUSE,
+        166 => KEY_MEDIA_STOP,
+        165 => KEY_MEDIA_PREV,
+        163 => KEY_MEDIA_NEXT,
+        140 => KEY_CALCULATOR,
+        157 => KEY_COMPUTER,
+        217 => KEY_SEARCH,
+        172 => KEY_HOMEPAGE,
+        158 => KEY_BROWSER_BACK,
+        159 => KEY_BROWSER_FORWARD,
+        155 => KEY_MAIL,
+        116 => KEY_POWER,
+        142 => KEY_SLEEP,
+        224 => KEY_BRIGHTNESS_DOWN,
+        225 => KEY_BRIGHTNESS_UP,
+        98 => return (b'/' as u32, b'/' as u32), // keypad /
+        55 => return (b'*' as u32, b'*' as u32),
+        74 => return (b'-' as u32, b'-' as u32),
+        78 => return (b'+' as u32, b'+' as u32),
         59..=68 => 0x120 + (code - 59), // F1..F10
         87 | 88 => 0x120 + 10 + (code - 87),
         2..=57 => {
@@ -257,6 +286,62 @@ mod tests {
         d.pointer(x - d.mx, y - d.my, 0);
         d.pointer(0, 0, 1);
         d.pointer(0, 0, 0);
+    }
+
+    #[test]
+    fn keyboard_media_keys_work() {
+        use crate::compositor::*;
+        assert_eq!(evdev_to_shell(115, false), (KEY_VOLUME_UP, 0));
+        assert_eq!(evdev_to_shell(99, false), (KEY_PRTSC, 0));
+        assert_eq!(evdev_to_shell(98, false), (b'/' as u32, b'/' as u32));
+        let (mut d, _fb) = desk(1280, 800);
+        let v = d.taskbar.volume.min(50);
+        d.set_volume(v, false);
+        d.key(KEY_VOLUME_UP, 0, 0, true);
+        assert_eq!(d.taskbar.volume, v + 5);
+        d.key_evdev(114, true);
+        assert_eq!(d.taskbar.volume, v, "evdev volume down");
+        d.key(KEY_MUTE, 0, 0, true);
+        assert!(d.taskbar.muted);
+        // a sound card arrives: the tray shows it, its level follows the keys, and the keys chime
+        static LEVEL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+        unsafe extern "C" fn set(v: i32, _m: bool) { LEVEL.store(v, core::sync::atomic::Ordering::SeqCst) }
+        unsafe { crate::desktop::desktop_set_audio(&mut *d, c"Speakers (HD Audio)".as_ptr(), Some(set), None) };
+        assert!(d.taskbar.audio);
+        d.key(KEY_VOLUME_UP, 0, 0, true);
+        assert_eq!(LEVEL.load(core::sync::atomic::Ordering::SeqCst), d.taskbar.volume);
+        assert_eq!(d.mem.as_ref().unwrap().sounds, 1, "the volume key chimed");
+        d.key(KEY_CAPSLOCK, 0, 0, true);
+        assert!(d.caps_on && &d.pops.osd_text[..12] == b"Caps Lock on");
+        d.key(KEY_DELETE, 0, MOD_CTRL | MOD_ALT, true);
+        assert!(d.aw[2].is_open(), "Ctrl+Alt+Delete opens Task Manager");
+        d.set_brightness(100);
+        d.key(KEY_BRIGHTNESS_DOWN, 0, 0, true);
+        assert_eq!(d.taskbar.brightness, 90);
+        assert!(d.pops.osd_bright);
+        assert_eq!(crate::config::get(&d.be, "display.brightness"), "90");
+        for _ in 0..20 { d.key_evdev(224, true); }
+        assert_eq!(d.taskbar.brightness, 10, "never fully dark");
+        // media keys: the popup says nothing plays, then follows a player's session
+        d.key(KEY_PLAY_PAUSE, 0, 0, true);
+        assert!(crate::media::shown(&d.media) && !d.media.has);
+        let mut s = crate::backend::MediaState::EMPTY;
+        s.title[..5].copy_from_slice(b"Track");
+        s.can_next = true;
+        s.len_s = 200;
+        d.mem.as_mut().unwrap().media = Some(s);
+        d.key(KEY_PLAY_PAUSE, 0, 0, true);
+        assert!(d.media.has && d.media.s.playing, "play/pause reached the player");
+        d.key(KEY_MEDIA_NEXT, 0, 0, true);
+        assert_eq!(d.mem.as_ref().unwrap().media_last_cmd, crate::backend::MEDIA_NEXT);
+        // a click on the popup's play/pause button pauses
+        let b = crate::media::button(&d.comp, 1);
+        let (taken, cmd) = crate::media::press(&mut d.media, &mut d.comp, b.x + 5, b.y + 5);
+        assert!(taken && cmd == Some(crate::backend::MEDIA_PLAY_PAUSE));
+        d.key(b'/' as u32, b'/' as u32, MOD_SUPER, true);
+        assert!(d.pops.keys_open);
+        d.key(KEY_ESC, 0, 0, true);
+        assert!(!d.pops.keys_open, "any key closes the sheet");
     }
 
     #[test]

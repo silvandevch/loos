@@ -35,6 +35,12 @@ pub struct Popups {
     pub clip_hot_x: bool,
     /// Over the hot row's pin.
     pub clip_hot_pin: bool,
+    /// When set, the indicator shows this text (NUL-terminated, e.g. "Caps Lock on") instead of the volume.
+    pub osd_text: [u8; 24],
+    /// The indicator shows brightness instead of volume.
+    pub osd_bright: bool,
+    /// The keyboard shortcut sheet is open (Super+/).
+    pub keys_open: bool,
 }
 
 /// What a press or key in the clipboard panel asks of the desktop.
@@ -67,6 +73,23 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
 
 /// Shows the volume indicator (the level is read from the taskbar when drawn).
 pub fn show_osd(p: &mut Popups, c: &mut Compositor) {
+    p.osd_text[0] = 0;
+    p.osd_bright = false;
+    p.osd_until = c.now_ms.wrapping_add(OSD_MS).max(1);
+    c.damage_logical(grow(osd_rect(c), 24));
+}
+
+/// Shows the brightness level (read from the taskbar when drawn).
+pub fn show_osd_brightness(p: &mut Popups, c: &mut Compositor) {
+    show_osd(p, c);
+    p.osd_bright = true;
+}
+
+/// Shows a short message in the indicator ("Caps Lock on").
+pub fn show_osd_text(p: &mut Popups, c: &mut Compositor, text: &[u8]) {
+    p.osd_text = [0; 24];
+    let n = text.len().min(23);
+    p.osd_text[..n].copy_from_slice(&text[..n]);
     p.osd_until = c.now_ms.wrapping_add(OSD_MS).max(1);
     c.damage_logical(grow(osd_rect(c), 24));
 }
@@ -243,17 +266,27 @@ pub fn draw(p: &Popups, t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rec
                 ffi::fb_fill_round(fb, clip, r, OSD_H / 2, c.flyout_color());
                 ffi::fb_stroke_round(fb, clip, r, OSD_H / 2, 1, th.border);
             }
-            taskbar::draw_speaker(fb, clip, Rect::new(r.x + 14, r.y + 10, 32, 32), t, th);
+            if p.osd_text[0] != 0 {
+                let tw = unsafe { ffi::shell_text_width(p.osd_text.as_ptr() as *const core::ffi::c_char) };
+                taskbar::text(fb, clip, r.x + (r.w - tw) / 2, r.y + r.h / 2 - 9, &p.osd_text, th.text);
+                return;
+            }
+            let (v, level, dim) = if p.osd_bright {
+                taskbar::draw_sun(fb, clip, Rect::new(r.x + 14, r.y + 10, 32, 32), th.text);
+                (t.brightness.clamp(0, 100), t.brightness, false)
+            } else {
+                taskbar::draw_speaker(fb, clip, Rect::new(r.x + 14, r.y + 10, 32, 32), t, th);
+                (if t.muted { 0 } else { t.volume.clamp(0, 100) }, t.volume, t.muted)
+            };
             let track = Rect::new(r.x + 56, r.y + r.h / 2 - 2, r.w - 56 - 52, 4);
-            let v = if t.muted { 0 } else { t.volume.clamp(0, 100) };
             unsafe {
                 ffi::fb_fill_round(fb, clip, track, 2, (th.text & 0x00FF_FFFF) | 0x3000_0000);
                 ffi::fb_fill_round(fb, clip, Rect::new(track.x, track.y, track.w * v / 100, 4), 2, th.accent);
             }
             let mut num = [0u8; 8];
-            let s = alloc::format!("{}\0", t.volume.clamp(0, 100));
+            let s = alloc::format!("{}\0", level.clamp(0, 100));
             num[..s.len()].copy_from_slice(s.as_bytes());
-            taskbar::text(fb, clip, track.x + track.w + 14, r.y + r.h / 2 - 9, &num, if t.muted { th.text_dim } else { th.text });
+            taskbar::text(fb, clip, track.x + track.w + 14, r.y + r.h / 2 - 9, &num, if dim { th.text_dim } else { th.text });
         }
     }
 }

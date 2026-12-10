@@ -4,6 +4,9 @@
 #include "diskfmt.h"
 #include <string.h>
 
+/* Task Manager: real process + socket snapshot from the kernel (crates/kffi). */
+extern void loos_install_kernel_ps(shell_desktop *d);
+
 #define DESK (desktop_instance())                    /* ~1 MB of state, owned by the Rust shell (.bss) */
 
 static void *host_alloc(size_t n, void *aux) { (void)aux; return kalloc(n, 4096); }
@@ -24,9 +27,12 @@ static void feed_inputs(void)
     for (int n = 0; n < 48 && ps2_poll(&e); n++) on_input(&e, &buttons);
 }
 
-/* one frame of the main loop: input, apps, repaint of what changed */
+static void snd_volume_cb(int volume, bool muted) { snd_volume(volume, muted); }
+
+/* one frame of the main loop: sound, input, apps, repaint of what changed */
 static void host_frame(struct video *v, uint32_t *last_clock, int *h, int *m)
 {
+    snd_poll();
     feed_inputs();
     uint32_t now = time_ms();
     if (now - *last_clock > 1000) {
@@ -74,6 +80,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
 {
     desktop_set_log(DESK, host_log, 0);
     if (!desktop_init(DESK, v->back, v->w, v->h, scale_pct, host_alloc, 0)) return -1;
+    loos_install_kernel_ps(DESK);                          /* processes + sockets: real kernel snapshot, nothing invented */
     time_init();
     if (g_accounts_text) desktop_apply_config(DESK, g_accounts_text);
     { static char slot[2048]; if (install_read_settings(slot, sizeof slot) > 0) { serial_puts("config: settings slot:\n"); serial_puts(slot); desktop_apply_config(DESK, slot); } }   /* the user's [shell] settings win */
@@ -83,6 +90,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
         char kv[96]; int n = 0; while (t[n] && t[n] != ' ' && n < 94) { kv[n] = t[n]; n++; } kv[n++] = '\n'; kv[n] = 0;
         desktop_apply_config(DESK, kv); save_settings(); } }
     { uint64_t total, used; if (system_volume(&total, &used)) desktop_set_system_volume(DESK, total, used); }
+    if (snd_present()) desktop_set_audio(DESK, snd_name(), snd_volume_cb, snd_chime);
     for (const char *p = bi->cmdline; *p; p++) {                /* loos.look=<id> and loos.night=<0-100> (./loos qemu --look tiler) */
         if (p != bi->cmdline && p[-1] != ' ') continue;
         char id[32]; int n = 0;

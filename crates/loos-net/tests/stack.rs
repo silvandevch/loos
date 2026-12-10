@@ -213,3 +213,19 @@ fn default_route_uses_gateway_mac() {
     assert_eq!((dst, et), (BCAST, ETH_ARP));
     assert_eq!(&p[24..28], &[10, 0, 0, 254], "ARP asks for the gateway, not the destination");
 }
+
+#[test]
+fn connections_lists_live_sockets() {
+    let mut s = Stack::new();
+    let _u = s.udp_bind(53).unwrap();
+    let _l = s.tcp_listen(80).unwrap();
+    let conns = s.connections();
+    let udp = conns.iter().find(|c| c.proto == "UDP").expect("udp socket");
+    assert_eq!(udp.local_port, 53);
+    assert_eq!(udp.state, "Open");
+    let tcp = conns.iter().find(|c| c.proto == "TCP").expect("tcp listener");
+    assert_eq!(tcp.local_port, 80);
+    assert_eq!(tcp.state, "Listen");
+    assert_eq!(tcp.remote, "-");
+    assert_eq!(tcp.port, 0);
+}

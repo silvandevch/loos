@@ -169,3 +169,25 @@ fn syscall_dispatch_covers_object_lifecycle_and_rejects_bad_numbers() {
         Status::InvalidParameter
     );
 }
+
+#[test]
+fn live_processes_reports_real_pids_and_threads_and_drops_terminated() {
+    let mut manager = ObjectManager::new();
+    let (sys, sys_pid) = manager.create_process(None).unwrap();
+    let _sys_thread = manager.create_thread(sys).unwrap();
+    let (child, child_pid) = manager.create_process(Some(sys_pid)).unwrap();
+    let _child_thread = manager.create_thread(child).unwrap();
+
+    let live = manager.live_processes();
+    let a = live.iter().find(|p| p.id == sys_pid).unwrap();
+    let b = live.iter().find(|p| p.id == child_pid).unwrap();
+    assert_eq!(a.parent, None);
+    assert_eq!(a.thread_count, 1);
+    assert_eq!(b.parent, Some(sys_pid));
+    assert_eq!(b.thread_count, 1);
+
+    manager.terminate_process(child, 0).unwrap();
+    let live = manager.live_processes();
+    assert!(live.iter().any(|p| p.id == sys_pid));
+    assert!(!live.iter().any(|p| p.id == child_pid));
+}

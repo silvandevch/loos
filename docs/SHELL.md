@@ -87,10 +87,25 @@ ATA/AHCI/NVMe disk, formats the data partition as btrfs, stores the account as a
 (iterations calibrated to ~0.3 s on the machine) in the config area, and verifies everything by reading it back.
 `session.rs`'s login screen (same gradient backdrop as the installer via `ui_backdrop`) then guards the installed system. See [BOOT.md](BOOT.md).
 
+Start search answers: sums, unit conversions ("5 km to mi", "100 c to f", "2 gib in mb", "90 min to h"; length,
+weight, data, time, volume, temperature), bases ("0x1f", "255 in hex", "5 to bin") and "15% of 80"; Enter with no result
+copies the answer. Esc clears the search before closing, Ctrl+Backspace deletes a word, Home/End/PgUp/PgDn and Shift+Tab move
+the selection. New shortcuts: Super+C centers the window, Ctrl+Alt+T opens LoCmd, Ctrl+Alt+N opens Notepad.
+
+Brightness: the brightness keys, Ctrl+Super+PgUp/PgDn or the Quick Settings slider set `display.brightness` (10-100 %);
+an indicator like the volume one shows the level. It is software dimming (the shell darkens everything it draws), so it
+works on any display but does not lower a laptop backlight. Super+/ shows every keyboard shortcut as key caps; any key
+or click closes it (`keysheet.rs`).
+
+Media popup (`media.rs`): the Play/Pause, Next, Previous and Stop keys (or Ctrl+Super+P) open a panel over the taskbar's
+right end with the player, title, artist, progress and previous / play-pause / next buttons; it stays while the pointer is
+on it. It reads the backend's media session (`media_get` / `media_cmd`, slots 28-29). No LoOS player or audio driver fills
+that in yet, so on a real boot it says "Nothing is playing"; the in-memory backend has a stand-in session for tests.
+
 ## Not done yet
 
 Per-monitor DPI scaling of fonts (chrome metrics scale, glyphs do not), IME/UIA bridge to external readers (the
-registry in `ui.rs` is the data source), thumbnails/preview panes and tabs in the file manager, search index
+registry in `ui.rs` is the data source), search index
 persistence for the launcher. Browser: JavaScript, full CSS layout, images and a native network stack (the
 Firefox/Gecko port is planned in [BROWSER.md](BROWSER.md); the current app is a local-first shell, HTML/CSS
 subset and a development-only QEMU web bridge).
@@ -99,11 +114,18 @@ subset and a development-only QEMU web bridge).
 
 | App | Start entry | What works |
 |---|---|---|
-| Notepad | LoOS Notepad | open/save by path (LoOS or `C:\...` paths), typing, Enter/Backspace/Delete, arrows, Home/End, PgUp/PgDn, mouse caret, wheel scroll, Ctrl+S, status bar |
-| LoCmd | LoCmd | `help cls ver whoami title exit history echo (echo x > file) cd dir/ls type/cat mkdir/md del/rm tasklist`, Windows paths, Up/Down history |
-| Calculator | LoOS Calculator | buttons + keyboard, `+ - * / % ( )`, unary minus, 12-digit fixed point (no floats: kernel is soft-float) |
+| Notepad | LoOS Notepad | open/save by path, selection (Shift+keys, drag, Shift+click, double-click word, Ctrl+A), cut/copy/paste of the selection, undo/redo (Ctrl+Z/Y, typing undoes as one step), Ctrl+Left/Right word moves, Ctrl+Backspace/Delete, Ctrl+Home/End, smart Home, auto-indent, Tab/Shift+Tab indent lines, Alt+Up/Down move line, Ctrl+D duplicate, Insert overwrite, Ctrl+F find + F3, Ctrl+G go to line, Ctrl+Shift+K delete line, Ctrl+L select line, Ctrl+Shift+U / Ctrl+U upper/lower case, Ctrl+J join lines, F9 sort lines, Ctrl+N/O/S, status bar with selection, line and word counts |
+| LoCmd | LoCmd | `help cls ver whoami pwd title exit history echo (echo x > file) cd dir/ls type/cat copy mkdir/md del/rm tasklist`, Windows paths, Up/Down history, line editing (Left/Right/Home/End/Delete), Tab completion of commands and paths, Ctrl+C cancel, Ctrl+L clear, Ctrl+U/K, Ctrl+V paste, Esc, PgUp/PgDn scroll, Ctrl+Left/Right and Ctrl+Backspace by word, `~` home, `cd -`, `!!`, `touch`, `wc` |
+| Calculator | LoOS Calculator | buttons + keyboard, `+ - * / % ( )`, unary minus, 12-digit fixed point (no floats: kernel is soft-float), Ctrl+C copies the result, Ctrl+V pastes, Delete clears the entry, F9 negates, the finished sum stays on the top line, Up brings its expression back |
 | LoOS Browser | LoOS Browser | tabs, back/forward/reload, address bar, bookmarks/history (persisted), HTML+CSS subset renderer, local files and `loos://` pages, local search; under `./loos qemu` live HTTP(S) pages via the host web bridge (COM2), offline fallback otherwise. See [BROWSER.md](BROWSER.md) |
 | LoOS Store | LoOS Store | Discover / Your library / Updates, 42-app catalog from native LoOS, Windows (Wine), Linux (ELF) and macOS (Prism), source/category filters, multi-token search, install progress and a persisted local library. Linux apps install from the OpenPGP-verified Ubuntu mirror through `pkgd`; the Ubuntu packages view searches the full index. See [STORE.md](STORE.md) |
+
+File manager: Alt+P or the Preview button toggles a preview pane (`fmpane.rs`): picture thumbnail, first lines of text files, type, size and date. Tabs (up to 8): Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab switch, the + button, the x on a tab, and "Open in new tab" on a folder's right-click menu. Alt+Left/Right/Up, Ctrl+L / Alt+D / F4 address bar, Ctrl+F / Ctrl+E / F3 filter, Esc clears the filter then the selection, type-ahead (type a name; the same letter again cycles), Ctrl+Shift+N new folder, Ctrl+Shift+C or the menu's Copy path, Show hidden files and Invert selection (Ctrl+I) in the background menu, Alt+Enter the details pane, the keyboard's Back/Forward keys, and the Menu key or Shift+F10 for the item menu.
+
+Keyboard (PS/2 `src/kernel/boot/ps2.c`, and evdev for Linux apps): media keys (volume, mute, play/pause, next/previous,
+stop), Print Screen (screenshot), Search, My Computer (Files), Calculator, Home (Browser), Power/Sleep (power menu),
+Insert, Menu, Pause, the whole keypad with Num Lock, Caps Lock and Scroll Lock with their LEDs. Ctrl+Alt+Delete opens Task Manager; Caps Lock and Num Lock show their state above the taskbar. Shortcuts bound in
+`keys.*` win over the fixed hardware-key actions.
 
 Logic is safe Rust with unit tests (`cargo test -p loos-shell`). Files have contents: `shell_backend.fs_read/fs_write`
 (in-memory backend: 64 files, up to 4 MiB each). The Windows `.exe` builds in `apps/` remain for the PE

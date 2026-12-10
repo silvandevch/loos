@@ -94,6 +94,33 @@ pub const KEY_SUPER: u32 = 0x140;
 /// Either Alt key, sent on press and release (the switcher commits on release); windows see it as a modifier only.
 pub const KEY_ALT: u32 = 0x141;
 pub const KEY_SPACE: u32 = 32;
+pub const KEY_INSERT: u32 = 0x108;
+/// The context-menu key next to the right Ctrl (also what Shift+F10 means).
+pub const KEY_MENU: u32 = 0x142;
+pub const KEY_PRTSC: u32 = 0x143;
+pub const KEY_PAUSE: u32 = 0x144;
+pub const KEY_CAPSLOCK: u32 = 0x145;
+pub const KEY_NUMLOCK: u32 = 0x146;
+pub const KEY_SCROLLLOCK: u32 = 0x147;
+// keyboard media and launch keys (the driver reports them like any key)
+pub const KEY_MUTE: u32 = 0x150;
+pub const KEY_VOLUME_DOWN: u32 = 0x151;
+pub const KEY_VOLUME_UP: u32 = 0x152;
+pub const KEY_PLAY_PAUSE: u32 = 0x153;
+pub const KEY_MEDIA_STOP: u32 = 0x154;
+pub const KEY_MEDIA_PREV: u32 = 0x155;
+pub const KEY_MEDIA_NEXT: u32 = 0x156;
+pub const KEY_CALCULATOR: u32 = 0x157;
+pub const KEY_COMPUTER: u32 = 0x158;
+pub const KEY_SEARCH: u32 = 0x159;
+pub const KEY_HOMEPAGE: u32 = 0x15a;
+pub const KEY_BROWSER_BACK: u32 = 0x15b;
+pub const KEY_BROWSER_FORWARD: u32 = 0x15c;
+pub const KEY_MAIL: u32 = 0x15d;
+pub const KEY_POWER: u32 = 0x15e;
+pub const KEY_SLEEP: u32 = 0x15f;
+pub const KEY_BRIGHTNESS_DOWN: u32 = 0x160;
+pub const KEY_BRIGHTNESS_UP: u32 = 0x161;
 
 /// C `shell_event`.
 #[repr(C)]
