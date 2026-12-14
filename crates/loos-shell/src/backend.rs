@@ -269,6 +269,8 @@ pub struct PsProc {
     pub cpu_x10: u32,
     pub io_read: u64,
     pub io_write: u64,
+    /// Display/present work as percent x10 of one CPU (what this kernel can measure of "GPU" time).
+    pub gpu_x10: u32,
 }
 
 pub const F_FS_LIST: usize = 11;
@@ -352,7 +354,7 @@ pub unsafe extern "C" fn be_fs_remove(b: *const ShellBackend, path: *const c_cha
     unsafe { b.as_ref() }.map_or(false, |b| b.fs_remove(path))
 }
 
-static mut PS_BUF: [PsProc; 64] = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0 }; 64];
+static mut PS_BUF: [PsProc; 64] = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0, gpu_x10: 0 }; 64];
 
 /// C `be_ps_list`: "pid name\n" lines; returns the process count.
 #[no_mangle]

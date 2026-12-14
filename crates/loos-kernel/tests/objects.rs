@@ -191,3 +191,19 @@ fn live_processes_reports_real_pids_and_threads_and_drops_terminated() {
     assert!(live.iter().any(|p| p.id == sys_pid));
     assert!(!live.iter().any(|p| p.id == child_pid));
 }
+
+#[test]
+fn live_handle_count_tracks_open_and_closed_handles() {
+    let mut manager = ObjectManager::new();
+    assert_eq!(manager.live_handle_count(), 0);
+    let (h, _pid) = manager.create_process(None).unwrap();
+    let (t, _tid) = manager.create_thread(h).unwrap();
+    assert_eq!(manager.live_handle_count(), 2);
+    let dup = manager.duplicate(t, 0, true).unwrap();
+    assert_eq!(manager.live_handle_count(), 3);
+    manager.close(dup).unwrap();
+    assert_eq!(manager.live_handle_count(), 2);
+    manager.close(t).unwrap();
+    manager.close(h).unwrap();
+    assert_eq!(manager.live_handle_count(), 0);
+}

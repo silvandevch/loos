@@ -858,7 +858,7 @@ impl Desktop {
             A_TASKS => (b"Task Manager", 102, tasks_cb as FrameFn, self.arrange(2)),
             A_NOTEPAD => (b"Notepad", 103, app_frame(crate::apps::loos_notepad_frame as *const ()), self.centered(720, 480, 40)),
             A_TERM => (b"LoCmd", 104, app_frame(crate::apps::loos_term_frame as *const ()), self.centered(760, 440, -60)),
-            A_CALC => (b"Calculator", 105, app_frame(crate::apps::loos_calc_frame as *const ()), self.centered(320, 480, 200)),
+            A_CALC => (b"Calculator", 105, app_frame(crate::apps::loos_calc_frame as *const ()), self.centered(320, 600, 200)),
             A_BROWSER => (b"LoOS Browser", 106, app_frame(crate::apps::browser::loos_browser_frame as *const ()), self.centered(1000, 720, 0)),
             _ => (b"LoOS Store", 107, app_frame(crate::apps::store::loos_store_frame as *const ()), self.centered(1180, 800, 0)),
         };
@@ -1736,23 +1736,60 @@ impl Desktop {
                     crate::popups::open_clip(&mut self.pops, &mut self.comp);
                 }
             }
+            sc::FIRST_DESKTOP => { command(&mut self.wm, Cmd::Desktop(0)); }
+            sc::LAST_DESKTOP => { let n = self.wm.ndesktops - 1; command(&mut self.wm, Cmd::Desktop(n)); }
+            sc::NIGHT => self.toggle_setting(b"act:night", "Night light"),
+            sc::MOTION => self.toggle_setting(b"act:motion", "Reduced motion"),
+            sc::FOCUS_MODE => self.toggle_setting(b"act:focus", "Focus follows mouse"),
+            sc::AIRPLANE => self.toggle_setting(b"act:network", "Network off"),
+            sc::ICONS => self.toggle_setting(b"act:icons", "Desktop icons"),
+            sc::THEME => {
+                let next = if crate::config::get(&self.be, "ui.base") == "light" { "dark" } else { "light" };
+                crate::config::set(&self.be, "ui.base", next);
+                self.settings.changes += 1;
+                crate::settings::apply(&mut self.settings);
+                self.sync_look();
+                crate::popups::show_osd_text(&mut self.pops, &mut self.comp, if next == "light" { b"Light theme" } else { b"Dark theme" });
+            }
+            sc::OPEN_BROWSER => self.open(A_BROWSER),
+            sc::OPEN_STORE => self.open(A_STORE),
+            sc::OPEN_CALC => self.open(A_CALC),
+            sc::CLEAR_NOTES => {
+                crate::notify::clear_all(&mut self.notify);
+                self.comp.damage_all();
+                crate::popups::show_osd_text(&mut self.pops, &mut self.comp, b"Notifications cleared");
+            }
+            sc::CLOCK => {
+                let t = &self.taskbar;
+                let text = crate::util::clock_text(t.year, t.month, t.day, t.hour, t.minute);
+                crate::popups::show_osd_text(&mut self.pops, &mut self.comp, text.as_bytes());
+            }
             _ => {
-                let cmd = match a {
-                    sc::SNAP_LEFT => Cmd::SnapLeft,
-                    sc::SNAP_RIGHT => Cmd::SnapRight,
-                    sc::MAXIMIZE => Cmd::Up,
-                    sc::MINIMIZE => Cmd::Down,
-                    sc::MONITOR_LEFT => Cmd::MonitorLeft,
-                    sc::MONITOR_RIGHT => Cmd::MonitorRight,
-                    sc::TILE => Cmd::Tile,
-                    _ => Cmd::OnTop,
-                };
-                command(&mut self.wm, cmd);
-                if cmd == Cmd::Tile {
-                    cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling); // keep the key in step
+                if let Some(cmd) = sc::window_command(a) {
+                    command(&mut self.wm, cmd);
+                    // keep the saved keys in step with what the shortcut changed
+                    match cmd {
+                        Cmd::Tile => cfg_set_bool(&self.be, b"wm.tiling\0", self.wm.tiling),
+                        Cmd::Master(_) => cfg_set_int(&self.be, b"wm.master\0", self.wm.master_pct),
+                        _ => {}
+                    }
                 }
             }
         }
+    }
+
+    /// Runs a settings toggle (`act:` target of Start) and shows its new state on the OSD.
+    fn toggle_setting(&mut self, target: &[u8], name: &str) {
+        self.run_action(target);
+        let on = match target {
+            b"act:night" => crate::config::int(&self.be, "ui.night") > 0,
+            b"act:motion" => crate::config::boolean(&self.be, "ui.reduce_motion"),
+            b"act:focus" => crate::config::int(&self.be, "wm.focus") == 1,
+            b"act:network" => self.be.net_off_get(),
+            _ => self.icons.show,
+        };
+        let text = alloc::format!("{name} {}", if on { "on" } else { "off" });
+        crate::popups::show_osd_text(&mut self.pops, &mut self.comp, text.as_bytes());
     }
 
     pub fn tick(&mut self, now_ms: u32, hour: i32, minute: i32) {
@@ -1807,7 +1844,7 @@ impl Desktop {
         // Real processes and sockets change on their own; re-read once a second while the Task Manager is open.
         if self.mode == MODE_NORMAL && self.aw[A_TASKS].is_open() && !self.app[A_TASKS].is_null() && now_ms.wrapping_sub(self.tm_poll) as i32 >= 0 {
             self.tm_poll = now_ms.wrapping_add(1000);
-            crate::taskmon::refresh(&mut self.tasks);
+            crate::taskmon::refresh_at(&mut self.tasks, now_ms);
             self.aw[A_TASKS].dirty = true;
         }
         for i in 0..NAPPS {

@@ -539,6 +539,168 @@ impl Editor {
         self.row = r0;
         self.col = 0;
     }
+    /// Characters in the document (line ends count one), for the status bar.
+    pub fn chars(&self) -> usize {
+        self.lines.iter().map(|l| l.chars().count()).sum::<usize>() + self.lines.len() - 1
+    }
+    /// Removes trailing spaces and tabs from every line; returns how many characters went.
+    pub fn trim_trailing(&mut self) -> usize {
+        let n: usize = self.lines.iter().map(|l| l.len() - l.trim_end_matches([' ', '\t']).len()).sum();
+        if n > 0 {
+            self.checkpoint(EditKind::Other);
+            for l in &mut self.lines { l.truncate(l.trim_end_matches([' ', '\t']).len()); }
+            self.clamp_col();
+        }
+        n
+    }
+    /// Ctrl+/: comments the caret line or the selected lines with `prefix` (e.g. "// "), or removes it when every
+    /// non-blank line already has it.
+    pub fn toggle_comment(&mut self, prefix: &str) {
+        let (r0, r1) = self.line_span();
+        let bare = prefix.trim_end();
+        let all = self.lines[r0..=r1].iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(bare));
+        self.checkpoint(EditKind::Other);
+        for r in r0..=r1 {
+            let l = &mut self.lines[r];
+            if l.trim().is_empty() { continue; }
+            let ind = l.len() - l.trim_start().len();
+            if all {
+                let rest = &l[ind + bare.len()..];
+                let drop = bare.len() + usize::from(rest.starts_with(' '));
+                l.replace_range(ind..ind + drop, "");
+            } else {
+                l.insert_str(ind, prefix);
+            }
+        }
+        // a multi-line selection stays selected, so the shortcut toggles back
+        if r1 > r0 {
+            self.anchor = Some((r0, 0));
+            self.row = r1;
+            self.col = self.lines[r1].len();
+        } else {
+            self.anchor = None;
+            self.clamp_col();
+        }
+    }
+    /// Replaces every occurrence of `find` (ASCII case ignored) with `with`; returns how many.
+    pub fn replace_all(&mut self, find: &str, with: &str) -> usize {
+        if find.is_empty() { return 0; }
+        let f = find.to_ascii_lowercase();
+        let hits = |l: &str| l.to_ascii_lowercase().matches(&f).count();
+        let n: usize = self.lines.iter().map(|l| hits(l)).sum();
+        if n == 0 { return 0; }
+        self.checkpoint(EditKind::Other);
+        for l in &mut self.lines {
+            let low = l.to_ascii_lowercase();
+            let mut out = String::new();
+            let mut at = 0;
+            while let Some(k) = low[at..].find(&f) {
+                out.push_str(&l[at..at + k]);
+                out.push_str(with);
+                at += k + f.len();
+            }
+            out.push_str(&l[at..]);
+            *l = out;
+        }
+        self.anchor = None;
+        self.clamp_col();
+        n
+    }
+    /// Ctrl+Enter / Ctrl+Shift+Enter: opens an empty line below / above the caret line (indented like it) and moves there.
+    pub fn open_line(&mut self, below: bool) {
+        self.checkpoint(EditKind::Other);
+        let indent: String = self.lines[self.row].chars().take_while(|&c| c == ' ' || c == '\t').collect();
+        let at = if below { self.row + 1 } else { self.row };
+        self.col = indent.len();
+        self.lines.insert(at, indent);
+        self.row = at;
+        self.anchor = None;
+    }
+    /// Removes later copies of repeated lines in the selection (or the document), keeping the first.
+    pub fn dedupe_lines(&mut self) -> usize {
+        let (r0, r1) = if self.selection().is_some() { self.line_span() } else { (0, self.lines.len() - 1) };
+        let mut seen: Vec<String> = Vec::new();
+        let mut keep: Vec<String> = Vec::new();
+        for l in self.lines[r0..=r1].iter() {
+            if !seen.contains(l) { seen.push(l.clone()); keep.push(l.clone()); }
+        }
+        let gone = r1 + 1 - r0 - keep.len();
+        if gone > 0 {
+            self.checkpoint(EditKind::Other);
+            self.lines.splice(r0..=r1, keep);
+            self.row = r0;
+            self.col = 0;
+            self.anchor = None;
+        }
+        gone
+    }
+    /// Reverses the order of the selected lines (or the document).
+    pub fn reverse_lines(&mut self) {
+        let (r0, r1) = if self.selection().is_some() { self.line_span() } else { (0, self.lines.len() - 1) };
+        self.checkpoint(EditKind::Other);
+        self.lines[r0..=r1].reverse();
+        self.row = r0;
+        self.col = 0;
+        self.anchor = None;
+    }
+    /// Capitalises each word of the selection (or the word at the caret) and lowercases the rest.
+    pub fn title_case(&mut self) {
+        if self.selection().is_none() { self.select_word(); }
+        let Some(t) = self.selected_text() else { return };
+        let mut out = String::new();
+        let mut start = true;
+        for c in t.chars() {
+            if c.is_alphanumeric() {
+                if start { out.extend(c.to_uppercase()) } else { out.extend(c.to_lowercase()) }
+                start = false;
+            } else {
+                out.push(c);
+                start = !(c == '\'');
+            }
+        }
+        let anchor = self.selection().map(|s| s.0);
+        self.paste(&out);
+        self.anchor = anchor;
+    }
+    /// The bracket matching the one at or just before the caret, as (row, byte offset).
+    pub fn matching_bracket(&self) -> Option<(usize, usize)> {
+        let l = &self.lines[self.row];
+        let (at, c) = [self.col, self.col.checked_sub(1)?]
+            .into_iter()
+            .find_map(|k| l.get(k..).and_then(|t| t.chars().next()).filter(|c| "()[]{}".contains(*c)).map(|c| (k, c)))?;
+        let (open, close, fwd) = match c {
+            '(' => ('(', ')', true),
+            '[' => ('[', ']', true),
+            '{' => ('{', '}', true),
+            ')' => ('(', ')', false),
+            ']' => ('[', ']', false),
+            _ => ('{', '}', false),
+        };
+        let mut depth = 0i32;
+        let mut cells: Vec<(usize, usize, char)> = Vec::new();
+        for (r, line) in self.lines.iter().enumerate() {
+            cells.extend(line.char_indices().filter(|(_, ch)| *ch == open || *ch == close).map(|(i, ch)| (r, i, ch)));
+        }
+        let pos = cells.iter().position(|&(r, i, _)| (r, i) == (self.row, at))?;
+        let order: Vec<&(usize, usize, char)> = if fwd { cells[pos..].iter().collect() } else { cells[..=pos].iter().rev().collect() };
+        for &&(r, i, ch) in &order {
+            depth += if ch == c { 1 } else { -1 };
+            if depth == 0 { return Some((r, i)); }
+        }
+        None
+    }
+    /// Moves the caret onto the bracket matching the one at the caret; false when there is none.
+    pub fn goto_matching(&mut self) -> bool {
+        match self.matching_bracket() {
+            Some((r, c)) => {
+                self.row = r;
+                self.col = c;
+                self.anchor = None;
+                true
+            }
+            None => false,
+        }
+    }
     /// Word count (whitespace separated), for the status bar.
     pub fn words(&self) -> usize {
         self.lines.iter().map(|l| l.split_whitespace().count()).sum()
@@ -657,6 +819,61 @@ mod tests {
         assert_eq!(e.lines[0], "kiwi");
         assert!(e.undo());
         assert_eq!(e.lines[0], "KIWI");
+    }
+
+    #[test]
+    fn comment_trim_replace_and_lines() {
+        let mut e = Editor::default();
+        e.load(b"fn a() {  \n    let x = 1;\n\n}\t");
+        assert_eq!(e.trim_trailing(), 3);
+        assert_eq!(e.trim_trailing(), 0);
+        e.select_all();
+        e.toggle_comment("// ");
+        assert_eq!(e.text(), "// fn a() {\n    // let x = 1;\n\n// }");
+        e.toggle_comment("// ");
+        assert_eq!(e.text(), "fn a() {\n    let x = 1;\n\n}");
+        assert!(e.undo());
+        e.load(b"Foo foo FOO bar");
+        assert_eq!(e.replace_all("foo", "ab"), 3);
+        assert_eq!(e.text(), "ab ab ab bar");
+        assert_eq!(e.replace_all("zzz", "y"), 0);
+        assert_eq!(e.replace_all("", "y"), 0);
+        e.load(b"    x\ny");
+        e.open_line(true);
+        assert_eq!((e.row, e.col, e.text().as_str()), (1, 4, "    x\n    \ny"));
+        e.open_line(false);
+        assert_eq!((e.row, e.lines.len()), (1, 4));
+        e.load(b"a\nb\na\nc\nb");
+        assert_eq!(e.dedupe_lines(), 2);
+        assert_eq!(e.text(), "a\nb\nc");
+        e.reverse_lines();
+        assert_eq!(e.text(), "c\nb\na");
+        assert!(e.undo());
+        assert_eq!(e.text(), "a\nb\nc");
+        e.load(b"hELLO wORLD it's");
+        e.select_all();
+        e.title_case();
+        assert_eq!(e.lines[0], "Hello World It's");
+        assert_eq!(e.chars(), 16);
+    }
+
+    #[test]
+    fn matching_brackets() {
+        let mut e = Editor::default();
+        e.load(b"f(a, [b], {\n  c(d)\n})");
+        e.col = 1;
+        assert_eq!(e.matching_bracket(), Some((2, 1)));
+        assert!(e.goto_matching());
+        assert_eq!((e.row, e.col), (2, 1));
+        // after the closer also counts, and brackets of other kinds are skipped
+        e.row = 0;
+        e.col = 8;
+        assert_eq!(e.matching_bracket(), Some((0, 5)));
+        e.col = 0;
+        assert_eq!(e.matching_bracket(), None);
+        e.load(b"(((");
+        e.col = 0;
+        assert!(!e.goto_matching());
     }
 
     #[test]

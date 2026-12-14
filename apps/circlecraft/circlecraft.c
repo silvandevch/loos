@@ -13,11 +13,11 @@
  *  network: local only, no telemetry.
  *
  *  Controls
- *    mouse        look (click once to capture), LMB mine, RMB place
+ *    mouse        look (click once to capture), LMB fire gun, RMB place
  *    arrow keys   look (keyboard fallback)
  *    W A S D      move            space  jump / swim up / fly up
  *    shift        fly down        F      toggle fly
- *    1 .. 8       pick block      K / J  mine / place (keyboard fallback)
+ *    1 .. 8       pick block      K / J  fire gun / place (keyboard fallback)
  *    R            new world       ESC    release mouse, then quit
  * ========================================================================== */
 
@@ -51,15 +51,20 @@
 #define PLAYER_HW    0.30f           /* player half width                        */
 #define PLAYER_H     1.80f           /* player height                            */
 #define FOV_Y        70.0f           /* vertical field of view, degrees          */
-#define MINE_TIME    0.35f           /* seconds to break one circle              */
 #define PLACE_CD     0.18f           /* seconds between placed circles           */
 #define GRAVITY      22.0f
 #define JUMP_V       8.4f
 #define WALK_SPEED   5.4f
 #define FLY_SPEED    9.0f
 #define LOOK_SENS    0.0034f
-#define AMBIENT      0.34f
-#define DIFFUSE      0.66f
+#define GUN_REACH    40.0f           /* gun shot range                           */
+#define FIRE_CD      0.14f           /* seconds between shots                    */
+#define FOG_R        0.63f           /* horizon / fog colour                     */
+#define FOG_G        0.77f
+#define FOG_B        0.94f
+#define FOG_NEAR     3.0f            /* manual distance fog (no GL fog in LoOS)  */
+#define FOG_FAR      16.0f
+#define MAX_PART     320             /* impact / break particles                 */
 
 /* ---- blocks ---------------------------------------------------------------- */
 enum { AIR = 0, GRASS, DIRT, STONE, SAND, WOOD, LEAF, BRICK, SNOW, WATER, NBLOCK };
@@ -108,9 +113,20 @@ static int    selected;              /* hotbar index                            
 static int    has_target;
 static int    tx, ty, tz;            /* targeted circle cell                     */
 static int    axc, ayc, azc;         /* placement cell (next to the target)      */
-static float  mine_progress;
+static float  mine_progress;         /* damage fraction of the targeted circle  */
 static int    mine_x = -1, mine_y = -1, mine_z = -1;
+static int    hp_left;
 static float  place_cd;
+static float  fire_cd, recoil, flash_t;
+static float  bob_phase, bob_amt;
+static float  tr_ax, tr_ay, tr_az, tr_bx, tr_by, tr_bz, tr_life;
+
+typedef struct { float x, y, z, vx, vy, vz, life, maxlife, size, r, g, b; } Particle;
+static Particle parts[MAX_PART];
+static unsigned part_rng = 0x51F15EEDu;
+
+static float  cloud_x[160], cloud_z[160], cloud_w[160], cloud_d[160];
+static int    cloud_n;
 
 static float  cam_right[3], cam_up[3], cam_fwd[3];
 static float  ring_c[RING_SEG + 1], ring_s[RING_SEG + 1];
@@ -169,22 +185,31 @@ static float terrain_height(float x, float z)
 
 static void put_tree(int x, int y, int z)
 {
-    int trunk = 4 + (int)(hash3(x, y, z, 0x51EDu) % 3u);
+    int trunk = 4 + (int)(hash3(x, y, z, 0x51EDu) % 2u);   /* 4..5 high */
     int top = y + trunk;
-    int i, j, k;
-    if (top + 3 >= WY) return;
+    int i, j, k, layer;
+    if (top + 4 >= WY) return;
     for (i = y; i <= top; ++i)
         world[x][i][z] = WOOD;
-    for (i = -2; i <= 2; ++i)
-        for (j = -2; j <= 2; ++j)
-            for (k = -2; k <= 2; ++k) {
-                int cx = x + i, cy = top + 1 + j, cz = z + k;
+    /* layered canopy: wide skirt, narrower crown, cross tip — with a few
+       holes knocked out so it reads as foliage, not a solid ball            */
+    for (layer = 0; layer < 3; ++layer) {
+        int cy = top + 1 + layer;
+        int rad = (layer == 2) ? 1 : 2;
+        for (i = -rad; i <= rad; ++i)
+            for (k = -rad; k <= rad; ++k) {
+                int cx = x + i, cz = z + k;
+                int corner = (abs(i) == rad && abs(k) == rad);
                 if (cx < 0 || cx >= WX || cz < 0 || cz >= WZ || cy < 0 || cy >= WY)
                     continue;
-                if (i * i + j * j + k * k > 5) continue;
+                if (layer == 2 && i != 0 && k != 0) continue;      /* plus tip */
+                if (corner && hash3(cx, cy, cz, 0xCAFEu) % 10u < 7u) continue;
+                if (hash3(cx, cy, cz, 0xBEEFu) % 11u == 0u) continue;
                 if (world[cx][cy][cz] == AIR)
                     world[cx][cy][cz] = LEAF;
             }
+    }
+    (void)j;
 }
 
 static void generate_world(void)
@@ -200,9 +225,23 @@ static void generate_world(void)
             for (y = 0; y <= h; ++y) {
                 if (y == 0)
                     world[x][y][z] = STONE;                 /* bedrock */
-                else if (y == h)
+                else if (y == h) {
+                    /* surface skin: sand at the water line, snow up high, and
+                       bare dirt/stone where the slope falls away steeply     */
+                    float slope = 0.0f, s;
+                    s = fabsf(terrain_height((float)x - 1.0f, (float)z) - hf);
+                    if (s > slope) slope = s;
+                    s = fabsf(terrain_height((float)x + 1.0f, (float)z) - hf);
+                    if (s > slope) slope = s;
+                    s = fabsf(terrain_height((float)x, (float)z - 1.0f) - hf);
+                    if (s > slope) slope = s;
+                    s = fabsf(terrain_height((float)x, (float)z + 1.0f) - hf);
+                    if (s > slope) slope = s;
                     world[x][y][z] = (h <= WATER_LVL + 1) ? SAND
-                                     : (h >= 32 ? SNOW : GRASS);
+                                     : (h >= 32 ? SNOW
+                                     : (slope >= 4.0f ? STONE
+                                     : (slope >= 2.2f ? DIRT : GRASS)));
+                }
                 else if (y >= h - 3)
                     world[x][y][z] = DIRT;
                 else
@@ -210,6 +249,20 @@ static void generate_world(void)
             }
             for (y = h + 1; y <= WATER_LVL; ++y)
                 world[x][y][z] = WATER;
+        }
+    }
+    /* chunky Minecraft-style clouds: flat slabs scattered over the world */
+    cloud_n = 0;
+    {
+        int i;
+        for (i = 0; i < 150; ++i) {
+            unsigned h1 = hash3(i, 0xC10D, 3, 0x77u);
+            unsigned h2 = hash3(3, i, 0xC10D, 0x99u);
+            cloud_x[cloud_n] = -18.0f + (float)(h1 % 132u);
+            cloud_z[cloud_n] = -18.0f + (float)((h1 >> 8) % 132u);
+            cloud_w[cloud_n] = 4.0f + (float)(h2 % 26u) * 0.5f;    /* 4..16 */
+            cloud_d[cloud_n] = 3.0f + (float)((h2 >> 8) % 20u) * 0.5f;
+            cloud_n++;
         }
     }
     /* trees on grass, above the water line, below the snow line */
@@ -328,14 +381,16 @@ static int cell_hits_player(int cx, int cy, int cz)
         && (float)cz < pz + PLAYER_HW && (float)(cz + 1) > pz - PLAYER_HW;
 }
 
-/* DDA-ish march: returns 1 on a hit, fills the hit cell and the open cell in front */
+/* march: returns 1 on a hit, fills the hit cell, the open cell in front and
+   (when hit_t is not NULL) the distance along the ray                        */
 static int raycast(float ox, float oy, float oz,
-                   float dx, float dy, float dz,
-                   int *hx, int *hy, int *hz, int *ix, int *iy, int *iz)
+                   float dx, float dy, float dz, float maxd,
+                   int *hx, int *hy, int *hz, int *ix, int *iy, int *iz,
+                   float *hit_t)
 {
     float t;
     int lx = (int)floorf(ox), ly = (int)floorf(oy), lz = (int)floorf(oz);
-    for (t = 0.0f; t <= REACH; t += 0.04f) {
+    for (t = 0.0f; t <= maxd; t += 0.04f) {
         int cx = (int)floorf(ox + dx * t);
         int cy = (int)floorf(oy + dy * t);
         int cz = (int)floorf(oz + dz * t);
@@ -347,10 +402,51 @@ static int raycast(float ox, float oy, float oz,
             *ix = (int)floorf(ox + dx * (t - 0.04f));
             *iy = (int)floorf(oy + dy * (t - 0.04f));
             *iz = (int)floorf(oz + dz * (t - 0.04f));
+            if (hit_t) *hit_t = t;
             return 1;
         }
     }
     return 0;
+}
+
+static float part_rand(void)
+{
+    part_rng ^= part_rng << 13;
+    part_rng ^= part_rng >> 17;
+    part_rng ^= part_rng << 5;
+    return (float)(part_rng & 0xFFFFFFu) / 16777215.0f;
+}
+
+static void spawn_burst(float cx, float cy, float cz,
+                        float r, float g, float b, int n, float speed)
+{
+    int i;
+    for (i = 0; i < MAX_PART && n > 0; ++i) {
+        Particle *p = &parts[i];
+        if (p->life > 0.0f) continue;
+        p->x = cx + (part_rand() - 0.5f) * 0.7f;
+        p->y = cy + (part_rand() - 0.5f) * 0.7f;
+        p->z = cz + (part_rand() - 0.5f) * 0.7f;
+        p->vx = (part_rand() - 0.5f) * 2.0f * speed;
+        p->vy = part_rand() * speed * 1.4f;
+        p->vz = (part_rand() - 0.5f) * 2.0f * speed;
+        p->maxlife = 0.35f + part_rand() * 0.45f;
+        p->life = p->maxlife;
+        p->size = 0.05f + part_rand() * 0.07f;
+        p->r = r * (0.75f + part_rand() * 0.45f);
+        p->g = g * (0.75f + part_rand() * 0.45f);
+        p->b = b * (0.75f + part_rand() * 0.45f);
+        --n;
+    }
+}
+
+static int block_hp_of(int t)
+{
+    switch (t) {
+    case STONE: case BRICK: return 3;
+    case WOOD: case DIRT: return 2;
+    default: return 1;
+    }
 }
 
 static void update(float dt)
@@ -420,33 +516,103 @@ static void update(float dt)
 
     if (py < -6.0f) spawn_player();          /* fell out of the world */
 
-    /* targeting, mining, placing */
+    /* targeting, gun, placing */
     {
         float ex = px, ey = py + EYE_H, ez = pz;
-        float dx = -sinf(yaw) * cosf(pitch);
-        float dy = sinf(pitch);
-        float dz = -cosf(yaw) * cosf(pitch);
-        int hit = raycast(ex, ey, ez, dx, dy, dz, &tx, &ty, &tz, &axc, &ayc, &azc);
-        int want_mine = g_mouse_l || g_keys['K'];
+        float sy2 = sinf(yaw), cy2 = cosf(yaw);
+        float sp2 = sinf(pitch), cp2 = cosf(pitch);
+        float dx = -sy2 * cp2;
+        float dy = sp2;
+        float dz = -cy2 * cp2;
+        float rx2 = cy2, rz2 = -sy2;                       /* right (unit, y=0) */
+        float ux2 = sy2 * sp2, uy2 = cp2, uz2 = cy2 * sp2; /* up                 */
+        int hit = raycast(ex, ey, ez, dx, dy, dz, REACH,
+                          &tx, &ty, &tz, &axc, &ayc, &azc, NULL);
+        int want_fire = g_mouse_l || g_keys['K'];
         int want_place = g_mouse_r || g_keys['J'];
+        int i;
 
         has_target = hit;
-
-        if (want_mine && hit && ty > 0) {
+        if (hit) {
             if (tx != mine_x || ty != mine_y || tz != mine_z) {
                 mine_x = tx; mine_y = ty; mine_z = tz;
+                hp_left = block_hp_of(world[tx][ty][tz]);
                 mine_progress = 0.0f;
-            }
-            mine_progress += dt / MINE_TIME;
-            if (mine_progress >= 1.0f) {
-                world[tx][ty][tz] = AIR;
-                mine_progress = 0.0f;
-                mine_x = mine_y = mine_z = -1;
-                has_target = 0;
             }
         } else {
             mine_progress = 0.0f;
             mine_x = mine_y = mine_z = -1;
+            hp_left = 0;
+        }
+
+        /* gun feel: recoil decay, muzzle flash, tracer, walk bob, particles */
+        fire_cd -= dt;
+        recoil = fmaxf(0.0f, recoil - dt * 5.0f);
+        flash_t -= dt;
+        tr_life -= dt;
+        {
+            float bt2 = (wl > 0.05f && (on_ground || fly)) ? 1.0f : 0.0f;
+            bob_amt += (bt2 - bob_amt) * fminf(1.0f, dt * 8.0f);
+            if (bob_amt > 0.03f) bob_phase += dt * 9.0f * bob_amt;
+        }
+        for (i = 0; i < MAX_PART; ++i) {
+            Particle *p = &parts[i];
+            if (p->life <= 0.0f) continue;
+            p->life -= dt;
+            p->vy -= 9.0f * dt;
+            p->x += p->vx * dt; p->y += p->vy * dt; p->z += p->vz * dt;
+        }
+
+        if (want_fire && fire_cd <= 0.0f) {
+            int gx, gy, gz, gix, giy, giz;
+            float gd = 0.0f;
+            int ghit;
+            fire_cd = FIRE_CD;
+            recoil = 1.0f;
+            flash_t = 0.055f;
+            pitch += 0.005f;
+            if (pitch > 1.55f) pitch = 1.55f;
+            ghit = raycast(ex, ey, ez, dx, dy, dz, GUN_REACH,
+                           &gx, &gy, &gz, &gix, &giy, &giz, &gd);
+            tr_ax = ex + rx2 * 0.38f - ux2 * 0.30f + dx * 0.7f;
+            tr_ay = ey - 0.30f * uy2 + dy * 0.7f;
+            tr_az = ez + rz2 * 0.38f - uz2 * 0.30f + dz * 0.7f;
+            if (ghit && gd > 0.2f) {
+                tr_bx = ex + dx * gd; tr_by = ey + dy * gd; tr_bz = ez + dz * gd;
+            } else {
+                tr_bx = ex + dx * 36.0f; tr_by = ey + dy * 36.0f; tr_bz = ez + dz * 36.0f;
+            }
+            tr_life = 0.09f;
+            if (ghit && in_bounds(gx, gy, gz)) {
+                unsigned char bt3 = world[gx][gy][gz];
+                const float *rgb = block_rgb[bt3];
+                float hx2 = ex + dx * (gd - 0.05f);
+                float hy2 = ey + dy * (gd - 0.05f);
+                float hz2 = ez + dz * (gd - 0.05f);
+                if (gy > 0) {                       /* y=0 is bedrock: unbreakable */
+                    int total;
+                    if (gx != mine_x || gy != mine_y || gz != mine_z) {
+                        mine_x = gx; mine_y = gy; mine_z = gz;
+                        hp_left = block_hp_of(bt3);
+                    }
+                    total = block_hp_of(bt3);
+                    hp_left--;
+                    spawn_burst(hx2, hy2, hz2, rgb[0], rgb[1], rgb[2], 5, 1.7f);
+                    mine_progress = total > 0
+                        ? fmaxf(0.0f, 1.0f - (float)hp_left / (float)total) : 0.0f;
+                    if (hp_left <= 0) {
+                        world[gx][gy][gz] = AIR;
+                        spawn_burst((float)gx + 0.5f, (float)gy + 0.5f, (float)gz + 0.5f,
+                                    rgb[0], rgb[1], rgb[2], 26, 2.8f);
+                        mine_progress = 0.0f;
+                        mine_x = mine_y = mine_z = -1;
+                        hp_left = 0;
+                        has_target = 0;
+                    }
+                } else {
+                    spawn_burst(hx2, hy2, hz2, rgb[0], rgb[1], rgb[2], 4, 1.5f);
+                }
+            }
         }
 
         place_cd -= dt;
@@ -481,33 +647,157 @@ static void init_ring(void)
     }
 }
 
-static float shade_of(float nx, float ny, float nz, const float *L)
+/* manual distance fog: smoothstep between FOG_NEAR and FOG_FAR                       */
+static float fog_factor(float d)
 {
-    float d = nx * L[0] + ny * L[1] + nz * L[2];
-    if (d < 0.0f) d = 0.0f;
-    return AMBIENT + DIFFUSE * d;
+    float t = (d - FOG_NEAR) / (FOG_FAR - FOG_NEAR);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    t = t * t * (3.0f - 2.0f * t);
+    return t * 0.82f;
 }
 
-/* one camera-facing circle with a ball-like light gradient */
+static void fog_mix(float d, float *r, float *g, float *b)
+{
+    float f = fog_factor(d);
+    *r += (FOG_R - *r) * f;
+    *g += (FOG_G - *g) * f;
+    *b += (FOG_B - *b) * f;
+}
+
+/* fake-sphere shading: wrapped diffuse off the sun direction plus a tight
+   specular glint between the view and light directions.  Returns through
+   out_rgb = base * shade + spec tint.                                            */
+static void ball_color(float nx, float ny, float nz,
+                       const float *L, const float *H,
+                       float br, float bg, float bb,
+                       float *orr, float *og, float *ob)
+{
+    float d = nx * L[0] + ny * L[1] + nz * L[2];
+    float t = (d + 0.20f) / 1.20f;
+    float shade, spec, s;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    shade = 0.30f + 0.72f * powf(t, 1.5f);
+    s = nx * H[0] + ny * H[1] + nz * H[2];
+    spec = (s > 0.0f) ? powf(s, 9.0f) * 0.38f : 0.0f;
+    *orr = br * shade + spec;
+    *og = bg * shade + spec * 0.98f;
+    *ob = bb * shade + spec * 0.92f;
+}
+
+/* one camera-facing ball: centre + mid ring + rim ring, so the highlight and
+   the silhouette falloff read as a sphere instead of a flat disc              */
 static void draw_ball(float cx, float cy, float cz, float r,
                       float br, float bg, float bb, const float *L,
                       int seg, const float *rc, const float *rs)
 {
+    const float MR = 0.58f;                       /* mid-ring radius fraction */
+    const float MZ = 0.815f;                      /* sqrt(1 - MR^2)           */
+    float H[3];
+    float hl = sqrtf((L[0] + cam_fwd[0]) * (L[0] + cam_fwd[0]) +
+                     (L[1] + cam_fwd[1]) * (L[1] + cam_fwd[1]) +
+                     (L[2] + cam_fwd[2]) * (L[2] + cam_fwd[2]));
     int i;
-    float c0 = shade_of(cam_fwd[0], cam_fwd[1], cam_fwd[2], L);
-    glBegin(GL_TRIANGLE_FAN);
-    glColor3f(br * c0, bg * c0, bb * c0);
-    glVertex3f(cx, cy, cz);
+    if (hl < 0.001f) hl = 1.0f;
+    H[0] = (L[0] + cam_fwd[0]) / hl;
+    H[1] = (L[1] + cam_fwd[1]) / hl;
+    H[2] = (L[2] + cam_fwd[2]) / hl;
+
+    /* centre + mid ring (fan) */
+    {
+        float cr, cg, cb;
+        ball_color(cam_fwd[0], cam_fwd[1], cam_fwd[2], L, H, br, bg, bb, &cr, &cg, &cb);
+        glBegin(GL_TRIANGLE_FAN);
+        glColor3f(cr, cg, cb);
+        glVertex3f(cx, cy, cz);
+        for (i = 0; i <= seg; ++i) {
+            float ca = rc[i], sa = rs[i];
+            float ox = cam_right[0] * ca + cam_up[0] * sa;
+            float oy = cam_right[1] * ca + cam_up[1] * sa;
+            float oz = cam_right[2] * ca + cam_up[2] * sa;
+            float nx = ox * MR + cam_fwd[0] * MZ;
+            float ny = oy * MR + cam_fwd[1] * MZ;
+            float nz = oz * MR + cam_fwd[2] * MZ;
+            float rr, rg, rb;
+            ball_color(nx, ny, nz, L, H, br, bg, bb, &rr, &rg, &rb);
+            glColor3f(rr, rg, rb);
+            glVertex3f(cx + ox * r * MR, cy + oy * r * MR, cz + oz * r * MR);
+        }
+        glEnd();
+    }
+    /* mid ring -> rim (strip), rim darkened for silhouette definition */
+    glBegin(GL_TRIANGLE_STRIP);
     for (i = 0; i <= seg; ++i) {
         float ca = rc[i], sa = rs[i];
         float ox = cam_right[0] * ca + cam_up[0] * sa;
         float oy = cam_right[1] * ca + cam_up[1] * sa;
         float oz = cam_right[2] * ca + cam_up[2] * sa;
-        float sh = shade_of(ox, oy, oz, L);
-        glColor3f(br * sh, bg * sh, bb * sh);
+        float nx = ox * MR + cam_fwd[0] * MZ;
+        float ny = oy * MR + cam_fwd[1] * MZ;
+        float nz = oz * MR + cam_fwd[2] * MZ;
+        float rr, rg, rb;
+        ball_color(nx, ny, nz, L, H, br, bg, bb, &rr, &rg, &rb);
+        glColor3f(rr, rg, rb);
+        glVertex3f(cx + ox * r * MR, cy + oy * r * MR, cz + oz * r * MR);
+        ball_color(ox, oy, oz, L, H, br * 0.72f, bg * 0.72f, bb * 0.72f, &rr, &rg, &rb);
+        glColor3f(rr, rg, rb);
         glVertex3f(cx + ox * r, cy + oy * r, cz + oz * r);
     }
     glEnd();
+}
+
+/* square Minecraft sun + flat drifting cloud slabs, drawn in world space */
+static void draw_sky_objects(const float *L, float ex, float ey, float ez)
+{
+    int pass, i;
+    /* the sun: two nested screen-aligned squares far away toward the light */
+    for (pass = 0; pass < 2; ++pass) {
+        float dist = (pass == 0) ? 115.0f : 114.0f;
+        float h = (pass == 0) ? 7.0f : 4.2f;
+        float cx = ex + L[0] * dist, cy = ey + L[1] * dist, cz = ez + L[2] * dist;
+        int a, b;
+        if (pass == 0) glColor3f(1.0f, 0.93f, 0.52f);
+        else           glColor3f(1.0f, 0.98f, 0.78f);
+        glBegin(GL_QUADS);
+        for (a = -1; a <= 1; a += 2)
+            for (b = -1; b <= 1; b += 2) {
+                if (!((a == -1 && b == -1) || (a == 1 && b == -1) ||
+                      (a == 1 && b == 1)  || (a == -1 && b == 1)))
+                    continue;
+                glVertex3f(cx + (cam_right[0] * a + cam_up[0] * b) * h,
+                           cy + (cam_right[1] * a + cam_up[1] * b) * h,
+                           cz + (cam_right[2] * a + cam_up[2] * b) * h);
+            }
+        glEnd();
+    }
+    /* clouds: horizontal white slabs at y=42, easing sideways, fog-faded */
+    {
+        float drift = fmodf((float)GetTickCount() * 0.004f, 26.0f);
+        glBegin(GL_QUADS);
+        for (i = 0; i < cloud_n; ++i) {
+            float x0 = cloud_x[i] + drift;
+            float x1, z0, z1, dx, dz, d2;
+            if (x0 > 112.0f) x0 -= 140.0f;
+            x1 = x0 + cloud_w[i];
+            z0 = cloud_z[i];
+            z1 = z0 + cloud_d[i];
+            dx = (x0 + x1) * 0.5f - ex;
+            dz = (z0 + z1) * 0.5f - ez;
+            d2 = dx * dx + dz * dz + 900.0f;
+            if (d2 > 75.0f * 75.0f) continue;
+            {
+                float r = 0.95f, g = 0.97f, b = 1.0f;
+                fog_mix(sqrtf(d2), &r, &g, &b);
+                glColor3f(r, g, b);
+            }
+            glVertex3f(x0, 42.0f, z0);
+            glVertex3f(x1, 42.0f, z0);
+            glVertex3f(x1, 42.0f, z1);
+            glVertex3f(x0, 42.0f, z1);
+        }
+        glEnd();
+    }
 }
 
 static void draw_world(const float *L)
@@ -534,6 +824,7 @@ static void draw_world(const float *L)
     if (z0 < 0) z0 = 0;
     if (z1 >= WZ) z1 = WZ - 1;
     memset(seen, 0, sizeof seen);
+    draw_sky_objects(L, ex, ey, ez);
 
     for (x = x0; x <= x1; ++x) {
         for (y = y0; y <= y1; ++y) {
@@ -555,12 +846,50 @@ static void draw_world(const float *L)
                 br = rgb[0] * jitter;
                 bg = rgb[1] * jitter;
                 bb = rgb[2] * jitter;
-                draw_ball((float)x + 0.5f, (float)y + 0.5f, (float)z + 0.5f,
-                          BALL_R, br, bg, bb, L, RING_SEG, ring_c, ring_s);
+                {
+                    float dist = sqrtf(d2);
+                    float rr2;
+                    if (t == GRASS) {
+                        /* patchy meadows: lush deep green in damp hollows,
+                           sun-bleached yellow-green on dry ground           */
+                        float patch = vnoise((float)x * 0.09f + 100.0f,
+                                             (float)z * 0.09f + 100.0f);
+                        float m;
+                        if (patch < 0.38f) {
+                            m = (0.38f - patch) / 0.38f * 0.55f;
+                            br += (0.58f - br) * m; bg += (0.60f - bg) * m; bb += (0.24f - bb) * m;
+                        } else if (patch > 0.62f) {
+                            m = (patch - 0.62f) / 0.38f * 0.50f;
+                            br += (0.17f - br) * m; bg += (0.46f - bg) * m; bb += (0.15f - bb) * m;
+                        }
+                    }
+                    fog_mix(dist, &br, &bg, &bb);
+                    rr2 = BALL_R * (0.97f + 0.05f *
+                        (float)((hash3(x, y, z, 0x77u) >> 11) & 0xFFu) / 255.0f);
+                    if (t == WOOD) rr2 = 0.56f;          /* trunk balls overlap the pinch */
+                    if (t == LEAF)
+                        rr2 = BALL_R * (0.94f + 0.10f *
+                            (float)((hash3(x, y, z, 0x1EAFu) >> 13) & 0xFFu) / 255.0f);
 
-                /* plug void at corners buried inside packed blocks: only when
-                   4..7 of the 8 cells around the corner are solid, so flat-ground
-                   holes get sealed but canopy edges against open sky do not */
+                    if (t == WATER && air_at(x, y + 1, z)) {
+                        /* flat lake surface instead of a ball */
+                        float yt = (float)y + 0.82f;
+                        glBegin(GL_QUADS);
+                        glColor3f(br, bg, bb);
+                        glVertex3f((float)x, yt, (float)z);
+                        glVertex3f((float)x + 1.0f, yt, (float)z);
+                        glVertex3f((float)x + 1.0f, yt, (float)z + 1.0f);
+                        glVertex3f((float)x, yt, (float)z + 1.0f);
+                        glEnd();
+                    } else {
+                        draw_ball((float)x + 0.5f, (float)y + 0.5f, (float)z + 0.5f,
+                                  rr2, br, bg, bb, L, RING_SEG, ring_c, ring_s);
+
+                /* plug void at corners buried inside packed ground blocks
+                   (ground types only, so trunk/canopy edges stay clean):
+                   only when 4..7 of the 8 cells around the corner are solid */
+                if (t == GRASS || t == DIRT || t == STONE || t == SAND ||
+                    t == SNOW || t == BRICK)
                 for (k = 0; k < 8; ++k) {
                     int fx = x + (k & 1), fy = y + ((k >> 1) & 1), fz = z + ((k >> 2) & 1);
                     int gx, gy, gz, n = 0;
@@ -582,8 +911,69 @@ static void draw_world(const float *L)
                               FILL_R, br * 1.05f, bg * 1.05f, bb * 1.05f, L,
                               FILL_SEG, fill_c, fill_s);
                 }
+
+                        /* meadow decor on exposed grass tops: flowers + tufts */
+                        if (t == GRASS && air_at(x, y + 1, z)) {
+                            unsigned hv = hash3(x, 0xDEC0, z, 0xF10Au);
+                            unsigned pick = hv % 100u;
+                            float ox2 = (((hv >> 8) & 0xFFu) / 255.0f - 0.5f) * 0.55f;
+                            float oz2 = (((hv >> 16) & 0xFFu) / 255.0f - 0.5f) * 0.55f;
+                            if (pick < 5u) {
+                                float fr = 0.96f, fg = 0.96f, fb = 0.96f;
+                                switch ((hv >> 20) % 4u) {
+                                case 0:  fr = 0.88f; fg = 0.22f; fb = 0.22f; break;
+                                case 1:  fr = 0.96f; fg = 0.82f; fb = 0.22f; break;
+                                case 2:  fr = 0.96f; fg = 0.55f; fb = 0.72f; break;
+                                default: fr = 0.96f; fg = 0.96f; fb = 0.96f; break;
+                                }
+                                fog_mix(dist, &fr, &fg, &fb);
+                                draw_ball((float)x + 0.5f + ox2, (float)(y + 1) + 0.09f,
+                                          (float)z + 0.5f + oz2, 0.115f,
+                                          fr, fg, fb, L, FILL_SEG, fill_c, fill_s);
+                            } else if (pick < 15u) {
+                                float fr = 0.38f, fg = 0.74f, fb = 0.30f;
+                                fog_mix(dist, &fr, &fg, &fb);
+                                draw_ball((float)x + 0.5f + ox2, (float)(y + 1) + 0.07f,
+                                          (float)z + 0.5f + oz2, 0.17f,
+                                          fr, fg, fb, L, FILL_SEG, fill_c, fill_s);
+                            }
+                        }
+                    }   /* else: not a flat water surface */
+                }       /* per-ball colour block */
             }
         }
+    }
+
+    /* impact / break particles */
+    {
+        int pi;
+        for (pi = 0; pi < MAX_PART; ++pi) {
+            Particle *p = &parts[pi];
+            float dx, dy, dz, d, fr, fg, fb, shrink;
+            if (p->life <= 0.0f) continue;
+            dx = p->x - ex; dy = p->y - ey; dz = p->z - ez;
+            d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d > VIEW_DIST + 4.0f) continue;
+            if (dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2] < -1.0f) continue;
+            shrink = p->maxlife > 0.0f ? p->life / p->maxlife : 0.0f;
+            fr = p->r; fg = p->g; fb = p->b;
+            fog_mix(d, &fr, &fg, &fb);
+            draw_ball(p->x, p->y, p->z, p->size * (0.45f + 0.75f * shrink),
+                      fr, fg, fb, L, FILL_SEG, fill_c, fill_s);
+        }
+    }
+
+    /* gun tracer */
+    if (tr_life > 0.0f) {
+        float a = tr_life / 0.09f;
+        if (a > 1.0f) a = 1.0f;
+        glLineWidth(2.0f);
+        glColor3f(0.15f + 0.85f * a, 0.10f + 0.72f * a, 0.30f * a);
+        glBegin(GL_LINES);
+        glVertex3f(tr_ax, tr_ay, tr_az);
+        glVertex3f(tr_bx, tr_by, tr_bz);
+        glEnd();
+        glLineWidth(1.0f);
     }
 }
 
@@ -641,6 +1031,102 @@ static void draw_icon(float cx, float cy, float r, int type)
     glEnd();
 }
 
+static void gun_px(char c, float *r, float *g, float *b)
+{
+    switch (c) {
+    case 'K': *r = 0.10f; *g = 0.10f; *b = 0.12f; break;   /* outline   */
+    case 'B': *r = 0.07f; *g = 0.07f; *b = 0.09f; break;   /* barrel    */
+    case 'G': *r = 0.30f; *g = 0.32f; *b = 0.37f; break;   /* gunmetal  */
+    case 'g': *r = 0.52f; *g = 0.55f; *b = 0.60f; break;   /* steel     */
+    case 'D': *r = 0.18f; *g = 0.19f; *b = 0.23f; break;   /* dark metal*/
+    case 'd': *r = 0.24f; *g = 0.25f; *b = 0.28f; break;
+    case 'W': *r = 0.52f; *g = 0.35f; *b = 0.18f; break;   /* wood      */
+    case 'w': *r = 0.35f; *g = 0.22f; *b = 0.12f; break;   /* dark wood */
+    case 'S': *r = 0.85f; *g = 0.62f; *b = 0.44f; break;   /* hand      */
+    case 's': *r = 0.68f; *g = 0.46f; *b = 0.31f; break;   /* hand shade*/
+    case 'T': *r = 0.09f; *g = 0.34f; *b = 0.37f; break;   /* sleeve    */
+    case 'E': *r = 0.15f; *g = 0.47f; *b = 0.50f; break;   /* sleeve hi */
+    case 'R': *r = 0.85f; *g = 0.25f; *b = 0.20f; break;   /* red accent*/
+    case 'Y': *r = 0.88f; *g = 0.68f; *b = 0.28f; break;   /* brass     */
+    default:  *r = 1.0f;  *g = 0.0f;  *b = 1.0f;  break;    /* debug     */
+    }
+}
+
+/* Minecraft-style first-person gun: a chunky pixel sprite (flat quads, like a
+   held item) with walk bob, firing recoil rotation and a muzzle flash.
+   The sprite points LEFT; the pivot is the grip, so recoil kicks the muzzle up. */
+static void draw_gun(void)
+{
+    static const char *rows[] = {
+        ".....K.......KKKKK............",
+        ".....K......KDDDDDK...........",
+        "..K..K.....KDRDDDK....K.......",
+        ".KKKKKKKKKKKKDDDDDKKKKK.......",
+        "KBBGGGGGGGGGGGGGGGGGGGGKKKK...",
+        "KBBBBBBBBBBBBBBBBBBBBBKWWWK...",
+        ".KKGGgGGGgGGgGGGgGGGGKWWwWK...",
+        "...KGGGGGGGGGGGGGGGGKWWwWK....",
+        "...KDDKddKDDK..KDDKKKKKK......",
+        "....KKKKKKKKKK.KKKK.KWKK......",
+        ".......KYYYKK....KWWK.TT......",
+        ".......KYYYKK...KSsSK.TTEE....",
+        ".......KDDDK....KSSSSK.TTEE...",
+        "........KKK....KSSsSK...TT....",
+        "...............KSSSSK.........",
+        "................KKKK..........",
+        NULL
+    };
+    const float P = 7.0f;                       /* pixels are 7x7 screen px */
+    const float pivx = 18.5f * P, pivy = 11.5f * P;
+    float ang = recoil * 0.06f;
+    float ca = cosf(ang), sa = sinf(ang);
+    float bobx = cosf(bob_phase * 0.5f) * 3.0f * bob_amt;
+    float boby = -fabsf(sinf(bob_phase)) * 5.0f * bob_amt;
+    float ox = (float)g_w - pivx - 52.0f + recoil * 18.0f + bobx;
+    float oy = (float)g_h - pivy - 66.0f - recoil * 12.0f + boby;
+    int r, c;
+
+    for (r = 0; rows[r]; ++r) {
+        const char *row = rows[r];
+        for (c = 0; row[c]; ++c) {
+            char ch = row[c];
+            float cr, cg, cb, dx, dy, sx, sy;
+            if (ch == '.') continue;
+            gun_px(ch, &cr, &cg, &cb);
+            dx = ((float)c + 0.5f) * P - pivx;
+            dy = ((float)r + 0.5f) * P - pivy;
+            sx = ox + pivx + dx * ca - dy * sa;
+            sy = oy + pivy + dx * sa + dy * ca;
+            glColor3f(cr, cg, cb);
+            quad(sx - P * 0.5f, sy - P * 0.5f, P, P);
+        }
+    }
+
+    /* muzzle flash: spiky star at the barrel tip */
+    if (flash_t > 0.0f) {
+        float dx = 0.5f * P - pivx;
+        float dy = 5.5f * P - pivy;
+        float mx = ox + pivx + dx * ca - dy * sa;
+        float my = oy + pivy + dx * sa + dy * ca;
+        int k;
+        float seed = (float)((GetTickCount() >> 4) & 7);
+        for (k = 0; k < 8; ++k) {
+            float a = (float)k * (float)(M_PI / 4.0) + seed * 0.35f;
+            float len = ((k & 1) ? 17.0f : 30.0f) * (0.75f + 0.4f * part_rand());
+            float px2 = -sinf(a) * 5.0f, py2 = cosf(a) * 5.0f;
+            glBegin(GL_TRIANGLES);
+            glColor3f(1.0f, 0.93f, 0.55f);
+            glVertex2f(mx + px2, my + py2);
+            glVertex2f(mx - px2, my - py2);
+            glColor3f(1.0f, 0.55f, 0.12f);
+            glVertex2f(mx + cosf(a) * len, my + sinf(a) * len);
+            glEnd();
+        }
+        glColor3f(1.0f, 0.97f, 0.80f);
+        quad(mx - 8.0f, my - 8.0f, 16.0f, 16.0f);
+    }
+}
+
 static void draw_hud(void)
 {
     const float accent_r = LOOS_BRAND_ACCENT_R / 255.0f;
@@ -660,19 +1146,27 @@ static void draw_hud(void)
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 
-    /* crosshair: dark halo then white */
-    glLineWidth(3.0f);
-    glColor3f(0.0f, 0.0f, 0.0f);
-    glBegin(GL_LINES);
-    glVertex2f(cx - 9.0f, cy); glVertex2f(cx + 9.0f, cy);
-    glVertex2f(cx, cy - 9.0f); glVertex2f(cx, cy + 9.0f);
-    glEnd();
-    glLineWidth(1.0f);
-    glColor3f(1.0f, 1.0f, 1.0f);
-    glBegin(GL_LINES);
-    glVertex2f(cx - 8.0f, cy); glVertex2f(cx + 8.0f, cy);
-    glVertex2f(cx, cy - 8.0f); glVertex2f(cx, cy + 8.0f);
-    glEnd();
+    /* crosshair: four arms with a centre gap (expands briefly when firing) */
+    {
+        float gap = 5.0f + (flash_t > 0.0f ? 3.0f : 0.0f);
+        float len = gap + 9.0f;
+        glLineWidth(3.0f);
+        glColor3f(0.0f, 0.0f, 0.0f);
+        glBegin(GL_LINES);
+        glVertex2f(cx - len, cy); glVertex2f(cx - gap, cy);
+        glVertex2f(cx + gap, cy); glVertex2f(cx + len, cy);
+        glVertex2f(cx, cy - len); glVertex2f(cx, cy - gap);
+        glVertex2f(cx, cy + gap); glVertex2f(cx, cy + len);
+        glEnd();
+        glLineWidth(1.0f);
+        glColor3f(1.0f, 1.0f, 1.0f);
+        glBegin(GL_LINES);
+        glVertex2f(cx - len + 1.0f, cy); glVertex2f(cx - gap, cy);
+        glVertex2f(cx + gap, cy); glVertex2f(cx + len - 1.0f, cy);
+        glVertex2f(cx, cy - len + 1.0f); glVertex2f(cx, cy - gap);
+        glVertex2f(cx, cy + gap); glVertex2f(cx, cy + len - 1.0f);
+        glEnd();
+    }
 
     /* hotbar */
     glColor3f(0.07f, 0.08f, 0.10f);
@@ -696,6 +1190,8 @@ static void draw_hud(void)
         }
     }
 
+    draw_gun();
+
     glEnable(GL_DEPTH_TEST);
 }
 
@@ -708,9 +1204,41 @@ static void render(void)
     float aspect = (float)g_w / (float)g_h;
 
     glViewport(0, 0, g_w, g_h);
-    glEnable(GL_DEPTH_TEST);
-    glClearColor(0.47f, 0.66f, 0.90f, 1.0f);
+    glClearColor(FOG_R, FOG_G, FOG_B, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    /* screen-space sky gradient (zenith -> horizon -> below), drawn first so
+       the world overdraws it; the horizon band matches the fog colour       */
+    glDisable(GL_DEPTH_TEST);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, (double)g_w, (double)g_h, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    {
+        const int bands = 12;
+        int i;
+        for (i = 0; i < bands; ++i) {
+            float t = (float)i / (float)(bands - 1);   /* 0 top .. 1 bottom */
+            float r, g, b, m;
+            if (t < 0.46f) {
+                m = t / 0.46f;
+                r = 0.24f + (FOG_R - 0.24f) * m;
+                g = 0.50f + (FOG_G - 0.50f) * m;
+                b = 0.92f + (FOG_B - 0.92f) * m;
+            } else {
+                m = (t - 0.46f) / 0.54f;
+                r = FOG_R + (0.74f - FOG_R) * m;
+                g = FOG_G + (0.83f - FOG_G) * m;
+                b = FOG_B + (0.96f - FOG_B) * m;
+            }
+            glColor3f(r, g, b);
+            quad(0.0f, (float)i * (float)g_h / (float)bands,
+                 (float)g_w, (float)g_h / (float)bands + 1.0f);
+        }
+    }
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();

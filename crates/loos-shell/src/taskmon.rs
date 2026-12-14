@@ -16,6 +16,8 @@ pub const TM_SORT_CPU: i32 = 2;
 pub const TM_SORT_MEM: i32 = 3;
 pub const TM_SORT_THREADS: i32 = 4;
 pub const TM_SORT_SOCKETS: i32 = 5;
+pub const TM_SORT_GPU: i32 = 6;
+pub const TM_SORT_DISK: i32 = 7;
 
 /// `PsProc.cpu_x10` when per-process CPU time cannot be measured (rendered `n/a`, not counted).
 pub const CPU_UNKNOWN: u32 = u32::MAX;
@@ -25,6 +27,8 @@ pub const IO_UNKNOWN: u64 = u64::MAX;
 pub const HANDLES_UNKNOWN: u32 = u32::MAX;
 /// `PsProc.mem` when per-process memory cannot be measured.
 pub const MEM_UNKNOWN: u64 = u64::MAX;
+/// `PsProc.gpu_x10` when display/present work cannot be measured.
+pub const GPU_UNKNOWN: u32 = u32::MAX;
 
 #[repr(C)]
 pub struct ShellTaskmon {
@@ -54,6 +58,31 @@ pub struct ShellTaskmon {
     /// Real recent memory-pressure samples (percent of `mem_total`); newest last. Empty until a real total is known.
     pub mem_history: [u32; 32],
     pub mem_history_n: u32,
+    /// Measured display/present percent x10 summed over all processes.
+    pub total_gpu_x10: u32,
+    /// Bytes read + written by all processes since boot (known fields only).
+    pub total_io: u64,
+    /// Recent aggregate disk rate in bytes/second, from refresh-to-refresh deltas.
+    pub io_rate: u64,
+    pub io_last_total: u64,
+    pub io_last_ms: u32,
+    pub io_rate_seen: bool,
+    /// Per-process disk rate (bytes/second) at the last refresh, indexed like `p`.
+    pub io_rate_row: [u64; TM_MAX],
+    /// Previous cumulative I/O per pid, for rate computation: (pid, io_read + io_write).
+    pub io_prev: [(u32, u64); TM_MAX],
+    /// Recent total CPU / GPU percent samples (0..100) for the metric-card sparklines.
+    pub cpu_history: [u32; 32],
+    pub cpu_history_n: u32,
+    pub gpu_history: [u32; 32],
+    pub gpu_history_n: u32,
+    /// Recent aggregate disk-rate samples (bytes/second) for the Disk card sparkline.
+    pub disk_history: [u64; 32],
+    pub disk_history_n: u32,
+    /// Recent CPU percent samples of the selected process, for its sidebar chart.
+    pub sel_cpu_history: [u32; 32],
+    pub sel_cpu_n: u32,
+    pub sel_cpu_pid: u32,
 }
 
 const EMPTY_PROC: PsProc = PsProc {
@@ -67,6 +96,7 @@ const EMPTY_PROC: PsProc = PsProc {
     cpu_x10: 0,
     io_read: 0,
     io_write: 0,
+    gpu_x10: 0,
 };
 
 fn bytes0(a: &[u8]) -> &[u8] {
@@ -111,7 +141,8 @@ fn ci_contains(h: &[u8], n: &[u8]) -> bool {
     false
 }
 
-fn cmp_proc(t: &ShellTaskmon, a: &PsProc, b: &PsProc) -> i32 {
+fn cmp_proc(t: &ShellTaskmon, ia: usize, ib: usize) -> i32 {
+    let (a, b) = (&t.p[ia], &t.p[ib]);
     let mut c = match t.sort {
         TM_SORT_PID => {
             if a.pid < b.pid {
@@ -148,6 +179,21 @@ fn cmp_proc(t: &ShellTaskmon, a: &PsProc, b: &PsProc) -> i32 {
                 (a.sockets > b.sockets) as i32
             }
         }
+        TM_SORT_GPU => {
+            if a.gpu_x10 < b.gpu_x10 {
+                -1
+            } else {
+                (a.gpu_x10 > b.gpu_x10) as i32
+            }
+        }
+        TM_SORT_DISK => {
+            let (x, y) = (t.io_rate_row[ia], t.io_rate_row[ib]);
+            if x < y {
+                -1
+            } else {
+                (x > y) as i32
+            }
+        }
         _ => ci_cmp(bytes0(&a.name), bytes0(&b.name)),
     };
     if c == 0 {
@@ -172,7 +218,7 @@ fn sort_indices(t: &ShellTaskmon, idx: &mut [i32], n: usize) {
     for i in 1..n {
         let v = idx[i];
         let mut j = i;
-        while j > 0 && cmp_proc(t, &t.p[idx[j - 1] as usize], &t.p[v as usize]) > 0 {
+        while j > 0 && cmp_proc(t, idx[j - 1] as usize, v as usize) > 0 {
             idx[j] = idx[j - 1];
             j -= 1;
         }
@@ -259,7 +305,35 @@ fn build_view(t: &mut ShellTaskmon) {
     }
 }
 
+fn push_u32(hist: &mut [u32; 32], n: &mut u32, v: u32) {
+    if (*n as usize) < hist.len() {
+        hist[*n as usize] = v;
+        *n += 1;
+    } else {
+        hist.copy_within(1.., 0);
+        let last = hist.len() - 1;
+        hist[last] = v;
+    }
+}
+
+fn push_u64(hist: &mut [u64; 32], n: &mut u32, v: u64) {
+    if (*n as usize) < hist.len() {
+        hist[*n as usize] = v;
+        *n += 1;
+    } else {
+        hist.copy_within(1.., 0);
+        let last = hist.len() - 1;
+        hist[last] = v;
+    }
+}
+
 pub fn refresh(t: &mut ShellTaskmon) {
+    refresh_at(t, t.io_last_ms);
+}
+
+/// One snapshot at wall time `now_ms` (the desktop clock): totals, disk rates and histories are
+/// measured from the deltas between successive snapshots.
+pub fn refresh_at(t: &mut ShellTaskmon, now_ms: u32) {
     let be = unsafe { &*t.be };
     t.n = be.ps_snapshot(t.p.as_mut_ptr(), TM_MAX as i32);
     if t.n < 0 {
@@ -270,8 +344,11 @@ pub fn refresh(t: &mut ShellTaskmon) {
         t.nconns = 0;
     }
     t.total_cpu_x10 = 0;
+    t.total_gpu_x10 = 0;
     t.total_mem = 0;
     t.total_sockets = 0;
+    t.total_io = 0;
+    let dt_ms = now_ms.wrapping_sub(t.io_last_ms);
     for i in 0..t.n as usize {
         let mut s = 0;
         for k in 0..t.nconns as usize {
@@ -281,26 +358,90 @@ pub fn refresh(t: &mut ShellTaskmon) {
         }
         t.p[i].sockets = s;
         if t.p[i].cpu_x10 != CPU_UNKNOWN {
-            t.total_cpu_x10 += t.p[i].cpu_x10;
+            t.total_cpu_x10 = t.total_cpu_x10.saturating_add(t.p[i].cpu_x10);
+        }
+        if t.p[i].gpu_x10 != GPU_UNKNOWN {
+            t.total_gpu_x10 = t.total_gpu_x10.saturating_add(t.p[i].gpu_x10);
         }
         if t.p[i].mem != MEM_UNKNOWN {
             t.total_mem += t.p[i].mem;
         }
         t.total_sockets += s;
-    }
-    // Real memory history, sampled once per refresh; percentage only when a real total is known.
-    if t.mem_total != 0 {
-        let pct = (t.total_mem.saturating_mul(100) / t.mem_total).min(100) as u32;
-        if (t.mem_history_n as usize) < t.mem_history.len() {
-            t.mem_history[t.mem_history_n as usize] = pct;
-            t.mem_history_n += 1;
-        } else {
-            t.mem_history.copy_within(1.., 0);
-            let last = t.mem_history.len() - 1;
-            t.mem_history[last] = pct;
+        // Per-process disk rate from this pid's cumulative I/O delta since the previous refresh.
+        let mut io = 0u64;
+        let mut io_known = false;
+        if t.p[i].io_read != IO_UNKNOWN {
+            io += t.p[i].io_read;
+            io_known = true;
+        }
+        if t.p[i].io_write != IO_UNKNOWN {
+            io += t.p[i].io_write;
+            io_known = true;
+        }
+        if io_known {
+            t.total_io = t.total_io.saturating_add(io);
+        }
+        let mut rate = 0u64;
+        if io_known && t.io_rate_seen && dt_ms > 0 {
+            let prev = t.io_prev.iter().find(|&&(pid, _)| pid == t.p[i].pid).map(|&(_, v)| v);
+            if let Some(prev) = prev {
+                rate = io.saturating_sub(prev).saturating_mul(1000) / dt_ms as u64;
+            }
+        }
+        t.io_rate_row[i] = rate;
+        if io_known {
+            match t.io_prev.iter_mut().find(|slot| slot.0 == t.p[i].pid) {
+                Some(slot) => slot.1 = io,
+                None => {
+                    if let Some(slot) = t.io_prev.iter_mut().find(|slot| slot.0 == 0) {
+                        *slot = (t.p[i].pid, io);
+                    }
+                }
+            }
         }
     }
+    if t.io_rate_seen && dt_ms > 0 {
+        t.io_rate = t.total_io.saturating_sub(t.io_last_total).saturating_mul(1000) / dt_ms as u64;
+    }
+    if dt_ms > 0 || !t.io_rate_seen {
+        t.io_last_total = t.total_io;
+        t.io_last_ms = now_ms;
+        t.io_rate_seen = true;
+    }
+    // Real histories, sampled once per refresh.
+    if t.mem_total != 0 {
+        let pct = (t.total_mem.saturating_mul(100) / t.mem_total).min(100) as u32;
+        push_u32(&mut t.mem_history, &mut t.mem_history_n, pct);
+    }
+    push_u32(
+        &mut t.cpu_history,
+        &mut t.cpu_history_n,
+        (t.total_cpu_x10 / 10).min(100),
+    );
+    push_u32(
+        &mut t.gpu_history,
+        &mut t.gpu_history_n,
+        (t.total_gpu_x10 / 10).min(100),
+    );
+    push_u64(&mut t.disk_history, &mut t.disk_history_n, t.io_rate);
     build_view(t);
+    // Selected-process CPU history for the sidebar chart; resets when the selection changes.
+    match selected(t) {
+        Some(si) => {
+            let p = &t.p[si];
+            if t.sel_cpu_pid != p.pid {
+                t.sel_cpu_pid = p.pid;
+                t.sel_cpu_n = 0;
+                t.sel_cpu_history = [0; 32];
+            }
+            let v = if p.cpu_x10 == CPU_UNKNOWN { 0 } else { (p.cpu_x10 / 10).min(100) };
+            push_u32(&mut t.sel_cpu_history, &mut t.sel_cpu_n, v);
+        }
+        None => {
+            t.sel_cpu_pid = 0;
+            t.sel_cpu_n = 0;
+        }
+    }
 }
 
 pub fn init(t: &mut ShellTaskmon, be: *const ShellBackend) {
@@ -328,6 +469,23 @@ pub fn init(t: &mut ShellTaskmon, be: *const ShellBackend) {
     t.mem_total = 0;
     t.mem_history = [0; 32];
     t.mem_history_n = 0;
+    t.total_gpu_x10 = 0;
+    t.total_io = 0;
+    t.io_rate = 0;
+    t.io_last_total = 0;
+    t.io_last_ms = 0;
+    t.io_rate_seen = false;
+    t.io_rate_row = [0; TM_MAX];
+    t.io_prev = [(0, 0); TM_MAX];
+    t.cpu_history = [0; 32];
+    t.cpu_history_n = 0;
+    t.gpu_history = [0; 32];
+    t.gpu_history_n = 0;
+    t.disk_history = [0; 32];
+    t.disk_history_n = 0;
+    t.sel_cpu_history = [0; 32];
+    t.sel_cpu_n = 0;
+    t.sel_cpu_pid = 0;
     refresh(t);
 }
 
@@ -618,6 +776,26 @@ fn metric_cell(u: &mut UiCtx, r: Rect, value: &[u8], pct: i32, known: bool, c: u
     }
 }
 
+/// A process tile: the shell pictogram for known apps (white on `bg`), otherwise the name's initial letter.
+fn draw_tile_icon(u: &mut UiCtx, r: Rect, name: &[u8], bg: u32, fg: u32, size: i32) {
+    fill_round(u, r, (r.w / 4).max(2), bg);
+    if let Some(g) = crate::appicon::glyph_for(name) {
+        crate::appicon::draw(u.fb, u.clip, r, g, bg);
+    } else {
+        let initial = &name[..name.len().min(1)];
+        let lw = text_w(initial, size, true);
+        draw(
+            u,
+            r.x + (r.w - lw) / 2,
+            r.y + (r.h - size) / 2 + 1,
+            initial,
+            fg,
+            size,
+            true,
+        );
+    }
+}
+
 fn render_spark(u: &mut UiCtx, r: Rect, samples: &[u32], n: u32, c: u32) {
     if r.is_empty() {
         return;
@@ -692,12 +870,9 @@ fn render_metric(
         value_size,
         true,
     );
+    let _ = chart;
     let chart_r = Rect::new(r.x + 14, r.y + r.h - 27, r.w - 28, 17);
-    if chart == 2 {
-        render_spark(u, chart_r, samples, samples_n, accent);
-    } else {
-        render_spark(u, chart_r, &[], 0, accent);
-    }
+    render_spark(u, chart_r, samples, samples_n, accent);
 }
 
 pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
@@ -851,8 +1026,8 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         bytes0(&cpu_val),
         TM_CPU,
         1,
-        &[],
-        0,
+        &t.cpu_history,
+        t.cpu_history_n,
     );
     mx += card_w + card_gap;
     render_metric(
@@ -866,26 +1041,50 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         t.mem_history_n,
     );
     mx += card_w + card_gap;
+    let any_gpu = (0..t.n.max(0) as usize).any(|i| t.p[i].gpu_x10 != GPU_UNKNOWN);
+    let mut gpu_val = [0u8; 16];
+    if any_gpu {
+        util::pct10(t.total_gpu_x10.min(1000), &mut gpu_val);
+    } else {
+        put(&mut gpu_val, NA);
+    }
     render_metric(
         u,
         Rect::new(mx, metric_y, card_w, metric_h),
         b"GPU",
-        NA,
+        bytes0(&gpu_val),
         TM_GPU,
         3,
-        &[],
-        0,
+        &t.gpu_history,
+        t.gpu_history_n,
     );
     mx += card_w + card_gap;
+    let mut disk_val = [0u8; 32];
+    {
+        let mut rate = [0u8; 24];
+        util::size(t.io_rate, &mut rate);
+        put(&mut disk_val, bytes0(&rate));
+        append(&mut disk_val, b"/s");
+    }
+    // Disk sparkline scaled to the peak sampled rate so the shape stays readable at any speed.
+    let mut disk_scaled = [0u32; 32];
+    {
+        let peak = t.disk_history[..t.disk_history_n.min(32) as usize].iter().copied().max().unwrap_or(0);
+        if peak > 0 {
+            for i in 0..t.disk_history_n.min(32) as usize {
+                disk_scaled[i] = (t.disk_history[i].saturating_mul(100) / peak).min(100) as u32;
+            }
+        }
+    }
     render_metric(
         u,
         Rect::new(mx, metric_y, card_w, metric_h),
         b"Disk",
-        NA,
+        bytes0(&disk_val),
         TM_DISK,
         4,
-        &[],
-        0,
+        &disk_scaled,
+        t.disk_history_n,
     );
 
     // ---- main process list + details
@@ -917,6 +1116,8 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
             0 => TM_SORT_NAME,
             1 => TM_SORT_CPU,
             2 => TM_SORT_MEM,
+            3 => TM_SORT_GPU,
+            4 => TM_SORT_DISK,
             5 => TM_SORT_PID,
             _ => -1,
         };
@@ -946,7 +1147,6 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         i += 1;
     }
     if u.pressed && ui::hovered(u, hdr) {
-        // Keep existing sortable columns; GPU and Disk are shown as n/a and cannot be sorted.
         let app_w = cols[0];
         let pick = if u.mx < list_x + app_w + 8 {
             TM_SORT_NAME
@@ -954,6 +1154,10 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
             TM_SORT_CPU
         } else if u.mx < list_x + app_w + cols[1] + cols[2] + 8 {
             TM_SORT_MEM
+        } else if u.mx < list_x + app_w + cols[1] + cols[2] + cols[3] + 8 {
+            TM_SORT_GPU
+        } else if u.mx < list_x + app_w + cols[1] + cols[2] + cols[3] + cols[4] + 8 {
+            TM_SORT_DISK
         } else if u.mx > hdr.x + hdr.w - cols[5] {
             TM_SORT_PID
         } else {
@@ -992,10 +1196,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
             let nm = if name.is_empty() { NA } else { name };
             let inner = sx + 14;
             let iw = sw - 28;
-            fill_round(u, Rect::new(inner, sy + 14, 42, 42), 8, TM_CPU);
-            let initial = &nm[..nm.len().min(1)];
-            let lw = text_w(initial, 18, true);
-            draw(u, inner + 21 - lw / 2, sy + 26, initial, TM_BG, 18, true);
+            draw_tile_icon(u, Rect::new(inner, sy + 14, 42, 42), nm, TM_CPU, TM_BG, 18);
             draw_fit(u, inner + 52, sy + 17, iw - 52, nm, TM_TEXT, 16, true);
             fill_round(u, Rect::new(inner + 52, sy + 37, 6, 6), 3, TM_CPU);
             draw(u, inner + 63, sy + 34, b"Running", TM_DIM, 12, false);
@@ -1009,14 +1210,33 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
                 TM_BORDER,
             );
             draw(u, inner + 8, chart_y + 8, b"CPU", TM_DIM, 11, true);
-            draw(u, inner + 8, chart_y + 27, NA, TM_DIM, 17, true);
-            render_spark(
+            let mut cpv = [0u8; 16];
+            if p.cpu_x10 == CPU_UNKNOWN {
+                put(&mut cpv, NA);
+            } else {
+                util::pct10(p.cpu_x10, &mut cpv);
+            }
+            draw_fit(
                 u,
-                Rect::new(inner + 8, chart_y + 57, chart_w - 16, 18),
-                &[],
-                0,
-                TM_CPU,
+                inner + 8,
+                chart_y + 25,
+                chart_w - 16,
+                bytes0(&cpv),
+                TM_TEXT,
+                17,
+                true,
             );
+            if t.sel_cpu_pid == p.pid {
+                render_spark(
+                    u,
+                    Rect::new(inner + 8, chart_y + 57, chart_w - 16, 18),
+                    &t.sel_cpu_history,
+                    t.sel_cpu_n,
+                    TM_CPU,
+                );
+            } else {
+                render_spark(u, Rect::new(inner + 8, chart_y + 57, chart_w - 16, 18), &[], 0, TM_CPU);
+            }
             let mut memv = [0u8; 24];
             let mem_known = p.mem != MEM_UNKNOWN;
             if mem_known {
@@ -1088,14 +1308,8 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
                 11,
                 true,
             );
-            let pid_socks_known = (0..t.nconns.max(0) as usize).any(|k| t.conns[k].pid == p.pid);
-            let sockets_known = t.total_sockets == 0 || pid_socks_known;
             let mut sockv = [0u8; 12];
-            if sockets_known {
-                num_str(&mut sockv, p.sockets);
-            } else {
-                put(&mut sockv, NA);
-            }
+            num_str(&mut sockv, p.sockets);
             draw(u, inner, details_y + 51, b"Sockets", TM_DIM, 11, false);
             draw(
                 u,
@@ -1106,7 +1320,29 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
                 11,
                 true,
             );
-            let path_y = details_y + 72;
+            let btn_y0 = sy + sh - 48;
+            let show_disk = details_y + 72 + 34 + 20 < btn_y0;
+            let mut dy2 = details_y + 68;
+            if show_disk {
+                let mut iov = [0u8; 24];
+                draw(u, inner, dy2, b"Disk read", TM_DIM, 11, false);
+                if p.io_read == IO_UNKNOWN {
+                    put(&mut iov, NA);
+                } else {
+                    util::size(p.io_read, &mut iov);
+                }
+                draw(u, inner + iw - 64, dy2, bytes0(&iov), TM_TEXT, 11, true);
+                dy2 += 17;
+                draw(u, inner, dy2, b"Disk written", TM_DIM, 11, false);
+                if p.io_write == IO_UNKNOWN {
+                    put(&mut iov, NA);
+                } else {
+                    util::size(p.io_write, &mut iov);
+                }
+                draw(u, inner + iw - 64, dy2, bytes0(&iov), TM_TEXT, 11, true);
+                dy2 += 17;
+            }
+            let path_y = dy2 + 4;
             draw(u, inner, path_y, b"Executable path", TM_DIM, 11, false);
             let has_path = name.iter().any(|&c| c == b'/');
             draw_fit(
@@ -1114,7 +1350,13 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
                 inner,
                 path_y + 17,
                 iw,
-                if has_path { nm } else { NA },
+                if has_path {
+                    nm
+                } else if p.pid == 1 {
+                    b"LoOS kernel (built-in)"
+                } else {
+                    NA
+                },
                 TM_TEXT,
                 11,
                 false,
@@ -1129,7 +1371,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
                 t.confirm_kill = true;
             }
             frame_round(u, end_r, TM_DANGER);
-            // Detail charts use only real currently measured values; unmeasured GPU/CPU history remains n/a.
+            // Every value here is measured by the kernel snapshot; fields a backend cannot measure stay n/a.
         } else {
             let tw = text_w(b"Select a process.", 13, false);
             draw(
@@ -1272,23 +1514,14 @@ unsafe extern "C" fn render_row_proc(
         draw(u, app_x, row.y + 8, b">", TM_DIM, 11, true);
     }
     let icon_x = app_x + if has_kids { 12 } else { 0 };
-    fill_round(
+    let icon_src = if nm.is_empty() { NA } else { nm };
+    draw_tile_icon(
         u,
         Rect::new(icon_x, row.y + 6, 16, 16),
-        4,
+        icon_src,
         if sel { TM_CPU } else { 0xFF30_3030 },
-    );
-    let icon_src = if nm.is_empty() { NA } else { nm };
-    let initial = &icon_src[..icon_src.len().min(1)];
-    let lw = text_w(initial, 10, true);
-    draw(
-        u,
-        icon_x + 8 - lw / 2,
-        row.y + 8,
-        initial,
         if sel { TM_BG } else { TM_TEXT },
         10,
-        true,
     );
     let name_x = icon_x + 23;
     let name_w = (row.x + 8 + cols[0] - name_x - 4).max(24);
@@ -1341,23 +1574,36 @@ unsafe extern "C" fn render_row_proc(
         TM_MEM,
     );
     cx += cols[2];
-    let mut na = [0u8; 4];
-    put(&mut na, NA);
+    let mut gpu = [0u8; 24];
+    let gpu_known = p.gpu_x10 != GPU_UNKNOWN;
+    let gpu_pct = if gpu_known { (p.gpu_x10 / 10).min(100) as i32 } else { 0 };
+    if gpu_known {
+        util::pct10(p.gpu_x10, &mut gpu);
+    } else {
+        put(&mut gpu, NA);
+    }
     metric_cell(
         u,
         Rect::new(cx, row.y + 1, cols[3], row.h - 2),
-        bytes0(&na),
-        0,
-        false,
+        bytes0(&gpu),
+        gpu_pct,
+        gpu_known,
         TM_GPU,
     );
     cx += cols[3];
+    // Disk shows the measured recent rate; the pill is this process's share of the total rate.
+    let pi = t.view[i as usize] as usize;
+    let rate = t.io_rate_row[pi];
+    let mut disk = [0u8; 24];
+    util::size(rate, &mut disk);
+    append(&mut disk, b"/s");
+    let disk_pct = if t.io_rate > 0 { ((rate.saturating_mul(100) / t.io_rate).min(100)) as i32 } else { 0 };
     metric_cell(
         u,
         Rect::new(cx, row.y + 1, cols[4], row.h - 2),
-        bytes0(&na),
-        0,
-        false,
+        bytes0(&disk),
+        disk_pct,
+        rate > 0 || t.io_rate_seen,
         TM_DISK,
     );
     cx += cols[4];
@@ -1444,16 +1690,16 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskmon>(), 9560);
+        assert_eq!(size_of::<ShellTaskmon>(), 12304);
         assert_eq!(offset_of!(ShellTaskmon, p), 8);
-        assert_eq!(offset_of!(ShellTaskmon, n), 5640);
-        assert_eq!(offset_of!(ShellTaskmon, view), 5644);
-        assert_eq!(offset_of!(ShellTaskmon, nview), 6156);
-        assert_eq!(offset_of!(ShellTaskmon, conns), 6160);
-        assert_eq!(offset_of!(ShellTaskmon, sel), 9236);
-        assert_eq!(offset_of!(ShellTaskmon, selected_pid), 9244);
-        assert_eq!(offset_of!(ShellTaskmon, sort), 9248);
-        assert_eq!(offset_of!(ShellTaskmon, status), 9293);
+        assert_eq!(offset_of!(ShellTaskmon, n), 6152);
+        assert_eq!(offset_of!(ShellTaskmon, view), 6156);
+        assert_eq!(offset_of!(ShellTaskmon, nview), 6668);
+        assert_eq!(offset_of!(ShellTaskmon, conns), 6672);
+        assert_eq!(offset_of!(ShellTaskmon, sel), 9748);
+        assert_eq!(offset_of!(ShellTaskmon, selected_pid), 9756);
+        assert_eq!(offset_of!(ShellTaskmon, sort), 9760);
+        assert_eq!(offset_of!(ShellTaskmon, status), 9805);
     }
 
     fn t() -> &'static mut ShellTaskmon {

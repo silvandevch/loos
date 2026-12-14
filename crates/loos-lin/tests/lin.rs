@@ -1756,3 +1756,58 @@ fn memfd_mapped_separately_by_two_processes_stays_coherent() {
         assert_eq!(sys.process_mut(a).unwrap().mem.pte(m2 + off).unwrap().0, pa, "page {off:#x}");
     }
 }
+
+#[test]
+fn task_manager_counters_track_io_fds_and_socket_owners() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    // Regular-file I/O is counted per process; fds come and go with open/close.
+    let path = put(&mut sys, pid, "/tmp/tm-counters");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 66, 0o644]);
+    assert!(fd >= 3, "openat failed: {fd}");
+    assert_eq!(sys.fd_count(pid), 4, "stdin/out/err + the file");
+    let buf = put_bytes(&mut sys, pid, b"hello");
+    assert_eq!(sc(&mut sys, pid, 1, &[fd as u64, buf, 5]), 5);
+    assert_eq!(sys.process(pid).unwrap().io_write, 5);
+    assert_eq!(sc(&mut sys, pid, 8, &[fd as u64, 0, 0]), 0, "lseek to start");
+    let rb = put(&mut sys, pid, &"\0".repeat(8));
+    assert_eq!(sc(&mut sys, pid, 0, &[fd as u64, rb, 5]), 5);
+    assert_eq!(sys.process(pid).unwrap().io_read, 5);
+    assert_eq!(sc(&mut sys, pid, 3, &[fd as u64]), 0);
+    assert_eq!(sys.fd_count(pid), 3);
+    assert_eq!(sys.process(pid).unwrap().io_write, 5, "counters survive close");
+    // Socket ownership on the real stack: a bound UDP socket is attributed to its process,
+    // and network traffic does not count as disk I/O. (Loopback TCP pairs are emulated
+    // in-process by LinSystem and never reach the stack, so they own no stack handle.)
+    struct TestNet(loos_net::stack::Stack);
+    impl LinNet for TestNet {
+        fn stack(&mut self) -> Option<&mut loos_net::stack::Stack> {
+            Some(&mut self.0)
+        }
+        fn pump(&mut self, _now_ms: u64) {}
+        fn dns_server(&self) -> Option<[u8; 4]> {
+            None
+        }
+    }
+    sys.attach_net(TestNet(loos_net::stack::Stack::new()));
+    let srv_sa = put_bytes(&mut sys, pid, &sockaddr_in(18080));
+    let us = sc(&mut sys, pid, 41, &[2, 2, 0]) as u64;
+    assert!(us >= 3, "udp socket failed: {us}");
+    assert_eq!(sc(&mut sys, pid, 49, &[us, srv_sa, 16]), 0, "bind");
+    let owners = sys.socket_owners();
+    assert!(owners.values().any(|&o| o == pid), "udp socket owned by pid {pid}: {owners:?}");
+    assert!(owners.keys().all(|&(tcp, _)| !tcp), "udp handle keyed as udp: {owners:?}");
+    assert_eq!(sys.sock_owner(1), Some(pid), "first created socket is this one");
+    let cli = spawn_nop(&mut sys);
+    let csa = put_bytes(&mut sys, cli, &sockaddr_in(18081));
+    let c = sc(&mut sys, cli, 41, &[2, 2, 0]) as u64;
+    assert!(c >= 3, "client udp socket failed: {c}");
+    assert_eq!(sc(&mut sys, cli, 49, &[c, csa, 16]), 0, "client bind");
+    let owners = sys.socket_owners();
+    assert!(owners.values().any(|&o| o == cli), "client udp owned by {cli}: {owners:?}");
+    let m = put(&mut sys, cli, "hello");
+    let dst = put_bytes(&mut sys, cli, &sockaddr_in(18080));
+    assert_eq!(sc(&mut sys, cli, 44, &[c, m, 5, 0, dst, 16]), 5, "sendto");
+    assert_eq!(sys.process(cli).unwrap().io_write, 0, "network bytes are not disk writes");
+    assert_eq!(sys.process(cli).unwrap().io_read, 0);
+}

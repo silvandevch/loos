@@ -60,8 +60,47 @@ pub const BRIGHTNESS_UP: usize = 35;
 pub const BRIGHTNESS_DOWN: usize = 36;
 pub const KEY_SHEET: usize = 37;
 pub const MEDIA: usize = 38;
+pub const THIRD_LEFT: usize = 39;
+pub const THIRD_CENTER: usize = 40;
+pub const THIRD_RIGHT: usize = 41;
+pub const TWO_THIRDS_LEFT: usize = 42;
+pub const TWO_THIRDS_RIGHT: usize = 43;
+pub const HALF_TOP: usize = 44;
+pub const HALF_BOTTOM: usize = 45;
+pub const RESTORE: usize = 46;
+pub const NUDGE_LEFT: usize = 47;
+pub const NUDGE_RIGHT: usize = 48;
+pub const NUDGE_UP: usize = 49;
+pub const NUDGE_DOWN: usize = 50;
+pub const GROW: usize = 51;
+pub const SHRINK: usize = 52;
+pub const WIDE: usize = 53;
+pub const CASCADE: usize = 54;
+pub const FOCUS_LEFT: usize = 55;
+pub const FOCUS_RIGHT: usize = 56;
+pub const FOCUS_UP: usize = 57;
+pub const FOCUS_DOWN: usize = 58;
+pub const NEXT_WINDOW: usize = 59;
+pub const PREV_WINDOW: usize = 60;
+pub const SEND_PREV: usize = 61;
+pub const SEND_NEXT: usize = 62;
+pub const FIRST_DESKTOP: usize = 63;
+pub const LAST_DESKTOP: usize = 64;
+pub const MASTER_NARROWER: usize = 65;
+pub const MASTER_WIDER: usize = 66;
+pub const NIGHT: usize = 67;
+pub const MOTION: usize = 68;
+pub const FOCUS_MODE: usize = 69;
+pub const AIRPLANE: usize = 70;
+pub const ICONS: usize = 71;
+pub const THEME: usize = 72;
+pub const OPEN_BROWSER: usize = 73;
+pub const OPEN_STORE: usize = 74;
+pub const OPEN_CALC: usize = 75;
+pub const CLEAR_NOTES: usize = 76;
+pub const CLOCK: usize = 77;
 
-pub const ACTIONS: [Action; 39] = [
+pub const ACTIONS: [Action; 78] = [
     Action { id: "start", label: "Open or close Start", default: "Super" },
     Action { id: "palette", label: "Search apps, files and settings", default: "Ctrl+Space" },
     Action { id: "switch", label: "Switch windows, most recent first", default: "Alt+Tab" },
@@ -101,10 +140,49 @@ pub const ACTIONS: [Action; 39] = [
     Action { id: "brightness_down", label: "Brightness down", default: "Ctrl+Super+PgDn" },
     Action { id: "key_sheet", label: "Show all keyboard shortcuts", default: "Super+/" },
     Action { id: "media", label: "What is playing: the media controls", default: "Ctrl+Super+P" },
+    Action { id: "third_left", label: "Snap to the left third", default: "Super+Alt+Left" },
+    Action { id: "third_center", label: "Snap to the middle third", default: "Super+Alt+Down" },
+    Action { id: "third_right", label: "Snap to the right third", default: "Super+Alt+Right" },
+    Action { id: "two_thirds_left", label: "Snap to the left two thirds", default: "Super+Alt+Shift+Left" },
+    Action { id: "two_thirds_right", label: "Snap to the right two thirds", default: "Super+Alt+Shift+Right" },
+    Action { id: "half_top", label: "Snap to the top half", default: "Super+Alt+Up" },
+    Action { id: "half_bottom", label: "Snap to the bottom half", default: "Super+Alt+Shift+Down" },
+    Action { id: "restore", label: "Undo a snap or maximize", default: "Super+Shift+R" },
+    Action { id: "nudge_left", label: "Move the window left", default: "Ctrl+Alt+Left" },
+    Action { id: "nudge_right", label: "Move the window right", default: "Ctrl+Alt+Right" },
+    Action { id: "nudge_up", label: "Move the window up", default: "Ctrl+Alt+Up" },
+    Action { id: "nudge_down", label: "Move the window down", default: "Ctrl+Alt+Down" },
+    Action { id: "grow", label: "Make the window bigger", default: "Super+=" },
+    Action { id: "shrink", label: "Make the window smaller", default: "Super+-" },
+    Action { id: "wide", label: "Stretch the window to the full screen width", default: "Super+W" },
+    Action { id: "cascade", label: "Cascade the windows", default: "Super+Shift+C" },
+    Action { id: "focus_left", label: "Focus the window on the left", default: "Ctrl+Super+Alt+Left" },
+    Action { id: "focus_right", label: "Focus the window on the right", default: "Ctrl+Super+Alt+Right" },
+    Action { id: "focus_up", label: "Focus the window above", default: "Ctrl+Super+Alt+Up" },
+    Action { id: "focus_down", label: "Focus the window below", default: "Ctrl+Super+Alt+Down" },
+    Action { id: "next_window", label: "Focus the next window", default: "Super+]" },
+    Action { id: "prev_window", label: "Focus the previous window", default: "Super+[" },
+    Action { id: "send_prev", label: "Send the window to the previous desktop and go there", default: "Ctrl+Super+Shift+Left" },
+    Action { id: "send_next", label: "Send the window to the next desktop and go there", default: "Ctrl+Super+Shift+Right" },
+    Action { id: "first_desktop", label: "First virtual desktop", default: "Ctrl+Super+Home" },
+    Action { id: "last_desktop", label: "Last virtual desktop", default: "Ctrl+Super+End" },
+    Action { id: "master_narrower", label: "Tiling: narrower main window", default: "Ctrl+Super+," },
+    Action { id: "master_wider", label: "Tiling: wider main window", default: "Ctrl+Super+." },
+    Action { id: "night", label: "Night light on or off", default: "Ctrl+Super+L" },
+    Action { id: "motion", label: "Reduce motion on or off", default: "Ctrl+Super+R" },
+    Action { id: "focus_mode", label: "Focus follows the mouse, or click to focus", default: "Ctrl+Super+F" },
+    Action { id: "airplane", label: "Network off or on", default: "Ctrl+Super+A" },
+    Action { id: "icons", label: "Show or hide the desktop icons", default: "Super+Alt+I" },
+    Action { id: "theme", label: "Dark or light theme", default: "Super+Alt+L" },
+    Action { id: "browser", label: "Open the Browser", default: "Super+B" },
+    Action { id: "store", label: "Open the Store", default: "Super+S" },
+    Action { id: "calculator", label: "Open Calculator", default: "Super+K" },
+    Action { id: "clear_notifications", label: "Clear all notifications", default: "Super+Shift+N" },
+    Action { id: "clock", label: "Show the time and date", default: "Super+Alt+T" },
 ];
 
 /// Fixed shortcuts (not rebindable), for the Behavior page.
-pub const FIXED: [(&str, &str); 13] = [
+pub const FIXED: [(&str, &str); 19] = [
     ("Super+1 .. 8", "Go to desktop 1 .. 8"),
     ("Super+Shift+1 .. 8", "Send the window to desktop 1 .. 8"),
     ("Super+N", "Notifications"),
@@ -118,7 +196,55 @@ pub const FIXED: [(&str, &str); 13] = [
     ("Ctrl+Alt+Delete", "Task Manager"),
     ("Caps Lock, Num Lock", "Show whether they are on"),
     ("Menu key, Shift+F10", "The item menu in Files"),
+    ("Ctrl+D, Alt+N, Alt+Home", "Files: duplicate, new text file, home folder"),
+    ("Ctrl+/, Ctrl+T, Ctrl+B", "Notepad: comment lines, trim trailing spaces, jump to the matching bracket"),
+    ("Ctrl+H, Ctrl+Enter", "Notepad: replace all (old => new), open a line below (Shift: above)"),
+    ("F6, F7, F8, F10", "Notepad: line numbers, Title Case, remove duplicate lines, reverse lines"),
+    ("Ctrl+G, Ctrl+H", "Calculator: thousands separators, hex / binary / octal"),
+    ("Ctrl+L, R, P, Q, Up/Down", "Calculator: memory clear, recall, add, subtract; step through history"),
 ];
+
+/// The window-manager command behind action `a`, for the actions that are one ([`crate::wm::Cmd`]).
+pub fn window_command(a: usize) -> Option<crate::wm::Cmd> {
+    use crate::wm::{snap, Cmd};
+    Some(match a {
+        SNAP_LEFT => Cmd::SnapLeft,
+        SNAP_RIGHT => Cmd::SnapRight,
+        MAXIMIZE => Cmd::Up,
+        MINIMIZE => Cmd::Down,
+        MONITOR_LEFT => Cmd::MonitorLeft,
+        MONITOR_RIGHT => Cmd::MonitorRight,
+        TILE => Cmd::Tile,
+        ON_TOP => Cmd::OnTop,
+        THIRD_LEFT => Cmd::Snap(snap::THIRD_L),
+        THIRD_CENTER => Cmd::Snap(snap::THIRD_C),
+        THIRD_RIGHT => Cmd::Snap(snap::THIRD_R),
+        TWO_THIRDS_LEFT => Cmd::Snap(snap::TWO_THIRDS_L),
+        TWO_THIRDS_RIGHT => Cmd::Snap(snap::TWO_THIRDS_R),
+        HALF_TOP => Cmd::Snap(snap::TOP),
+        HALF_BOTTOM => Cmd::Snap(snap::BOTTOM),
+        RESTORE => Cmd::Restore,
+        NUDGE_LEFT => Cmd::Nudge(-1, 0),
+        NUDGE_RIGHT => Cmd::Nudge(1, 0),
+        NUDGE_UP => Cmd::Nudge(0, -1),
+        NUDGE_DOWN => Cmd::Nudge(0, 1),
+        GROW => Cmd::Grow(10),
+        SHRINK => Cmd::Grow(-10),
+        WIDE => Cmd::Wide,
+        CASCADE => Cmd::Cascade,
+        FOCUS_LEFT => Cmd::Focus(0),
+        FOCUS_RIGHT => Cmd::Focus(1),
+        FOCUS_UP => Cmd::Focus(2),
+        FOCUS_DOWN => Cmd::Focus(3),
+        NEXT_WINDOW => Cmd::Cycle(1),
+        PREV_WINDOW => Cmd::Cycle(-1),
+        SEND_PREV => Cmd::SendFollow(-1),
+        SEND_NEXT => Cmd::SendFollow(1),
+        MASTER_NARROWER => Cmd::Master(-5),
+        MASTER_WIDER => Cmd::Master(5),
+        _ => return None,
+    })
+}
 
 /// A key with its modifiers (`MOD_*` among Shift, Ctrl, Alt, Super). A bare `Super` is `KEY_SUPER` with no mods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +378,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_default_is_free_and_new_actions_are_wired() {
+        let mut seen: alloc::vec::Vec<Chord> = alloc::vec::Vec::new();
+        for a in ACTIONS.iter() {
+            let c = parse(a.default).unwrap_or_else(|| panic!("{}", a.default));
+            assert!(!seen.contains(&c), "{} reuses {}", a.id, a.default);
+            seen.push(c);
+        }
+        for (i, id) in [(THIRD_LEFT, "third_left"), (CLOCK, "clock"), (CLEAR_NOTES, "clear_notifications"), (NIGHT, "night"), (MASTER_WIDER, "master_wider")] {
+            assert_eq!(ACTIONS[i].id, id);
+        }
+        // the window actions are exactly the ones window_command knows
+        let wins = (0..ACTIONS.len()).filter(|&i| window_command(i).is_some()).count();
+        assert_eq!(wins, 34, "8 old + 26 new window actions");
+    }
+
+    #[test]
     fn chords_parse_and_format_round_trip() {
         for s in ["Super", "Ctrl+Space", "Alt+Shift+Tab", "Ctrl+Super+T", "Super+Shift+Left", "Alt+F4", "Ctrl+Alt+Delete"] {
             let c = parse(s).unwrap_or_else(|| panic!("{s}"));
@@ -287,6 +429,57 @@ mod tests {
             // a bad value is refused at load time and the default stays
             d.apply_config(b"keys.maximize=Hyper+Up\n");
             assert_eq!(binding(&d.be, MAXIMIZE).map(format).as_deref(), Some("Super+Up"));
+        }
+
+        #[test]
+        fn new_window_and_desktop_shortcuts_act() {
+            let _g = crate::test_lock();
+            let (mut d, _b) = desk(1280, 720);
+            let f = d.comp.focus;
+            let ctrl_super = MOD_CTRL | MOD_SUPER;
+            // thirds and halves
+            d.key(KEY_LEFT, 0, MOD_SUPER | MOD_ALT, true);
+            assert_eq!(d.comp.get(f).unwrap().rect, crate::wm::snap_rect(&d.wm, 0, crate::wm::snap::THIRD_L));
+            d.key(KEY_UP, 0, MOD_SUPER | MOD_ALT, true);
+            assert_eq!(d.comp.get(f).unwrap().rect, crate::wm::snap_rect(&d.wm, 0, crate::wm::snap::TOP));
+            d.key(b'r' as u32, 0, MOD_SUPER | MOD_SHIFT, true);
+            assert!(d.comp.get(f).unwrap().flags & crate::compositor::WF_SNAPPED == 0, "Super+Shift+R restores");
+            // night light, reduce motion: toggled, saved and shown
+            d.key(b'l' as u32, 0, ctrl_super, true);
+            assert_eq!(crate::config::int(&d.be, "ui.night"), 60);
+            assert_eq!(&d.pops.osd_text[..14], b"Night light on");
+            d.key(b'l' as u32, 0, ctrl_super, true);
+            assert_eq!(crate::config::int(&d.be, "ui.night"), 0);
+            d.key(b'r' as u32, 0, ctrl_super, true);
+            assert!(crate::config::boolean(&d.be, "ui.reduce_motion"));
+            // theme
+            let before = crate::config::get(&d.be, "ui.base");
+            d.key(b'l' as u32, 0, MOD_SUPER | MOD_ALT, true);
+            assert_eq!(crate::config::get(&d.be, "ui.base"), if before == "light" { "dark" } else { "light" });
+            // desktop icons
+            let icons = d.icons.show;
+            d.key(b'i' as u32, 0, MOD_SUPER | MOD_ALT, true);
+            assert_eq!(d.icons.show, !icons);
+            // clock with its weekday
+            crate::taskbar::set_date(&mut d.taskbar, 14, 12, 2026);
+            crate::taskbar::set_time(&mut d.taskbar, 9, 41);
+            d.key(b't' as u32, 0, MOD_SUPER | MOD_ALT, true);
+            assert!(d.pops.osd_text.starts_with(b"Mon 14 Dec 2026  09:41"));
+            // notifications
+            crate::notify::system(&mut d.notify, b"Hello", b"World");
+            assert!(crate::notify::count(&d.notify) > 0);
+            d.key(b'n' as u32, 0, MOD_SUPER | MOD_SHIFT, true);
+            assert_eq!(crate::notify::count(&d.notify), 0);
+            // main window width is saved
+            let m = d.wm.master_pct;
+            d.key(b'.' as u32, 0, ctrl_super, true);
+            assert_eq!(d.wm.master_pct, m + 5);
+            assert_eq!(crate::config::int(&d.be, "wm.master"), m + 5);
+            // desktops
+            d.key(KEY_END, 0, ctrl_super, true);
+            assert_eq!(d.comp.cur_desktop, d.wm.ndesktops - 1);
+            d.key(KEY_HOME, 0, ctrl_super, true);
+            assert_eq!(d.comp.cur_desktop, 0);
         }
 
         #[test]

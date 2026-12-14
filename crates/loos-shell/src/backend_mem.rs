@@ -57,6 +57,9 @@ pub struct MemBackend {
     pub sounds: u32,
     /// The battery, if any. None (the default): a desktop without one.
     pub power: Option<PowerState>,
+    /// Bytes the shell itself read/wrote through this backend (its file I/O, for the Task Manager's kernel row).
+    pub io_read: u64,
+    pub io_write: u64,
 }
 
 fn copy_str<const N: usize>(dst: &mut [u8; N], src: &[u8]) {
@@ -117,6 +120,8 @@ impl MemBackend {
             chime_hook: None,
             sounds: 0,
             power: None,
+            io_read: 0,
+            io_write: 0,
         }
     }
 
@@ -254,7 +259,7 @@ impl MemBackend {
         if self.proc_.len() >= MAX_PROCS {
             return;
         }
-        let mut p = PsProc { pid, ppid, name: [0; 32], threads, handles: threads * 12, sockets: 0, mem, cpu_x10, io_read: 0, io_write: 0 };
+        let mut p = PsProc { pid, ppid, name: [0; 32], threads, handles: threads * 12, sockets: 0, mem, cpu_x10, io_read: 0, io_write: 0, gpu_x10: 0 };
         copy_str(&mut p.name, name.as_bytes());
         self.proc_.push(p);
     }
@@ -572,9 +577,13 @@ unsafe extern "C" fn fs_read(u: *mut c_void, path: *const c_char, out: *mut c_ch
     let m = unsafe { m(u) };
     let p = norm(unsafe { c_bytes(path) });
     if let Some((be, inner)) = m.route(&p) {
-        return be.fs_read(inner.as_ptr() as *const c_char, out, cap);
+        let n = be.fs_read(inner.as_ptr() as *const c_char, out, cap);
+        if n > 0 {
+            m.io_read += n as u64;
+        }
+        return n;
     }
-    match m.node_find(&p) {
+    let r = match m.node_find(&p) {
         Some(n) if !m.node[n].dir => {
             let data: &[u8] = m.file_find(&p).map_or(&[], |f| &m.file[f].data);
             let len = data.len().min(cap);
@@ -585,16 +594,28 @@ unsafe extern "C" fn fs_read(u: *mut c_void, path: *const c_char, out: *mut c_ch
             len as i64
         }
         _ => -1,
+    };
+    if r > 0 {
+        m.io_read += r as u64;
     }
+    r
 }
 unsafe extern "C" fn fs_write(u: *mut c_void, path: *const c_char, data: *const c_char, len: usize) -> bool {
     let m = unsafe { m(u) };
     let p = norm(unsafe { c_bytes(path) });
     if let Some((be, inner)) = m.route(&p) {
-        return be.fs_write(inner.as_ptr() as *const c_char, data, len);
+        let ok = be.fs_write(inner.as_ptr() as *const c_char, data, len);
+        if ok {
+            m.io_write += len as u64;
+        }
+        return ok;
     }
     let d: &[u8] = if len == 0 || data.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(data as *const u8, len) } };
-    m.write(&p, d)
+    let ok = m.write(&p, d);
+    if ok {
+        m.io_write += len as u64;
+    }
+    ok
 }
 unsafe extern "C" fn fs_remove(u: *mut c_void, path: *const c_char) -> bool {
     let m = unsafe { m(u) };
@@ -874,7 +895,7 @@ mod tests {
         m.add_proc(10, 9, "b", 1, 1, 0);
         assert!(!be.ps_kill(1));
         assert!(be.ps_kill(9));
-        let mut p = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0 }; 4];
+        let mut p = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0, gpu_x10: 0 }; 4];
         assert_eq!(be.ps_snapshot(p.as_mut_ptr(), 4), 2);
         assert_eq!(p.iter().find(|x| x.pid == 10).unwrap().ppid, 0);
     }

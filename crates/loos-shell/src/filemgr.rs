@@ -249,6 +249,10 @@ pub const FMM_NEW_TAB: u16 = 11;
 pub const FMM_COPY_PATH: u16 = 12;
 pub const FMM_HIDDEN: u16 = 13;
 pub const FMM_INVERT: u16 = 14;
+pub const FMM_DUPLICATE: u16 = 15;
+pub const FMM_COPY_NAME: u16 = 16;
+pub const FMM_NEW_FILE: u16 = 17;
+pub const FMM_SELECT_ALL: u16 = 18;
 
 /// The item menu for the last right click: (code, label, flags) for [`crate::menu::open`].
 pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)> {
@@ -263,7 +267,9 @@ pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)>
             (FMM_CUT, b"Cut", SEP),
             (FMM_COPY, b"Copy", 0),
             (FMM_PASTE, b"Paste", paste),
+            (FMM_DUPLICATE, b"Duplicate", 0),
             (FMM_COPY_PATH, b"Copy path", 0),
+            (FMM_COPY_NAME, b"Copy name", 0),
             (FMM_RENAME, b"Rename", SEP),
             (FMM_DELETE, b"Delete", 0),
             (FMM_NEWDIR, b"New folder", SEP),
@@ -272,7 +278,9 @@ pub fn menu_items(f: &ShellFilemgr) -> alloc::vec::Vec<(u16, &'static [u8], u8)>
         alloc::vec![
             (FMM_PASTE, &b"Paste"[..], paste),
             (FMM_NEWDIR, b"New folder", 0),
+            (FMM_NEW_FILE, b"New text file", 0),
             (FMM_COPY_PATH, b"Copy path", 0),
+            (FMM_SELECT_ALL, b"Select all", 0),
             (FMM_INVERT, b"Invert selection", 0),
             (FMM_REFRESH, b"Refresh", SEP),
             (FMM_HIDDEN, if f.show_hidden { b"Hide hidden files" } else { b"Show hidden files" }, 0),
@@ -293,6 +301,10 @@ pub fn menu_pick(f: &mut ShellFilemgr, code: u16) {
         FMM_REFRESH => refresh(f),
         FMM_COPY_PATH => crate::clipboard::set(&copy_path(f)),
         FMM_INVERT => invert_selection(f),
+        FMM_DUPLICATE => { duplicate(f); }
+        FMM_COPY_NAME => crate::clipboard::set(&copy_name(f)),
+        FMM_NEW_FILE => { new_file(f); }
+        FMM_SELECT_ALL => select_all(f),
         FMM_HIDDEN => { f.show_hidden = !f.show_hidden; refresh(f); }
         FMM_NEW_TAB => if let Some(p) = cursor_dir(f) { new_tab(f, bytes0(&p)); },
         _ => {}
@@ -724,6 +736,63 @@ fn unique_dest(f: &mut ShellFilemgr, name: &[u8], out: &mut [u8; FM_PATH]) {
     }
 }
 
+/// The selected entries' names (not paths), one per line; the cursor entry when nothing is selected.
+pub fn copy_name(f: &ShellFilemgr) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    for i in 0..f.nview as usize {
+        let idx = f.view[i] as usize;
+        if f.selected[idx] != 0 || (i as i32 == f.cursor && selected_count(f) == 0) {
+            if !out.is_empty() { out.push(b'\n'); }
+            out.extend_from_slice(bytes0(&f.ent[idx].name));
+        }
+    }
+    out
+}
+
+/// Ctrl+D: copies the selected items beside themselves as "name (copy).ext". True when all were copied.
+pub fn duplicate(f: &mut ShellFilemgr) -> bool {
+    let be = unsafe { &*f.be };
+    let mut names: alloc::vec::Vec<[u8; 64]> = alloc::vec::Vec::new();
+    for i in 0..f.nview as usize {
+        let idx = f.view[i] as usize;
+        if f.selected[idx] != 0 || (i as i32 == f.cursor && selected_count(f) == 0) { names.push(f.ent[idx].name); }
+    }
+    let (mut ok, total) = (0, names.len());
+    for n in &names {
+        let src = cstr_join(&f.cwd, n);
+        let mut dest = [0u8; FM_PATH];
+        unique_dest(f, bytes0(n), &mut dest);
+        if be.fs_copy(src.as_ptr() as *const c_char, dest.as_ptr() as *const c_char) { ok += 1; }
+    }
+    refresh(f);
+    let mut b = [0u8; 48];
+    let mut k = fmt_num(&mut b, ok as u32);
+    for &c in b" item(s) duplicated" { b[k] = c; k += 1; }
+    if ok != total { for &c in b", some failed" { b[k] = c; k += 1; } }
+    set_status(f, &b[..k]);
+    total > 0 && ok == total
+}
+
+/// Alt+N: makes an empty "New file.txt" (numbered when taken) and puts the cursor on it.
+pub fn new_file(f: &mut ShellFilemgr) -> bool {
+    let be = unsafe { &*f.be };
+    let mut dest = [0u8; FM_PATH];
+    unique_dest(f, b"New file.txt", &mut dest);
+    let ok = be.fs_write(dest.as_ptr() as *const c_char, b"".as_ptr() as *const c_char, 0);
+    refresh(f);
+    if ok {
+        let name = bytes0(&dest);
+        let name = &name[name.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1)..];
+        if let Some(i) = (0..f.nview as usize).find(|&i| bytes0(&f.ent[f.view[i] as usize].name) == name) {
+            f.cursor = i as i32;
+            f.selected = [0; FM_MAX_ENTRIES];
+            f.selected[f.view[i] as usize] = 1;
+        }
+    }
+    set_status(f, if ok { &b"New text file made"[..] } else { &b"Cannot make a file here"[..] });
+    ok
+}
+
 pub fn paste(f: &mut ShellFilemgr) -> bool {
     let mut ok = 0;
     let be = unsafe { &*f.be };
@@ -957,6 +1026,9 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         if ui::take_key(u, KEY_BACKSPACE, 0) { up(f); }
         if ui::take_key(u, b'p' as u32, MOD_ALT) || ui::take_key(u, KEY_ENTER, MOD_ALT) { f.pane = !f.pane; }
         if ui::take_key(u, b'n' as u32, MOD_CTRL | MOD_SHIFT) { begin_new_folder(f); }
+        if ui::take_key(u, b'n' as u32, MOD_ALT) { new_file(f); }
+        if ui::take_key(u, b'd' as u32, MOD_CTRL) { duplicate(f); }
+        if ui::take_key(u, crate::compositor::KEY_HOME, MOD_ALT) { navigate(f, b"/home/user\0", true); }
         if ui::take_key(u, b'l' as u32, MOD_CTRL) || ui::take_key(u, b'd' as u32, MOD_ALT) || ui::take_key(u, KEY_F1 + 3, 0) {
             u.focus = ui::textfield_id(b"Path", Rect::new(120, 8, w - 120 - fw - 24, 28));
         }
@@ -1349,6 +1421,28 @@ mod tests {
         assert_eq!(f.ntabs, 1, "the last tab stays");
         for _ in 0..FM_TABS { new_tab(f, b"/home"); }
         assert_eq!(f.ntabs as usize, FM_TABS);
+    }
+
+    #[test]
+    fn duplicate_new_file_and_copy_name() {
+        let mut m = Box::new(crate::backend_mem::MemBackend::new());
+        m.add_node("/home", true, 0, 1, 0);
+        let be = Box::leak(Box::new(m.vtable()));
+        let f = mgr();
+        init(f, be, b"/home");
+        assert!(new_file(f));
+        assert_eq!(bytes0(&f.ent[f.view[f.cursor as usize] as usize].name), b"New file.txt");
+        assert_eq!(copy_name(f), b"New file.txt");
+        assert!(new_file(f));
+        assert_eq!(bytes0(&f.ent[f.view[f.cursor as usize] as usize].name), b"New file (copy).txt", "taken names are numbered");
+        assert_eq!(f.n, 2);
+        select_all(f);
+        assert!(duplicate(f));
+        assert_eq!(f.n, 4);
+        assert_eq!(copy_name(f).split(|&c| c == b'\n').count(), 2, "the duplicates' originals stay selected");
+        assert!(!duplicate({ f.selected = [0; FM_MAX_ENTRIES]; f.nview = 0; f }), "nothing to duplicate");
+        let menu = menu_items(f);
+        assert!(menu.iter().any(|m| m.0 == FMM_NEW_FILE) && menu.iter().any(|m| m.0 == FMM_SELECT_ALL));
     }
 
     #[test]

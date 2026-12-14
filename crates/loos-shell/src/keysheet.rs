@@ -26,10 +26,17 @@ pub fn entries(be: &ShellBackend) -> Vec<(String, String)> {
     v
 }
 
+/// Columns for `n` entries: two, or three when two would not fit the screen's height.
+pub fn columns(c: &Compositor, n: usize) -> i32 {
+    let fit = ((c.lh() - 60 - HEAD - PAD) / ROW).max(1) as usize;
+    if n > 2 * fit { 3 } else { 2 }
+}
+
 pub fn rect(c: &Compositor, n: usize) -> Rect {
     let (sw, sh) = (c.lw(), c.lh());
-    let w = (sw - 80).min(1040);
-    let rows = (n as i32 + 1) / 2;
+    let cols = columns(c, n);
+    let w = (sw - 80).min(if cols == 3 { 1560 } else { 1040 });
+    let rows = (n as i32 + cols - 1) / cols;
     let h = (HEAD + rows * ROW + PAD).min(sh - 60);
     Rect::new((sw - w) / 2, (sh - h) / 2, w, h)
 }
@@ -86,8 +93,14 @@ pub fn draw(be: &ShellBackend, c: &Compositor, fb: *mut Fb, clip: Rect) {
         ffi::fb_text_ex(fb, clip, r.x + r.w - PAD - hw, r.y + 24, hint.as_ptr() as *const c_char, th.text_dim, font(12, false));
     }
     let rows = ((r.h - HEAD - PAD) / ROW).max(1) as usize;
-    let col_w = (r.w - 3 * PAD) / 2;
-    for (i, (keys, what)) in all.iter().enumerate().take(rows * 2) {
+    let cols = columns(c, all.len());
+    let col_w = (r.w - (cols + 1) * PAD) / cols;
+    if all.len() > rows * cols as usize {
+        // a small screen: say where the rest is
+        let more = b"The rest: Settings > Behavior\0";
+        unsafe { ffi::fb_text_ex(fb, clip, r.x + PAD, r.y + r.h - 22, more.as_ptr() as *const c_char, th.text_dim, font(12, false)) };
+    }
+    for (i, (keys, what)) in all.iter().enumerate().take(rows * cols as usize) {
         let (col, row) = (i / rows, i % rows);
         let x = r.x + PAD + col as i32 * (col_w + PAD);
         let y = r.y + HEAD + row as i32 * ROW;

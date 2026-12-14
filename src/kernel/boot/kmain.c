@@ -34,6 +34,7 @@ extern uint32_t loos_smss_selftest(void);
 extern uint32_t loos_comp_selftest(void);
 extern uint32_t loos_net_selftest(void);
 extern uint32_t loos_support_selftest(void);
+extern uint32_t loos_ps_selftest(void);
 extern int32_t loos_xhci_probe(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
 extern int32_t loos_net_attach_e1000(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t ip, uint32_t gw);
 extern void loos_net_poll(uint64_t now_ms);
@@ -328,6 +329,7 @@ void kmain(const struct loos_bootinfo *bi)
     report_selftest("compositor", loos_comp_selftest(), 0xf);
     report_selftest("net", loos_net_selftest(), 0xf);
     report_selftest("support", loos_support_selftest(), 0x3ff);
+    report_selftest("taskmgr", loos_ps_selftest(), 0x3f);
     usb_probe();
     net_gpu_probe();
     { const char *fu = cmdline_get(bi, "loos.fetch"); if (fu) { char url[256]; cmdline_word(fu, url, sizeof url); web_selftest(url); } }

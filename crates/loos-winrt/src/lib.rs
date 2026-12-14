@@ -27,6 +27,7 @@ pub mod k32;
 pub mod pe;
 pub mod rsrc;
 pub mod seh;
+pub mod spirv;
 pub mod thread;
 pub mod ws2;
 

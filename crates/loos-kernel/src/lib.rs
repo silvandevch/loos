@@ -715,6 +715,11 @@ impl ObjectManager {
         out
     }
 
+    /// Live handles in the table (slots neither closed nor on the free list).
+    pub fn live_handle_count(&self) -> usize {
+        self.handles.len().saturating_sub(self.free_handles.len())
+    }
+
     /// Returns thread state after checking query access.
     pub fn thread_info(&self, handle: Handle) -> Result<ThreadInfo, Error> {
         match self.object(self.require(handle, access::QUERY)?)? {

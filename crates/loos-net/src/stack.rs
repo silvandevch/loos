@@ -68,6 +68,10 @@ pub struct ConnInfo {
     pub state: &'static str,
     /// Local port.
     pub local_port: u16,
+    /// Index of this socket in the stack's TCP (or UDP) table; matches the handle callers hold.
+    pub handle: usize,
+    /// True for a TCP socket, false for UDP.
+    pub tcp: bool,
 }
 
 /// The network stack. Drive it with [`Stack::rx`], [`Stack::poll`] and [`Stack::pop_tx`].
@@ -686,7 +690,7 @@ impl Stack {
             }
         }
         let mut out = Vec::new();
-        for s in &self.tcp {
+        for (handle, s) in self.tcp.iter().enumerate() {
             let st = s.tcb.state;
             if st == State::Closed {
                 continue;
@@ -694,10 +698,11 @@ impl Stack {
             // Only listeners have no peer address yet; a SynRcvd child of a listener already has a real remote.
             let listener = s.listen_port.is_some() && st == State::Listen;
             let (remote, port) = if listener { (String::from("-"), 0) } else { (s.tcb.remote.0.to_string(), s.tcb.remote.1) };
-            out.push(ConnInfo { proto: "TCP", remote, port, state: state_name(st), local_port: s.tcb.local.1 });
+            out.push(ConnInfo { proto: "TCP", remote, port, state: state_name(st), local_port: s.tcb.local.1, handle, tcp: true });
         }
-        for u in self.udp.iter().flatten() {
-            out.push(ConnInfo { proto: "UDP", remote: String::from("-"), port: 0, state: "Open", local_port: u.port });
+        for (handle, u) in self.udp.iter().enumerate() {
+            let Some(u) = u else { continue };
+            out.push(ConnInfo { proto: "UDP", remote: String::from("-"), port: 0, state: "Open", local_port: u.port, handle, tcp: false });
         }
         out
     }

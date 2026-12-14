@@ -51,14 +51,33 @@ else()
 endif()
 target_link_libraries(lotaskmgr PRIVATE comctl32 comdlg32 user32 kernel32 gdi32 shell32 advapi32 psapi wtsapi32 version shlwapi iphlpapi pdh setupapi)
 
-add_executable(locirclecraft WIN32 circlecraft/circlecraft.c circlecraft/circlecraft.rc)
-set_target_properties(locirclecraft PROPERTIES OUTPUT_NAME "CircleCraft")
-target_compile_definitions(locirclecraft PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-target_include_directories(locirclecraft PRIVATE ${CMAKE_SOURCE_DIR}/branding)
-if(MSVC)
-    target_compile_options(locirclecraft PRIVATE /W4)
+# CircleCraft is written in Rust: a single dependency-free source file built
+# directly with rustc for the windows-gnu target; the .rc (manifest +
+# version info) is compiled with windres and linked as an extra object.
+find_program(LOOS_RUSTC rustc)
+find_program(LOOS_WINDRES x86_64-w64-mingw32-windres)
+if(LOOS_RUSTC AND LOOS_WINDRES AND NOT MSVC)
+    set(_cc_res "${CMAKE_CURRENT_BINARY_DIR}/circlecraft.res.o")
+    set(_cc_exe "${CMAKE_CURRENT_BINARY_DIR}/CircleCraft.exe")
+    add_custom_command(
+        OUTPUT "${_cc_res}" "${_cc_exe}"
+        COMMAND "${LOOS_WINDRES}" -I "${CMAKE_SOURCE_DIR}/branding"
+                "${CMAKE_CURRENT_SOURCE_DIR}/circlecraft/circlecraft.rc"
+                -O coff -o "${_cc_res}"
+        COMMAND "${LOOS_RUSTC}" --edition 2021 -O -C panic=abort -C strip=symbols
+                --target x86_64-pc-windows-gnu
+                "${CMAKE_CURRENT_SOURCE_DIR}/circlecraft/circlecraft.rs"
+                -o "${_cc_exe}"
+                "-C" "link-arg=${_cc_res}"
+                -C link-arg=-luser32 -C link-arg=-lgdi32
+                -C link-arg=-lopengl32 -C link-arg=-lkernel32
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/circlecraft/circlecraft.rs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/circlecraft/circlecraft.rc"
+                "${CMAKE_CURRENT_SOURCE_DIR}/circlecraft/circlecraft.manifest"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Building CircleCraft (Rust)"
+        VERBATIM)
+    add_custom_target(locirclecraft DEPENDS "${_cc_exe}")
 else()
-    target_compile_options(locirclecraft PRIVATE -Wall -Wextra)
-    target_link_options(locirclecraft PRIVATE -municode)
+    message(STATUS "CircleCraft (Rust) skipped: rustc/windres not found or MSVC")
 endif()
-target_link_libraries(locirclecraft PRIVATE user32 gdi32 opengl32)

@@ -6,6 +6,9 @@
 
 /* Task Manager: real process + socket snapshot from the kernel (crates/kffi). */
 extern void loos_install_kernel_ps(shell_desktop *d);
+/* Measured busy/present spans for PID 1's CPU and display percentages (microseconds). */
+extern void loos_kernel_cpu_add_us(uint64_t us);
+extern void loos_gpu_add_us(uint64_t us);
 
 #define DESK (desktop_instance())                    /* ~1 MB of state, owned by the Rust shell (.bss) */
 
@@ -45,7 +48,11 @@ static void host_frame(struct video *v, uint32_t *last_clock, int *h, int *m)
     }
     desktop_tick(DESK, now, *h, *m);
     shell_rect r = desktop_render(DESK);
-    if (r.w > 0) video_present(v, r.x, r.y, r.w, r.h);
+    if (r.w > 0) {
+        uint64_t t0 = time_us();
+        video_present(v, r.x, r.y, r.w, r.h);
+        loos_gpu_add_us(time_us() - t0);
+    }
 }
 
 static void report(const struct video *v, const char *what)
@@ -154,7 +161,7 @@ static void run_launch(struct video *v)
     serial_puts("compat: program ended, status "); serial_dec((uint64_t)(uint32_t)st); serial_puts("\n");
     ps2_init();                                              /* the session drove the i8042 itself */
     desktop_launch_finished(DESK, st);
-    video_present(v, 0, 0, v->w, v->h);
+    { uint64_t t0 = time_us(); video_present(v, 0, 0, v->w, v->h); loos_gpu_add_us(time_us() - t0); }
 }
 
 /* loos.open=<path>: open one file as a double-click would, once the desktop is up (boot tests, kiosks) */
@@ -201,9 +208,11 @@ void shellhost_loop(struct video *v)
     rtc_time(&h, &m, &s);
     uint32_t last_save = time_ms();
     for (;;) {
+        uint64_t t0 = time_us();   /* everything but the idle pause below is kernel (PID 1) CPU */
         host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms());
         power(desktop_take_power(DESK));
         if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); }   /* at most one write a second */
+        loos_kernel_cpu_add_us(time_us() - t0);
         __asm__ volatile("pause");
     }
 }

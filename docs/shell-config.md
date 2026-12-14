@@ -131,6 +131,45 @@ wm.tiling=1
 | `brightness_down` | Ctrl+Super+PgDn | Brightness down |
 | `key_sheet` | Super+/ | Show all keyboard shortcuts |
 | `media` | Ctrl+Super+P | What is playing: the media controls |
+| `third_left` | Super+Alt+Left | Snap to the left third |
+| `third_center` | Super+Alt+Down | Snap to the middle third |
+| `third_right` | Super+Alt+Right | Snap to the right third |
+| `two_thirds_left` | Super+Alt+Shift+Left | Snap to the left two thirds |
+| `two_thirds_right` | Super+Alt+Shift+Right | Snap to the right two thirds |
+| `half_top` | Super+Alt+Up | Snap to the top half |
+| `half_bottom` | Super+Alt+Shift+Down | Snap to the bottom half |
+| `restore` | Super+Shift+R | Undo a snap or maximize |
+| `nudge_left` | Ctrl+Alt+Left | Move the window left |
+| `nudge_right` | Ctrl+Alt+Right | Move the window right |
+| `nudge_up` | Ctrl+Alt+Up | Move the window up |
+| `nudge_down` | Ctrl+Alt+Down | Move the window down |
+| `grow` | Super+= | Make the window bigger |
+| `shrink` | Super+- | Make the window smaller |
+| `wide` | Super+W | Stretch the window to the full screen width |
+| `cascade` | Super+Shift+C | Cascade the windows |
+| `focus_left` | Ctrl+Super+Alt+Left | Focus the window on the left |
+| `focus_right` | Ctrl+Super+Alt+Right | Focus the window on the right |
+| `focus_up` | Ctrl+Super+Alt+Up | Focus the window above |
+| `focus_down` | Ctrl+Super+Alt+Down | Focus the window below |
+| `next_window` | Super+] | Focus the next window |
+| `prev_window` | Super+[ | Focus the previous window |
+| `send_prev` | Ctrl+Super+Shift+Left | Send the window to the previous desktop and go there |
+| `send_next` | Ctrl+Super+Shift+Right | Send the window to the next desktop and go there |
+| `first_desktop` | Ctrl+Super+Home | First virtual desktop |
+| `last_desktop` | Ctrl+Super+End | Last virtual desktop |
+| `master_narrower` | Ctrl+Super+, | Tiling: narrower main window |
+| `master_wider` | Ctrl+Super+. | Tiling: wider main window |
+| `night` | Ctrl+Super+L | Night light on or off |
+| `motion` | Ctrl+Super+R | Reduce motion on or off |
+| `focus_mode` | Ctrl+Super+F | Focus follows the mouse, or click to focus |
+| `airplane` | Ctrl+Super+A | Network off or on |
+| `icons` | Super+Alt+I | Show or hide the desktop icons |
+| `theme` | Super+Alt+L | Dark or light theme |
+| `browser` | Super+B | Open the Browser |
+| `store` | Super+S | Open the Store |
+| `calculator` | Super+K | Open Calculator |
+| `clear_notifications` | Super+Shift+N | Clear all notifications |
+| `clock` | Super+Alt+T | Show the time and date |
 | (fixed) | Super+1 .. 8 | Go to desktop 1 .. 8 |
 | (fixed) | Super+Shift+1 .. 8 | Send the window to desktop 1 .. 8 |
 | (fixed) | Super+N | Notifications |
@@ -144,3 +183,9 @@ wm.tiling=1
 | (fixed) | Ctrl+Alt+Delete | Task Manager |
 | (fixed) | Caps Lock, Num Lock | Show whether they are on |
 | (fixed) | Menu key, Shift+F10 | The item menu in Files |
+| (fixed) | Ctrl+D, Alt+N, Alt+Home | Files: duplicate, new text file, home folder |
+| (fixed) | Ctrl+/, Ctrl+T, Ctrl+B | Notepad: comment lines, trim trailing spaces, jump to the matching bracket |
+| (fixed) | Ctrl+H, Ctrl+Enter | Notepad: replace all (old => new), open a line below (Shift: above) |
+| (fixed) | F6, F7, F8, F10 | Notepad: line numbers, Title Case, remove duplicate lines, reverse lines |
+| (fixed) | Ctrl+G, Ctrl+H | Calculator: thousands separators, hex / binary / octal |
+| (fixed) | Ctrl+L, R, P, Q, Up/Down | Calculator: memory clear, recall, add, subtract; step through history |

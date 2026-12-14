@@ -436,6 +436,14 @@ pub struct Process {
     pub uid_map: Vec<(u32, u32, u32)>,
     /// Writable gid map: (inside, outside, count).
     pub gid_map: Vec<(u32, u32, u32)>,
+    /// CPU time consumed (user + syscall service + interpreter), nanoseconds; filled by the kernel scheduler glue.
+    pub cpu_ns: u64,
+    /// Display work for this process's windows (frame upload/present time), nanoseconds.
+    pub gpu_ns: u64,
+    /// Bytes read from regular files through read-like syscalls.
+    pub io_read: u64,
+    /// Bytes written to regular files through write-like syscalls.
+    pub io_write: u64,
 }
 
 /// Outcome of a syscall.
@@ -1090,6 +1098,34 @@ impl<F: LinFs> LinSystem<F> {
     pub fn live_processes(&self) -> impl Iterator<Item = &Process> {
         self.procs.values().filter(|p| p.exit.is_none())
     }
+    /// Open file descriptions of a process (its handle count for status reports).
+    pub fn fd_count(&self, pid: Pid) -> usize {
+        self.procs.get(&pid).map_or(0, |p| p.fds.len())
+    }
+    /// The process holding socket `sock` (index into the socket table), if any.
+    pub fn sock_owner(&self, sock: usize) -> Option<Pid> {
+        self.procs.values().find(|p| p.fds.values().any(|e| matches!(e.file.borrow().kind, FKind::Sock(i) if i == sock))).map(|p| p.pid)
+    }
+    /// Every real network socket mapped to its owner: `(true, tcp_handle)` / `(false, udp_handle)` -> pid.
+    pub fn socket_owners(&self) -> BTreeMap<(bool, usize), Pid> {
+        let mut out = BTreeMap::new();
+        for p in self.procs.values() {
+            if p.exit.is_some() {
+                continue;
+            }
+            for e in p.fds.values() {
+                if let FKind::Sock(i) = e.file.borrow().kind {
+                    if let Some(h) = self.socks[i].tcp {
+                        out.insert((true, h), p.pid);
+                    }
+                    if let Some(h) = self.socks[i].udp {
+                        out.insert((false, h), p.pid);
+                    }
+                }
+            }
+        }
+        out
+    }
     /// All thread ids.
     /// Round robin: the first runnable thread after `last` (wrapping), without collecting the thread table.
     pub fn next_runnable(&self, last: Pid) -> Option<Pid> {
@@ -1362,7 +1398,7 @@ impl<F: LinFs> LinSystem<F> {
         acts[0] = SigAct::default();
         self.procs.insert(
             pid,
-            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() },
+            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 },
         );
         self.threads.insert(pid, Thread { tid: pid, pid, regs, state: TState::Runnable, sigmask: 0, pending: 0, altstack: (0, 0), clear_tid: 0, robust: 0, resume_deadline: None, fx: fx_default(), fault: None, name: String::new(), recent: Default::default() });
         Ok(pid)
@@ -2167,6 +2203,7 @@ impl<F: LinFs> LinSystem<F> {
             FKind::Reg(path) => Some((path.clone(), at.unwrap_or(f.borrow().off))),
             _ => None,
         };
+        let is_reg = reg.is_some();
         let count = match reg {
             Some((path, off)) => {
                 // A mapped file's newest bytes (and length) may still be in the page cache.
@@ -2361,6 +2398,9 @@ impl<F: LinFs> LinSystem<F> {
             }
             n
         };
+        if is_reg {
+            p.io_read += n as u64;
+        }
         p.mem.write(buf, &data[..n])?;
         Ok(Sys::Ret(n as i64))
     }
@@ -2475,6 +2515,7 @@ impl<F: LinFs> LinSystem<F> {
                     }
                 }
                 let n = self.fs.write(&path, o, &data)?;
+                p.io_write += n as u64;
                 if let Some(b) = self.page_cache.get(&path) {
                     b.borrow_mut().write_at(o as usize, &data[..n]);
                 }
@@ -4442,7 +4483,7 @@ impl<F: LinFs> LinSystem<F> {
         let status = (code & 0xff) << 8;
         if group || p.threads.len() == 1 {
             // exit_process re-inserts the zombie; take our own copy out of the way.
-            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() });
+            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 });
             let pid = dead.pid;
             dead.exit = None;
             self.procs.insert(pid, dead);
