@@ -22,3 +22,7 @@ out/
 out/
 
 build-rust/
+build/
+video/
+nsns/
+presentations/

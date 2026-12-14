@@ -41,7 +41,7 @@ sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$prof/u
 
 args=$out/lofox.args
 {
-    [ -n "${STRACE:-}" ] && printf 'strace:%s\n' "$STRACE"
+    case "${STRACE:-}" in @*) printf 'strace%s\n' "$STRACE" ;; '') ;; *) printf 'strace:%s\n' "$STRACE" ;; esac
     printf '%s\n' HOME=/home/user USER=user GTK_THEME=Adwaita:dark /usr/bin/lofox "$url"
 } > "$args"
 
