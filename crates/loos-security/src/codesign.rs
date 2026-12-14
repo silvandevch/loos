@@ -170,6 +170,26 @@ impl Policy {
     pub fn authorize_driver(&self, signed: &[u8], now: i64) -> Result<Verdict> {
         self.verify(signed, now)
     }
+
+    /// Self-consistency only: image digest matches and the leaf signature
+    /// verifies, without chain-to-root trust. Returns the publisher CN.
+    /// (Chain trust is `Policy::verify`'s job; this answers "was this
+    /// image altered after signing, and by whom does it claim to be signed?")
+    pub fn verify_signature_only(signed: &[u8]) -> Result<Verdict> {
+        let p = parse(signed)?;
+        let digest = sha256(p.image);
+        if !ct_eq(&digest, &p.digest) {
+            return Err(Error::BadSignature);
+        }
+        let leaf = Cert::parse(p.chain[0])?;
+        if leaf.is_ca {
+            return Err(Error::Untrusted);
+        }
+        let mut msg = digest.to_vec();
+        msg.extend_from_slice(&p.time.to_be_bytes());
+        leaf.verify_pkcs1(&msg, p.sig)?;
+        Ok(Verdict { publisher: leaf.cn.unwrap_or_default(), digest, signed_at: p.time, test_signed: false })
+    }
 }
 
 /// Boot stages measured into PCR-like registers.

@@ -1,0 +1,44 @@
+; Cooperative-matrix compute test: C = A*B + C with A=identity(8x8), B=1..64.
+OpCapability Shader
+OpCapability Addresses
+OpCapability Int64
+OpCapability CooperativeMatrixNV
+OpExtension "SPV_NV_cooperative_matrix"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %arr192 ArrayStride 4
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+%void = OpTypeVoid
+%fnty = OpTypeFunction %void
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%uint_0 = OpConstant %uint 0
+%uint_8 = OpConstant %uint 8
+%uint_64 = OpConstant %uint 64
+%uint_128 = OpConstant %uint 128
+%uint_192 = OpConstant %uint 192
+%scope_subgroup = OpConstant %uint 3
+%false = OpConstantFalse %bool
+%cm = OpTypeCooperativeMatrixNV %float %scope_subgroup %uint_8 %uint_8
+%arr192 = OpTypeArray %float %uint_192
+%Buf = OpTypeStruct %arr192
+%ptr_ssbo = OpTypePointer StorageBuffer %Buf
+%ptr_ssbo_float = OpTypePointer StorageBuffer %float
+%buf = OpVariable %ptr_ssbo StorageBuffer
+%main = OpFunction %void None %fnty
+%entry = OpLabel
+%arrp = OpAccessChain %ptr_ssbo_float %buf %uint_0 %uint_0
+%a = OpCooperativeMatrixLoadNV %cm %arrp %uint_8 %false
+%bptr = OpAccessChain %ptr_ssbo_float %buf %uint_0 %uint_64
+%b = OpCooperativeMatrixLoadNV %cm %bptr %uint_8 %false
+%cptr = OpAccessChain %ptr_ssbo_float %buf %uint_0 %uint_128
+%c = OpCooperativeMatrixLoadNV %cm %cptr %uint_8 %false
+%res = OpCooperativeMatrixMulAddNV %cm %a %b %c
+OpCooperativeMatrixStoreNV %cptr %res %uint_8 %false
+OpReturn
+OpFunctionEnd

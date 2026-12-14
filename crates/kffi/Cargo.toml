@@ -32,6 +32,8 @@ loos-msix = { path = "../msix" }
 loos-msi = { path = "../msi" }
 loos-kms = { path = "../kms" }
 loos-drivers = { path = "../loos-drivers" }
+loos-syshost = { path = "../loos-syshost" }
+loos-kmod = { path = "../loos-kmod" }
 loos-net = { path = "../loos-net" }
 loos-compositor = { path = "../loos-compositor" }
 loos-winrt = { path = "../loos-winrt" }

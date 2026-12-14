@@ -1,0 +1,39 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisablePocket": true,
+    "DisableFirefoxStudies": true,
+    "DisableFeedbackCommands": true,
+    "DisableFirefoxAccounts": true,
+    "DisableAppUpdate": true,
+    "DisableSystemAddonUpdate": true,
+    "DisableDefaultBrowserAgent": true,
+    "DontCheckDefaultBrowser": true,
+    "OfferToSaveLogins": false,
+    "PasswordManagerEnabled": true,
+    "BlockAboutConfig": false,
+    "SearchSuggestEnabled": false,
+    "SearchBar": "unified",
+    "DefaultSearchEngine": "DuckDuckGo",
+    "SearchEngines": { "PreventInstalls": true, "Remove": ["Google", "Bing"] },
+    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+    "HTTPSOnlyMode": { "Enabled": true, "Locked": false },
+    "EnableTrackingProtection": {
+      "Value": true,
+      "Locked": true,
+      "Cryptomining": true,
+      "Fingerprinting": true
+    },
+    "EncryptedMediaExtensions": { "Enabled": false, "Locked": true },
+    "Cookies": { "Behavior": "block-third-party", "Locked": false },
+    "Homepage": {
+      "URL": "file:///usr/share/lofox/home.html",
+      "StartPage": "homepage",
+      "Locked": false
+    },
+    "Bookmarks": [
+      { "Title": "LoOS Start", "URL": "file:///usr/share/lofox/home.html", "Placement": "toolbar", "Folder": "LoOS" },
+      { "Title": "LoOS Guide", "URL": "file:///home/user/Web/guide.html", "Placement": "toolbar", "Folder": "LoOS" }
+    ]
+  }
+}

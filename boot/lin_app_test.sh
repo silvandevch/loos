@@ -47,6 +47,8 @@ win-winecfg|$wine|$wenv|/usr/bin/wine64 winecfg|tab tab
 win-cavestory|$wine $root/out/win-apps/CaveStory=/home/.wine/drive_c/CaveStory $root/tests/lin/run-caves.sh=/home/run-caves.sh|$wenv|/home/run-caves.sh|ret
 win-doom|$wine $root/out/win-apps/doom=/home/.wine/drive_c/doom $root/tests/lin/run-doom.sh=/home/run-doom.sh|$wenv|/home/run-doom.sh|ret ret
 vkcube|/usr/bin/vkcube /usr/lib64/libvulkan.so.1 /usr/lib64/libvulkan_lvp.so /usr/share/vulkan/icd.d/lvp_icd.x86_64.json|VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json|/usr/bin/vkcube --wsi wayland|
+vulkaninfo|/usr/bin/vulkaninfo /usr/lib64/libvulkan.so.1 /usr/lib64/libvulkan_lvp.so /usr/share/vulkan/icd.d/lvp_icd.x86_64.json|VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json|/usr/bin/vulkaninfo --summary|
+eglinfo|/usr/bin/eglinfo /usr/lib64/libEGL.so.1 /usr/lib64/libGL.so.1 /usr/lib64/libglapi.so.0 /usr/lib64/libdrm.so.2 /usr/lib64/dri|EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1|/usr/bin/eglinfo -B|
 EOF
 }
 if [ -z "$app" ] || [ "$app" = list ]; then table | cut -d'|' -f1; exit 0; fi

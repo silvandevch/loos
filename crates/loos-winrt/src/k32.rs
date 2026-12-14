@@ -41,6 +41,7 @@ const NAMES: &[&str] = &[
     "SHGetKnownFolderPath", "GetThreadPriority", "AttachConsole", "RtlGetVersion", "SystemFunction036",
     "GetFileVersionInfoSizeW", "_wgetenv_s", "GetFullPathNameW", "SetErrorMode", "GetFileAttributesExW",
     "VirtualQuery", "AddVectoredExceptionHandler", "RemoveVectoredExceptionHandler", "GetModuleFileNameA",
+    "SetThreadStackGuarantee", "InitOnceBeginInitialize", "InitOnceComplete", "InitOnceExecuteOnce",
 ];
 
 /// Syscall number of a kernel32-family import.
@@ -387,6 +388,63 @@ impl Process {
             "TlsSetValue" | "FlsSetValue" => {
                 if let Some(s) = self.tls.get_mut(a[0] as usize) {
                     *s = a[1];
+                }
+                v(1)
+            }
+            "SetThreadStackGuarantee" => {
+                if a[0] != 0 {
+                    let _ = self.mem.write_u32(a[0], 0x10_0000);
+                }
+                v(1)
+            }
+            "InitOnceBeginInitialize" => {
+                // (lpInitOnce, dwFlags, lpContext, ppvContext).  State lives
+                // in the guest INIT_ONCE qword: 0 = new, 1 = being
+                // initialized by the caller, 2 = complete.  The caller runs
+                // its initializer between Begin and Complete (std's Once);
+                // a NULL *ppvContext means "someone else is initializing,
+                // poll again".
+                let flags = a[1] as u32;
+                let state = if a[0] != 0 { self.mem.read_u64(a[0]).unwrap_or(0) } else { 2 };
+                let done = state == 2;
+                if a[2] != 0 {
+                    let _ = self.mem.write_u64(a[2], done as u64);
+                }
+                if done {
+                    if a[3] != 0 {
+                        let _ = self.mem.write_u64(a[3], a[0] | 1);
+                    }
+                    v(1)
+                } else if state == 1 || flags & 0x1 != 0 {
+                    if a[3] != 0 {
+                        let _ = self.mem.write_u64(a[3], 0);
+                    }
+                    v(0)
+                } else {
+                    let _ = self.mem.write_u64(a[0], 1);
+                    if a[3] != 0 {
+                        let _ = self.mem.write_u64(a[3], a[0] | 1);
+                    }
+                    v(0)
+                }
+            }
+            "InitOnceComplete" => {
+                if a[0] != 0 {
+                    let _ = self.mem.write_u64(a[0], 2);
+                }
+                v(1)
+            }
+            "InitOnceExecuteOnce" => {
+                // (lpInitOnce, InitFn, lpParameter, lpContext).  The kernel
+                // cannot call the guest InitFn synchronously; std's Once
+                // uses the Begin/Complete pair handled above.  Best effort:
+                // mark complete so callers do not spin forever.
+                let state = if a[0] != 0 { self.mem.read_u64(a[0]).unwrap_or(0) } else { 2 };
+                if state != 2 && a[0] != 0 {
+                    let _ = self.mem.write_u64(a[0], 2);
+                }
+                if a[3] != 0 {
+                    let _ = self.mem.write_u64(a[3], 0);
                 }
                 v(1)
             }

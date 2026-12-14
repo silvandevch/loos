@@ -10,7 +10,13 @@
 #![no_std]
 extern crate alloc;
 #[allow(unused_imports)]
-use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 mod controls;
 mod gdi;
@@ -27,6 +33,13 @@ pub use service::*;
 pub use wm::*;
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
+/// A byte buffer shared across processes (external-memory exports).
+pub type SharedMem = Rc<RefCell<Vec<u8>>>;
+/// Shared synchronization state exported across processes: (signaled, timeline value).
+pub type SharedSync = Rc<RefCell<(bool, Option<u64>)>>;
 
 /// Window handle (0 = NULL).
 pub type Hwnd = u32;
@@ -60,7 +73,12 @@ pub struct Rect {
 impl Rect {
     /// New rect.
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
     /// Width.
     pub fn width(&self) -> i32 {
@@ -76,7 +94,12 @@ impl Rect {
     }
     /// Intersection (may be empty).
     pub fn intersect(&self, o: &Rect) -> Rect {
-        Rect::new(self.left.max(o.left), self.top.max(o.top), self.right.min(o.right), self.bottom.min(o.bottom))
+        Rect::new(
+            self.left.max(o.left),
+            self.top.max(o.top),
+            self.right.min(o.right),
+            self.bottom.min(o.bottom),
+        )
     }
     /// Bounding union.
     pub fn union(&self, o: &Rect) -> Rect {
@@ -86,7 +109,12 @@ impl Rect {
         if o.is_empty() {
             return *self;
         }
-        Rect::new(self.left.min(o.left), self.top.min(o.top), self.right.max(o.right), self.bottom.max(o.bottom))
+        Rect::new(
+            self.left.min(o.left),
+            self.top.min(o.top),
+            self.right.max(o.right),
+            self.bottom.max(o.bottom),
+        )
     }
     /// Point containment.
     pub fn contains(&self, p: Point) -> bool {
@@ -94,7 +122,12 @@ impl Rect {
     }
     /// Translate.
     pub fn offset(&self, dx: i32, dy: i32) -> Rect {
-        Rect::new(self.left + dx, self.top + dy, self.right + dx, self.bottom + dy)
+        Rect::new(
+            self.left + dx,
+            self.top + dy,
+            self.right + dx,
+            self.bottom + dy,
+        )
     }
 }
 
@@ -306,6 +339,11 @@ pub struct Win32k {
     pub screen: (i32, i32),
     /// Desktop background (0xAARRGGBB).
     pub desktop_color: u32,
+    /// External-memory/sync export registry for cross-process Vulkan sharing.
+    /// Tokens are the handles guests pass between processes.
+    pub(crate) ext_mems: BTreeMap<u64, SharedMem>,
+    pub(crate) ext_syncs: BTreeMap<u64, SharedSync>,
+    pub(crate) next_ext: u64,
 }
 
 impl Win32k {
@@ -339,10 +377,37 @@ impl Win32k {
             open_menu: None,
             screen: (w, h),
             desktop_color: 0xFF3A6EA5,
+            ext_mems: BTreeMap::new(),
+            ext_syncs: BTreeMap::new(),
+            next_ext: 1,
         };
         s.init_stock();
         s.init_controls();
         s
+    }
+
+    /// Registers a shared memory buffer for cross-process external-memory import.
+    /// Returns the token the exporting guest hands to the importing guest.
+    pub fn ext_mem_put(&mut self, data: SharedMem) -> u64 {
+        let tok = self.next_ext;
+        self.next_ext += 1;
+        self.ext_mems.insert(tok, data);
+        tok
+    }
+    /// Looks up an exported memory buffer by token.
+    pub fn ext_mem_get(&self, tok: u64) -> Option<SharedMem> {
+        self.ext_mems.get(&tok).cloned()
+    }
+    /// Registers shared synchronization state (semaphore/fence) for cross-process import.
+    pub fn ext_sync_put(&mut self, state: SharedSync) -> u64 {
+        let tok = self.next_ext;
+        self.next_ext += 1;
+        self.ext_syncs.insert(tok, state);
+        tok
+    }
+    /// Looks up exported synchronization state by token.
+    pub fn ext_sync_get(&self, tok: u64) -> Option<SharedSync> {
+        self.ext_syncs.get(&tok).cloned()
     }
 
     /// Thread the following calls run on (selects the message queue and new-window owner).

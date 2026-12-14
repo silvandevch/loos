@@ -1,0 +1,20 @@
+[package]
+name = "loos-kmod"
+description = "Linux kernel module (.ko) host for LoOS: ELF64 module analysis, modalias matching, and a Linux kernel API shim that loads and runs real module init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testdata = []
+
+[dependencies]
+loos-drivers = { path = "../loos-drivers" }
+loos-security = { path = "../loos-security" }
+
+[dev-dependencies]
+loos-kmod = { path = ".", features = ["testdata"] }
+
+[lints]
+workspace = true

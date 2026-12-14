@@ -243,8 +243,14 @@ pub fn answer(l: &ShellLauncher) -> Option<alloc::string::String> {
     if let Some(v) = convert(q).or_else(|| radix(q)).or_else(|| percent_of(q)) {
         return Some(v);
     }
-    let ops = q.bytes().skip(1).any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'x' | b'X'));
-    if !ops || !q.bytes().any(|c| c.is_ascii_digit()) || q.bytes().any(|c| c.is_ascii_alphabetic() && c != b'x' && c != b'X') {
+    sum(q)
+}
+
+/// Arithmetic with the Calculator's functions ("2^10", "sqrt(144)", "5!", "max(3;9)*pi"). A query needs a digit and
+/// an operator or bracket; plain words and numbers search as usual.
+pub fn sum(q: &str) -> Option<alloc::string::String> {
+    let ops = q.bytes().skip(1).any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'x' | b'X' | b'^' | b'!' | b'(' ));
+    if !ops || !q.bytes().any(|c| c.is_ascii_digit()) {
         return None;
     }
     crate::apps::calc::eval(q).ok().map(crate::apps::calc::format)
@@ -816,6 +822,20 @@ mod tests {
         assert!(fuzzy(b"set", b"Settings", b"") > 0);
         assert!(score_text(b"set", b"Settings", false) == 800);
         assert!(fuzzy(b"note", b"LoOS Notepad", b"") > fuzzy(b"note", b"Privacy", b""));
+    }
+
+    #[test]
+    fn start_does_calculator_functions() {
+        assert_eq!(sum("2^10").as_deref(), Some("1024"));
+        assert_eq!(sum("sqrt(144)+1").as_deref(), Some("13"));
+        assert_eq!(sum("5!").as_deref(), Some("120"));
+        assert_eq!(sum("max(3;9)*2").as_deref(), Some("18"));
+        assert_eq!(sum("12 x 7").as_deref(), Some("84"));
+        // words, plain numbers and app names with digits still search
+        assert_eq!(sum("firefox"), None);
+        assert_eq!(sum("256"), None);
+        assert_eq!(sum("mp3 player (2)"), None);
+        assert_eq!(sum("pi"), None);
     }
 
     #[test]

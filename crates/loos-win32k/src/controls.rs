@@ -1,8 +1,14 @@
 //! Standard window classes: `Button`, `Static`, the dialog class `#32770`, and `MessageBox`.
 
-#[allow(unused_imports)]
-use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use crate::*;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 /// BN_CLICKED.
 pub const BN_CLICKED: u32 = 0;
@@ -25,13 +31,27 @@ fn button_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_PAINT => {
             if let Ok(ps) = k.begin_paint(h) {
-                let (title, cw, ch, down) = (k.get_window_text(h).unwrap_or_default(), k.get_client_rect(h).unwrap_or_default(), 0, k.get_extra(h, 0).unwrap_or(0) == 1);
+                let (title, cw, ch, down) = (
+                    k.get_window_text(h).unwrap_or_default(),
+                    k.get_client_rect(h).unwrap_or_default(),
+                    0,
+                    k.get_extra(h, 0).unwrap_or(0) == 1,
+                );
                 let _ = ch;
                 let face = k.create_solid_brush(sys_color(COLOR_BTNFACE));
                 k.fill_rect(ps.hdc, cw, face);
                 k.delete_object(face);
-                let (hi, lo) = if down { (rgb(64, 64, 64), rgb(255, 255, 255)) } else { (rgb(255, 255, 255), rgb(64, 64, 64)) };
-                for (c, a, b) in [(hi, (0, 0), (cw.right - 1, 0)), (hi, (0, 0), (0, cw.bottom - 1)), (lo, (0, cw.bottom - 1), (cw.right - 1, cw.bottom - 1)), (lo, (cw.right - 1, 0), (cw.right - 1, cw.bottom - 1))] {
+                let (hi, lo) = if down {
+                    (rgb(64, 64, 64), rgb(255, 255, 255))
+                } else {
+                    (rgb(255, 255, 255), rgb(64, 64, 64))
+                };
+                for (c, a, b) in [
+                    (hi, (0, 0), (cw.right - 1, 0)),
+                    (hi, (0, 0), (0, cw.bottom - 1)),
+                    (lo, (0, cw.bottom - 1), (cw.right - 1, cw.bottom - 1)),
+                    (lo, (cw.right - 1, 0), (cw.right - 1, cw.bottom - 1)),
+                ] {
                     let pen = k.create_pen(1, c);
                     let old = k.select_object(ps.hdc, pen);
                     k.move_to(ps.hdc, a.0, a.1);
@@ -41,7 +61,12 @@ fn button_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
                 }
                 k.set_bk_mode(ps.hdc, 1);
                 let off = down as i32;
-                k.draw_text(ps.hdc, &title, Rect::new(off, off, cw.right + off, cw.bottom + off), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                k.draw_text(
+                    ps.hdc,
+                    &title,
+                    Rect::new(off, off, cw.right + off, cw.bottom + off),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
                 k.end_paint(h, &ps);
             }
             0
@@ -64,7 +89,13 @@ fn button_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
                 if cr.contains(Point { x, y }) {
                     let parent = k.get_parent(h).unwrap_or(0);
                     let id = k.get_id(h).unwrap_or(0) as usize;
-                    k.post_message(parent, WM_COMMAND, id | (BN_CLICKED as usize) << 16, h as isize).ok();
+                    k.post_message(
+                        parent,
+                        WM_COMMAND,
+                        id | (BN_CLICKED as usize) << 16,
+                        h as isize,
+                    )
+                    .ok();
                 }
             }
             0
@@ -97,7 +128,10 @@ fn edit_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             if let Ok(ps) = k.begin_paint(h) {
-                let (text, cr) = (k.get_window_text(h).unwrap_or_default(), k.get_client_rect(h).unwrap_or_default());
+                let (text, cr) = (
+                    k.get_window_text(h).unwrap_or_default(),
+                    k.get_client_rect(h).unwrap_or_default(),
+                );
                 let white = k.create_solid_brush(rgb(255, 255, 255));
                 k.fill_rect(ps.hdc, cr, white);
                 k.delete_object(white);
@@ -105,7 +139,12 @@ fn edit_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
                 let mut lines = 0;
                 for (i, line) in text.split('\n').enumerate() {
                     let y = 2 + i as i32 * LINE_H;
-                    k.draw_text(ps.hdc, line.trim_end_matches('\r'), Rect::new(3, y, cr.right, y + LINE_H), DT_LEFT | DT_SINGLELINE);
+                    k.draw_text(
+                        ps.hdc,
+                        line.trim_end_matches('\r'),
+                        Rect::new(3, y, cr.right, y + LINE_H),
+                        DT_LEFT | DT_SINGLELINE,
+                    );
                     lines = i as i32;
                 }
                 if k.focus == h {
@@ -148,8 +187,17 @@ fn edit_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
                 win.title = text;
             }
             k.invalidate_rect(h, None, false).ok();
-            let (parent, id) = (k.get_parent(h).unwrap_or(0), k.get_id(h).unwrap_or(0) as usize);
-            k.post_message(parent, WM_COMMAND, id | (EN_CHANGE as usize) << 16, h as isize).ok();
+            let (parent, id) = (
+                k.get_parent(h).unwrap_or(0),
+                k.get_id(h).unwrap_or(0) as usize,
+            );
+            k.post_message(
+                parent,
+                WM_COMMAND,
+                id | (EN_CHANGE as usize) << 16,
+                h as isize,
+            )
+            .ok();
             0
         }
         _ => k.def_window_proc(h, msg, w, l),
@@ -189,19 +237,73 @@ fn dialog_proc(k: &mut Win32k, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
 impl Win32k {
     pub(crate) fn init_controls(&mut self) {
         let face = COLOR_BTNFACE as u32 + 1;
-        for (name, p, bg, extra) in [("Button", button_proc as NativeProc, face, 1), ("Static", static_proc, face, 0), ("msctls_statusbar32", static_proc, face, 0), ("Edit", edit_proc, 0, 0), ("SysTabControl32", static_proc, face, 0), ("SysListView32", static_proc, face, 0), ("SysTreeView32", static_proc, face, 0), ("ToolbarWindow32", static_proc, face, 0), ("ComboBox", static_proc, face, 0), ("ListBox", static_proc, face, 0), ("ScrollBar", static_proc, face, 0), ("msctls_progress32", static_proc, face, 0), ("msctls_trackbar32", static_proc, face, 0), ("tooltips_class32", static_proc, face, 0), ("RichEdit20W", edit_proc, 0, 0), ("#32770", dialog_proc, face, 0)] {
-            self.register_class(WndClass { name: name.into(), style: 0, proc_: Proc::Native(p), background: bg, wnd_extra: extra }).ok();
+        for (name, p, bg, extra) in [
+            ("Button", button_proc as NativeProc, face, 1),
+            ("Static", static_proc, face, 0),
+            ("msctls_statusbar32", static_proc, face, 0),
+            ("Edit", edit_proc, 0, 0),
+            ("SysTabControl32", static_proc, face, 0),
+            ("SysListView32", static_proc, face, 0),
+            ("SysTreeView32", static_proc, face, 0),
+            ("ToolbarWindow32", static_proc, face, 0),
+            ("ComboBox", static_proc, face, 0),
+            ("ListBox", static_proc, face, 0),
+            ("ScrollBar", static_proc, face, 0),
+            ("msctls_progress32", static_proc, face, 0),
+            ("msctls_trackbar32", static_proc, face, 0),
+            ("tooltips_class32", static_proc, face, 0),
+            ("RichEdit20W", edit_proc, 0, 0),
+            ("#32770", dialog_proc, face, 0),
+        ] {
+            self.register_class(WndClass {
+                name: name.into(),
+                style: 0,
+                proc_: Proc::Native(p),
+                background: bg,
+                wnd_extra: extra,
+            })
+            .ok();
         }
     }
 
     /// `MessageBox` (non-blocking form): shows a dialog and returns its handle. Poll
     /// [`Win32k::message_box_result`]; the app's thread keeps pumping messages meanwhile.
-    pub fn message_box(&mut self, owner: Hwnd, text: &str, caption: &str, kind: u32) -> Result<Hwnd, Win32kError> {
+    pub fn message_box(
+        &mut self,
+        owner: Hwnd,
+        text: &str,
+        caption: &str,
+        kind: u32,
+    ) -> Result<Hwnd, Win32kError> {
         let (sw, sh) = self.screen;
         let (w, h) = (340, 150 + 24);
-        let dlg = self.create_window_ex(0, "#32770", caption, WS_CAPTION | WS_SYSMENU | WS_VISIBLE, (sw - w) / 2, (sh - h) / 2, w, h, 0, 0, 0)?;
+        let dlg = self.create_window_ex(
+            0,
+            "#32770",
+            caption,
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            0,
+            0,
+            0,
+        )?;
         self.wins.get_mut(&dlg).unwrap().owner = owner;
-        self.create_window_ex(0, "Static", text, WS_CHILD | WS_VISIBLE, 16, 20, 300, 40, dlg, 0, 0)?;
+        self.create_window_ex(
+            0,
+            "Static",
+            text,
+            WS_CHILD | WS_VISIBLE,
+            16,
+            20,
+            300,
+            40,
+            dlg,
+            0,
+            0,
+        )?;
         let buttons: &[(i32, &str)] = match kind & 0xF {
             MB_OKCANCEL => &[(IDOK, "OK"), (IDCANCEL, "Cancel")],
             MB_YESNO => &[(IDYES, "Yes"), (IDNO, "No")],
@@ -209,7 +311,19 @@ impl Win32k {
         };
         let total = buttons.len() as i32 * 84 - 8;
         for (i, (id, label)) in buttons.iter().enumerate() {
-            self.create_window_ex(0, "Button", label, WS_CHILD | WS_VISIBLE, (w - 4 - total) / 2 + i as i32 * 84, 70, 76, 26, dlg, *id as isize, 0)?;
+            self.create_window_ex(
+                0,
+                "Button",
+                label,
+                WS_CHILD | WS_VISIBLE,
+                (w - 4 - total) / 2 + i as i32 * 84,
+                70,
+                76,
+                26,
+                dlg,
+                *id as isize,
+                0,
+            )?;
         }
         if owner != 0 {
             self.enable_window(owner, false).ok();
@@ -257,12 +371,35 @@ impl Win32k {
     /// Creates a dialog window of class `#32770` from template data: the frame (`client` is the client size in pixels),
     /// its controls, then sends `WM_INITDIALOG(first tab-stop control, lparam)` to `dlgproc` (a user-mode address).
     #[allow(clippy::too_many_arguments)]
-    pub fn create_dialog(&mut self, owner: Hwnd, title: &str, style: u32, exstyle: u32, pos: Option<(i32, i32)>, client: (i32, i32), dlgproc: u64, items: &[DlgItem], lparam: isize) -> Result<Hwnd, Win32kError> {
+    pub fn create_dialog(
+        &mut self,
+        owner: Hwnd,
+        title: &str,
+        style: u32,
+        exstyle: u32,
+        pos: Option<(i32, i32)>,
+        client: (i32, i32),
+        dlgproc: u64,
+        items: &[DlgItem],
+        lparam: isize,
+    ) -> Result<Hwnd, Win32kError> {
         let outer = crate::adjust_window_rect(style, false, Rect::new(0, 0, client.0, client.1));
         let (ow, oh) = (outer.width(), outer.height());
         let (sw, sh) = self.screen;
         let (x, y) = pos.unwrap_or(((sw - ow) / 2, (sh - oh) / 2));
-        let dlg = self.create_window_ex(exstyle, "#32770", title, style & !WS_VISIBLE, x, y, ow, oh, 0, 0, 0)?;
+        let dlg = self.create_window_ex(
+            exstyle,
+            "#32770",
+            title,
+            style & !WS_VISIBLE,
+            x,
+            y,
+            ow,
+            oh,
+            0,
+            0,
+            0,
+        )?;
         if let Some(win) = self.wins.get_mut(&dlg) {
             win.owner = owner;
         }
@@ -271,13 +408,31 @@ impl Win32k {
         }
         let mut first = 0;
         for it in items {
-            let hc = self.create_window_ex(it.exstyle, &it.class, &it.text, it.style | WS_CHILD, it.x, it.y, it.cx, it.cy, dlg, it.id as isize, 0)?;
+            let hc = self.create_window_ex(
+                it.exstyle,
+                &it.class,
+                &it.text,
+                it.style | WS_CHILD,
+                it.x,
+                it.y,
+                it.cx,
+                it.cy,
+                dlg,
+                it.id as isize,
+                0,
+            )?;
             if first == 0 && it.style & 0x0001_0000 != 0 {
                 first = hc; // WS_TABSTOP
             }
         }
         if dlgproc != 0 {
-            self.call_window_proc(Proc::User(dlgproc), dlg, WM_INITDIALOG, first as usize, lparam);
+            self.call_window_proc(
+                Proc::User(dlgproc),
+                dlg,
+                WM_INITDIALOG,
+                first as usize,
+                lparam,
+            );
         }
         if style & WS_VISIBLE != 0 {
             self.show_window(dlg, 5)?;

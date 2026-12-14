@@ -58,6 +58,7 @@ void krandom(uint8_t *out, size_t n);                  /* RDRAND when present, e
 
 /* vm.c: map device memory (uncached identity mapping) into the live page tables */
 int vm_map_mmio(uint64_t phys, uint64_t len);
+int vm_protect(uint64_t va, uint64_t len, int writable, int executable);   /* per-page W^X adjustment (splits large leaves) */
 
 /* pci.c */
 struct pci_dev { uint8_t bus, dev, fn; uint16_t vendor, device; uint8_t class_code, subclass, prog_if; };

@@ -38,7 +38,7 @@ pub fn glyph_for(name: &[u8]) -> Option<Glyph> {
         Glyph::Prompt
     } else if starts(b"calc") {
         Glyph::Keypad
-    } else if starts(b"browser") || has(b"loos-browser") {
+    } else if starts(b"browser") || has(b"loos-browser") || has(b"lofox") {
         Glyph::Globe
     } else if starts(b"store") || has(b"loos-store") {
         Glyph::Bag

@@ -1,17 +1,33 @@
 # CircleCraft
 
-A LoOS-native first-person sandbox: **Minecraft, but every block is a circle**.
-The world is a procedural 96x48x96 grid of shaded balls — hills, lakes, snow
-caps and trees made of circles — that you can walk through, fly over, mine and
-build in.
+A LoOS-native first-person sandbox in **Rust**: Minecraft, but every block is a
+**ball**. The world is **infinite** — terrain height, surface type and trees
+are pure functions of the coordinates and the world seed, generated on the fly
+around you; only your own edits (mined/placed blocks) are stored, in memory.
 
-- **Circles, not cubes.** Each cell renders as a camera-facing disc with a
-  per-vertex light gradient, so the terrain reads as a field of balls from any
-  angle.
-- **LoOS OpenGL 1.x subset only**: immediate mode (`GL_TRIANGLE_FAN`,
-  `GL_LINE_LOOP`, `GL_QUADS`), per-vertex colour, depth test, `SwapBuffers`.
-  No textures, lighting, shaders or extensions — everything the native
-  `opengl32`/`wgl` path implements.
+- **Spheres, not cubes.** Each cell renders as a true 3D low-poly sphere
+  (not a billboard), with wrapped diffuse + specular shading, distance fog and
+  small filler spheres sealing the saddles between neighbours — no more
+  see-through holes in the ground.
+- **Gunplay.** A Minecraft-style held pixel gun (bottom right, with walk bob,
+  recoil and muzzle flash). LMB fires: hits damage blocks (stone/brick take 3
+  shots), tracers and impact particles included. RMB places blocks.
+- **Two modes** (`M` toggles):
+  - *Creative*: fly, unlimited blocks and ammo.
+  - *Survival* (default): block drops you pick up, a 9-slot inventory with
+    counts, health/hunger/air, fall and drowning damage, death with item
+    drop and respawn at spawn. Shots consume crafted **bullets**; apples drop
+    from leaves and are eaten with `Q`.
+- **Crafting** (`E`): planks, sticks, bricks, torches (they glow), bullets for
+  the gun — and **TNT** that explodes with knockback, screen shake and chain
+  reactions between neighbouring charges.
+- **Rendering paths:** on hosts with modern GL (Windows/Wine) the sphere
+  template is uploaded once as a VBO/VAO and drawn with a small GLSL shader
+  (~60 fps in Wine). On the LoOS runtime — where `glGetString` returns null —
+  it falls back to the same math in immediate mode. Fog, blending and face
+  culling come from the LoOS OpenGL runtime (`crates/loos-winrt/src/gl.rs`),
+  which now also implements buffer objects, VAOs, shaders/programs/uniforms,
+  textures and framebuffers in the 4.6 style.
 - **Local only.** The world lives in memory: no file, registry, network,
   update or account code, and no telemetry.
 
@@ -20,19 +36,19 @@ build in.
 | Input | Action |
 |---|---|
 | mouse | look around (click once to capture the pointer) |
-| LMB / `K` | mine the targeted circle (hold) |
-| RMB / `J` | place the selected circle (hold repeats) |
+| LMB / `K` | fire the gun (hold) |
+| RMB / `J` | place the selected block (hold repeats) |
 | arrow keys | look (keyboard fallback) |
 | `W` `A` `S` `D` | move |
 | `Space` | jump / swim up / fly up |
-| `Shift` | fly down |
+| `Shift` | fly down / sprint on ground (FOV kick) |
 | `F` | toggle fly mode |
-| `1`..`8` | pick block (grass, dirt, stone, sand, wood, leaf, brick, snow) |
-| `R` | generate a new world |
-| `Esc` | release the pointer; press again to quit |
-
-The hotbar at the bottom shows the eight placeable circles; the title bar
-shows the selected circle, walk/fly mode and the frame rate.
+| `1`..`9` | pick block (grass, dirt, stone, wood, planks, brick, snow, torch, TNT) |
+| `E` | crafting panel (`1`..`6` craft while open) |
+| `Q` | eat an apple |
+| `M` | toggle Creative / Survival |
+| `R` | generate a new world seed |
+| `Esc` | close panel / release pointer; press again to quit |
 
 ## Build
 
@@ -40,11 +56,15 @@ shows the selected circle, walk/fly mode and the frame rate.
 ./loos source-build windows-mingw      # or: cmake --build --preset windows-mingw --target locirclecraft
 ```
 
-The result is `OUT_ROOT/cmake/windows-mingw/apps/CircleCraft.exe`, a 64-bit PE
-GUI app that links `user32`, `gdi32` and `opengl32`.
+The game is a single dependency-free Rust file (`circlecraft.rs`) compiled
+directly with `rustc --target x86_64-pc-windows-gnu`; `circlecraft.rc` is
+compiled with `windres` and linked in for the manifest/version info. The
+result is `OUT_ROOT/cmake/windows-mingw/apps/CircleCraft.exe`, a 64-bit PE
+GUI app linking `user32`, `gdi32` and `opengl32` (modern GL entry points are
+resolved via `wglGetProcAddress`).
 
 ## Requirements
 
 See [`REQUIREMENTS.md`](REQUIREMENTS.md). The window is a fixed 1024x720
-client area (the LoOS GL context is sized once at creation), and the game needs
-no sound, no files and no network.
+client area (the LoOS GL context is sized once at creation), and the game
+needs no sound, no files and no network.

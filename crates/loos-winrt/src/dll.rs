@@ -12,7 +12,8 @@ const BUILTIN: &[&str] = &[
     "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "comctl32.dll",
     "comdlg32.dll", "ole32.dll", "uxtheme.dll", "winspool.drv", "msvcrt.dll", "ucrtbase.dll", "win32u.dll", "ws2_32.dll",
     "shlwapi.dll", "oleaut32.dll", "imm32.dll", "version.dll", "kernel.appcore.dll", "sechost.dll", "rpcrt4.dll", "bcrypt.dll",
-    "mswsock.dll", "wsock32.dll", "msvcp_win.dll", "dwrite.dll",
+    "mswsock.dll", "wsock32.dll", "msvcp_win.dll", "dwrite.dll", "vulkan-1.dll", "opengl32.dll", "glu32.dll",
+    "bcryptprimitives.dll",
 ];
 
 /// Index into [`BUILTIN`] of the runtime module that provides `n`, resolving API-set contracts: the `api-ms-win-crt-*`

@@ -1,0 +1,40 @@
+#!/bin/sh
+# LoFox launcher — installed as /usr/bin/lofox in the LoOS Linux root.
+#
+# LoFox is Firefox (Gecko) running on the LoOS Lin compatibility layer with
+# LoOS product defaults: no telemetry, no accounts, no sponsored content, no
+# background connections it does not tell the user about. The profile lives
+# under the user's LoOS home, separate from any stock Firefox profile.
+#
+# Usage: lofox [url-or-file ...]   (extra Firefox flags pass through)
+set -eu
+
+ffdir=${LOFOX_FIREFOX_DIR:-/usr/lib64/firefox}
+if [ ! -x "$ffdir/firefox" ]; then
+    echo "lofox: Firefox payload not found under $ffdir (run ports/lofox/stage.sh)" >&2
+    exit 127
+fi
+
+export HOME="${HOME:-/home/user}"
+export GTK_THEME="${GTK_THEME:-Adwaita:dark}"
+
+# Profile: $LOFOX_PROFILE wins, else ~/.config/lofox/profile (LoOS home).
+prof=${LOFOX_PROFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/lofox/profile}
+mkdir -p "$prof"
+
+# Sandboxes: the Lin layer has no seccomp/namespaces yet, so Firefox's own
+# sandboxes cannot start. Disable them explicitly (documented in LOFOX.md)
+# rather than letting Firefox fail obscurely, and never phone home about it.
+export MOZ_DISABLE_CONTENT_SANDBOX=1
+export MOZ_DISABLE_RDD_SANDBOX=1
+export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
+export MOZ_DISABLE_GMP_SANDBOX=1
+export MOZ_DISABLE_UTILITY_SANDBOX=1
+export MOZ_CRASHREPORTER_DISABLE=1
+
+# One explicit profile, no profile manager, no remote-control surprises:
+# a second lofox invocation finds the running instance through the profile
+# lock and opens a tab there instead of failing.
+export MOZ_LEGACY_PROFILES=1
+
+exec "$ffdir/firefox" --profile "$prof" "$@"

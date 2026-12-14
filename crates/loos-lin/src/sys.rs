@@ -311,6 +311,10 @@ enum FKind {
     TimerFd(usize),
     /// `/dev/ntsync` itself (object creation and waits).
     NtSync,
+    /// `/dev/dri/card0` (minor 0) / `/dev/dri/renderD128` (minor 128): minimal DRM
+    /// render node so Mesa's loader probing finds a device and falls back to its
+    /// software drivers (llvmpipe/lavapipe) instead of failing to find one.
+    Dri(u32),
     /// One NT synchronization object created through `/dev/ntsync`.
     NtSyncObj(u32),
     /// A namespace file descriptor (`/proc/self/ns/mnt`, ...).
@@ -436,6 +440,14 @@ pub struct Process {
     pub uid_map: Vec<(u32, u32, u32)>,
     /// Writable gid map: (inside, outside, count).
     pub gid_map: Vec<(u32, u32, u32)>,
+    /// CPU time consumed (user + syscall service + interpreter), nanoseconds; filled by the kernel scheduler glue.
+    pub cpu_ns: u64,
+    /// Display work for this process's windows (frame upload/present time), nanoseconds.
+    pub gpu_ns: u64,
+    /// Bytes read from regular files through read-like syscalls.
+    pub io_read: u64,
+    /// Bytes written to regular files through write-like syscalls.
+    pub io_write: u64,
 }
 
 /// Outcome of a syscall.
@@ -890,6 +902,11 @@ impl<F: LinFs> LinSystem<F> {
         out
     }
 
+    /// True while any Wayland client waits on a `wl_surface.frame` callback.
+    pub fn has_wayland_frame_callbacks(&self) -> bool {
+        self.socks.iter().any(|s| s.wayland.as_ref().is_some_and(|w| w.has_pending_frame_callbacks()))
+    }
+
     /// The screen showing the latest Wayland frames was presented: fire every pending
     /// `wl_surface.frame` callback, so clients draw their next frame at the display's pace.
     pub fn wayland_presented(&mut self) {
@@ -1089,6 +1106,34 @@ impl<F: LinFs> LinSystem<F> {
     /// Processes that have not exited.
     pub fn live_processes(&self) -> impl Iterator<Item = &Process> {
         self.procs.values().filter(|p| p.exit.is_none())
+    }
+    /// Open file descriptions of a process (its handle count for status reports).
+    pub fn fd_count(&self, pid: Pid) -> usize {
+        self.procs.get(&pid).map_or(0, |p| p.fds.len())
+    }
+    /// The process holding socket `sock` (index into the socket table), if any.
+    pub fn sock_owner(&self, sock: usize) -> Option<Pid> {
+        self.procs.values().find(|p| p.fds.values().any(|e| matches!(e.file.borrow().kind, FKind::Sock(i) if i == sock))).map(|p| p.pid)
+    }
+    /// Every real network socket mapped to its owner: `(true, tcp_handle)` / `(false, udp_handle)` -> pid.
+    pub fn socket_owners(&self) -> BTreeMap<(bool, usize), Pid> {
+        let mut out = BTreeMap::new();
+        for p in self.procs.values() {
+            if p.exit.is_some() {
+                continue;
+            }
+            for e in p.fds.values() {
+                if let FKind::Sock(i) = e.file.borrow().kind {
+                    if let Some(h) = self.socks[i].tcp {
+                        out.insert((true, h), p.pid);
+                    }
+                    if let Some(h) = self.socks[i].udp {
+                        out.insert((false, h), p.pid);
+                    }
+                }
+            }
+        }
+        out
     }
     /// All thread ids.
     /// Round robin: the first runnable thread after `last` (wrapping), without collecting the thread table.
@@ -1362,7 +1407,7 @@ impl<F: LinFs> LinSystem<F> {
         acts[0] = SigAct::default();
         self.procs.insert(
             pid,
-            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() },
+            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 },
         );
         self.threads.insert(pid, Thread { tid: pid, pid, regs, state: TState::Runnable, sigmask: 0, pending: 0, altstack: (0, 0), clear_tid: 0, robust: 0, resume_deadline: None, fx: fx_default(), fault: None, name: String::new(), recent: Default::default() });
         Ok(pid)
@@ -1994,6 +2039,8 @@ impl<F: LinFs> LinSystem<F> {
             "/dev/tty" => (11, 5, 0, 0o666),
             "/dev/console" => (12, 5, 1, 0o620),
             "/dev/ntsync" => (14, 10, 261, 0o666),
+            "/dev/dri/card0" => (15, 226, 0, 0o666),
+            "/dev/dri/renderD128" => (16, 226, 128, 0o666),
             _ => return None,
         };
         Some(Stat { ino, kind: Kind::Char, mode, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: crate::fs::makedev(major, minor) })
@@ -2061,6 +2108,8 @@ impl<F: LinFs> LinSystem<F> {
             FKind::TimerFd(_) => "anon_inode:[timerfd]".into(),
             FKind::Epoll(_) => "anon_inode:[eventpoll]".into(),
             FKind::NtSync | FKind::NtSyncObj(_) => "anon_inode:[ntsync]".into(),
+            FKind::Dri(0) => "/dev/dri/card0".into(),
+            FKind::Dri(_) => "/dev/dri/renderD128".into(),
             FKind::Ns(k, id) => format!("{}:[{}]", k.name(), id),
             FKind::Map(_) => "/proc/self/uid_map".into(),
             _ => "anon_inode:[loos]".into(),
@@ -2111,6 +2160,9 @@ impl<F: LinFs> LinSystem<F> {
             "/dev/urandom" | "/dev/random" => Some(FKind::Random),
             "/dev/tty" | "/dev/console" => Some(FKind::Tty),
             "/dev/ntsync" => Some(FKind::NtSync),
+            "/dev/dri/card0" => Some(FKind::Dri(0)),
+            "/dev/dri/renderD128" => Some(FKind::Dri(128)),
+            "/dev/dri" => Some(FKind::Dir("/dev/dri".to_string())),
             _ => self.generated(p, abs).map(FKind::Gen),
         };
         if let Some(k) = kind {
@@ -2167,6 +2219,7 @@ impl<F: LinFs> LinSystem<F> {
             FKind::Reg(path) => Some((path.clone(), at.unwrap_or(f.borrow().off))),
             _ => None,
         };
+        let is_reg = reg.is_some();
         let count = match reg {
             Some((path, off)) => {
                 // A mapped file's newest bytes (and length) may still be in the page cache.
@@ -2253,6 +2306,7 @@ impl<F: LinFs> LinSystem<F> {
                     n
                 }
                 FKind::Null => 0,
+                FKind::Dri(_) => 0,
                 FKind::Ns(_, _) => return err(EINVAL),
                 FKind::Map(k) => {
                     let s = match k {
@@ -2361,6 +2415,9 @@ impl<F: LinFs> LinSystem<F> {
             }
             n
         };
+        if is_reg {
+            p.io_read += n as u64;
+        }
         p.mem.write(buf, &data[..n])?;
         Ok(Sys::Ret(n as i64))
     }
@@ -2475,6 +2532,7 @@ impl<F: LinFs> LinSystem<F> {
                     }
                 }
                 let n = self.fs.write(&path, o, &data)?;
+                p.io_write += n as u64;
                 if let Some(b) = self.page_cache.get(&path) {
                     b.borrow_mut().write_at(o as usize, &data[..n]);
                 }
@@ -2696,6 +2754,8 @@ impl<F: LinFs> LinSystem<F> {
                             FKind::Gen(d) => Err(Stat { ino: 7, kind: Kind::File, mode: 0o444, size: d.len() as u64, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
                             FKind::PipeR(_) | FKind::PipeW(_) | FKind::Sock(_) | FKind::EventFd(_) | FKind::Epoll(_) => Err(Stat { ino: 13, kind: Kind::Fifo, mode: 0o600, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
                             FKind::NtSync | FKind::NtSyncObj(_) => Err(Self::device_stat("/dev/ntsync").unwrap()),
+                            FKind::Dri(0) => Err(Self::device_stat("/dev/dri/card0").unwrap()),
+                            FKind::Dri(_) => Err(Self::device_stat("/dev/dri/renderD128").unwrap()),
                             FKind::Null => Err(Self::device_stat("/dev/null").unwrap()),
                             FKind::Zero => Err(Self::device_stat("/dev/zero").unwrap()),
                             FKind::Random => Err(Self::device_stat("/dev/urandom").unwrap()),
@@ -3210,6 +3270,9 @@ impl<F: LinFs> LinSystem<F> {
                 if let Some(obj) = nt {
                     return self.ntsync_ioctl(p, tid, nr, a, obj);
                 }
+                if matches!(f.borrow().kind, FKind::Dri(_)) {
+                    return self.dri_ioctl(p, a[1], a[2]);
+                }
                 let tty = matches!(f.borrow().kind, FKind::Tty);
                 match a[1] {
                     0x5401 if tty => {
@@ -3365,6 +3428,17 @@ impl<F: LinFs> LinSystem<F> {
                 let mut ents = vec![(".".to_string(), 1u64, 4u8), ("..".to_string(), 1, 4)];
                 if path == PROC_FD_DIR {
                     ents.extend(p.fds.keys().map(|n| (n.to_string(), 0x1_0000 + *n as u64, 10u8)));
+                } else if path == "/dev/dri" {
+                    // Synthesized DRM nodes (the rootfs /dev is static); DT_CHR = 2.
+                    ents.push(("card0".to_string(), 15, 2));
+                    ents.push(("renderD128".to_string(), 16, 2));
+                    if let Ok(list) = self.fs.list(&path) {
+                        for e in list {
+                            if e.name != "card0" && e.name != "renderD128" {
+                                ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
+                            }
+                        }
+                    }
                 } else {
                     for e in self.fs.list(&path)? {
                         ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
@@ -4442,7 +4516,7 @@ impl<F: LinFs> LinSystem<F> {
         let status = (code & 0xff) << 8;
         if group || p.threads.len() == 1 {
             // exit_process re-inserts the zombie; take our own copy out of the way.
-            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new() });
+            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 });
             let pid = dead.pid;
             dead.exit = None;
             self.procs.insert(pid, dead);
@@ -4526,6 +4600,56 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     /// `/dev/ntsync`: object creation on the device fd, object ioctls on child fds, and multi-object waits.
+    /// Minimal DRM node ioctls (`/dev/dri/card0`, `/dev/dri/renderD128`): enough for
+    /// libdrm/Mesa loader probing to identify a device and select its software drivers
+    /// (llvmpipe for GL/EGL, lavapipe for Vulkan), which then render through the
+    /// Wayland wl_shm presentation path. Buffer/GEM/modeset ioctls fail with ENODEV,
+    /// which is the answer Mesa already handles by falling back to software paths.
+    fn dri_ioctl(&mut self, p: &mut Process, req: u64, arg: u64) -> Result<Sys, i64> {
+        // DRM ioctl encoding: type 'd' (0x64) in bits 8..16, nr in bits 0..8.
+        if (req >> 8) as u8 != b'd' {
+            return err(ENOTTY);
+        }
+        let nr = (req & 0xff) as u32;
+        let w32 = |p: &mut Process, off: u64, v: u32| -> Result<(), i64> { p.mem.write_u32(arg + off, v) };
+        match nr {
+            0x00 => {
+                // DRM_IOCTL_VERSION: struct drm_version {i32 major, minor, patch;
+                // u32 name_len; char *name; u32 desc_len; char *desc; u32 date_len; char *date}
+                w32(p, 0, 2)?;
+                w32(p, 4, 4)?;
+                w32(p, 8, 0)?;
+                let put_str = |p: &mut Process, len_off: u64, ptr_off: u64, s: &[u8]| -> Result<(), i64> {
+                    let buf_len = p.mem.read_u32(arg + len_off).unwrap_or(0) as usize;
+                    let ptr = p.mem.read_u64(arg + ptr_off).unwrap_or(0);
+                    let n = buf_len.min(s.len());
+                    if ptr != 0 && n > 0 {
+                        p.mem.write(ptr, &s[..n])?;
+                    }
+                    p.mem.write_u32(arg + len_off, n as u32)
+                };
+                put_str(p, 12, 16, b"LoOS")?;
+                put_str(p, 24, 32, b"LoOS software DRM device")?;
+                put_str(p, 40, 48, b"20261214")?;
+                Ok(Sys::Ret(0))
+            }
+            0x07 => {
+                // DRM_IOCTL_GET_MAGIC
+                p.mem.write_u32(arg, 1)?;
+                Ok(Sys::Ret(0))
+            }
+            0x0c => {
+                // DRM_IOCTL_GET_CAP: {u64 capability; u64 value}
+                let cap = p.mem.read_u64(arg).unwrap_or(0);
+                let value = if cap == 0x6 { 1 } else { 0 };
+                p.mem.write_u64(arg + 8, value)?;
+                Ok(Sys::Ret(0))
+            }
+            0x11 | 0x1e | 0x1f => Ok(Sys::Ret(0)), // AUTH_MAGIC / SET_MASTER / DROP_MASTER
+            _ => err(ENODEV),
+        }
+    }
+
     fn ntsync_ioctl(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], obj: Option<u32>) -> Result<Sys, i64> {
         match obj {
             None => match a[1] {

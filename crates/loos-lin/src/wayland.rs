@@ -426,12 +426,24 @@ impl Server {
         core::mem::take(&mut self.closed)
     }
 
+    /// True while any surface has a `wl_surface.frame` callback waiting for a presentation.
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        self.objects.values().any(|o| o.surf.as_ref().is_some_and(|s| !s.frame_cbs.is_empty() || !s.pending_cbs.is_empty()))
+    }
+
     /// The compositor showed the last frames: fire pending `wl_surface.frame` callbacks.
+    ///
+    /// Both committed callbacks (`frame_cbs`, moved by `commit`) and merely requested ones
+    /// (`pending_cbs`) fire: vsync-paced clients (Firefox/WebRender) request the callback and
+    /// only then draw+commit, so a callback that waits for a commit first would deadlock the
+    /// paint transaction. One presentation tick answers every callback requested before it.
     pub fn frames_presented(&mut self, time_ms: u32) {
         self.time_ms = time_ms;
-        let ids: Vec<u32> = self.objects.iter().filter(|(_, o)| o.surf.as_ref().is_some_and(|s| !s.frame_cbs.is_empty())).map(|(&k, _)| k).collect();
+        let ids: Vec<u32> = self.objects.iter().filter(|(_, o)| o.surf.as_ref().is_some_and(|s| !s.frame_cbs.is_empty() || !s.pending_cbs.is_empty())).map(|(&k, _)| k).collect();
         for id in ids {
-            let cbs = core::mem::take(&mut self.objects.get_mut(&id).unwrap().surf.as_mut().unwrap().frame_cbs);
+            let surf = self.objects.get_mut(&id).unwrap().surf.as_mut().unwrap();
+            let mut cbs = core::mem::take(&mut surf.frame_cbs);
+            cbs.extend(core::mem::take(&mut surf.pending_cbs));
             for cb in cbs {
                 self.done(cb, time_ms);
             }

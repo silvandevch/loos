@@ -195,8 +195,13 @@ impl<M: Mmio, D: DmaArena> Nic for E1000<M, D> {
             return None;
         }
         let len = u16::from_le_bytes([d[8], d[9]]) as usize;
-        let good = d[12] & RX_EOP != 0 && d[13] == 0 && len <= BUF && len <= buf.len();
-        let n = if good { Some(len) } else { None };
+        let malformed = d[12] & RX_EOP == 0 || d[13] != 0 || len > BUF;
+        if !malformed && len > buf.len() {
+            // Peek semantics (see `Nic::recv`): leave the descriptor in
+            // place for a retry with a bigger buffer.
+            return None;
+        }
+        let n = if malformed { None } else { Some(len) };
         if let Some(len) = n {
             self.dma.read(RX_BUF + i * BUF, &mut buf[..len]);
         }
@@ -336,6 +341,19 @@ pub(crate) mod tests {
             arena.borrow_mut().write(TX_RING + i * DESC, &d);
         }
         assert_eq!(n.send(&[0; 60]), Err(DriverError::Busy));
+    }
+
+    #[test]
+    fn receive_peeks_until_buffer_fits() {
+        let (mut n, arena) = setup(false);
+        inject(&arena, 0, &[9; 80], RX_DD | RX_EOP, 0);
+        let mut small = [0u8; 16];
+        assert_eq!(n.recv(&mut small), None, "peek: frame stays queued");
+        assert_eq!(n.recv(&mut small), None, "still queued on retry");
+        let mut buf = [0u8; 2048];
+        assert_eq!(n.recv(&mut buf), Some(80));
+        assert_eq!(&buf[..80], &[9; 80]);
+        assert_eq!(n.recv(&mut buf), None);
     }
 
     #[test]

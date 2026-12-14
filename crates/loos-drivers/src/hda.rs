@@ -138,6 +138,10 @@ pub struct Mixer {
     pub muted: bool,
     /// Frames produced that were not silence (for tests and the boot log).
     pub played: u64,
+    /// Output peak since the last few mixes, permille of full scale
+    /// (0..=1000), post-gain. Decays 25% per mix so a meter falls when
+    /// the music stops.
+    pub peak: u16,
 }
 
 impl Mixer {
@@ -166,6 +170,7 @@ impl Mixer {
         // perceived loudness is roughly logarithmic: square the slider for the gain
         let g = vol * vol; // 0..=10000
         let mut any = false;
+        let mut pk: i32 = 0;
         for f in out.chunks_exact_mut(2) {
             let (mut l, mut r) = match (self.pcm.pop_front(), self.pcm.pop_front()) {
                 (Some(a), Some(b)) => (a as i32, b as i32),
@@ -190,6 +195,7 @@ impl Mixer {
             l = l * g / 10000;
             r = r * g / 10000;
             any |= l != 0 || r != 0;
+            pk = pk.max(l.abs()).max(r.abs());
             f[0] = l.clamp(-32768, 32767) as i16;
             f[1] = r.clamp(-32768, 32767) as i16;
         }
@@ -197,6 +203,8 @@ impl Mixer {
         if any {
             self.played += (out.len() / 2) as u64;
         }
+        let permille = ((pk * 1000 / 32768).min(1000)) as u16;
+        self.peak = (self.peak * 3 / 4).max(permille);
     }
     /// Whether anything is waiting to play.
     pub fn busy(&self) -> bool {

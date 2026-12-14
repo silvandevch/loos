@@ -34,7 +34,7 @@ cc=(clang --target=x86_64-linux-gnu -static -nostdlib -O2 -ffreestanding -fno-st
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 # A shell in the compat root: the Store's Winget/Flathub installer scripts and user scripts need
 # one, and it costs a few hundred KB next to the GUI runtimes.
-items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env")
+items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env" "/usr/bin/mkdir")
 printf 'LoOS says hello from the initrd\n' > "$work/motd"; items+=("$work/motd=/etc/motd")
 if "$root/tests/prism/build.sh" "$work/prism" >"$out/prism-build.log" 2>&1; then
     for a in x86_64 arm64; do
@@ -51,6 +51,40 @@ for src in apps/loos-notepad/notepad.exe apps/loos-cmd/cmd.exe apps/calc/LoCalc.
 done
 if [ "${LOOS_WINE:-0}" = 1 ]; then
     while IFS= read -r w; do items+=("$w"); done < <("$root/tools/wine-runtime.sh" "$root/out/wine")
+fi
+# LoFox (Firefox/Gecko with LoOS defaults, ports/lofox) is pre-installed in the
+# Programs volume, so ./loos qemu boots with a real browser in Start and in
+# Files > Programs > usr/bin/lofox. LOOS_LOFOX=0 skips it (a few hundred MB);
+# LOFOX_FIREFOX_DIR picks the Firefox payload (default: the host install).
+rm -f "$out/lofox-present"
+if [ "${LOOS_LOFOX:-1}" != 0 ]; then
+    lofoxstage=${LOOS_BUILD:-$HOME/.cache/loos-build}/lofox-stage
+    if [ ! -x "$lofoxstage/usr/lib64/firefox/firefox" ]; then
+        if bash "$root/ports/lofox/stage.sh" "$lofoxstage" ${LOFOX_FIREFOX_DIR:-} >"$out/lofox-stage.log" 2>&1; then
+            :
+        else
+            echo "compat-modules: LoFox skipped (no Firefox payload; see $out/lofox-stage.log)" >&2
+        fi
+    fi
+    if [ -x "$lofoxstage/usr/lib64/firefox/firefox" ]; then
+        seed="$lofoxstage/home-user/.config/lofox/profile"
+        mkdir -p "$seed"
+        [ -e "$seed/user.js" ] || sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$seed/user.js"
+        items+=("$lofoxstage/usr/lib64/firefox=/usr/lib64/firefox"
+                "$lofoxstage/usr/bin/lofox=/usr/bin/lofox"
+                "$lofoxstage/usr/share/lofox=/usr/share/lofox"
+                "$lofoxstage/usr/share/applications/lofox.desktop=/usr/share/applications/lofox.desktop"
+                "$lofoxstage/home-user=/home/user")
+        # Desktop data Firefox's toolkit needs (same set the Lin app tests stage).
+        for p in /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0 /etc/fonts \
+                 /usr/share/fonts/adwaita-sans-fonts /usr/share/fonts/google-noto-vf \
+                 /usr/share/glib-2.0/schemas /usr/share/icons/Adwaita /usr/share/icons/hicolor \
+                 /usr/libexec/glycin-loaders /usr/share/glycin-loaders /usr/share/mime \
+                 /usr/share/xkeyboard-config-2; do
+            [ -e "$p" ] && items+=("$p")
+        done
+        touch "$out/lofox-present"
+    fi
 fi
 "$root/tools/lin-rootfs.sh" "$linrt" "${items[@]}" >/dev/null
 echo "winroot=$winrt"

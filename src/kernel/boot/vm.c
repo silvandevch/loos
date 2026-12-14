@@ -19,6 +19,64 @@ uint64_t vm_virt_to_phys(const struct loos_bootinfo *bi, const void *p)
     return bi->kernel_phys + ((uint64_t)(uintptr_t)p - bi->kernel_virt);
 }
 
+/* ---- page protections (for in-kernel .sys loading) ---- */
+#define PTE_MASK 0x000ffffffffff000ull
+#define PTE_PS 0x80ull
+
+static uint64_t *split_leaf(uint64_t *parent_entry, uint64_t base, uint64_t span, uint64_t child_span)
+{
+    uint64_t old = *parent_entry;
+    uint64_t *t = kalloc(4096, 4096);
+    if (!t) return 0;
+    memset(t, 0, 4096);
+    uint64_t n = span / child_span;
+    for (uint64_t i = 0; i < n; i++) t[i] = (old & ~PTE_MASK & ~0x80ull) | (base + i * child_span) | 1ull;
+    *parent_entry = (uint64_t)(uintptr_t)t | 1ull | 2ull;   /* present + writable table */
+    return t;
+}
+
+/* Leaf PTE pointer for va, splitting 1 GiB/2 MiB leaves into 4 KiB entries on the way. NULL when unmapped. */
+static uint64_t *vm_leaf(uint64_t cr3, uint64_t va)
+{
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & PTE_MASK);
+    uint64_t *e4 = &pml4[(va >> 39) & 511];
+    if (!(*e4 & 1ull)) return 0;
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(*e4 & PTE_MASK);
+    uint64_t *e3 = &pdpt[(va >> 30) & 511];
+    if (!(*e3 & 1ull)) return 0;
+    if (*e3 & PTE_PS) {
+        if (!split_leaf(e3, va & ~0x3fffffffull, 1ull << 30, 1ull << 21)) return 0;
+    }
+    uint64_t *pd = (uint64_t *)(uintptr_t)(*e3 & PTE_MASK);
+    uint64_t *e2 = &pd[(va >> 21) & 511];
+    if (!(*e2 & 1ull)) return 0;
+    if (*e2 & PTE_PS) {
+        if (!split_leaf(e2, va & ~0x1fffffull, 1ull << 21, 1ull << 12)) return 0;
+    }
+    uint64_t *pt = (uint64_t *)(uintptr_t)(*e2 & PTE_MASK);
+    return &pt[(va >> 12) & 511];
+}
+
+/* Sets the writable/executable flags of every already-mapped 4 KiB page covering [va, va+len).
+ * 0 ok, -1 when part of the range is not mapped. Used to give loaded .sys images
+ * per-section protections (text RX, data RW-) without relaxing the kernel image's W^X. */
+int vm_protect(uint64_t va, uint64_t len, int writable, int executable)
+{
+    uint64_t cr3;
+    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
+    uint64_t end = (va + len + 0xfff) & ~0xfffull;
+    for (uint64_t a = va & ~0xfffull; a < end; a += 0x1000) {
+        uint64_t *pte = vm_leaf(cr3, a);
+        if (!pte || !(*pte & 1ull)) return -1;
+        uint64_t v = *pte & ~((1ull << 63) | 2ull);
+        if (!executable) v |= 1ull << 63;
+        if (writable) v |= 2ull;
+        *pte = v;
+        __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)a) : "memory");
+    }
+    return 0;
+}
+
 /* Makes the 4 KiB page at va not-present (stack guard). 0 ok, -1 if va is not mapped by a 4 KiB leaf. */
 int vm_unmap_page(uint64_t cr3, uint64_t va)
 {

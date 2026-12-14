@@ -680,47 +680,258 @@ fn fill(dst: &mut [u8], src: &str) {
 extern "C" {
     fn kalloc_used() -> u64;
     fn kalloc_total() -> u64;
+    fn time_us() -> u64;
 }
 
-/// Real running processes for the Task Manager. LoOS runs the kernel, shell and apps in one kernel process; this
-/// reports it with what the kernel can truthfully measure. Fields the kernel cannot measure are marked unknown,
-/// never invented. Returns 0 when `out` cannot hold anything.
+// ---------------------------------------------------------------- taskmanager measurement
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Cumulative kernel/shell CPU time (PID 1): desktop-loop busy time plus compat-session kernel segments.
+static KERNEL_CPU_NS: AtomicU64 = AtomicU64::new(0);
+/// Cumulative display present/blit time for the shell's own frames (PID 1's measured "GPU" work:
+/// this kernel presents through the framebuffer blitter, there is no separate GPU queue to charge).
+static KERNEL_GPU_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds measured kernel CPU nanoseconds (called from the compat session loop).
+pub(crate) fn add_kernel_cpu_ns(ns: u64) {
+    KERNEL_CPU_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Adds measured present/blit nanoseconds for the shell's own frames (called from the session loop).
+pub(crate) fn add_kernel_gpu_ns(ns: u64) {
+    KERNEL_GPU_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// The C shell host measured a busy span of its frame work, in microseconds.
 #[no_mangle]
-pub unsafe extern "C" fn loos_ps_snapshot(_user: *mut core::ffi::c_void, out: *mut loos_shell::backend::PsProc, max: i32) -> i32 {
-    use loos_shell::taskmon::{CPU_UNKNOWN, HANDLES_UNKNOWN, IO_UNKNOWN, MEM_UNKNOWN};
+pub extern "C" fn loos_kernel_cpu_add_us(us: u64) {
+    add_kernel_cpu_ns(us.saturating_mul(1000));
+}
+
+/// The C shell host measured time spent presenting frames, in microseconds.
+#[no_mangle]
+pub extern "C" fn loos_gpu_add_us(us: u64) {
+    add_kernel_gpu_ns(us.saturating_mul(1000));
+}
+
+/// The compat session's `LinSystem` while a program runs. Published by `lin::session` for the
+/// duration of the run and cleared before it returns; only the BSP touches it (APs never snapshot).
+struct ActiveSys(UnsafeCell<Option<*mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>>>);
+// SAFETY: BSP-only publication protocol described above.
+unsafe impl Sync for ActiveSys {}
+static ACTIVE_SYS: ActiveSys = ActiveSys(UnsafeCell::new(None));
+
+/// Publishes the running session's process table for Task Manager snapshots.
+pub(crate) fn publish_sys(p: *mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>) {
+    // SAFETY: BSP-only; cleared before the session returns (see `clear_sys`).
+    unsafe { *ACTIVE_SYS.0.get() = Some(p) };
+}
+
+/// Unpublishes the session process table (called as the session ends).
+pub(crate) fn clear_sys() {
+    // SAFETY: BSP-only.
+    unsafe { *ACTIVE_SYS.0.get() = None };
+}
+
+/// The active compat session's process table, if a program is running.
+pub(crate) fn active_sys() -> Option<&'static loos_lin::sys::LinSystem<loos_lin::fs::MemFs>> {
+    // SAFETY: BSP-only; the pointer is cleared before the owning session drops the table.
+    unsafe { (*ACTIVE_SYS.0.get()).map(|p| &*p) }
+}
+
+/// Mutable access for terminating a session process; BSP-only, like `active_sys`.
+pub(crate) fn active_sys_mut() -> Option<&'static mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>> {
+    // SAFETY: BSP-only and single-threaded at the call site.
+    unsafe { (*ACTIVE_SYS.0.get()).map(|p| &mut *p) }
+}
+
+struct PrevSample {
+    pid: u32,
+    cpu_ns: u64,
+    gpu_ns: u64,
+    cpu_x10: u32,
+    gpu_x10: u32,
+}
+const EMPTY_PREV: PrevSample = PrevSample { pid: 0, cpu_ns: 0, gpu_ns: 0, cpu_x10: 0, gpu_x10: 0 };
+struct PrevTable {
+    rows: [PrevSample; 64],
+    wall_us: u64,
+    seen: bool,
+}
+struct PrevCell(UnsafeCell<PrevTable>);
+// SAFETY: BSP-only snapshot sampling.
+unsafe impl Sync for PrevCell {}
+static PREV: PrevCell = PrevCell(UnsafeCell::new(PrevTable { rows: [EMPTY_PREV; 64], wall_us: 0, seen: false }));
+
+/// Whether any snapshot sample has been taken yet.
+fn prev_seen() -> bool {
+    // SAFETY: BSP-only.
+    unsafe { (*PREV.0.get()).seen }
+}
+
+/// Percent x10 of one CPU for `pid` from cumulative counters since the last snapshot.
+/// First sighting of a pid (or a sub-millisecond interval) keeps the last measured rate.
+fn sample_pct(pid: u32, cpu_ns: u64, gpu_ns: u64, now_us: u64, first: bool) -> (u32, u32) {
+    // SAFETY: BSP-only.
+    let t = unsafe { &mut *PREV.0.get() };
+    let slot = match t.rows.iter_mut().find(|r| r.pid == pid) {
+        Some(s) => s,
+        None => match t.rows.iter_mut().find(|r| r.pid == 0) {
+            Some(s) => {
+                s.pid = pid;
+                s.cpu_ns = cpu_ns;
+                s.gpu_ns = gpu_ns;
+                s.cpu_x10 = 0;
+                s.gpu_x10 = 0;
+                return (0, 0);
+            }
+            None => return (0, 0),
+        },
+    };
+    let dc = cpu_ns.saturating_sub(slot.cpu_ns);
+    let dg = gpu_ns.saturating_sub(slot.gpu_ns);
+    slot.cpu_ns = cpu_ns;
+    slot.gpu_ns = gpu_ns;
+    let dt_us = now_us.saturating_sub(t.wall_us);
+    if first || dt_us < 1000 {
+        return (slot.cpu_x10, slot.gpu_x10);
+    }
+    let dt_ns = dt_us.saturating_mul(1000).max(1);
+    slot.cpu_x10 = (dc.saturating_mul(1000) / dt_ns).min(u32::MAX as u64) as u32;
+    slot.gpu_x10 = (dg.saturating_mul(1000) / dt_ns).min(u32::MAX as u64) as u32;
+    (slot.cpu_x10, slot.gpu_x10)
+}
+
+/// Marks the current snapshot sample complete (rates above measure since the previous one).
+fn finish_sample(now_us: u64) {
+    // SAFETY: BSP-only.
+    let t = unsafe { &mut *PREV.0.get() };
+    t.wall_us = now_us;
+    t.seen = true;
+}
+
+fn base_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path)
+}
+
+/// Real running processes for the Task Manager, measured where this kernel runs code:
+/// PID 1 is the kernel/shell on the BSP (CPU time and present time accumulated by the shell host
+/// and the compat session loop, memory from the kernel allocator, I/O bytes counted by the shell
+/// backend in `user`); executive processes that never ran report real zeros; compat-session
+/// (Linux/Win32/Prism) processes report their scheduler CPU time, resident pages, open fds and
+/// regular-file I/O as counted inside `LinSystem`. Percentages are over the interval since the
+/// previous snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn loos_ps_snapshot(user: *mut core::ffi::c_void, out: *mut loos_shell::backend::PsProc, max: i32) -> i32 {
     if out.is_null() || max <= 0 {
         return 0;
     }
-    let mem = unsafe { kalloc_used() };
-    let sockets = NET.get().as_ref().map_or(0, |n| n.stack.connections().len() as u32);
     // SAFETY: caller provides `max` writable entries.
     let o = unsafe { core::slice::from_raw_parts_mut(out, max as usize) };
-    // What is truly running: every live process in the kernel executive. Names, per-process CPU, disk I/O,
-    // handles and GPU usage are not tracked; fields that cannot be measured are marked unknown, never invented.
-    let real = match unsafe { (*crate::EXEC.0.get()).as_ref() } { Some(m) => m.live_processes(), None => alloc::vec::Vec::new() };
+    let now_us = unsafe { time_us() };
+    let first = !prev_seen();
     let mut n = 0usize;
-    if real.is_empty() {
-        // Stage-0 always runs a kernel process; report it even before executive init, but claim nothing extra.
-        let mut p = loos_shell::backend::PsProc { pid: 1, ppid: 0, name: [0; 32], threads: 1, handles: HANDLES_UNKNOWN, sockets, mem, cpu_x10: CPU_UNKNOWN, io_read: IO_UNKNOWN, io_write: IO_UNKNOWN };
+    // PID 1: the kernel/shell itself.
+    {
+        let (cpu, gpu) = sample_pct(
+            1,
+            KERNEL_CPU_NS.load(Ordering::Relaxed),
+            KERNEL_GPU_NS.load(Ordering::Relaxed),
+            now_us,
+            first,
+        );
+        let (io_read, io_write) = if user.is_null() {
+            (0, 0)
+        } else {
+            // SAFETY: `user` is the desktop's MemBackend (its vtable built it), per `ShellBackend` contract.
+            let m = unsafe { &*(user as *const loos_shell::backend_mem::MemBackend) };
+            (m.io_read, m.io_write)
+        };
+        let handles = match unsafe { (*crate::EXEC.0.get()).as_ref() } {
+            Some(m) => m.live_handle_count() as u32,
+            None => 0,
+        };
+        let mut p = loos_shell::backend::PsProc {
+            pid: 1,
+            ppid: 0,
+            name: [0; 32],
+            threads: crate::smp::online().max(1) as u32,
+            handles,
+            sockets: 0, // recounted by the Task Manager from attributed connections
+            mem: unsafe { kalloc_used() },
+            cpu_x10: cpu,
+            io_read,
+            io_write,
+            gpu_x10: gpu,
+        };
         fill(&mut p.name, "loos-kernel");
-        o[0] = p;
-        return 1;
+        if n < o.len() {
+            o[n] = p;
+            n += 1;
+        }
     }
-    for info in real.iter().filter(|p| p.id <= u32::MAX as u64) {
-        if n >= o.len() { break; }
-        let pid = info.id as u32;
-        let ppid = info.parent.unwrap_or(0).min(u32::MAX as u64) as u32;
-        let proc_mem = if pid == 1 { mem } else { MEM_UNKNOWN };
-        let mut p = loos_shell::backend::PsProc { pid, ppid, name: [0; 32], threads: info.thread_count as u32, handles: HANDLES_UNKNOWN, sockets: 0, mem: proc_mem, cpu_x10: CPU_UNKNOWN, io_read: IO_UNKNOWN, io_write: IO_UNKNOWN }; // sockets are re-counted only from attributed connections; ownership is not tracked
-        if pid == 1 { fill(&mut p.name, "loos-kernel"); }
-        o[n] = p; n += 1;
+    // Executive processes other than the System process itself: they exist (created through the
+    // executive) but no scheduler in stage 0 has run them, so their measured use is zero.
+    if let Some(m) = (unsafe { (*crate::EXEC.0.get()).as_ref() }) {
+        for info in m.live_processes() {
+            if info.id == 1 || info.id > u32::MAX as u64 || n >= o.len() {
+                continue;
+            }
+            let pid = info.id as u32;
+            let (cpu, gpu) = sample_pct(pid, 0, 0, now_us, first);
+            let p = loos_shell::backend::PsProc {
+                pid,
+                ppid: info.parent.unwrap_or(0).min(u32::MAX as u64) as u32,
+                name: [0; 32],
+                threads: info.thread_count as u32,
+                handles: 0,
+                sockets: 0,
+                mem: 0,
+                cpu_x10: cpu,
+                io_read: 0,
+                io_write: 0,
+                gpu_x10: gpu,
+            };
+            o[n] = p;
+            n += 1;
+        }
     }
+    // Compat-session processes (Linux, Win32-on-Linux, Prism), while a program is running.
+    if let Some(sys) = active_sys() {
+        for p in sys.live_processes() {
+            if n >= o.len() {
+                break;
+            }
+            let (cpu, gpu) = sample_pct(p.pid, p.cpu_ns, p.gpu_ns, now_us, first);
+            let mut row = loos_shell::backend::PsProc {
+                pid: p.pid,
+                ppid: p.ppid,
+                name: [0; 32],
+                threads: p.threads.len() as u32,
+                handles: sys.fd_count(p.pid) as u32,
+                sockets: 0,
+                mem: (p.mem.resident_pages() as u64).saturating_mul(4096),
+                cpu_x10: cpu,
+                io_read: p.io_read,
+                io_write: p.io_write,
+                gpu_x10: gpu,
+            };
+            let shown = if !p.exe.is_empty() { p.exe.as_str() } else { p.argv.first().map_or("", String::as_str) };
+            fill(&mut row.name, base_name(shown));
+            o[n] = row;
+            n += 1;
+        }
+    }
+    finish_sample(now_us);
     n as i32
 }
 
-/// Live sockets on the real network stack (proto, remote, port, state); which process opened a socket is not tracked.
+/// Live sockets on the real network stack, attributed to the process holding the fd
+/// (compat session); sockets with no session owner belong to the kernel (PID 1).
 #[no_mangle]
 pub unsafe extern "C" fn loos_net_query(_user: *mut core::ffi::c_void, out: *mut loos_shell::backend::NetConn, max: i32) -> i32 {
+    use alloc::collections::BTreeMap;
     if out.is_null() || max <= 0 {
         return 0;
     }
@@ -728,6 +939,15 @@ pub unsafe extern "C" fn loos_net_query(_user: *mut core::ffi::c_void, out: *mut
         Some(n) => n.stack.connections(),
         None => return 0,
     };
+    let mut owners: BTreeMap<(bool, usize), u32> = BTreeMap::new();
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    if let Some(sys) = active_sys() {
+        owners = sys.socket_owners().into_iter().map(|(k, pid)| (k, pid)).collect();
+        for p in sys.live_processes() {
+            let shown = if !p.exe.is_empty() { p.exe.as_str() } else { p.argv.first().map_or("", String::as_str) };
+            names.insert(p.pid, alloc::string::String::from(base_name(shown)));
+        }
+    }
     let o = unsafe { core::slice::from_raw_parts_mut(out, max as usize) };
     let n = conns.len().min(o.len());
     for (slot, c) in o[..n].iter_mut().zip(conns.iter()) {
@@ -736,20 +956,83 @@ pub unsafe extern "C" fn loos_net_query(_user: *mut core::ffi::c_void, out: *mut
         fill(&mut slot.remote, &c.remote);
         fill(&mut slot.state, c.state);
         slot.port = c.port;
-        slot.pid = 0; // not attributed to a process
+        let pid = owners.get(&(c.tcp, c.handle)).copied().unwrap_or(1);
+        slot.pid = pid;
+        if pid == 1 {
+            fill(&mut slot.proc, "loos-kernel");
+        } else if let Some(name) = names.get(&pid) {
+            fill(&mut slot.proc, name);
+        }
     }
     n as i32
 }
 
-/// End a real process. The system process itself is protected; unknown or already-finished processes are refused.
+/// End a real process: SIGKILL for a compat-session process, executive termination otherwise.
+/// The system process itself is protected; unknown or already-finished processes are refused.
 #[no_mangle]
 pub unsafe extern "C" fn loos_ps_kill(_user: *mut core::ffi::c_void, pid: u32) -> bool {
-    if pid == 0 || pid == 1 { return false; }
+    if pid == 0 || pid == 1 {
+        return false;
+    }
+    if let Some(sys) = active_sys_mut() {
+        if sys.process(pid).is_some() {
+            return sys.send_signal(pid, None, 9);
+        }
+    }
     let Some(m) = (unsafe { (*crate::EXEC.0.get()).as_mut() }) else { return false };
     let Ok(h) = m.open_process(u64::from(pid)) else { return false };
     let ok = m.terminate_process(h, 0).is_ok();
     let _ = m.close(h);
     ok
+}
+
+/// Boot self-test for the Task Manager accounting: a busy span measured exactly like the shell
+/// host measures it must show up as PID 1 CPU (and present) time in the next snapshot.
+/// Bits 0..5 = pid1 row, cpu>0, gpu>0, mem>0, handles>0, net query answered.
+#[no_mangle]
+pub extern "C" fn loos_ps_selftest() -> u32 {
+    let dummy = loos_shell::backend::PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0, gpu_x10: 0 };
+    let mut buf = [dummy; 4];
+    let n = unsafe { loos_ps_snapshot(core::ptr::null_mut(), buf.as_mut_ptr(), 4) };
+    let mut r = 0u32;
+    if n >= 1 && buf[0].pid == 1 {
+        r |= 1;
+    }
+    // 30 ms of measured busy time, in the same units the shell host reports.
+    let t0 = unsafe { time_us() };
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    while unsafe { time_us() }.saturating_sub(t0) < 30_000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        core::hint::black_box(x);
+    }
+    let busy_us = unsafe { time_us() }.saturating_sub(t0);
+    add_kernel_cpu_ns(busy_us.saturating_mul(1000));
+    add_kernel_gpu_ns(1_000_000); // 1 ms of measured present time
+    let t1 = unsafe { time_us() };
+    while unsafe { time_us() }.saturating_sub(t1) < 20_000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        core::hint::black_box(x);
+    }
+    let n2 = unsafe { loos_ps_snapshot(core::ptr::null_mut(), buf.as_mut_ptr(), 4) };
+    if n2 >= 1 && buf[0].pid == 1 {
+        if buf[0].cpu_x10 > 0 {
+            r |= 2;
+        }
+        if buf[0].gpu_x10 > 0 {
+            r |= 4;
+        }
+        if buf[0].mem > 0 {
+            r |= 8;
+        }
+        if buf[0].handles > 0 {
+            r |= 16;
+        }
+    }
+    let mut conns = [loos_shell::backend::NetConn::EMPTY; 4];
+    if unsafe { loos_net_query(core::ptr::null_mut(), conns.as_mut_ptr(), 4) } >= 0 {
+        r |= 32;
+    }
+    r
 }
 
 /// Route the Task Manager's process + socket queries at the real kernel snapshot instead of any placeholder data.

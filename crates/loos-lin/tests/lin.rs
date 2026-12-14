@@ -376,6 +376,57 @@ fn files_dirs_mmap_brk_and_misc_syscalls() {
 }
 
 #[test]
+fn dri_render_node_answers_mesa_probing_ioctls() {
+    let mut sys = new_sys();
+    let t = spawn_nop(&mut sys);
+    let dn = put(&mut sys, t, "/dev/dri/renderD128");
+    let fd = sc(&mut sys, t, 257, &[(-100i64) as u64, dn, 2]);
+    assert!(fd >= 3, "open /dev/dri/renderD128 -> {fd}");
+    // fstat: character device with rdev major 226, minor 128.
+    let stbuf = put(&mut sys, t, &"\0".repeat(144));
+    assert_eq!(sc(&mut sys, t, 5, &[fd as u64, stbuf]), 0);
+    let rdev = sys.process_mut(t).unwrap().mem.read_u64(stbuf + 40).unwrap();
+    assert_eq!(rdev, 128 | (226 << 8), "rdev should encode major 226, minor 128: {rdev}");
+    // DRM_IOCTL_VERSION fills version 2.4.0 and the LoOS name/desc/date strings.
+    let name_buf = put(&mut sys, t, &"\0".repeat(32));
+    let desc_buf = put(&mut sys, t, &"\0".repeat(64));
+    let date_buf = put(&mut sys, t, &"\0".repeat(16));
+    let ver = put(&mut sys, t, &"\0".repeat(56));
+    let m = sys.process_mut(t).unwrap();
+    m.mem.write_u32(ver + 12, 32).unwrap();
+    m.mem.write_u64(ver + 16, name_buf).unwrap();
+    m.mem.write_u32(ver + 24, 64).unwrap();
+    m.mem.write_u64(ver + 32, desc_buf).unwrap();
+    m.mem.write_u32(ver + 40, 16).unwrap();
+    m.mem.write_u64(ver + 48, date_buf).unwrap();
+    assert_eq!(sc(&mut sys, t, 16, &[fd as u64, 0xC038_6400, ver]), 0);
+    let m = sys.process_mut(t).unwrap();
+    assert_eq!(m.mem.read_u32(ver).unwrap(), 2);
+    assert_eq!(m.mem.read_u32(ver + 4).unwrap(), 4);
+    assert_eq!(m.mem.read_cstr(name_buf, 8).unwrap(), "LoOS");
+    // DRM_IOCTL_GET_CAP: TIMESTAMP_MONOTONIC (6) -> 1.
+    let cap = put(&mut sys, t, &"\0".repeat(16));
+    sys.process_mut(t).unwrap().mem.write_u64(cap, 6).unwrap();
+    assert_eq!(sc(&mut sys, t, 16, &[fd as u64, 0xC010_640C, cap]), 0);
+    assert_eq!(sys.process_mut(t).unwrap().mem.read_u64(cap + 8).unwrap(), 1);
+    // DRM_IOCTL_GET_MAGIC -> 1; an unimplemented GEM ioctl -> ENODEV.
+    let magic = put(&mut sys, t, &"\0".repeat(4));
+    assert_eq!(sc(&mut sys, t, 16, &[fd as u64, 0x8004_6407, magic]), 0);
+    assert_eq!(sys.process_mut(t).unwrap().mem.read_u32(magic).unwrap(), 1);
+    assert_eq!(sc(&mut sys, t, 16, &[fd as u64, 0xC008_640A, magic]), -19);
+    // Listing /dev/dri shows the synthesized nodes.
+    let dd = put(&mut sys, t, "/dev/dri");
+    let dfd = sc(&mut sys, t, 257, &[(-100i64) as u64, dd, 0]);
+    assert!(dfd >= 3, "open /dev/dri -> {dfd}");
+    let ents = put(&mut sys, t, &"\0".repeat(4096));
+    let n = sc(&mut sys, t, 217, &[dfd as u64, ents, 4096]);
+    assert!(n > 0, "getdents /dev/dri -> {n}");
+    let raw = sys.process_mut(t).unwrap().mem.read_vec(ents, n as usize).unwrap();
+    assert!(raw.windows(5).any(|w| w == b"card0"), "card0 listed");
+    assert!(raw.windows(10).any(|w| w == b"renderD128"), "renderD128 listed");
+}
+
+#[test]
 fn stack_grows_down_on_demand() {
     let mut sys = new_sys();
     let pid = spawn_nop(&mut sys);
@@ -1755,4 +1806,59 @@ fn memfd_mapped_separately_by_two_processes_stays_coherent() {
         assert_eq!(sys.process_mut(b).unwrap().mem.pte(mb + off).unwrap().0, pa, "page {off:#x}");
         assert_eq!(sys.process_mut(a).unwrap().mem.pte(m2 + off).unwrap().0, pa, "page {off:#x}");
     }
+}
+
+#[test]
+fn task_manager_counters_track_io_fds_and_socket_owners() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    // Regular-file I/O is counted per process; fds come and go with open/close.
+    let path = put(&mut sys, pid, "/tmp/tm-counters");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 66, 0o644]);
+    assert!(fd >= 3, "openat failed: {fd}");
+    assert_eq!(sys.fd_count(pid), 4, "stdin/out/err + the file");
+    let buf = put_bytes(&mut sys, pid, b"hello");
+    assert_eq!(sc(&mut sys, pid, 1, &[fd as u64, buf, 5]), 5);
+    assert_eq!(sys.process(pid).unwrap().io_write, 5);
+    assert_eq!(sc(&mut sys, pid, 8, &[fd as u64, 0, 0]), 0, "lseek to start");
+    let rb = put(&mut sys, pid, &"\0".repeat(8));
+    assert_eq!(sc(&mut sys, pid, 0, &[fd as u64, rb, 5]), 5);
+    assert_eq!(sys.process(pid).unwrap().io_read, 5);
+    assert_eq!(sc(&mut sys, pid, 3, &[fd as u64]), 0);
+    assert_eq!(sys.fd_count(pid), 3);
+    assert_eq!(sys.process(pid).unwrap().io_write, 5, "counters survive close");
+    // Socket ownership on the real stack: a bound UDP socket is attributed to its process,
+    // and network traffic does not count as disk I/O. (Loopback TCP pairs are emulated
+    // in-process by LinSystem and never reach the stack, so they own no stack handle.)
+    struct TestNet(loos_net::stack::Stack);
+    impl LinNet for TestNet {
+        fn stack(&mut self) -> Option<&mut loos_net::stack::Stack> {
+            Some(&mut self.0)
+        }
+        fn pump(&mut self, _now_ms: u64) {}
+        fn dns_server(&self) -> Option<[u8; 4]> {
+            None
+        }
+    }
+    sys.attach_net(TestNet(loos_net::stack::Stack::new()));
+    let srv_sa = put_bytes(&mut sys, pid, &sockaddr_in(18080));
+    let us = sc(&mut sys, pid, 41, &[2, 2, 0]) as u64;
+    assert!(us >= 3, "udp socket failed: {us}");
+    assert_eq!(sc(&mut sys, pid, 49, &[us, srv_sa, 16]), 0, "bind");
+    let owners = sys.socket_owners();
+    assert!(owners.values().any(|&o| o == pid), "udp socket owned by pid {pid}: {owners:?}");
+    assert!(owners.keys().all(|&(tcp, _)| !tcp), "udp handle keyed as udp: {owners:?}");
+    assert_eq!(sys.sock_owner(1), Some(pid), "first created socket is this one");
+    let cli = spawn_nop(&mut sys);
+    let csa = put_bytes(&mut sys, cli, &sockaddr_in(18081));
+    let c = sc(&mut sys, cli, 41, &[2, 2, 0]) as u64;
+    assert!(c >= 3, "client udp socket failed: {c}");
+    assert_eq!(sc(&mut sys, cli, 49, &[c, csa, 16]), 0, "client bind");
+    let owners = sys.socket_owners();
+    assert!(owners.values().any(|&o| o == cli), "client udp owned by {cli}: {owners:?}");
+    let m = put(&mut sys, cli, "hello");
+    let dst = put_bytes(&mut sys, cli, &sockaddr_in(18080));
+    assert_eq!(sc(&mut sys, cli, 44, &[c, m, 5, 0, dst, 16]), 5, "sendto");
+    assert_eq!(sys.process(cli).unwrap().io_write, 0, "network bytes are not disk writes");
+    assert_eq!(sys.process(cli).unwrap().io_read, 0);
 }

@@ -1,0 +1,7 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D img;
+void main() {
+    imageStore(img, ivec2(0, 0), vec4(0, 1, 0, 1));
+    imageStore(img, ivec2(1, 0), vec4(1, 0, 0, 1));
+}

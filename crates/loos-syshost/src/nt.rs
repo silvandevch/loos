@@ -1,0 +1,1386 @@
+//! The LoOS NT host: the slice of `ntoskrnl.exe` a driver actually talks to
+//! on day one — device/driver objects, IRPs, pool, symlinks — implemented
+//! against LoOS device classes instead of Windows internals.
+//!
+//! Struct layouts here match the documented x64 NT offsets for the fields
+//! the host subset touches (`MajorFunction` at `DRIVER_OBJECT+0x38`,
+//! `DeviceExtension` at `DEVICE_OBJECT+0x40`, `IoStatus` at `IRP+0x30`,
+//! `SystemBuffer` at `IRP+0x18`, IO_STACK_LOCATION parameters at `+0x08`).
+//! Fields outside the subset are zero — drivers that read them directly
+//! rather than through imports get zeros today, and the assessment
+//! (`crate::pe::assess`) says so via their missing imports.
+
+use crate::dxgk::DxgkState;
+use crate::load;
+use crate::ndis::NdisState;
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::ffi::{c_char, c_void};
+use core::ptr;
+
+// NTSTATUS codes (u32; the high bit is the error bit).
+pub const STATUS_SUCCESS: u32 = 0x0000_0000;
+pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+pub const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xC000_0010;
+pub const STATUS_NO_MEMORY: u32 = 0xC000_0017;
+pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
+
+/// IRP offsets (real x64 layout, verified against the DDK headers:
+/// AssociatedIrp.SystemBuffer@0x18, IoStatus.Status@0x30,
+/// IoStatus.Information@0x38, Tail.Overlay.CurrentStackLocation@0xB8).
+pub const IRP_SYSTEM_BUFFER_OFF: usize = 0x18;
+pub const IRP_IO_STATUS_OFF: usize = 0x30;
+pub const IRP_INFORMATION_OFF: usize = 0x38;
+/// Tail.Overlay.CurrentStackLocation — where the host stores the current
+/// IO_STACK_LOCATION pointer (real drivers read it here directly).
+pub const IRP_STACK_PTR_OFF: usize = 0xB8;
+/// Size of a host IRP allocation (real sizeof(IRP) is 208; round up).
+pub const IRP_BYTES: usize = 0xE0;
+
+/// `UNICODE_STRING` (subset fields at their real offsets).
+#[repr(C)]
+#[derive(Debug)]
+pub struct UnicodeString {
+    pub len: u16,
+    pub max_len: u16,
+    pub buffer: *mut u16,
+}
+
+impl UnicodeString {
+    /// A UNICODE_STRING over guest-writable UTF-16 chosen by the caller.
+    pub const fn empty() -> Self {
+        UnicodeString { len: 0, max_len: 0, buffer: ptr::null_mut() }
+    }
+}
+
+/// Read a `PUNICODE_STRING` into a Rust string (lossy: surrogates → U+FFFD).
+/// Field reads are unaligned-tolerant: a guest struct is not obliged to be
+/// perfectly aligned.
+pub fn unicode_to_string(us: *const UnicodeString) -> String {
+    if us.is_null() {
+        return String::new();
+    }
+    // SAFETY: guest contract: us points at a valid UNICODE_STRING.
+    let (len, buffer) = unsafe {
+        (
+            ptr::read_unaligned(us.cast::<u16>()),
+            ptr::read_unaligned(us.cast::<u8>().add(core::mem::offset_of!(UnicodeString, buffer)) as *const *mut u16),
+        )
+    };
+    if buffer.is_null() || len == 0 {
+        return String::new();
+    }
+    let n = (len / 2) as usize;
+    // SAFETY: buffer holds len/2 UTF-16 units per contract.
+    let units = unsafe { core::slice::from_raw_parts(buffer, n.min(1024)) };
+    String::from_utf16_lossy(units)
+}
+
+/// `DRIVER_EXTENSION` (real layout: DriverObject@0, AddDevice@8,
+/// Count@16, ServiceKeyName@24). PnP drivers register `AddDevice` here.
+#[repr(C)]
+pub struct DriverExtension {
+    pub driver_object: *mut DriverObject,
+    pub add_device: *mut c_void,
+    pub count: u32,
+    _pad: u32,
+    pub service_key_name: UnicodeString,
+}
+
+/// `DRIVER_OBJECT` subset — `MajorFunction` sits at offset `0x38`, exactly
+/// as on Windows x64 (28 dispatch slots, then `DriverUnload` at `0x118`).
+#[repr(C)]
+pub struct DriverObject {
+    pub ty: u16,
+    pub size: u16,
+    pub device_object: *mut DeviceObject,
+    pub flags: u32,
+    _pad1: u32,
+    pub driver_start: *mut c_void,
+    pub driver_size: u32,
+    _pad2: u32,
+    pub driver_section: *mut c_void,
+    pub driver_extension: *mut c_void,
+    pub major_function: [*mut c_void; 28],
+    pub driver_unload: *mut c_void,
+}
+
+impl DriverObject {
+    fn new() -> Self {
+        DriverObject {
+            ty: 4, // IO_TYPE_DRIVER
+            size: core::mem::size_of::<DriverObject>() as u16,
+            device_object: ptr::null_mut(),
+            flags: 0,
+            _pad1: 0,
+            driver_start: ptr::null_mut(),
+            driver_size: 0,
+            _pad2: 0,
+            driver_section: ptr::null_mut(),
+            driver_extension: ptr::null_mut(),
+            major_function: [default_dispatch as *const () as *mut c_void; 28],
+            driver_unload: ptr::null_mut(),
+        }
+    }
+}
+
+/// `DEVICE_OBJECT` subset — `DeviceExtension` at `0x40`, `DeviceType` at
+/// `0x48`, as on Windows x64.
+#[repr(C)]
+pub struct DeviceObject {
+    pub ty: u16,
+    pub size: u16,
+    pub reference_count: u32,
+    pub driver_object: *mut DriverObject,
+    pub next_device: *mut DeviceObject,
+    pub attached_device: *mut DeviceObject,
+    pub current_irp: *mut c_void,
+    pub timer: *mut c_void,
+    pub flags: u32,
+    pub characteristics: u32,
+    pub vpb: *mut c_void,
+    pub device_extension: *mut c_void,
+    pub device_type: u32,
+    pub stack_size: u8,
+    _tail: [u8; 0xF8],
+}
+
+impl DeviceObject {
+    fn new(driver: *mut DriverObject, ext: *mut c_void, device_type: u32, characteristics: u32) -> Self {
+        DeviceObject {
+            ty: 3, // IO_TYPE_DEVICE
+            size: core::mem::size_of::<DeviceObject>() as u16,
+            reference_count: 1,
+            driver_object: driver,
+            next_device: ptr::null_mut(),
+            attached_device: ptr::null_mut(),
+            current_irp: ptr::null_mut(),
+            timer: ptr::null_mut(),
+            flags: 0,
+            characteristics,
+            vpb: ptr::null_mut(),
+            device_extension: ext,
+            device_type,
+            stack_size: 1,
+            _tail: [0; 0xF8],
+        }
+    }
+}
+
+/// IO_STACK_LOCATION (real x64 layout, 72 bytes: parameters at `+0x08`,
+/// `FileObject@0x30`, `CompletionRoutine@0x38`, `Context@0x40`).
+#[repr(C)]
+pub struct IoStackLocation {
+    pub major: u8,
+    pub minor: u8,
+    pub flags: u8,
+    pub control: u8,
+    _pad0: u32,
+    pub output_len: u64,
+    pub input_len: u64,
+    pub ioctl_code: u32,
+    _pad1: u32,
+    pub type3_input: *mut c_void,
+    _params_tail: [u8; 8],
+    pub file_object: *mut c_void,
+    pub completion_routine: *mut c_void,
+    pub context: *mut c_void,
+}
+
+impl IoStackLocation {
+    fn new() -> Self {
+        IoStackLocation {
+            major: 0,
+            minor: 0,
+            flags: 0,
+            control: 0,
+            _pad0: 0,
+            output_len: 0,
+            input_len: 0,
+            ioctl_code: 0,
+            _pad1: 0,
+            type3_input: ptr::null_mut(),
+            _params_tail: [0; 8],
+            file_object: ptr::null_mut(),
+            completion_routine: ptr::null_mut(),
+            context: ptr::null_mut(),
+        }
+    }
+}
+
+/// `MDL` subset (NDIS buffer chains walk these).
+#[repr(C)]
+pub struct Mdl {
+    pub next: *mut Mdl,
+    pub size: u16,
+    pub mdl_flags: u16,
+    pub process: *mut c_void,
+    pub mapped_system_va: *mut u8,
+    pub start_va: *mut u8,
+    pub byte_count: u32,
+    pub byte_offset: u32,
+}
+
+impl Mdl {
+    pub fn new(buf: *mut u8, len: usize) -> Self {
+        Mdl { next: ptr::null_mut(), size: core::mem::size_of::<Mdl>() as u16, mdl_flags: 0, process: ptr::null_mut(), mapped_system_va: buf, start_va: buf, byte_count: len as u32, byte_offset: 0 }
+    }
+}
+
+struct DeviceRec {
+    name: String,
+    obj: Box<DeviceObject>,
+    deleted: bool,
+}
+
+struct IrpRec {
+    irp: *mut u8,
+    stack: Box<IoStackLocation>,
+    buffer: *mut u8,
+    buffer_len: usize,
+    completed: bool,
+}
+
+struct MmioRec {
+    phys: u64,
+    size: usize,
+    ptr: *mut u8,
+}
+
+/// A connected guest interrupt (IoConnectInterrupt).
+#[derive(Debug, Clone)]
+pub struct IrqRec {
+    pub vector: u32,
+    pub routine: u64,
+    pub service_context: u64,
+    pub interrupt_object: u64,
+}
+
+/// `CM_PARTIAL_RESOURCE_LIST` (real layout: Version@0, Revision@2,
+/// Count@4, descriptors@8; descriptor: Type@0, ShareDisposition@1,
+/// Flags@2, Memory{Start@8, Length@16} / Interrupt{Level@8, Vector@12}).
+pub mod cm_resource {
+    pub const TYPE_INTERRUPT: u8 = 2;
+    pub const TYPE_MEMORY: u8 = 3;
+    pub const DESCRIPTOR_SIZE: usize = 24;
+}
+
+/// Snapshot of a host IRP's delivery parameters.
+pub(crate) struct IrpInfo {
+    pub buffer: *mut u8,
+    pub input_len: usize,
+    pub output_len: usize,
+    pub ioctl_code: u32,
+}
+
+/// The host: one loaded driver's world (objects, pool, IRPs, logs) plus
+/// the NDIS/DXGK bridge state. Tests own one per driver load.
+pub struct NtHost {
+    pub log: Vec<String>,
+    driver_object: Box<DriverObject>,
+    driver_extension: Box<DriverExtension>,
+    devices: Vec<DeviceRec>,
+    links: Vec<(String, String)>,
+    allocs: Vec<(*mut u8, usize)>,
+    irps: Vec<IrpRec>,
+    buffers: Vec<(*mut u8, usize)>,
+    pub unresolved_calls: Vec<String>,
+    pub bugcheck: Option<u32>,
+    pub ndis: NdisState,
+    pub dxgk: DxgkState,
+    pub kmdf: crate::kmdf::KmdfState,
+    mmio: Vec<MmioRec>,
+    pub irqs: Vec<IrqRec>,
+}
+
+impl Default for NtHost {
+    fn default() -> Self {
+        NtHost::new()
+    }
+}
+
+impl NtHost {
+    /// A fresh host with an empty DRIVER_OBJECT.
+    pub fn new() -> Self {
+        let mut drv = Box::new(DriverObject::new());
+        let mut ext = Box::new(DriverExtension { driver_object: ptr::null_mut(), add_device: ptr::null_mut(), count: 0, _pad: 0, service_key_name: UnicodeString::empty() });
+        drv.driver_extension = &*ext as *const DriverExtension as *mut c_void;
+        ext.driver_object = &*drv as *const DriverObject as *mut DriverObject;
+        NtHost {
+            log: Vec::new(),
+            driver_object: drv,
+            driver_extension: ext,
+            devices: Vec::new(),
+            links: Vec::new(),
+            allocs: Vec::new(),
+            irps: Vec::new(),
+            buffers: Vec::new(),
+            unresolved_calls: Vec::new(),
+            bugcheck: None,
+            ndis: NdisState::default(),
+            dxgk: DxgkState::default(),
+            kmdf: crate::kmdf::KmdfState::default(),
+            mmio: Vec::new(),
+            irqs: Vec::new(),
+        }
+    }
+
+    /// The driver object `DriverEntry` will receive.
+    pub fn driver_object(&mut self) -> *mut DriverObject {
+        Box::as_mut(&mut self.driver_object)
+    }
+
+    /// Note the image a driver object was loaded from.
+    pub fn set_image(&mut self, base: *mut c_void, size: u32) {
+        self.driver_object.driver_start = base;
+        self.driver_object.driver_size = size;
+    }
+
+    fn pool_alloc(&mut self, size: usize) -> *mut u8 {
+        let size = size.max(1);
+        let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+        // SAFETY: layout is valid; failure handled below.
+        let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if p.is_null() {
+            return ptr::null_mut();
+        }
+        self.allocs.push((p, size));
+        p
+    }
+
+    pub(crate) fn pool_free(&mut self, p: *mut u8) {
+        if let Some(i) = self.allocs.iter().position(|(a, _)| *a == p) {
+            let (_, size) = self.allocs.remove(i);
+            let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+            // SAFETY: p came from pool_alloc with this layout.
+            unsafe { alloc::alloc::dealloc(p, layout) };
+        }
+    }
+
+    fn buffer_alloc(&mut self, size: usize) -> *mut u8 {
+        let size = size.max(1);
+        let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+        let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if !p.is_null() {
+            self.buffers.push((p, size));
+        }
+        p
+    }
+
+    fn buffer_free(&mut self, p: *mut u8) {
+        if let Some(i) = self.buffers.iter().position(|(a, _)| *a == p) {
+            let (_, size) = self.buffers.remove(i);
+            let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+            unsafe { alloc::alloc::dealloc(p, layout) };
+        }
+    }
+
+    fn find_device(&self, name: &str) -> Option<*mut DeviceObject> {
+        // \DosDevices\X resolves through the symlink table first.
+        let target = self.links.iter().find(|(l, _)| l == name).map(|(_, t)| t.clone());
+        let want = target.as_deref().unwrap_or(name);
+        self.devices.iter().find(|d| !d.deleted && d.name == want).map(|d| d.obj.as_ref() as *const DeviceObject as *mut DeviceObject)
+    }
+
+    /// Names of live devices (for logs/tests).
+    pub fn device_names(&self) -> Vec<&str> {
+        self.devices.iter().filter(|d| !d.deleted).map(|d| d.name.as_str()).collect()
+    }
+
+    fn new_irp(&mut self, major: u8, buffer_len: usize) -> *mut u8 {
+        let irp = self.buffer_alloc(IRP_BYTES);
+        let buf = if buffer_len > 0 { self.buffer_alloc(buffer_len) } else { ptr::null_mut() };
+        let mut stack = Box::new(IoStackLocation::new());
+        stack.major = major;
+        // SAFETY: irp is a fresh zeroed IRP_BYTES allocation.
+        unsafe {
+            ptr::write_unaligned(irp.add(IRP_SYSTEM_BUFFER_OFF) as *mut *mut u8, buf);
+            ptr::write_unaligned(irp.add(IRP_STACK_PTR_OFF) as *mut *mut IoStackLocation, stack.as_mut() as *mut IoStackLocation);
+        }
+        self.irps.push(IrpRec { irp, stack, buffer: buf, buffer_len, completed: false });
+        irp
+    }
+
+    fn free_irp(&mut self, irp: *mut u8) {
+        if let Some(i) = self.irps.iter().position(|r| r.irp == irp) {
+            let rec = self.irps.remove(i);
+            if !rec.buffer.is_null() {
+                self.buffer_free(rec.buffer);
+            }
+            self.buffer_free(rec.irp);
+        }
+    }
+
+    fn irp_complete(&mut self, irp: *mut u8) {
+        if let Some(rec) = self.irps.iter_mut().find(|r| r.irp == irp) {
+            rec.completed = true;
+        }
+    }
+
+    /// Open a device by `\Device\…` or `\DosDevices\…` name, delivering an
+    /// IRP_MJ_CREATE dispatch first (like a real CreateFile).
+    pub fn open_device(&mut self, name: &str) -> Result<*mut DeviceObject, u32> {
+        let Some(dev) = self.find_device(name) else { return Err(STATUS_OBJECT_NAME_NOT_FOUND) };
+        let irp = self.new_irp(0, 0);
+        let dispatch = self.driver_object.major_function[0] as usize;
+        let status = if dispatch == default_dispatch_addr() {
+            default_dispatch(dev, irp)
+        } else {
+            let prev = set_current(self);
+            let s = load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+            s
+        };
+        let final_status = self.irp_status(irp, status);
+        self.free_irp(irp);
+        if final_status >> 31 != 0 {
+            return Err(final_status);
+        }
+        Ok(dev)
+    }
+
+    fn irp_status(&self, irp: *mut u8, fallback: u32) -> u32 {
+        // SAFETY: irp is a host IRP of IRP_BYTES.
+        let st = unsafe { ptr::read_unaligned(irp.add(IRP_IO_STATUS_OFF) as *const u32) };
+        if st == 0 && fallback != 0 {
+            fallback
+        } else {
+            st
+        }
+    }
+
+    /// Send a METHOD_BUFFERED device-control request: input and output share
+    /// one buffer, exactly as a buffered IOCTL on Windows.
+    /// Returns `(NTSTATUS, bytes written into `out`)`.
+    pub fn device_control(&mut self, name: &str, code: u32, input: &[u8], out: &mut [u8]) -> (u32, usize) {
+        let Some(dev) = self.find_device(name) else { return (STATUS_OBJECT_NAME_NOT_FOUND, 0) };
+        let buf_len = input.len().max(out.len());
+        let irp = self.new_irp(14, buf_len);
+        let sysbuf = self.irp_buffer(irp);
+        if !sysbuf.is_null() && !input.is_empty() {
+            // SAFETY: sysbuf holds buf_len >= input.len() bytes.
+            unsafe { ptr::copy_nonoverlapping(input.as_ptr(), sysbuf, input.len()) };
+        }
+        {
+            let stack = self.irp_stack(irp);
+            if !stack.is_null() {
+                // SAFETY: stack is the IRP's host IO_STACK_LOCATION.
+                unsafe {
+                    (*stack).major = 14;
+                    (*stack).ioctl_code = code;
+                    (*stack).input_len = input.len() as u64;
+                    (*stack).output_len = out.len() as u64;
+                }
+            }
+        }
+        // KMDF devices deliver IRPs to their queue callback instead of a
+        // raw MajorFunction dispatch (the framework owns the IRP there).
+        if let Some(kmdf_status) = self.kmdf_deliver_ioctl(dev, irp, code) {
+            let final_status = self.irp_status(irp, kmdf_status);
+            // SAFETY: irp Information field per contract.
+            let info = unsafe { ptr::read_unaligned(irp.add(IRP_INFORMATION_OFF) as *const usize) };
+            let n = info.min(out.len());
+            if !sysbuf.is_null() && n > 0 {
+                // SAFETY: sysbuf holds buf_len >= n bytes.
+                unsafe { ptr::copy_nonoverlapping(sysbuf, out.as_mut_ptr(), n) };
+            }
+            self.free_irp(irp);
+            return (final_status, n);
+        }
+        let dispatch = self.driver_object.major_function[14] as usize;
+        let status = if dispatch == default_dispatch_addr() {
+            default_dispatch(dev, irp)
+        } else {
+            let prev = set_current(self);
+            let s = load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+            s
+        };
+        let final_status = self.irp_status(irp, status);
+        // SAFETY: irp Information field per contract.
+        let info = unsafe { ptr::read_unaligned(irp.add(IRP_INFORMATION_OFF) as *const usize) };
+        let n = info.min(out.len());
+        if !sysbuf.is_null() && n > 0 {
+            // SAFETY: sysbuf holds buf_len >= n bytes.
+            unsafe { ptr::copy_nonoverlapping(sysbuf, out.as_mut_ptr(), n) };
+        }
+        self.free_irp(irp);
+        (final_status, n)
+    }
+
+    /// PnP add: create a PDO named `pdo_name`, then call the guest's
+    /// `DriverExtension->AddDevice(driver_object, pdo)` like the PnP manager.
+    /// Returns the PDO object the guest FDO attaches to.
+    pub fn pnp_add_device(&mut self, pdo_name: &str) -> Result<*mut DeviceObject, u32> {
+        let add_device = self.driver_extension.add_device as usize;
+        if add_device == 0 {
+            return Err(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let drv = self.driver_object();
+        let (status, pdo) = self.create_device_internal(drv, pdo_name, 0, 0x22, 0);
+        if status != 0 {
+            return Err(status);
+        }
+        let prev = set_current(self);
+        let status = load::call_guest2(add_device as u64, drv as u64, pdo as u64);
+        set_current(prev);
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(pdo)
+    }
+
+    /// Deliver a PnP START_DEVICE IRP (major 27, minor 0) to the FDO's
+    /// dispatch, completing it with the guest's status when unhandled.
+    pub fn pnp_start_device(&mut self, fdo_name: &str) -> u32 {
+        self.pnp_deliver(fdo_name, 0)
+    }
+
+    /// Deliver an IRP_MN_REMOVE_DEVICE IRP (major 27, minor 2): a well
+    /// behaved guest detaches (`IoDetachDevice`), disconnects interrupts,
+    /// deletes its FDO (`IoDeleteDevice`), and completes the IRP.
+    pub fn pnp_remove_device(&mut self, fdo_name: &str) -> u32 {
+        self.pnp_deliver(fdo_name, 2)
+    }
+
+    fn pnp_deliver(&mut self, fdo_name: &str, minor: u8) -> u32 {
+        let Some(dev) = self.find_device(fdo_name) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+        let irp = self.new_irp(27, 0);
+        {
+            let stack = self.irp_stack(irp);
+            if !stack.is_null() {
+                // SAFETY: host IO_STACK_LOCATION.
+                unsafe {
+                    (*stack).major = 27;
+                    (*stack).minor = minor;
+                }
+            }
+        }
+        let dispatch = self.driver_object.major_function[27] as usize;
+        let status = if dispatch == default_dispatch_addr() {
+            default_dispatch(dev, irp)
+        } else {
+            let prev = set_current(self);
+            let s = load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+            s
+        };
+        let final_status = self.irp_status(irp, status);
+        self.free_irp(irp);
+        final_status
+    }
+
+    /// Build a `CM_PARTIAL_RESOURCE_LIST` (memory BAR + interrupt) in pool
+    /// memory for START_DEVICE / PrepareHardware delivery.
+    pub fn build_resource_list(&mut self, mem_phys: u64, mem_len: u32, irq_vector: u32, irq_level: u32) -> *mut u8 {
+        let list = self.pool_alloc(8 + 2 * cm_resource::DESCRIPTOR_SIZE);
+        if list.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: list is fresh pool memory of the computed size.
+        unsafe {
+            ptr::write_unaligned(list as *mut u16, 1u16); // Version
+            ptr::write_unaligned(list.add(2) as *mut u16, 1u16); // Revision
+            ptr::write_unaligned(list.add(4) as *mut u32, 2u32); // Count
+            // Memory descriptor @8
+            *list.add(8) = cm_resource::TYPE_MEMORY;
+            ptr::write_unaligned(list.add(16) as *mut u64, mem_phys); // Start @8+8
+            ptr::write_unaligned(list.add(24) as *mut u32, mem_len); // Length @8+16
+            // Interrupt descriptor @8+24=32
+            *list.add(32) = cm_resource::TYPE_INTERRUPT;
+            ptr::write_unaligned(list.add(40) as *mut u32, irq_level); // Level @32+8
+            ptr::write_unaligned(list.add(44) as *mut u32, irq_vector); // Vector @32+12
+        }
+        list
+    }
+
+    /// Deliver START_DEVICE with a resource list (memory + interrupt):
+    /// Parameters.StartDevice.AllocatedResources @stack+8,
+    /// AllocatedResourcesTranslated @stack+16 (union overlay).
+    pub fn pnp_start_device_with_resources(&mut self, fdo_name: &str, mem_phys: u64, mem_len: u32, irq_vector: u32, irq_level: u32) -> u32 {
+        let raw = self.build_resource_list(mem_phys, mem_len, irq_vector, irq_level);
+        let translated = self.build_resource_list(mem_phys, mem_len, irq_vector, irq_level);
+        if raw.is_null() || translated.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        let Some(dev) = self.find_device(fdo_name) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+        let irp = self.new_irp(27, 0);
+        {
+            let stack = self.irp_stack(irp);
+            if !stack.is_null() {
+                // SAFETY: host IO_STACK_LOCATION; union overlays at +8/+16.
+                unsafe {
+                    (*stack).major = 27;
+                    (*stack).minor = 0;
+                    ptr::write_unaligned((stack as *mut u8).add(8) as *mut u64, raw as u64);
+                    ptr::write_unaligned((stack as *mut u8).add(16) as *mut u64, translated as u64);
+                }
+            }
+        }
+        let dispatch = self.driver_object.major_function[27] as usize;
+        let status = if dispatch == default_dispatch_addr() {
+            default_dispatch(dev, irp)
+        } else {
+            let prev = set_current(self);
+            let s = load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+            s
+        };
+        let final_status = self.irp_status(irp, status);
+        self.free_irp(irp);
+        self.pool_free(raw);
+        self.pool_free(translated);
+        final_status
+    }
+
+    /// Raise a connected interrupt: call every guest ISR registered for
+    /// `vector` until one returns TRUE (handled). Returns handlers invoked.
+    pub fn trigger_interrupt(&mut self, vector: u32) -> usize {
+        let handlers: Vec<IrqRec> = self.irqs.iter().filter(|r| r.vector == vector).cloned().collect();
+        let mut invoked = 0;
+        for rec in &handlers {
+            let prev = set_current(self);
+            let handled = load::call_guest2(rec.routine, rec.interrupt_object, rec.service_context);
+            set_current(prev);
+            invoked += 1;
+            if handled & 0xff != 0 {
+                break;
+            }
+        }
+        invoked
+    }
+
+    /// Pre-create an MMIO aperture at `phys` (test/boot API: poke device
+    /// registers before the guest maps them with MmMapIoSpace).
+    pub fn mmio_pre_map(&mut self, phys: u64, size: usize) -> *mut u8 {
+        if let Some(rec) = self.mmio.iter().find(|r| r.phys == phys) {
+            return rec.ptr;
+        }
+        let ptr = self.pool_alloc(size.max(1));
+        if !ptr.is_null() {
+            self.mmio.push(MmioRec { phys, size, ptr });
+        }
+        ptr
+    }
+
+    /// Write bytes into an MMIO aperture by physical address.
+    pub fn mmio_write(&mut self, phys: u64, data: &[u8]) -> bool {
+        let Some(rec) = self.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) else { return false };
+        let off = (phys - rec.phys) as usize;
+        let n = data.len().min(rec.size - off);
+        // SAFETY: rec.ptr is a live mapping.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), rec.ptr.add(off), n) };
+        true
+    }
+
+    fn irp_buffer(&self, irp: *mut u8) -> *mut u8 {
+        // SAFETY: host IRP.
+        unsafe { ptr::read_unaligned(irp.add(IRP_SYSTEM_BUFFER_OFF) as *const *mut u8) }
+    }
+
+    fn irp_stack(&self, irp: *mut u8) -> *mut IoStackLocation {
+        // SAFETY: host IRP.
+        unsafe { ptr::read_unaligned(irp.add(IRP_STACK_PTR_OFF) as *const *mut IoStackLocation) }
+    }
+
+    /// Whether the host's current IRP (set around a dispatch) has a stack.
+    pub fn log_line(&mut self, line: String) {
+        self.log.push(line);
+    }
+
+    /// Record an MMIO mapping made through the pool (NDIS MmMapIoSpace).
+    pub(crate) fn mmio_push(&mut self, phys: u64, size: usize, ptr: *mut u8) {
+        self.mmio.push(MmioRec { phys, size, ptr });
+    }
+
+    /// Drop an MMIO mapping by virtual address.
+    pub(crate) fn mmio_unmap(&mut self, va: *mut u8) {
+        if let Some(i) = self.mmio.iter().position(|r| r.ptr == va) {
+            self.mmio.remove(i);
+            self.pool_free(va);
+        }
+    }
+
+    /// Read bytes from an `MmMapIoSpace` mapping by physical address
+    /// (host tests and bridges inspect apertures through this).
+    pub fn mmio_read(&self, phys: u64, out: &mut [u8]) -> bool {
+        let Some(rec) = self.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) else { return false };
+        let off = (phys - rec.phys) as usize;
+        let n = out.len().min(rec.size - off);
+        // SAFETY: rec.ptr is a live mapping of rec.size bytes.
+        unsafe { ptr::copy_nonoverlapping(rec.ptr.add(off), out.as_mut_ptr(), n) };
+        true
+    }
+
+    /// Pool allocation for the loader (registry path strings etc.).
+    pub fn loader_alloc(&mut self, size: usize) -> *mut u8 {
+        self.pool_alloc(size)
+    }
+
+    /// Free a loader/pool allocation made through `loader_alloc`.
+    pub fn loader_dealloc(&mut self, p: *mut u8) {
+        self.pool_free(p);
+    }
+
+    /// Create a device object (shared by `IoCreateDevice` and KMDF).
+    pub(crate) fn create_device_internal(&mut self, driver: *mut DriverObject, name: &str, ext_size: u32, device_type: u32, characteristics: u32) -> (u32, *mut DeviceObject) {
+        if !name.is_empty() && self.devices.iter().any(|d| !d.deleted && d.name == name) {
+            return (STATUS_OBJECT_NAME_COLLISION, ptr::null_mut());
+        }
+        let ext = if ext_size > 0 { self.pool_alloc(ext_size as usize) } else { ptr::null_mut() };
+        let mut obj = Box::new(DeviceObject::new(driver, ext as *mut c_void, device_type, characteristics));
+        obj.stack_size = 1;
+        let obj_ptr = obj.as_mut() as *mut DeviceObject;
+        // Append to the driver object's device list (via next_device).
+        unsafe {
+            if (*driver).device_object.is_null() {
+                (*driver).device_object = obj_ptr;
+            } else {
+                let mut tail = (*driver).device_object;
+                while !(*tail).next_device.is_null() {
+                    tail = (*tail).next_device;
+                }
+                (*tail).next_device = obj_ptr;
+            }
+        }
+        self.devices.push(DeviceRec { name: name.to_string(), obj, deleted: false });
+        (STATUS_SUCCESS, obj_ptr)
+    }
+
+    /// Create a symbolic link (shared by `IoCreateSymbolicLink` and KMDF).
+    pub(crate) fn create_symbolic_link(&mut self, link: &str, target: &str) -> u32 {
+        if self.links.iter().any(|(l, _)| l == link) {
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        self.links.push((link.to_string(), target.to_string()));
+        STATUS_SUCCESS
+    }
+
+    /// Delete a device by object pointer (shared by `IoDeleteDevice`/KMDF).
+    pub(crate) fn delete_device_internal(&mut self, obj: *mut DeviceObject) {
+        if let Some(rec) = self.devices.iter_mut().find(|d| d.obj.as_ref() as *const DeviceObject == obj) {
+            rec.deleted = true;
+        }
+    }
+
+    /// Mark a host IRP completed (KMDF request completion).
+    pub(crate) fn irp_complete_pub(&mut self, irp: *mut u8) {
+        self.irp_complete(irp);
+    }
+
+    /// Snapshot of a host IRP's delivery parameters (KMDF retrieve APIs).
+    pub(crate) fn irp_rec_pub(&self, irp: *mut u8) -> Option<IrpInfo> {
+        let rec = self.irps.iter().find(|r| r.irp == irp)?;
+        Some(IrpInfo { buffer: rec.buffer, input_len: rec.stack.input_len as usize, output_len: rec.stack.output_len as usize, ioctl_code: rec.stack.ioctl_code })
+    }
+}
+
+impl Drop for NtHost {
+    fn drop(&mut self) {
+        for (p, size) in self.allocs.drain(..) {
+            let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+            // SAFETY: tracked pool allocations.
+            unsafe { alloc::alloc::dealloc(p, layout) };
+        }
+        for (p, size) in self.buffers.drain(..) {
+            let layout = alloc::alloc::Layout::from_size_align(size, 16).unwrap();
+            unsafe { alloc::alloc::dealloc(p, layout) };
+        }
+    }
+}
+
+/// The host the guest is currently executing against (import thunks land
+/// here). Host: thread-local (parallel tests stay isolated). Kernel: a
+/// single BSP-owned slot, like the sound card state in kffi.
+#[cfg(not(target_os = "none"))]
+thread_local! {
+    pub static CURRENT: RefCell<*mut NtHost> = const { RefCell::<*mut NtHost>::new(ptr::null_mut()) };
+}
+
+#[cfg(target_os = "none")]
+struct CurrentSlot(core::cell::UnsafeCell<*mut NtHost>);
+
+// SAFETY: only touched from the BSP main loop / driver calls.
+#[cfg(target_os = "none")]
+unsafe impl Sync for CurrentSlot {}
+#[cfg(target_os = "none")]
+static CURRENT_KERNEL: CurrentSlot = CurrentSlot(core::cell::UnsafeCell::new(ptr::null_mut()));
+
+/// Run `f` against the current host, if a guest call is in flight.
+pub fn with_host<R>(f: impl FnOnce(&mut NtHost) -> R) -> Option<R> {
+    #[cfg(not(target_os = "none"))]
+    {
+        CURRENT.with(|h| {
+            let p = *h.borrow();
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: the caller set CURRENT to a live NtHost for this call.
+                Some(f(unsafe { &mut *p }))
+            }
+        })
+    }
+    #[cfg(target_os = "none")]
+    {
+        // SAFETY: BSP-only slot, set around every guest call.
+        let p = unsafe { *CURRENT_KERNEL.0.get() };
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: as above.
+            Some(f(unsafe { &mut *p }))
+        }
+    }
+}
+
+/// Install `h` as the current host (returns the previous pointer).
+pub fn set_current(h: *mut NtHost) -> *mut NtHost {
+    #[cfg(not(target_os = "none"))]
+    {
+        CURRENT.with(|c| c.replace(h))
+    }
+    #[cfg(target_os = "none")]
+    {
+        // SAFETY: BSP-only slot.
+        let old = unsafe { *CURRENT_KERNEL.0.get() };
+        unsafe { *CURRENT_KERNEL.0.get() = h };
+        old
+    }
+}
+
+// ------------------------------------------------------------------ imports
+// All import functions use the SysV signature Rust gives them on the host;
+// the loader's MS→SysV thunks (load.rs) translate guest calls. MS x64
+// argument registers rcx/rdx/r8/r9 become rdi/rsi/rdx/rcx, stack args
+// beyond the fourth ride the thunk's stack shuffle.
+
+/// Address installed in every MajorFunction slot a driver did not set.
+/// The host checks for this sentinel before calling a dispatch, so guest
+/// code never calls this SysV-ABI function with MS-ABI registers.
+pub(crate) fn default_dispatch_addr() -> usize {
+    default_dispatch as *const () as usize
+}
+
+fn default_dispatch(_dev: *mut DeviceObject, irp: *mut u8) -> u32 {
+    // A driver with no handler for this major function: complete the IRP
+    // successfully would lie, so report STATUS_INVALID_DEVICE_REQUEST.
+    let _ = with_host(|h| {
+        if !irp.is_null() {
+            // SAFETY: host IRP.
+            unsafe {
+                ptr::write_unaligned(irp.add(IRP_IO_STATUS_OFF) as *mut u32, STATUS_INVALID_DEVICE_REQUEST);
+                ptr::write_unaligned(irp.add(IRP_INFORMATION_OFF) as *mut usize, 0);
+            }
+            h.irp_complete(irp);
+        }
+    });
+    STATUS_INVALID_DEVICE_REQUEST
+}
+
+extern "C" fn io_create_device(
+    driver: *mut DriverObject,
+    ext_size: u32,
+    name: *mut UnicodeString,
+    device_type: u32,
+    characteristics: u32,
+    _exclusive: u8,
+    out: *mut *mut DeviceObject,
+) -> u32 {
+    if driver.is_null() || out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(r) = with_host(|h| {
+        let dev_name = unicode_to_string(name);
+        let (status, obj_ptr) = h.create_device_internal(driver, &dev_name, ext_size, device_type, characteristics);
+        if status == 0 && !out.is_null() {
+            // SAFETY: guest provides a writable out pointer.
+            unsafe { *out = obj_ptr };
+        }
+        status
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_delete_device(device: *mut DeviceObject) -> u32 {
+    let Some(r) = with_host(|h| {
+        if let Some(rec) = h.devices.iter_mut().find(|d| d.obj.as_ref() as *const DeviceObject == device) {
+            rec.deleted = true;
+            h.log.push(alloc::format!("IoDeleteDevice({})", rec.name));
+        }
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_create_symbolic_link(link: *mut UnicodeString, target: *mut UnicodeString) -> u32 {
+    let Some(r) = with_host(|h| {
+        let (l, t) = (unicode_to_string(link), unicode_to_string(target));
+        if h.links.iter().any(|(x, _)| *x == l) {
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        h.links.push((l, t));
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_connect_interrupt(out: *mut *mut u8, routine: usize, service_context: usize, _spinlock: usize, vector: u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        if out.is_null() || routine == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let obj = h.pool_alloc(64);
+        if obj.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        // SAFETY: guest out pointer per contract; vector stored at +0x28 (subset KINTERRUPT head).
+        unsafe {
+            ptr::write_unaligned(obj.add(0x28) as *mut u32, vector);
+            *out = obj;
+        }
+        h.irqs.push(IrqRec { vector, routine: routine as u64, service_context: service_context as u64, interrupt_object: obj as u64 });
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_disconnect_interrupt(interrupt_object: *mut u8) {
+    let _ = with_host(|h| {
+        h.irqs.retain(|r| r.interrupt_object != interrupt_object as u64);
+    });
+}
+
+extern "C" fn io_attach_device_to_device_stack(device: *mut DeviceObject, target_device: *mut DeviceObject) -> *mut DeviceObject {
+    if device.is_null() || target_device.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: guest device objects per contract; AttachedDevice@24.
+    unsafe {
+        (*target_device).attached_device = device;
+    }
+    device
+}
+
+extern "C" fn io_detach_device(device: *mut DeviceObject, target_device: *mut DeviceObject) {
+    if device.is_null() || target_device.is_null() {
+        return;
+    }
+    // SAFETY: guest device objects per contract; AttachedDevice@24.
+    unsafe {
+        if (*target_device).attached_device == device {
+            (*target_device).attached_device = ptr::null_mut();
+        }
+    }
+    let _ = with_host(|h| h.log.push("IoDetachDevice".to_string()));
+}
+
+extern "C" fn io_delete_symbolic_link(link: *mut UnicodeString) -> u32 {
+    let Some(r) = with_host(|h| {
+        let l = unicode_to_string(link);
+        h.links.retain(|(x, _)| *x != l);
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn iof_complete_request(irp: *mut u8, _boost: u8) -> u32 {
+    let Some(r) = with_host(|h| {
+        h.irp_complete(irp);
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_allocate_irp(_stack_size: u8, _charge: u8) -> *mut u8 {
+    with_host(|h| h.new_irp(0, 0)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn io_free_irp(irp: *mut u8) {
+    let _ = with_host(|h| h.free_irp(irp));
+}
+
+extern "C" fn io_get_current_irp_stack_location(irp: *mut u8) -> *mut IoStackLocation {
+    with_host(|h| h.irp_stack(irp)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn ex_allocate_pool_with_tag(_pool_type: u32, size: usize, _tag: u32) -> *mut u8 {
+    with_host(|h| h.pool_alloc(size)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn ex_allocate_pool(pool_type: u32, size: usize) -> *mut u8 {
+    ex_allocate_pool_with_tag(pool_type, size, 0)
+}
+
+extern "C" fn ex_free_pool_with_tag(ptr_: *mut u8, _tag: u32) {
+    let _ = with_host(|h| h.pool_free(ptr_));
+}
+
+extern "C" fn ex_free_pool(ptr_: *mut u8) {
+    ex_free_pool_with_tag(ptr_, 0)
+}
+
+/// `DbgPrint` subset: `%s %d %u %x %p` (four register args, as on x64).
+extern "C" fn dbg_print(fmt: *const c_char, a: u64, b: u64, c: u64, d: u64) -> u32 {
+    if fmt.is_null() {
+        return 0;
+    }
+    // SAFETY: guest passes a NUL-terminated format.
+    let text = unsafe { core::ffi::CStr::from_ptr(fmt) }.to_string_lossy().into_owned();
+    let args = [a, b, c, d];
+    let mut ai = 0usize;
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        let arg = args[ai.min(3)];
+        ai += 1;
+        match spec {
+            's' => {
+                if arg != 0 {
+                    // SAFETY: %s points at a NUL-terminated guest string.
+                    let s = unsafe { core::ffi::CStr::from_ptr(arg as *const c_char) }.to_string_lossy();
+                    out.push_str(&s);
+                }
+            }
+            'd' | 'i' => out.push_str(&((arg as i64).to_string())),
+            'u' => out.push_str(&(arg.to_string())),
+            'x' => out.push_str(&alloc::format!("{arg:x}")),
+            'p' => out.push_str(&alloc::format!("{arg:#x}")),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    let _ = with_host(|h| h.log.push(out));
+    0
+}
+
+extern "C" fn rtl_init_unicode_string(dest: *mut UnicodeString, src: *const u16) {
+    if dest.is_null() {
+        return;
+    }
+    let mut len = 0usize;
+    if !src.is_null() {
+        // SAFETY: guest passes a NUL-terminated UTF-16 string.
+        while unsafe { *src.add(len) } != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: dest is guest-writable.
+    unsafe {
+        (*dest).len = (len * 2) as u16;
+        (*dest).max_len = (len * 2 + 2) as u16;
+        (*dest).buffer = src as *mut u16;
+    }
+}
+
+extern "C" fn rtl_copy_memory(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if !dst.is_null() && !src.is_null() && len > 0 {
+        // SAFETY: guest guarantees len valid bytes at both pointers.
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    dst
+}
+
+extern "C" fn rtl_zero_memory(dst: *mut u8, len: usize) -> *mut u8 {
+    if !dst.is_null() && len > 0 {
+        // SAFETY: guest guarantees len valid bytes.
+        unsafe { ptr::write_bytes(dst, 0, len) };
+    }
+    dst
+}
+
+extern "C" fn mm_get_system_address_for_mdl_safe(mdl: *mut Mdl) -> *mut u8 {
+    if mdl.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: guest MDL per contract.
+    unsafe { (*mdl).mapped_system_va }
+}
+
+extern "C" fn zw_close(_handle: *mut c_void) -> u32 {
+    STATUS_SUCCESS
+}
+
+extern "C" fn ke_initialize_spin_lock(lock: *mut u64) {
+    if !lock.is_null() {
+        // SAFETY: guest spinlock storage.
+        unsafe { *lock = 0 };
+    }
+}
+
+extern "C" fn ke_acquire_spin_lock(_lock: *mut u64) -> u8 {
+    0
+}
+
+extern "C" fn ke_release_spin_lock(_lock: *mut u64, _irql: u8) {}
+
+extern "C" fn mm_map_io_space(phys: u64, size: usize, _protect: u32) -> *mut u8 {
+    with_host(|h| {
+        // Same physical range already mapped (e.g. pre-mapped by the host):
+        // hand back the existing mapping, like real MMIO.
+        if let Some(rec) = h.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) {
+            return unsafe { rec.ptr.add((phys - rec.phys) as usize) };
+        }
+        let ptr = h.pool_alloc(size.max(1));
+        if ptr.is_null() {
+            return ptr::null_mut();
+        }
+        h.mmio.push(MmioRec { phys, size, ptr });
+        h.log.push(alloc::format!("MmMapIoSpace({phys:#x}, {size:#x})"));
+        ptr
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn mm_unmap_io_space(base: *mut u8, _size: usize) {
+    let _ = with_host(|h| {
+        if let Some(i) = h.mmio.iter().position(|r| r.ptr == base) {
+            h.mmio.remove(i);
+            h.pool_free(base);
+        }
+    });
+}
+
+extern "C" fn mm_get_physical_address(base: *mut c_void) -> u64 {
+    with_host(|h| {
+        let addr = base as u64;
+        for r in &h.mmio {
+            let start = r.ptr as u64;
+            if addr >= start && addr < start + r.size as u64 {
+                return r.phys + (addr - start);
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn read_register_ulong(addr: *const u32) -> u32 {
+    if addr.is_null() {
+        return 0;
+    }
+    // SAFETY: guest passes a valid register VA (mapped aperture or memory).
+    unsafe { ptr::read_volatile(addr) }
+}
+
+extern "C" fn write_register_ulong(addr: *mut u32, value: u32) {
+    if !addr.is_null() {
+        // SAFETY: guest passes a valid register VA.
+        unsafe { ptr::write_volatile(addr, value) };
+    }
+}
+
+extern "C" fn read_register_ushort(addr: *const u16) -> u16 {
+    if addr.is_null() {
+        return 0;
+    }
+    // SAFETY: guest passes a valid register VA.
+    unsafe { ptr::read_volatile(addr) }
+}
+
+extern "C" fn write_register_ushort(addr: *mut u16, value: u16) {
+    if !addr.is_null() {
+        // SAFETY: guest passes a valid register VA.
+        unsafe { ptr::write_volatile(addr, value) };
+    }
+}
+
+extern "C" fn read_register_uchar(addr: *const u8) -> u8 {
+    if addr.is_null() {
+        return 0;
+    }
+    // SAFETY: guest passes a valid register VA.
+    unsafe { ptr::read_volatile(addr) }
+}
+
+extern "C" fn write_register_uchar(addr: *mut u8, value: u8) {
+    if !addr.is_null() {
+        // SAFETY: guest passes a valid register VA.
+        unsafe { ptr::write_volatile(addr, value) };
+    }
+}
+
+extern "C" fn ps_get_current_process_id() -> *mut c_void {
+    4 as *mut c_void
+}
+
+extern "C" fn ke_bug_check_ex(code: u32, _a1: usize, _a2: usize, _a3: usize, _a4: usize) -> u32 {
+    let _ = with_host(|h| {
+        h.bugcheck = Some(code);
+        h.log.push(alloc::format!("KeBugCheckEx({code:#x}) -- on a real kernel this stops the machine"));
+    });
+    code
+}
+
+/// The host's unresolved-import stub: logs and returns NOT_IMPLEMENTED so
+/// a driver that reaches for an unimplemented API fails visibly, never
+/// silently jumps into garbage.
+extern "C" fn unresolved_stub() -> u32 {
+    let _ = with_host(|h| h.unresolved_calls.push("unresolved import called".to_string()));
+    STATUS_NOT_IMPLEMENTED
+}
+
+/// `(dll, name)` → host function, for every import the host implements.
+/// DLLs are matched lowercased.
+pub fn resolve_import(dll: &str, name: Option<&str>) -> Option<usize> {
+    let n = name?;
+    let f: usize = match (dll, n) {
+        ("ntoskrnl.exe", "IoCreateDevice") => io_create_device as *const () as usize,
+        ("ntoskrnl.exe", "IoDeleteDevice") => io_delete_device as *const () as usize,
+        ("ntoskrnl.exe", "IoCreateSymbolicLink") => io_create_symbolic_link as *const () as usize,
+        ("ntoskrnl.exe", "IoAttachDeviceToDeviceStack") => io_attach_device_to_device_stack as *const () as usize,
+        ("ntoskrnl.exe", "IoDetachDevice") => io_detach_device as *const () as usize,
+        ("ntoskrnl.exe", "IoConnectInterrupt") => io_connect_interrupt as *const () as usize,
+        ("ntoskrnl.exe", "IoDisconnectInterrupt") => io_disconnect_interrupt as *const () as usize,
+        ("ntoskrnl.exe", "IoDeleteSymbolicLink") => io_delete_symbolic_link as *const () as usize,
+        ("ntoskrnl.exe", "IofCompleteRequest") | ("ntoskrnl.exe", "IoCompleteRequest") => iof_complete_request as *const () as usize,
+        ("ntoskrnl.exe", "IoAllocateIrp") => io_allocate_irp as *const () as usize,
+        ("ntoskrnl.exe", "IoFreeIrp") => io_free_irp as *const () as usize,
+        ("ntoskrnl.exe", "IoGetCurrentIrpStackLocation") => io_get_current_irp_stack_location as *const () as usize,
+        ("ntoskrnl.exe", "ExAllocatePoolWithTag") => ex_allocate_pool_with_tag as *const () as usize,
+        ("ntoskrnl.exe", "ExAllocatePool") => ex_allocate_pool as *const () as usize,
+        ("ntoskrnl.exe", "ExFreePoolWithTag") => ex_free_pool_with_tag as *const () as usize,
+        ("ntoskrnl.exe", "ExFreePool") => ex_free_pool as *const () as usize,
+        ("ntoskrnl.exe", "DbgPrint") => dbg_print as *const () as usize,
+        ("ntoskrnl.exe", "RtlInitUnicodeString") => rtl_init_unicode_string as *const () as usize,
+        ("ntoskrnl.exe", "RtlCopyMemory") | ("ntoskrnl.exe", "memcpy") => rtl_copy_memory as *const () as usize,
+        ("ntoskrnl.exe", "RtlZeroMemory") | ("ntoskrnl.exe", "memset") => rtl_zero_memory as *const () as usize,
+        ("ntoskrnl.exe", "MmGetSystemAddressForMdlSafe") => mm_get_system_address_for_mdl_safe as *const () as usize,
+        ("ntoskrnl.exe", "MmMapIoSpace") => mm_map_io_space as *const () as usize,
+        ("ntoskrnl.exe", "MmUnmapIoSpace") => mm_unmap_io_space as *const () as usize,
+        ("ntoskrnl.exe", "MmGetPhysicalAddress") => mm_get_physical_address as *const () as usize,
+        ("ntoskrnl.exe", "READ_REGISTER_ULONG") => read_register_ulong as *const () as usize,
+        ("ntoskrnl.exe", "WRITE_REGISTER_ULONG") => write_register_ulong as *const () as usize,
+        ("ntoskrnl.exe", "READ_REGISTER_USHORT") => read_register_ushort as *const () as usize,
+        ("ntoskrnl.exe", "WRITE_REGISTER_USHORT") => write_register_ushort as *const () as usize,
+        ("ntoskrnl.exe", "READ_REGISTER_UCHAR") => read_register_uchar as *const () as usize,
+        ("ntoskrnl.exe", "WRITE_REGISTER_UCHAR") => write_register_uchar as *const () as usize,
+        ("ntoskrnl.exe", "ZwClose") => zw_close as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeSpinLock") => ke_initialize_spin_lock as *const () as usize,
+        ("ntoskrnl.exe", "KeAcquireSpinLock") => ke_acquire_spin_lock as *const () as usize,
+        ("ntoskrnl.exe", "KeReleaseSpinLock") => ke_release_spin_lock as *const () as usize,
+        ("ntoskrnl.exe", "PsGetCurrentProcessId") => ps_get_current_process_id as *const () as usize,
+        ("ntoskrnl.exe", "KeBugCheckEx") => ke_bug_check_ex as *const () as usize,
+        ("ndis.sys", _) => return crate::ndis::resolve(name),
+        ("dxgkrnl.sys", _) => return crate::dxgk::resolve(name),
+        ("wdfldr.sys", _) => return crate::kmdf::resolve(name),
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// Address of the stub unresolved imports point at.
+pub fn unresolved_stub_addr() -> usize {
+    unresolved_stub as *const () as usize
+}
+
+/// Every `dll!name` key the host implements (for `pe::assess`).
+pub const KNOWN_IMPORTS: &[&str] = &[
+    "ntoskrnl.exe!IoCreateDevice",
+    "ntoskrnl.exe!IoDeleteDevice",
+    "ntoskrnl.exe!IoCreateSymbolicLink",
+    "ntoskrnl.exe!IoAttachDeviceToDeviceStack",
+    "ntoskrnl.exe!IoDetachDevice",
+    "ntoskrnl.exe!IoConnectInterrupt",
+    "ntoskrnl.exe!IoDisconnectInterrupt",
+    "ntoskrnl.exe!IoDeleteSymbolicLink",
+    "ntoskrnl.exe!IofCompleteRequest",
+    "ntoskrnl.exe!IoCompleteRequest",
+    "ntoskrnl.exe!IoAllocateIrp",
+    "ntoskrnl.exe!IoFreeIrp",
+    "ntoskrnl.exe!IoGetCurrentIrpStackLocation",
+    "ntoskrnl.exe!ExAllocatePoolWithTag",
+    "ntoskrnl.exe!ExAllocatePool",
+    "ntoskrnl.exe!ExFreePoolWithTag",
+    "ntoskrnl.exe!ExFreePool",
+    "ntoskrnl.exe!DbgPrint",
+    "ntoskrnl.exe!RtlInitUnicodeString",
+    "ntoskrnl.exe!RtlCopyMemory",
+    "ntoskrnl.exe!memcpy",
+    "ntoskrnl.exe!RtlZeroMemory",
+    "ntoskrnl.exe!memset",
+    "ntoskrnl.exe!MmGetSystemAddressForMdlSafe",
+    "ntoskrnl.exe!MmMapIoSpace",
+    "ntoskrnl.exe!MmUnmapIoSpace",
+    "ntoskrnl.exe!MmGetPhysicalAddress",
+    "ntoskrnl.exe!READ_REGISTER_ULONG",
+    "ntoskrnl.exe!WRITE_REGISTER_ULONG",
+    "ntoskrnl.exe!READ_REGISTER_USHORT",
+    "ntoskrnl.exe!WRITE_REGISTER_USHORT",
+    "ntoskrnl.exe!READ_REGISTER_UCHAR",
+    "ntoskrnl.exe!WRITE_REGISTER_UCHAR",
+    "ntoskrnl.exe!ZwClose",
+    "ntoskrnl.exe!KeInitializeSpinLock",
+    "ntoskrnl.exe!KeAcquireSpinLock",
+    "ntoskrnl.exe!KeReleaseSpinLock",
+    "ntoskrnl.exe!PsGetCurrentProcessId",
+    "ntoskrnl.exe!KeBugCheckEx",
+    "ndis.sys!NdisMRegisterMiniportDriver",
+    "ndis.sys!NdisMSetMiniportAttributes",
+    "ndis.sys!NdisGetDataBuffer",
+    "ndis.sys!NdisMSendNetBufferListsComplete",
+    "ndis.sys!NdisMIndicateReceiveNetBufferLists",
+    "ndis.sys!NdisAllocateNetBufferListPool",
+    "ndis.sys!NdisFreeNetBufferListPool",
+    "ndis.sys!NdisAllocateNetBufferList",
+    "ndis.sys!NdisFreeNetBufferList",
+    "ndis.sys!NdisAllocateNetBuffer",
+    "ndis.sys!NdisFreeNetBuffer",
+    "dxgkrnl.sys!DxgkInitializeDisplayBasicDriver",
+    "dxgkrnl.sys!DxgkGetScanoutBuffer",
+    "wdfldr.sys!WdfVersionBind",
+    "wdfldr.sys!WdfVersionUnbind",
+    "ndis.sys!NdisMMapIoSpace",
+    "ndis.sys!NdisMUnmapIoSpace",
+    "ndis.sys!NdisInitializeWrapper",
+    "ndis.sys!NdisMRegisterMiniport",
+    "ndis.sys!NdisGetFirstBufferFromPacket",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nt_struct_offsets_match_windows_x64() {
+        assert_eq!(core::mem::offset_of!(DriverObject, major_function), 0x38);
+        assert_eq!(core::mem::offset_of!(DriverObject, driver_unload), 0x118);
+        assert_eq!(core::mem::offset_of!(DeviceObject, device_extension), 0x40);
+        assert_eq!(core::mem::offset_of!(DeviceObject, device_type), 0x48);
+        assert_eq!(core::mem::offset_of!(IoStackLocation, output_len), 0x08);
+        assert_eq!(core::mem::offset_of!(IoStackLocation, ioctl_code), 0x18);
+        assert_eq!(core::mem::offset_of!(IoStackLocation, file_object), 0x30);
+        assert_eq!(core::mem::offset_of!(IoStackLocation, completion_routine), 0x38);
+        assert_eq!(core::mem::offset_of!(IoStackLocation, context), 0x40);
+        assert_eq!(core::mem::size_of::<IoStackLocation>(), 72);
+        assert_eq!(IRP_STACK_PTR_OFF, 184); // Tail.Overlay.CurrentStackLocation (DDK-verified)
+        assert_eq!(core::mem::offset_of!(Mdl, mapped_system_va), 0x18);
+    }
+}

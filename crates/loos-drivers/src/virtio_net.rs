@@ -92,8 +92,8 @@ impl Queue {
         dma.barrier();
     }
 
-    /// Pop one used element `(head, written_len)`.
-    fn pop<D: DmaArena>(&mut self, dma: &D) -> Option<(u16, u32)> {
+    /// Peek the next used element `(head, written_len)` without consuming it.
+    fn peek<D: DmaArena>(&self, dma: &D) -> Option<(u16, u32)> {
         let mut idx = [0u8; 2];
         dma.read(self.base + USED_OFF + 2, &mut idx);
         if u16::from_le_bytes(idx) == self.last_used {
@@ -101,8 +101,14 @@ impl Queue {
         }
         let mut e = [0u8; 8];
         dma.read(self.base + USED_OFF + 4 + (self.last_used as usize % QSZ) * 8, &mut e);
-        self.last_used = self.last_used.wrapping_add(1);
         Some((u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as u16, u32::from_le_bytes([e[4], e[5], e[6], e[7]])))
+    }
+
+    /// Pop one used element `(head, written_len)`.
+    fn pop<D: DmaArena>(&mut self, dma: &D) -> Option<(u16, u32)> {
+        let peeked = self.peek(dma)?;
+        self.last_used = self.last_used.wrapping_add(1);
+        Some(peeked)
     }
 }
 
@@ -233,9 +239,22 @@ impl<M: Mmio, D: DmaArena> Nic for VirtioNet<M, D> {
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
-        let (head, written) = self.rx.pop(&self.dma)?;
+        // Peek first (see `Nic::recv`): a well-formed frame that does not
+        // fit the caller's buffer stays queued; malformed used entries
+        // are consumed and dropped so the ring keeps moving.
+        let (head, written) = self.rx.peek(&self.dma)?;
         let head = head as usize;
-        let n = (written as usize).checked_sub(HDR).filter(|&n| head < QSZ && n <= BUF - HDR && n <= buf.len());
+        let payload = (written as usize).checked_sub(HDR);
+        let malformed = head >= QSZ || payload.is_none_or(|n| n > BUF - HDR);
+        if !malformed && payload.expect("checked") > buf.len() {
+            return None;
+        }
+        let (head, _) = self.rx.pop(&self.dma).expect("peeked above");
+        let head = head as usize;
+        if head >= QSZ {
+            return None; // garbage head: entry consumed, nothing safe to recycle
+        }
+        let n = if malformed { None } else { payload };
         if let Some(n) = n {
             self.dma.read(self.rx.buf(head) + HDR, &mut buf[..n]);
         }
@@ -440,6 +459,21 @@ mod tests {
         let mut n = setup(true).0.unwrap();
         n.tx_free = [false; QSZ];
         assert_eq!(n.send(&[0; 60]), Err(DriverError::Busy));
+    }
+
+    #[test]
+    fn receive_peeks_until_buffer_fits() {
+        let mut n = setup(true).0.unwrap();
+        let mut used = 0u16;
+        let f = alloc::vec![0xAB; 70];
+        deliver(&mut n, &f, &mut used);
+        let mut small = [0u8; 16];
+        assert_eq!(n.recv(&mut small), None, "peek: frame stays queued");
+        assert_eq!(n.recv(&mut small), None, "still queued on retry");
+        let mut buf = [0u8; 2048];
+        assert_eq!(n.recv(&mut buf), Some(70));
+        assert_eq!(&buf[..70], &f[..]);
+        assert_eq!(n.recv(&mut buf), None);
     }
 
     #[test]

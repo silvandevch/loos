@@ -29,6 +29,8 @@ pub mod snap {
     pub const THIRD_R: Snap = 10;
     pub const TWO_THIRDS_L: Snap = 11;
     pub const TWO_THIRDS_R: Snap = 12;
+    pub const TOP: Snap = 13;
+    pub const BOTTOM: Snap = 14;
 }
 
 pub type FocusMode = i32;
@@ -154,6 +156,8 @@ pub fn snap_rect(wm: &ShellWm, mon: i32, s: Snap) -> Rect {
         snap::THIRD_R => Rect::new(a.x + 2 * t, a.y, a.w - 2 * t, a.h),
         snap::TWO_THIRDS_L => Rect::new(a.x, a.y, 2 * t, a.h),
         snap::TWO_THIRDS_R => Rect::new(a.x + t, a.y, a.w - t, a.h),
+        snap::TOP => Rect::new(a.x, a.y, a.w, hh),
+        snap::BOTTOM => Rect::new(a.x, a.y + hh, a.w, a.h - hh),
         _ => return a,
     };
     let l = if r.x > a.x { g / 2 } else { 0 };
@@ -478,7 +482,7 @@ pub fn current_snap(wm: &ShellWm, w: &Window, mon: i32) -> Snap {
     if (w.flags & WF_SNAPPED) == 0 {
         return snap::NONE;
     }
-    (snap::LEFT..=snap::TWO_THIRDS_R).find(|&s| s != snap::MAXIMIZE && snap_rect(wm, mon, s) == w.rect).unwrap_or(snap::NONE)
+    (snap::LEFT..=snap::BOTTOM).find(|&s| s != snap::MAXIMIZE && snap_rect(wm, mon, s) == w.rect).unwrap_or(snap::NONE)
 }
 
 /// Always on top: topmost windows stay above all others (the compositor keeps them at the top of the z-order).
@@ -506,6 +510,57 @@ pub enum Cmd {
     OnTop,
     Desktop(i32),
     SendToDesktop(i32),
+    /// Snap to a layout; the same layout again puts the window back.
+    Snap(Snap),
+    /// Move the window by this many [`NUDGE`] steps (x, y).
+    Nudge(i32, i32),
+    /// Resize around the centre by this many percent (negative: smaller).
+    Grow(i32),
+    /// Full work-area width, keeping height and top.
+    Wide,
+    /// Undo a snap or maximize.
+    Restore,
+    /// Focus the nearest window to the left (0), right (1), above (2) or below (3).
+    Focus(i32),
+    /// Focus the next (1) or previous (-1) window by creation order.
+    Cycle(i32),
+    /// Send the window to the next or previous desktop and go there.
+    SendFollow(i32),
+    /// Overlap the windows in a staircase.
+    Cascade,
+    /// Tiling: widen (+) or narrow (-) the main window by this many percent.
+    Master(i32),
+}
+
+/// Pixels one [`Cmd::Nudge`] step moves a window.
+pub const NUDGE: i32 = 40;
+
+/// The windows [`Cmd::Focus`], [`Cmd::Cycle`] and [`Cmd::Cascade`] work on, in creation order.
+fn shown_ids(c: &Compositor) -> alloc::vec::Vec<i32> {
+    let mut v: alloc::vec::Vec<i32> = (0..c.nwin as usize)
+        .filter_map(|i| c.get(c.order[i]).copied())
+        .filter(|w| c.is_shown(w) && (w.flags & WF_NOFOCUS) == 0)
+        .map(|w| w.id)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The window nearest in direction `dir` (see [`Cmd::Focus`]) from `from`'s centre; sideways drift counts double.
+pub fn neighbour(c: &Compositor, from: i32, dir: i32) -> Option<i32> {
+    let r = c.get(from)?.rect;
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    shown_ids(c).into_iter().filter(|&id| id != from).filter_map(|id| {
+        let o = c.get(id)?.rect;
+        let (dx, dy) = (o.x + o.w / 2 - cx, o.y + o.h / 2 - cy);
+        let (main, side) = match dir {
+            0 => (-dx, dy),
+            1 => (dx, dy),
+            2 => (-dy, dx),
+            _ => (dy, dx),
+        };
+        (main > 0).then_some((main + 2 * side.abs(), id))
+    }).min().map(|(_, id)| id)
 }
 
 /// Runs a command on the focused window (or the desktop). True when it applied.
@@ -518,6 +573,61 @@ pub fn command(wm: &mut ShellWm, cmd: Cmd) -> bool {
             return true;
         }
         Cmd::SendToDesktop(n) => return f != 0 && move_to_desktop(wm, f, n),
+        Cmd::SendFollow(d) => {
+            let n = c.cur_desktop + d;
+            if f == 0 || n < 0 || n >= wm.ndesktops || !move_to_desktop(wm, f, n) {
+                return false;
+            }
+            switch_desktop(wm, n);
+            comp(wm).focus(f);
+            return true;
+        }
+        Cmd::Master(d) => {
+            wm.master_pct = (wm.master_pct + d).clamp(30, 70);
+            if wm.tiling {
+                retile(wm);
+            }
+            return true;
+        }
+        Cmd::Focus(dir) => {
+            let to = if f == 0 { shown_ids(c).last().copied() } else { neighbour(c, f, dir) };
+            return to.is_some_and(|id| {
+                c.raise(id);
+                c.focus(id);
+                true
+            });
+        }
+        Cmd::Cycle(d) => {
+            let ids = shown_ids(c);
+            let Some(at) = ids.iter().position(|&i| i == f).or(if ids.is_empty() { None } else { Some(0) }) else { return false };
+            let id = ids[(at as i32 + d).rem_euclid(ids.len() as i32) as usize];
+            c.raise(id);
+            c.focus(id);
+            return true;
+        }
+        Cmd::Cascade => {
+            if wm.tiling {
+                set_tiling(wm, false);
+            }
+            let a = monitor_work_area(wm, 0);
+            let (w, h) = (a.w * 6 / 10, a.h * 7 / 10);
+            let mut n = 0;
+            for id in shown_ids(c) {
+                let Some(win) = c.get(id).copied() else { continue };
+                if (win.flags & (WF_NORESIZE | WF_NOCHROME | WF_TOPMOST)) != 0 {
+                    continue;
+                }
+                if let Some(m) = c.get_mut(id) {
+                    m.flags &= !(WF_MAXIMIZED | WF_SNAPPED);
+                }
+                let step = (n % 8) * 36;
+                c.set_rect(id, Rect::new(a.x + 24 + step, a.y + 24 + step, w.max(win.min_w), h.max(win.min_h)));
+                c.raise(id);
+                n += 1;
+            }
+            c.damage_all();
+            return n > 0;
+        }
         Cmd::Tile => {
             set_tiling(wm, !wm.tiling);
             return true;
@@ -529,7 +639,42 @@ pub fn command(wm: &mut ShellWm, cmd: Cmd) -> bool {
     let wa = monitor_work_area(wm, mon);
     let left_half = (w.flags & WF_SNAPPED) != 0 && w.rect.x < wa.x + 4;
     let right_half = (w.flags & WF_SNAPPED) != 0 && w.rect.x > wa.x + 4;
+    let free = (w.flags & WF_NORESIZE) == 0;
     match cmd {
+        Cmd::Snap(s) if current_snap(wm, &w, mon) == s => unsnap(wm, f),
+        Cmd::Snap(s) => return snap_window(wm, f, s, mon),
+        Cmd::Restore => {
+            if (w.flags & (WF_SNAPPED | WF_MAXIMIZED)) == 0 {
+                return false;
+            }
+            unsnap(wm, f);
+        }
+        Cmd::Nudge(dx, dy) => {
+            let (nx, ny) = (w.rect.x + dx * NUDGE, w.rect.y + dy * NUDGE);
+            // keep a corner of the title bar reachable
+            let r = Rect::new(nx.clamp(wa.x + 80 - w.rect.w, wa.x + wa.w - 80), ny.clamp(wa.y, wa.y + wa.h - 40), w.rect.w, w.rect.h);
+            if let Some(m) = c.get_mut(f) {
+                m.flags &= !(WF_MAXIMIZED | WF_SNAPPED);
+            }
+            c.set_rect(f, r);
+        }
+        Cmd::Grow(pct) if free => {
+            let nw = (w.rect.w * (100 + pct) / 100).clamp(w.min_w.max(120), wa.w);
+            let nh = (w.rect.h * (100 + pct) / 100).clamp(w.min_h.max(80), wa.h);
+            let x = (w.rect.x + (w.rect.w - nw) / 2).clamp(wa.x, (wa.x + wa.w - nw).max(wa.x));
+            let y = (w.rect.y + (w.rect.h - nh) / 2).clamp(wa.y, (wa.y + wa.h - nh).max(wa.y));
+            if let Some(m) = c.get_mut(f) {
+                m.flags &= !(WF_MAXIMIZED | WF_SNAPPED);
+            }
+            c.set_rect(f, Rect::new(x, y, nw, nh));
+        }
+        Cmd::Wide if free => {
+            if let Some(m) = c.get_mut(f) {
+                m.flags &= !(WF_MAXIMIZED | WF_SNAPPED);
+            }
+            c.set_rect(f, Rect::new(wa.x, w.rect.y, wa.w, w.rect.h));
+        }
+        Cmd::Grow(_) | Cmd::Wide => return false,
         Cmd::OnTop => toggle_topmost(c, f),
         Cmd::MonitorLeft if mon > 0 => move_to_monitor(wm, f, mon - 1),
         Cmd::MonitorRight if mon + 1 < wm.nmon => move_to_monitor(wm, f, mon + 1),
@@ -788,6 +933,101 @@ mod tests {
         let w = c.get(id).unwrap();
         assert_eq!(w.rect, Rect::new(100, 100, 400, 300));
         assert_eq!((w.flags & WF_SNAPPED) != 0, false);
+    }
+
+    #[test]
+    fn thirds_halves_and_toggle() {
+        let (wm, c) = setup();
+        let id = c.create(b"W", Rect::new(300, 200, 400, 300), 0, 1);
+        c.focus(id);
+        assert!(command(wm, Cmd::Snap(snap::TOP)));
+        assert_eq!(c.get(id).unwrap().rect, snap_rect(wm, 0, snap::TOP));
+        assert_eq!(snap_rect(wm, 0, snap::TOP).w, 1920);
+        assert!(command(wm, Cmd::Snap(snap::BOTTOM)));
+        assert_eq!(c.get(id).unwrap().rect.y, snap_rect(wm, 0, snap::BOTTOM).y);
+        assert!(command(wm, Cmd::Snap(snap::THIRD_R)));
+        // the same layout again puts the window back where it was
+        assert!(command(wm, Cmd::Snap(snap::THIRD_R)));
+        assert_eq!(c.get(id).unwrap().rect, Rect::new(300, 200, 400, 300));
+        assert!(!command(wm, Cmd::Restore), "nothing to restore");
+        command(wm, Cmd::Snap(snap::LEFT));
+        assert!(command(wm, Cmd::Restore));
+        assert_eq!(c.get(id).unwrap().rect, Rect::new(300, 200, 400, 300));
+    }
+
+    #[test]
+    fn nudge_grow_and_wide_stay_on_screen() {
+        let (wm, c) = setup();
+        let id = c.create(b"W", Rect::new(300, 200, 400, 300), 0, 1);
+        c.focus(id);
+        command(wm, Cmd::Nudge(1, -1));
+        assert_eq!(c.get(id).unwrap().rect, Rect::new(340, 160, 400, 300));
+        for _ in 0..100 { command(wm, Cmd::Nudge(1, 1)); }
+        let r = c.get(id).unwrap().rect;
+        assert!(r.x < 1920 && r.x + r.w > 0 && r.y < 1032, "title bar stays reachable: {r:?}");
+        for _ in 0..100 { command(wm, Cmd::Nudge(-1, -1)); }
+        let r = c.get(id).unwrap().rect;
+        assert!(r.x + r.w >= 80 && r.y >= 0);
+        c.set_rect(id, Rect::new(500, 300, 400, 300));
+        command(wm, Cmd::Grow(10));
+        let r = c.get(id).unwrap().rect;
+        assert_eq!((r.w, r.h), (440, 330));
+        assert_eq!((r.x, r.y), (480, 285), "grows around its centre");
+        command(wm, Cmd::Grow(-10));
+        assert!(c.get(id).unwrap().rect.w < 440);
+        for _ in 0..40 { command(wm, Cmd::Grow(50)); }
+        let r = c.get(id).unwrap().rect;
+        assert!(r.w <= 1920 && r.h <= 1032);
+        c.set_rect(id, Rect::new(500, 300, 400, 300));
+        assert!(command(wm, Cmd::Wide));
+        assert_eq!(c.get(id).unwrap().rect, Rect::new(0, 300, 1920, 300));
+    }
+
+    #[test]
+    fn focus_by_direction_cycle_and_cascade() {
+        let (wm, c) = setup();
+        let a = c.create(b"A", Rect::new(0, 100, 300, 300), 0, 1);
+        let b = c.create(b"B", Rect::new(600, 100, 300, 300), 0, 1);
+        let d = c.create(b"D", Rect::new(600, 600, 300, 300), 0, 1);
+        c.focus(a);
+        assert!(command(wm, Cmd::Focus(1)));
+        assert_eq!(c.focus, b, "right of A is B, not the one far below");
+        assert!(command(wm, Cmd::Focus(3)));
+        assert_eq!(c.focus, d);
+        assert!(command(wm, Cmd::Focus(2)));
+        assert_eq!(c.focus, b);
+        assert!(command(wm, Cmd::Focus(0)));
+        assert_eq!(c.focus, a);
+        assert!(!command(wm, Cmd::Focus(0)), "nothing further left");
+        assert_eq!(c.focus, a);
+        assert!(command(wm, Cmd::Cycle(1)));
+        assert_eq!(c.focus, b);
+        assert!(command(wm, Cmd::Cycle(-1)));
+        assert!(command(wm, Cmd::Cycle(-1)));
+        assert_eq!(c.focus, d, "wraps backwards");
+        assert!(command(wm, Cmd::Cascade));
+        let (ra, rb, rd) = (c.get(a).unwrap().rect, c.get(b).unwrap().rect, c.get(d).unwrap().rect);
+        assert_eq!((rb.x - ra.x, rb.y - ra.y), (36, 36));
+        assert_eq!((rd.x - rb.x, rd.y - rb.y), (36, 36));
+        assert_eq!(ra.w, rb.w);
+    }
+
+    #[test]
+    fn send_follow_and_master_width() {
+        let (wm, c) = setup();
+        wm.ndesktops = 4;
+        let id = c.create(b"W", Rect::new(300, 200, 400, 300), 0, 1);
+        c.focus(id);
+        assert!(command(wm, Cmd::SendFollow(1)));
+        assert_eq!((c.cur_desktop, c.get(id).unwrap().desktop, c.focus), (1, 1, id));
+        assert!(!command(wm, Cmd::SendFollow(-2)), "no desktop before the first");
+        wm.master_pct = 55;
+        assert!(command(wm, Cmd::Master(5)));
+        assert_eq!(wm.master_pct, 60);
+        for _ in 0..20 { command(wm, Cmd::Master(5)); }
+        assert_eq!(wm.master_pct, 70);
+        for _ in 0..20 { command(wm, Cmd::Master(-5)); }
+        assert_eq!(wm.master_pct, 30);
     }
 
     #[test]

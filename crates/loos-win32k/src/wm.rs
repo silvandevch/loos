@@ -1,8 +1,14 @@
 //! Window classes, window lifecycle, message queues, painting protocol.
 
-#[allow(unused_imports)]
-use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use crate::*;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 /// NC frame: border thickness and caption height of captioned windows.
 pub const BORDER: i32 = 2;
@@ -38,7 +44,12 @@ pub const MENU_H: i32 = 22;
 
 fn insets(style: u32, menu: bool) -> (i32, i32, i32, i32) {
     if style & WS_CHILD == 0 && style & WS_CAPTION == WS_CAPTION {
-        (BORDER, BORDER + CAPTION_H + if menu { MENU_H } else { 0 }, BORDER, BORDER)
+        (
+            BORDER,
+            BORDER + CAPTION_H + if menu { MENU_H } else { 0 },
+            BORDER,
+            BORDER,
+        )
     } else if style & WS_BORDER != 0 {
         (1, 1, 1, 1)
     } else {
@@ -49,7 +60,12 @@ fn insets(style: u32, menu: bool) -> (i32, i32, i32, i32) {
 /// `AdjustWindowRect`: the outer rectangle whose client area is `client`, for a window `style` (with or without a menu bar).
 pub fn adjust_window_rect(style: u32, menu: bool, client: Rect) -> Rect {
     let (l, t, r, b) = insets(style, menu);
-    Rect::new(client.left - l, client.top - t, client.right + r, client.bottom + b)
+    Rect::new(
+        client.left - l,
+        client.top - t,
+        client.right + r,
+        client.bottom + b,
+    )
 }
 
 impl Win32k {
@@ -57,7 +73,11 @@ impl Win32k {
 
     /// `RegisterClassEx`. Returns the atom.
     pub fn register_class(&mut self, def: WndClass) -> Result<u16, Win32kError> {
-        if self.classes.iter().any(|c| c.def.name.eq_ignore_ascii_case(&def.name)) {
+        if self
+            .classes
+            .iter()
+            .any(|c| c.def.name.eq_ignore_ascii_case(&def.name))
+        {
             return self.fail(Win32kError::ClassExists);
         }
         let atom = 0xC000 + self.classes.len() as u16;
@@ -67,7 +87,11 @@ impl Win32k {
 
     /// `UnregisterClass` (fails with `InvalidHandle` while windows use it).
     pub fn unregister_class(&mut self, name: &str) -> Result<(), Win32kError> {
-        let Some(i) = self.classes.iter().position(|c| c.def.name.eq_ignore_ascii_case(name)) else {
+        let Some(i) = self
+            .classes
+            .iter()
+            .position(|c| c.def.name.eq_ignore_ascii_case(name))
+        else {
             return self.fail(Win32kError::NoClass);
         };
         if self.wins.values().any(|w| w.class == i) {
@@ -91,21 +115,38 @@ impl Win32k {
 
     /// Client origin in screen coordinates.
     pub(crate) fn client_origin(&self, h: Hwnd) -> Point {
-        let Some(w) = self.wins.get(&h) else { return Point::default() };
+        let Some(w) = self.wins.get(&h) else {
+            return Point::default();
+        };
         let (l, t, _, _) = insets(w.style, !w.menu.is_empty());
         if w.parent == 0 {
-            Point { x: w.x + l, y: w.y + t }
+            Point {
+                x: w.x + l,
+                y: w.y + t,
+            }
         } else {
             let p = self.client_origin(w.parent);
-            Point { x: p.x + w.x + l, y: p.y + w.y + t }
+            Point {
+                x: p.x + w.x + l,
+                y: p.y + w.y + t,
+            }
         }
     }
 
     /// `GetWindowRect` (screen coords).
     pub fn get_window_rect(&self, h: Hwnd) -> Result<Rect, Win32kError> {
         let w = self.win(h)?;
-        let o = if w.parent == 0 { Point::default() } else { self.client_origin(w.parent) };
-        Ok(Rect::new(o.x + w.x, o.y + w.y, o.x + w.x + w.w, o.y + w.y + w.h))
+        let o = if w.parent == 0 {
+            Point::default()
+        } else {
+            self.client_origin(w.parent)
+        };
+        Ok(Rect::new(
+            o.x + w.x,
+            o.y + w.y,
+            o.x + w.x + w.w,
+            o.y + w.y + w.h,
+        ))
     }
 
     /// `GetClientRect` (origin 0,0).
@@ -118,14 +159,20 @@ impl Win32k {
     pub fn client_to_screen(&self, h: Hwnd, p: Point) -> Result<Point, Win32kError> {
         self.win(h)?;
         let o = self.client_origin(h);
-        Ok(Point { x: p.x + o.x, y: p.y + o.y })
+        Ok(Point {
+            x: p.x + o.x,
+            y: p.y + o.y,
+        })
     }
 
     /// `ScreenToClient`.
     pub fn screen_to_client(&self, h: Hwnd, p: Point) -> Result<Point, Win32kError> {
         self.win(h)?;
         let o = self.client_origin(h);
-        Ok(Point { x: p.x - o.x, y: p.y - o.y })
+        Ok(Point {
+            x: p.x - o.x,
+            y: p.y - o.y,
+        })
     }
 
     pub(crate) fn relayout(&mut self, h: Hwnd) -> Result<(), Win32kError> {
@@ -164,7 +211,11 @@ impl Win32k {
         id: isize,
         create_param: isize,
     ) -> Result<Hwnd, Win32kError> {
-        let Some(ci) = self.classes.iter().position(|c| c.def.name.eq_ignore_ascii_case(class)) else {
+        let Some(ci) = self
+            .classes
+            .iter()
+            .position(|c| c.def.name.eq_ignore_ascii_case(class))
+        else {
             return self.fail(Win32kError::NoClass);
         };
         if parent != 0 && !self.is_window(parent) {
@@ -302,9 +353,15 @@ impl Win32k {
         for q in self.queues.values_mut() {
             q.posted.retain(|m| m.hwnd != h);
         }
-        self.dcs.retain(|_, d| !matches!(d.kind, DcKind::Window(w) if w == h));
+        self.dcs
+            .retain(|_, d| !matches!(d.kind, DcKind::Window(w) if w == h));
         if self.active == 0 {
-            if let Some(&top) = self.tops.iter().rev().find(|&&t| self.wins[&t].style & WS_VISIBLE != 0) {
+            if let Some(&top) = self
+                .tops
+                .iter()
+                .rev()
+                .find(|&&t| self.wins[&t].style & WS_VISIBLE != 0)
+            {
                 self.set_active_window(top);
             }
         }
@@ -349,7 +406,12 @@ impl Win32k {
                 }
                 if self.active == h {
                     self.active = 0;
-                    if let Some(&t) = self.tops.iter().rev().find(|&&t| t != h && self.is_window_visible(t)) {
+                    if let Some(&t) = self
+                        .tops
+                        .iter()
+                        .rev()
+                        .find(|&&t| t != h && self.is_window_visible(t))
+                    {
                         self.set_active_window(t);
                     }
                 }
@@ -439,7 +501,14 @@ impl Win32k {
     }
 
     /// `MoveWindow` (coordinates relative to the parent client area / screen for top-levels).
-    pub fn move_window(&mut self, h: Hwnd, x: i32, y: i32, w: i32, hh: i32) -> Result<(), Win32kError> {
+    pub fn move_window(
+        &mut self,
+        h: Hwnd,
+        x: i32,
+        y: i32,
+        w: i32,
+        hh: i32,
+    ) -> Result<(), Win32kError> {
         if !self.is_window(h) {
             return self.fail(Win32kError::InvalidWindow);
         }
@@ -492,16 +561,26 @@ impl Win32k {
     /// `SetWindowLongPtr(GWLP_USERDATA)`; returns the previous value.
     pub fn set_user_data(&mut self, h: Hwnd, v: isize) -> Result<isize, Win32kError> {
         self.win(h)?;
-        Ok(core::mem::replace(&mut self.wins.get_mut(&h).unwrap().userdata, v))
+        Ok(core::mem::replace(
+            &mut self.wins.get_mut(&h).unwrap().userdata,
+            v,
+        ))
     }
     /// `SetWindowLongPtr(GWLP_WNDPROC)` (subclassing); returns the previous procedure.
     pub fn set_window_proc(&mut self, h: Hwnd, p: Proc) -> Result<Proc, Win32kError> {
         self.win(h)?;
-        Ok(core::mem::replace(&mut self.wins.get_mut(&h).unwrap().proc_, p))
+        Ok(core::mem::replace(
+            &mut self.wins.get_mut(&h).unwrap().proc_,
+            p,
+        ))
     }
     /// `GetWindowLongPtr(index >= 0)` extra bytes.
     pub fn get_extra(&self, h: Hwnd, i: usize) -> Result<isize, Win32kError> {
-        self.win(h)?.extra.get(i).copied().ok_or(Win32kError::InvalidHandle)
+        self.win(h)?
+            .extra
+            .get(i)
+            .copied()
+            .ok_or(Win32kError::InvalidHandle)
     }
     /// `SetWindowLongPtr(index >= 0)` extra bytes.
     pub fn set_extra(&mut self, h: Hwnd, i: usize, v: isize) -> Result<isize, Win32kError> {
@@ -525,7 +604,10 @@ impl Win32k {
     }
     /// Child windows, bottom to top.
     pub fn children(&self, h: Hwnd) -> Vec<Hwnd> {
-        self.wins.get(&h).map(|w| w.children.clone()).unwrap_or_default()
+        self.wins
+            .get(&h)
+            .map(|w| w.children.clone())
+            .unwrap_or_default()
     }
     /// Top-level windows, bottom to top.
     pub fn top_levels(&self) -> Vec<Hwnd> {
@@ -536,7 +618,9 @@ impl Win32k {
         for &t in self.tops.iter().rev() {
             let w = &self.wins[&t];
             let cn = &self.classes[w.class].def.name;
-            if class.is_none_or(|c| cn.eq_ignore_ascii_case(c)) && title.is_none_or(|s| w.title == s) {
+            if class.is_none_or(|c| cn.eq_ignore_ascii_case(c))
+                && title.is_none_or(|s| w.title == s)
+            {
                 return t;
             }
         }
@@ -559,7 +643,9 @@ impl Win32k {
     }
     /// `IsWindowEnabled`.
     pub fn is_window_enabled(&self, h: Hwnd) -> bool {
-        self.wins.get(&h).is_some_and(|w| w.style & WS_DISABLED == 0)
+        self.wins
+            .get(&h)
+            .is_some_and(|w| w.style & WS_DISABLED == 0)
     }
 
     // ---------- focus / activation / capture ----------
@@ -666,7 +752,9 @@ impl Win32k {
 
     /// `SendMessage`: runs the target procedure now, on the owning thread's context.
     pub fn send_message(&mut self, h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
-        let Some(win) = self.wins.get(&h) else { return 0 };
+        let Some(win) = self.wins.get(&h) else {
+            return 0;
+        };
         let (p, tid) = (win.proc_, win.tid);
         let saved = core::mem::replace(&mut self.cur_tid, tid);
         let r = self.call_window_proc(p, h, msg, w, l);
@@ -675,16 +763,36 @@ impl Win32k {
     }
 
     /// `PostMessage` to the window's thread queue.
-    pub fn post_message(&mut self, h: Hwnd, msg: u32, w: usize, l: isize) -> Result<(), Win32kError> {
+    pub fn post_message(
+        &mut self,
+        h: Hwnd,
+        msg: u32,
+        w: usize,
+        l: isize,
+    ) -> Result<(), Win32kError> {
         let tid = self.win(h)?.tid;
-        let m = Msg { hwnd: h, message: msg, wparam: w, lparam: l, time: self.tick(), pt: self.cursor };
+        let m = Msg {
+            hwnd: h,
+            message: msg,
+            wparam: w,
+            lparam: l,
+            time: self.tick(),
+            pt: self.cursor,
+        };
         self.queues.entry(tid).or_default().posted.push_back(m);
         Ok(())
     }
 
     /// `PostThreadMessage` (hwnd = 0).
     pub fn post_thread_message(&mut self, tid: u32, msg: u32, w: usize, l: isize) {
-        let m = Msg { hwnd: 0, message: msg, wparam: w, lparam: l, time: self.tick(), pt: self.cursor };
+        let m = Msg {
+            hwnd: 0,
+            message: msg,
+            wparam: w,
+            lparam: l,
+            time: self.tick(),
+            pt: self.cursor,
+        };
         self.queues.entry(tid).or_default().posted.push_back(m);
     }
 
@@ -701,11 +809,23 @@ impl Win32k {
     pub fn peek_message(&mut self, hwnd: Hwnd, min: u32, max: u32, remove: bool) -> Option<Msg> {
         let tid = self.cur_tid;
         let q = self.queues.entry(tid).or_default();
-        if let Some(i) = q.posted.iter().position(|m| Self::matches(m, hwnd, min, max)) {
-            return if remove { q.posted.remove(i) } else { Some(q.posted[i]) };
+        if let Some(i) = q
+            .posted
+            .iter()
+            .position(|m| Self::matches(m, hwnd, min, max))
+        {
+            return if remove {
+                q.posted.remove(i)
+            } else {
+                Some(q.posted[i])
+            };
         }
         if let Some(code) = q.quit {
-            let m = Msg { message: WM_QUIT, wparam: code as usize, ..Msg::default() };
+            let m = Msg {
+                message: WM_QUIT,
+                wparam: code as usize,
+                ..Msg::default()
+            };
             if Self::matches(&m, hwnd, min, max) {
                 if remove {
                     q.quit = None;
@@ -714,8 +834,21 @@ impl Win32k {
             }
         }
         // WM_PAINT: synthesised from invalid regions.
-        if Self::matches(&Msg { message: WM_PAINT, ..Msg::default() }, 0, min, max) {
-            let order: Vec<Hwnd> = self.tops.iter().copied().flat_map(|t| self.subtree(t)).collect();
+        if Self::matches(
+            &Msg {
+                message: WM_PAINT,
+                ..Msg::default()
+            },
+            0,
+            min,
+            max,
+        ) {
+            let order: Vec<Hwnd> = self
+                .tops
+                .iter()
+                .copied()
+                .flat_map(|t| self.subtree(t))
+                .collect();
             for h in order {
                 let w = &self.wins[&h];
                 if w.tid == tid
@@ -723,16 +856,41 @@ impl Win32k {
                     && self.is_window_visible(h)
                     && (hwnd == 0 || hwnd == h)
                 {
-                    return Some(Msg { hwnd: h, message: WM_PAINT, time: self.tick(), pt: self.cursor, ..Msg::default() });
+                    return Some(Msg {
+                        hwnd: h,
+                        message: WM_PAINT,
+                        time: self.tick(),
+                        pt: self.cursor,
+                        ..Msg::default()
+                    });
                 }
             }
         }
         // WM_TIMER.
-        if Self::matches(&Msg { message: WM_TIMER, ..Msg::default() }, 0, min, max) {
+        if Self::matches(
+            &Msg {
+                message: WM_TIMER,
+                ..Msg::default()
+            },
+            0,
+            min,
+            max,
+        ) {
             let now = self.now_ms;
-            if let Some(t) = self.timers.iter_mut().find(|t| t.tid == tid && t.next <= now && (hwnd == 0 || t.hwnd == hwnd)) {
+            if let Some(t) = self
+                .timers
+                .iter_mut()
+                .find(|t| t.tid == tid && t.next <= now && (hwnd == 0 || t.hwnd == hwnd))
+            {
                 t.next = now + t.interval.max(1);
-                return Some(Msg { hwnd: t.hwnd, message: WM_TIMER, wparam: t.id, time: now as u32, pt: self.cursor, ..Msg::default() });
+                return Some(Msg {
+                    hwnd: t.hwnd,
+                    message: WM_TIMER,
+                    wparam: t.id,
+                    time: now as u32,
+                    pt: self.cursor,
+                    ..Msg::default()
+                });
             }
         }
         None
@@ -763,11 +921,14 @@ impl Win32k {
             return false;
         }
         let shift = self.keys[VK_SHIFT as usize];
-        let Some(ch) = vk_to_char(m.wparam as u32, shift) else { return false };
+        let Some(ch) = vk_to_char(m.wparam as u32, shift) else {
+            return false;
+        };
         if self.keys[VK_CONTROL as usize] && (ch as u32) >= 0x20 {
             return false;
         }
-        self.post_message(m.hwnd, WM_CHAR, ch as usize, m.lparam).is_ok()
+        self.post_message(m.hwnd, WM_CHAR, ch as usize, m.lparam)
+            .is_ok()
     }
 
     /// `DispatchMessage`.
@@ -782,10 +943,20 @@ impl Win32k {
 
     /// `SetTimer`.
     pub fn set_timer(&mut self, h: Hwnd, id: usize, ms: u32) -> usize {
-        let id = if id == 0 { 0x1000 + self.timers.len() } else { id };
+        let id = if id == 0 {
+            0x1000 + self.timers.len()
+        } else {
+            id
+        };
         self.timers.retain(|t| !(t.hwnd == h && t.id == id));
         let iv = ms.max(10) as u64;
-        self.timers.push(Timer { tid: self.cur_tid, hwnd: h, id, interval: iv, next: self.now_ms + iv });
+        self.timers.push(Timer {
+            tid: self.cur_tid,
+            hwnd: h,
+            id,
+            interval: iv,
+            next: self.now_ms + iv,
+        });
         id
     }
     /// `KillTimer`.
@@ -802,7 +973,12 @@ impl Win32k {
     // ---------- painting protocol ----------
 
     /// `InvalidateRect` (None = whole client).
-    pub fn invalidate_rect(&mut self, h: Hwnd, r: Option<Rect>, erase: bool) -> Result<(), Win32kError> {
+    pub fn invalidate_rect(
+        &mut self,
+        h: Hwnd,
+        r: Option<Rect>,
+        erase: bool,
+    ) -> Result<(), Win32kError> {
         self.win(h)?;
         let w = self.wins.get_mut(&h).unwrap();
         let full = Rect::new(0, 0, w.cw, w.ch);
@@ -850,7 +1026,11 @@ impl Win32k {
         let w = self.wins.get_mut(&h).unwrap();
         w.invalid = None;
         w.erase = false;
-        Ok(PaintStruct { hdc, erase: need_erase, rc })
+        Ok(PaintStruct {
+            hdc,
+            erase: need_erase,
+            rc,
+        })
     }
     /// `EndPaint`.
     pub fn end_paint(&mut self, h: Hwnd, ps: &PaintStruct) {
@@ -895,7 +1075,9 @@ impl Win32k {
             }
             WM_SETTEXT | WM_GETTEXTLENGTH => {
                 if msg == WM_GETTEXTLENGTH {
-                    self.wins.get(&h).map_or(0, |x| x.title.chars().count() as isize)
+                    self.wins
+                        .get(&h)
+                        .map_or(0, |x| x.title.chars().count() as isize)
                 } else {
                     1
                 }
@@ -906,19 +1088,30 @@ impl Win32k {
     }
 
     fn default_erase(&mut self, h: Hwnd, hdc: Hdc) -> isize {
-        let Some(win) = self.wins.get(&h) else { return 0 };
-        let (bg, full) = (self.classes[win.class].def.background, Rect::new(0, 0, win.cw, win.ch));
+        let Some(win) = self.wins.get(&h) else {
+            return 0;
+        };
+        let (bg, full) = (
+            self.classes[win.class].def.background,
+            Rect::new(0, 0, win.cw, win.ch),
+        );
         if bg == 0 {
             return 0;
         }
-        let brush = if bg <= 32 { self.sys_color_brush(bg as i32 - 1) } else { bg };
+        let brush = if bg <= 32 {
+            self.sys_color_brush(bg as i32 - 1)
+        } else {
+            bg
+        };
         let rc = self.dcs.get(&hdc).and_then(|d| d.clip).unwrap_or(full);
         self.fill_rect(hdc, rc, brush);
         1
     }
 
     fn default_hit_test(&mut self, h: Hwnd, sx: i32, sy: i32) -> isize {
-        let Ok(r) = self.get_window_rect(h) else { return HTTRANSPARENT };
+        let Ok(r) = self.get_window_rect(h) else {
+            return HTTRANSPARENT;
+        };
         let p = Point { x: sx, y: sy };
         if !r.contains(p) {
             return HTTRANSPARENT;
@@ -935,7 +1128,14 @@ impl Win32k {
             if w.style & WS_SYSMENU != 0 && self.close_button(h).contains(p) {
                 return HTCLOSE;
             }
-            if Rect::new(r.left + BORDER, r.top + BORDER, r.right - BORDER, r.top + BORDER + CAPTION_H).contains(p) {
+            if Rect::new(
+                r.left + BORDER,
+                r.top + BORDER,
+                r.right - BORDER,
+                r.top + BORDER + CAPTION_H,
+            )
+            .contains(p)
+            {
                 return HTCAPTION;
             }
         }
@@ -945,7 +1145,12 @@ impl Win32k {
     /// Close-button rectangle in screen coordinates.
     pub fn close_button(&self, h: Hwnd) -> Rect {
         let r = self.get_window_rect(h).unwrap_or_default();
-        Rect::new(r.right - BORDER - 20, r.top + BORDER + 3, r.right - BORDER - 2, r.top + BORDER + 21)
+        Rect::new(
+            r.right - BORDER - 20,
+            r.top + BORDER + 3,
+            r.right - BORDER - 2,
+            r.top + BORDER + 21,
+        )
     }
 }
 
@@ -954,11 +1159,17 @@ pub fn vk_to_char(vk: u32, shift: bool) -> Option<char> {
     let c = match vk {
         0x41..=0x5A => {
             let c = (vk as u8 - 0x41 + b'a') as char;
-            if shift { c.to_ascii_uppercase() } else { c }
+            if shift {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
         }
         0x30..=0x39 => {
             if shift {
-                b")!@#$%^&*(".get((vk - 0x30) as usize).map(|&b| b as char)?
+                b")!@#$%^&*("
+                    .get((vk - 0x30) as usize)
+                    .map(|&b| b as char)?
             } else {
                 (vk as u8) as char
             }

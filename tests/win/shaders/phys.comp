@@ -1,0 +1,7 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430) buffer B { float v[]; };
+layout(push_constant) uniform Push { uint64_t addr; } pc;
+void main() { B b = B(pc.addr); b.v[0] = b.v[0] + 1.0; }

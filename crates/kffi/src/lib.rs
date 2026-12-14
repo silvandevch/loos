@@ -11,9 +11,12 @@ pub mod support;
 
 #[cfg(target_os = "none")]
 mod compat;
+mod drivers;
+mod komodule;
 mod lin;
 mod smp;
 mod sound;
+mod sysload;
 mod sys;
 #[cfg(target_os = "none")]
 mod win;

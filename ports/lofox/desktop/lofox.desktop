@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LoFox
+GenericName=Web Browser
+Comment=Firefox for LoOS — private, local-first, no telemetry
+Exec=/usr/bin/lofox %u
+Icon=lofox
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;application/x-xpinstall;schemaorg-webpage;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/ftp;
+StartupNotify=true
+StartupWMClass=firefox

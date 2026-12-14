@@ -1,0 +1,31 @@
+# LoFox mozconfig — the future native build (see docs/LOFOX.md §Native build).
+#
+# Today LoFox runs the host Firefox payload on the Lin layer (stage.sh).
+# This mozconfig is the pinned starting point for building Gecko against
+# LoOS-native backends (widget/loos, gfx via the LoOS compositor client,
+# Necko over the LoOS socket API) instead of the Linux toolkit stack.
+# It is intentionally a *starting point*, not a claim: the widget backend
+# and platform glue are listed in docs/LOFOX.md and do not exist yet.
+
+mk_add_options AUTOCLOBBER=1
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-loos
+
+ac_add_options --enable-application=browser
+ac_add_options --disable-tests
+ac_add_options --disable-debug
+ac_add_options --enable-optimize
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-telemetry
+ac_add_options --disable-sandbox
+ac_add_options --with-system-zlib
+ac_add_options --with-system-bz2
+ac_add_options --with-system-lzma
+ac_add_options --with-system-jpeg
+ac_add_options --with-system-png
+ac_add_options --with-system-webp
+ac_add_options --enable-av1
+ac_add_options --disable-webrtc
+ac_add_options --disable-eme
+# Requires the widget/loos backend from docs/LOFOX.md (not yet written):
+ac_add_options --enable-default-toolkit=cairo-loos

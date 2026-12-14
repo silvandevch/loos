@@ -114,9 +114,9 @@ subset and a development-only QEMU web bridge).
 
 | App | Start entry | What works |
 |---|---|---|
-| Notepad | LoOS Notepad | open/save by path, selection (Shift+keys, drag, Shift+click, double-click word, Ctrl+A), cut/copy/paste of the selection, undo/redo (Ctrl+Z/Y, typing undoes as one step), Ctrl+Left/Right word moves, Ctrl+Backspace/Delete, Ctrl+Home/End, smart Home, auto-indent, Tab/Shift+Tab indent lines, Alt+Up/Down move line, Ctrl+D duplicate, Insert overwrite, Ctrl+F find + F3, Ctrl+G go to line, Ctrl+Shift+K delete line, Ctrl+L select line, Ctrl+Shift+U / Ctrl+U upper/lower case, Ctrl+J join lines, F9 sort lines, Ctrl+N/O/S, status bar with selection, line and word counts |
-| LoCmd | LoCmd | `help cls ver whoami pwd title exit history echo (echo x > file) cd dir/ls type/cat copy mkdir/md del/rm tasklist`, Windows paths, Up/Down history, line editing (Left/Right/Home/End/Delete), Tab completion of commands and paths, Ctrl+C cancel, Ctrl+L clear, Ctrl+U/K, Ctrl+V paste, Esc, PgUp/PgDn scroll, Ctrl+Left/Right and Ctrl+Backspace by word, `~` home, `cd -`, `!!`, `touch`, `wc` |
-| Calculator | LoOS Calculator | buttons + keyboard, `+ - * / % ( )`, unary minus, 12-digit fixed point (no floats: kernel is soft-float), Ctrl+C copies the result, Ctrl+V pastes, Delete clears the entry, F9 negates, the finished sum stays on the top line, Up brings its expression back |
+| Notepad | LoOS Notepad | open/save by path, selection (Shift+keys, drag, Shift+click, double-click word, Ctrl+A), cut/copy/paste of the selection, undo/redo (Ctrl+Z/Y, typing undoes as one step), Ctrl+Left/Right word moves, Ctrl+Backspace/Delete, Ctrl+Home/End, smart Home, auto-indent, Tab/Shift+Tab indent lines, Alt+Up/Down move line, Ctrl+D duplicate, Insert overwrite, Ctrl+F find + F3, Ctrl+G go to line, Ctrl+Shift+K delete line, Ctrl+L select line, Ctrl+Shift+U / Ctrl+U upper/lower case, Ctrl+J join lines, F9 sort lines, Ctrl+N/O/S, status bar with selection, line, word and character counts; Ctrl+/ comment lines (leader by file extension), Ctrl+T trim trailing spaces, Ctrl+H replace all (`old => new`, ASCII case ignored), Ctrl+Enter / Ctrl+Shift+Enter open a line below / above, Ctrl+B jump to the matching bracket (both brackets are lit), F6 line numbers, F7 Title Case, F8 remove duplicate lines, F10 reverse lines, current-line highlight |
+| LoCmd | LoCmd | `help cls ver whoami pwd title exit history echo (echo x > file) cd dir/ls type/cat copy mkdir/md del/rm tasklist`, Windows paths, Up/Down history, line editing (Left/Right/Home/End/Delete), Tab completion of commands and paths, Ctrl+C cancel, Ctrl+L clear, Ctrl+U/K, Ctrl+V paste, Esc, PgUp/PgDn scroll, Ctrl+Left/Right and Ctrl+Backspace by word, `~` home, `cd -`, `!!`, `!N`, `touch`, `wc`; filters `grep/find` (-i -v -n), `sort` (-r), `uniq`, `head`/`tail` (-n N), pipes (`dir \| grep txt`), `;` chains, `>>` append, variables (`set NAME=v`, `$NAME`, `%NAME%`), `alias`/`unalias`, `cp`/`mv`/`ren`, `tree`, `du`, `calc` (with `ans`), `seq`, `history -c` and numbered history |
+| Calculator | LoOS Calculator | buttons + keyboard, `+ - * / % ( )`, unary minus, 12-digit fixed point (no floats: kernel is soft-float), Ctrl+C copies the result, Ctrl+V pastes, Delete clears the entry, F9 negates, the finished sum stays on the top line, Up/Down step through the last 8 sums; `^`, `n!`, `pi`, `e`, `ans`, `sqrt abs floor ceil round min max` (`;` between arguments); memory keys MC/MR/M+/M- (Ctrl+L/R/P/Q), `√ x² 1/x n!` keys, Ctrl+G thousands separators, Ctrl+H hex/binary/octal line, Ctrl+Shift+C copies the sum. Start search understands the same functions (`sqrt(144)`, `2^10`). Files: Duplicate (Ctrl+D), New text file (Alt+N), Copy name, Select all in the menus, Alt+Home |
 | LoOS Browser | LoOS Browser | tabs, back/forward/reload, address bar, bookmarks/history (persisted), HTML+CSS subset renderer, local files and `loos://` pages, local search; under `./loos qemu` live HTTP(S) pages via the host web bridge (COM2), offline fallback otherwise. See [BROWSER.md](BROWSER.md) |
 | LoOS Store | LoOS Store | Discover / Your library / Updates, 42-app catalog from native LoOS, Windows (Wine), Linux (ELF) and macOS (Prism), source/category filters, multi-token search, install progress and a persisted local library. Linux apps install from the OpenPGP-verified Ubuntu mirror through `pkgd`; the Ubuntu packages view searches the full index. See [STORE.md](STORE.md) |
 
@@ -130,3 +130,21 @@ Insert, Menu, Pause, the whole keypad with Num Lock, Caps Lock and Scroll Lock w
 Logic is safe Rust with unit tests (`cargo test -p loos-shell`). Files have contents: `shell_backend.fs_read/fs_write`
 (in-memory backend: 64 files, up to 4 MiB each). The Windows `.exe` builds in `apps/` remain for the PE
 compatibility corpus; they run natively once the process loader exists.
+
+## Base-system shortcuts (window manager and desktop)
+
+All are registry actions in `shortcuts.rs`, rebindable with `keys.<id>` (list: `docs/shell-config.md`); the Super+/ sheet
+shows them in two or three columns depending on the screen height. Window actions share `wm::Cmd` through
+`shortcuts::window_command`.
+
+- Layouts: Super+Alt+Left/Down/Right left/middle/right third, +Shift for the left/right two thirds, Super+Alt+Up top half,
+  Super+Alt+Shift+Down bottom half. The same layout again puts the window back; Super+Shift+R undoes any snap or maximize.
+- Placement: Ctrl+Alt+arrows move the window 40 px (the title bar stays reachable), Super+= / Super+- resize by 10% around
+  the centre, Super+W full width, Super+Shift+C cascade.
+- Focus: Ctrl+Super+Alt+arrows focus the nearest window in that direction, Super+] / Super+[ the next / previous.
+- Desktops: Ctrl+Super+Shift+Left/Right send the window along and follow it, Ctrl+Super+Home/End first / last desktop.
+- Tiling: Ctrl+Super+, / Ctrl+Super+. narrow / widen the main window (saved as `wm.master`).
+- Toggles with an OSD of the new state: Ctrl+Super+L night light, +R reduce motion, +F focus follows mouse, +A network
+  off; Super+Alt+I desktop icons, Super+Alt+L dark / light theme.
+- Launch and info: Super+B Browser, Super+S Store, Super+K Calculator, Super+Shift+N clear all notifications,
+  Super+Alt+T time and date with the weekday on the OSD. Super+N alone still toggles the notification center.

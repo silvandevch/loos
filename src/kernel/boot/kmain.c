@@ -34,6 +34,7 @@ extern uint32_t loos_smss_selftest(void);
 extern uint32_t loos_comp_selftest(void);
 extern uint32_t loos_net_selftest(void);
 extern uint32_t loos_support_selftest(void);
+extern uint32_t loos_ps_selftest(void);
 extern int32_t loos_xhci_probe(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
 extern int32_t loos_net_attach_e1000(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t ip, uint32_t gw);
 extern void loos_net_poll(uint64_t now_ms);
@@ -47,6 +48,48 @@ static void report_selftest(const char *name, uint32_t got, uint32_t want)
     serial_hex(got); serial_puts(")\n");
 }
 extern int32_t loos_net_config(uint32_t *out);
+/* Driver compatibility layer (crates/loos-drivers manager via crates/kffi/src/drivers.rs):
+ * every PCI function is matched against the shipped + downloadable catalog; the generic
+ * drivers (basic display / silent audio / loopback net) always bind last, so the boot log
+ * only lists devices that a driver download would improve or fix. */
+extern int32_t loos_drivers_begin(const uint8_t *mirror);
+extern int32_t loos_drivers_add_pci(uint16_t vendor, uint16_t device, uint16_t sub_vendor, uint16_t sub_id, uint32_t class_code, uint8_t revision, uint8_t bus, uint8_t dev, uint8_t func);
+extern int32_t loos_drivers_finish(void);
+extern int32_t loos_drivers_report(int32_t index, uint8_t *headline, size_t hcap, uint8_t *detail, size_t dcap, uint8_t *action, size_t acap, int32_t *status);
+extern int32_t loos_drivers_report_count(void);
+extern size_t loos_drivers_summary(uint8_t *out, size_t cap);
+/* In-kernel .sys loading (crates/kffi/src/sysload.rs): loos.sys=<boot module> loads a Windows driver. */
+extern int32_t loos_sys_load(const uint8_t *bytes, size_t len);
+extern int32_t loos_sys_echo_test(void);
+extern int32_t loos_sys_loaded(void);
+/* In-kernel .ko loading (crates/kffi/src/komodule.rs): loos.ko=<boot module> loads a Linux module. */
+extern int32_t loos_ko_load(const uint8_t *bytes, size_t len);
+extern int32_t loos_ko_echo_test(void);
+extern int32_t loos_ko_loaded(void);
+static void drivers_report(void)
+{
+    static struct pci_dev devs[64];
+    int n = pci_scan(devs, 64);
+    if (!n || loos_drivers_begin(0) < 0) return;
+    for (int i = 0; i < n; i++) {
+        uint32_t sub = pci_read32(&devs[i], 0x2c);                 /* subsystem vendor (hi) + id (lo) */
+        uint32_t cls = ((uint32_t)devs[i].class_code << 16) | ((uint32_t)devs[i].subclass << 8) | devs[i].prog_if;
+        loos_drivers_add_pci(devs[i].vendor, devs[i].device, (uint16_t)(sub >> 16), (uint16_t)sub, cls, (uint8_t)pci_read32(&devs[i], 0x08), devs[i].bus, devs[i].dev, devs[i].fn);
+    }
+    int attention = loos_drivers_finish();
+    char summary[256];
+    loos_drivers_summary((uint8_t *)summary, sizeof summary);
+    serial_puts("drivers: "); serial_puts(summary); serial_puts("\n");
+    if (attention <= 0) return;
+    for (int i = 0; i < loos_drivers_report_count(); i++) {
+        char headline[160], detail[320], action[160];
+        int32_t status = 0;
+        if (loos_drivers_report(i, (uint8_t *)headline, sizeof headline, (uint8_t *)detail, sizeof detail, (uint8_t *)action, sizeof action, &status) < 0 || status == 0) continue;
+        serial_puts("drivers: "); serial_puts(headline); serial_puts(" -- "); serial_puts(detail);
+        if (action[0]) { serial_puts(" ["); serial_puts(action); serial_puts("]"); }
+        serial_puts("\n");
+    }
+}
 static void net_ip(uint32_t ip) { for (int k = 24; k >= 0; k -= 8) { serial_dec((ip >> k) & 255); if (k) serial_puts("."); } }
 /* Lists the PCI network controllers as "8086:100f" words, for the browser's error page. */
 size_t net_nic_summary(char *out, size_t cap)
@@ -328,6 +371,50 @@ void kmain(const struct loos_bootinfo *bi)
     report_selftest("compositor", loos_comp_selftest(), 0xf);
     report_selftest("net", loos_net_selftest(), 0xf);
     report_selftest("support", loos_support_selftest(), 0x3ff);
+    report_selftest("taskmgr", loos_ps_selftest(), 0x3f);
+    drivers_report();                                            /* compatibility layer: which driver runs each PCI device, what can be downloaded */
+    { const char *sm = cmdline_get(bi, "loos.sys");              /* in-kernel .sys: map, bind NT imports, run DriverEntry */
+      if (sm && *sm) {
+          char name[16]; cmdline_word(sm, name, sizeof name);
+          int found = 0;
+          for (uint32_t i = 0; i < bi->module_count; i++) {
+              int eq = 1;
+              for (int k = 0; name[k]; k++) if (bi->modules[i].name[k] != name[k]) { eq = 0; break; }
+              if (eq && !bi->modules[i].name[strlen(name)]) {
+                  found = 1;
+                  serial_puts("sys: loading boot module "); serial_puts(name); serial_puts(" ("); serial_dec(bi->modules[i].size); serial_puts(" bytes)\n");
+                  int32_t st = loos_sys_load((const uint8_t *)(uintptr_t)bi->modules[i].phys, bi->modules[i].size);
+                  serial_puts("sys: DriverEntry -> "); serial_hex((uint64_t)(uint32_t)st); serial_puts(st == 0 ? " ok\n" : " FAILED\n");
+                  if (st == 0 && cmdline_get(bi, "loos.systest")) {
+                      int e = loos_sys_echo_test();
+                      serial_puts("sys: echo IOCTL "); serial_puts(e == 0 ? "ok (AB->BC)\n" : "FAILED\n");
+                  }
+                  break;
+              }
+          }
+          if (!found) { serial_puts("sys: module "); serial_puts(name); serial_puts(" not found\n"); }
+      } }
+    { const char *sm = cmdline_get(bi, "loos.ko");               /* in-kernel .ko: map, resolve kernel symbols, run init_module */
+      if (sm && *sm) {
+          char name[16]; cmdline_word(sm, name, sizeof name);
+          int found = 0;
+          for (uint32_t i = 0; i < bi->module_count; i++) {
+              int eq = 1;
+              for (int k = 0; name[k]; k++) if (bi->modules[i].name[k] != name[k]) { eq = 0; break; }
+              if (eq && !bi->modules[i].name[strlen(name)]) {
+                  found = 1;
+                  serial_puts("ko: loading boot module "); serial_puts(name); serial_puts(" ("); serial_dec(bi->modules[i].size); serial_puts(" bytes)\n");
+                  int32_t st = loos_ko_load((const uint8_t *)(uintptr_t)bi->modules[i].phys, bi->modules[i].size);
+                  serial_puts("ko: init_module -> "); serial_hex((uint64_t)(uint32_t)st); serial_puts(st == 0 ? " ok\n" : " FAILED\n");
+                  if (st == 0 && cmdline_get(bi, "loos.kotest")) {
+                      int e = loos_ko_echo_test();
+                      serial_puts("ko: echo IOCTL "); serial_puts(e == 0 ? "ok (AB->BC)\n" : "FAILED\n");
+                  }
+                  break;
+              }
+          }
+          if (!found) { serial_puts("ko: module "); serial_puts(name); serial_puts(" not found\n"); }
+      } }
     usb_probe();
     net_gpu_probe();
     { const char *fu = cmdline_get(bi, "loos.fetch"); if (fu) { char url[256]; cmdline_word(fu, url, sizeof url); web_selftest(url); } }

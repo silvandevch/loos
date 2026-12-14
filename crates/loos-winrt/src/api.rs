@@ -41,7 +41,7 @@ const DWRITE_CREATE_FACTORY: u32 = 0x3f00;
 
 /// Syscall number for an imported function name.
 pub fn lookup(name: &str) -> Option<u32> {
-    TABLE.iter().find(|(n, _)| *n == name).map(|(_, nr)| *nr).or_else(|| crate::gui::lookup(name)).or_else(|| crate::thread::lookup(name)).or_else(|| crate::ws2::lookup(name)).or_else(|| crate::gl::lookup(name)).or_else(|| crate::adv::lookup(name)).or_else(|| crate::crt::lookup(name)).or_else(|| crate::k32::lookup(name))
+    TABLE.iter().find(|(n, _)| *n == name).map(|(_, nr)| *nr).or_else(|| crate::gui::lookup(name)).or_else(|| crate::thread::lookup(name)).or_else(|| crate::ws2::lookup(name)).or_else(|| crate::vk::lookup(name)).or_else(|| crate::gl::lookup(name)).or_else(|| crate::adv::lookup(name)).or_else(|| crate::crt::lookup(name)).or_else(|| crate::k32::lookup(name))
 }
 
 impl Process {
@@ -141,6 +141,7 @@ impl Process {
             18 => ok(self.pid),
             19 => ok(u64::MAX),
             DWRITE_CREATE_FACTORY => self.dwrite_create_factory(a),
+            n if (crate::vk::VK_BASE..crate::vk::VK_BASE + 0x100).contains(&n) => self.vk_syscall(n, a, self.cur_rsp, None),
             n if (crate::com::COM_BASE..UNRESOLVED_BASE).contains(&n) => self.com_call(n, a, self.cur_rsp).unwrap_or(ok(crate::com::E_NOTIMPL)),
             n if n >= UNRESOLVED_BASE => {
                 let i = (n - UNRESOLVED_BASE) as usize;

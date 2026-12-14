@@ -17,7 +17,7 @@ pub struct ShellBackend {
     pub user: *mut c_void,
     pub funcs: [*mut c_void; F_COUNT],
 }
-pub const F_COUNT: usize = 31;
+pub const F_COUNT: usize = 33;
 /// `audio_get(user, *mut AudioState) -> bool`: false when there is no output device.
 pub const F_AUDIO_GET: usize = 25;
 /// `audio_set(user, volume 0..=100, muted) -> bool`.
@@ -31,6 +31,32 @@ pub const F_MEDIA_CMD: usize = 29;
 
 /// `sound(user, SOUND_*)`: a short system sound on the output, if there is one.
 pub const F_SOUND: usize = 30;
+/// `drivers_query(user, *mut DriverRow, max, *mut u8 summary, summary_cap) -> i32`:
+/// the Devices & drivers rows plus a one-line summary (both optional).
+pub const F_DRIVERS_QUERY: usize = 31;
+/// `drivers_fix(user) -> i32`: download/verify/install the best driver for every
+/// device that has one; returns how many were installed (-1 on failure).
+pub const F_DRIVERS_FIX: usize = 32;
+
+/// One Devices & drivers row: already in plain English for the Settings page.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverRow {
+    /// 0 working (real driver), 1 on the generic driver, 2 no driver.
+    pub status: i32,
+    /// NUL-terminated: e.g. "Display — using the basic driver".
+    pub headline: [u8; 96],
+    /// NUL-terminated: one or two sentences of what to do.
+    pub detail: [u8; 224],
+    /// NUL-terminated button label, empty when there is nothing to download.
+    pub action: [u8; 96],
+}
+impl DriverRow {
+    /// All-zero row.
+    pub const EMPTY: Self = Self { status: 0, headline: [0; 96], detail: [0; 224], action: [0; 96] };
+}
+type DriversQuery = unsafe extern "C" fn(*mut c_void, *mut DriverRow, i32, *mut u8, usize) -> i32;
+type DriversFix = unsafe extern "C" fn(*mut c_void) -> i32;
 /// The volume-change chime.
 pub const SOUND_VOLUME: i32 = 1;
 
@@ -179,6 +205,25 @@ impl ShellBackend {
             None => false,
         }
     }
+    /// Fill `out` with Devices & drivers rows and `summary` with the one-line
+    /// summary; returns the row count (0 when the backend has no scan).
+    pub fn drivers_query(&self, out: &mut [DriverRow], summary: &mut [u8]) -> i32 {
+        match self.func::<DriversQuery>(F_DRIVERS_QUERY) {
+            Some(f) => {
+                // SAFETY: backend contract: fills at most `out.len()` rows and `summary.len()` bytes.
+                unsafe { f(self.user, out.as_mut_ptr(), out.len() as i32, summary.as_mut_ptr(), summary.len()) }
+            }
+            None => 0,
+        }
+    }
+    /// Run the one-click driver fix on the backend; returns drivers installed.
+    pub fn drivers_fix(&self) -> i32 {
+        match self.func::<DriversFix>(F_DRIVERS_FIX) {
+            // SAFETY: backend contract.
+            Some(f) => unsafe { f(self.user) },
+            None => -1,
+        }
+    }
 }
 
 /// C `atoi`-like parse for config values (leading spaces, optional sign, digits).
@@ -269,6 +314,8 @@ pub struct PsProc {
     pub cpu_x10: u32,
     pub io_read: u64,
     pub io_write: u64,
+    /// Display/present work as percent x10 of one CPU (what this kernel can measure of "GPU" time).
+    pub gpu_x10: u32,
 }
 
 pub const F_FS_LIST: usize = 11;
@@ -352,7 +399,7 @@ pub unsafe extern "C" fn be_fs_remove(b: *const ShellBackend, path: *const c_cha
     unsafe { b.as_ref() }.map_or(false, |b| b.fs_remove(path))
 }
 
-static mut PS_BUF: [PsProc; 64] = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0 }; 64];
+static mut PS_BUF: [PsProc; 64] = [PsProc { pid: 0, ppid: 0, name: [0; 32], threads: 0, handles: 0, sockets: 0, mem: 0, cpu_x10: 0, io_read: 0, io_write: 0, gpu_x10: 0 }; 64];
 
 /// C `be_ps_list`: "pid name\n" lines; returns the process count.
 #[no_mangle]

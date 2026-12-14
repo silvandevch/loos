@@ -1,10 +1,16 @@
 //! Hardware input routing (mouse/keyboard → messages) and desktop composition.
 
-#[allow(unused_imports)]
-use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use crate::gdi::{colorref_to_argb, fill};
 use crate::wm::{BORDER, CAPTION_H};
 use crate::*;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use loos_shell::draw::{Canvas, Rect as SRect};
 use loos_shell::{font_data, text};
 
@@ -16,7 +22,9 @@ impl Win32k {
             if !self.is_window_visible(t) {
                 continue;
             }
-            let Ok(r) = self.get_window_rect(t) else { continue };
+            let Ok(r) = self.get_window_rect(t) else {
+                continue;
+            };
             if !r.contains(p) {
                 continue;
             }
@@ -43,7 +51,11 @@ impl Win32k {
                 if ht == HTTRANSPARENT {
                     continue;
                 }
-                return if ht == HTCLIENT { self.child_at(k, p) } else { k };
+                return if ht == HTCLIENT {
+                    self.child_at(k, p)
+                } else {
+                    k
+                };
             }
         }
         parent
@@ -71,10 +83,18 @@ impl Win32k {
 
     /// Absolute mouse move (screen coords).
     pub fn inject_mouse_move(&mut self, x: i32, y: i32) {
-        self.cursor = Point { x: x.clamp(0, self.screen.0 - 1), y: y.clamp(0, self.screen.1 - 1) };
+        let p = Point {
+            x: x.clamp(0, self.screen.0 - 1),
+            y: y.clamp(0, self.screen.1 - 1),
+        };
+        if p.x == self.cursor.x && p.y == self.cursor.y {
+            return; // no movement: posting here would feed warp loops (SetCursorPos)
+        }
+        self.cursor = p;
         if let Some((h, dx, dy)) = self.drag {
             let (nx, ny) = (self.cursor.x - dx, self.cursor.y - dy);
-            self.move_window(h, nx, ny, self.wins[&h].w, self.wins[&h].h).ok();
+            self.move_window(h, nx, ny, self.wins[&h].w, self.wins[&h].h)
+                .ok();
             return;
         }
         let target = if self.capture != 0 {
@@ -86,6 +106,12 @@ impl Win32k {
             }
         };
         self.post_mouse(target, WM_MOUSEMOVE);
+    }
+
+    /// `SetCursorPos`: warp the pointer (posts a move like real hardware motion).
+    pub fn set_cursor_pos(&mut self, x: i32, y: i32) -> bool {
+        self.inject_mouse_move(x, y);
+        true
     }
 
     /// Mouse button transition at the current cursor. `button`: 0 left, 1 right, 2 middle.
@@ -113,7 +139,11 @@ impl Win32k {
                 return;
             }
         }
-        let hit = if self.capture != 0 { Some((self.capture, HTCLIENT)) } else { self.window_from_point(self.cursor) };
+        let hit = if self.capture != 0 {
+            Some((self.capture, HTCLIENT))
+        } else {
+            self.window_from_point(self.cursor)
+        };
         if down && button == 0 && (self.open_menu.is_some() || matches!(hit, Some((_, HTMENU)))) {
             let hm = match hit {
                 Some((h, HTMENU)) => Some(h),
@@ -162,7 +192,11 @@ impl Win32k {
         }
         let repeat = down && self.keys[vk as usize];
         self.keys[vk as usize] = down;
-        let target = if self.focus != 0 { self.focus } else { self.active };
+        let target = if self.focus != 0 {
+            self.focus
+        } else {
+            self.active
+        };
         if target == 0 || !self.is_window(target) {
             return;
         }
@@ -180,7 +214,8 @@ impl Win32k {
         if !down {
             lp |= 1 << 30 | 1 << 31;
         }
-        self.post_message(target, msg, vk as usize, lp as i32 as isize).ok();
+        self.post_message(target, msg, vk as usize, lp as i32 as isize)
+            .ok();
     }
 
     /// Render the whole desktop into `fb` (`screen.0 * screen.1` pixels, 0xAARRGGBB).
@@ -205,7 +240,11 @@ impl Win32k {
     /// compose is needed.
     pub fn compose_client(&self, fb: &mut [u32], h: Hwnd) -> Option<Rect> {
         let (sw, sh) = self.screen;
-        if fb.len() < (sw * sh) as usize || self.tops.last() != Some(&h) || self.open_menu.is_some() || !self.is_window_visible(h) {
+        if fb.len() < (sw * sh) as usize
+            || self.tops.last() != Some(&h)
+            || self.open_menu.is_some()
+            || !self.is_window_visible(h)
+        {
             return None;
         }
         let w = self.wins.get(&h)?;
@@ -237,23 +276,55 @@ impl Win32k {
         let title = w.title.clone();
         let sysmenu = w.style & WS_SYSMENU != 0;
         let (cw, ch) = (w.cw, w.ch);
-        let clip = if top { screen } else { self.parent_clip(w.parent).intersect(&screen) };
+        let clip = if top {
+            screen
+        } else {
+            self.parent_clip(w.parent).intersect(&screen)
+        };
         if captioned || w.style & WS_BORDER != 0 {
             let frame = if active { 0xFFD4D0C8 } else { 0xFFBFBBB4 };
             let bw = if captioned { BORDER } else { 1 };
             put(fb, sw, clip.intersect(&r), frame);
             if captioned {
                 let cap = if active { 0xFF0A246A } else { 0xFF808080 };
-                let cr = Rect::new(r.left + BORDER, r.top + BORDER, r.right - BORDER, r.top + BORDER + CAPTION_H);
+                let cr = Rect::new(
+                    r.left + BORDER,
+                    r.top + BORDER,
+                    r.right - BORDER,
+                    r.top + BORDER + CAPTION_H,
+                );
                 put(fb, sw, clip.intersect(&cr), cap);
-                let mut c = Canvas { px: &mut fb[..(sw * sh) as usize], w: sw, h: sh, stride: sw, scale: 0 };
+                let mut c = Canvas {
+                    px: &mut fb[..(sw * sh) as usize],
+                    w: sw,
+                    h: sh,
+                    stride: sw,
+                    scale: 0,
+                };
                 let tclip = clip.intersect(&Rect::new(cr.left, cr.top, cr.right - 24, cr.bottom));
-                text::draw(&mut c, SRect::new(tclip.left, tclip.top, tclip.width().max(0), tclip.height().max(0)), cr.left + 6, cr.top + 4, title.as_bytes(), 0xFFFFFFFF, &font_data::semibold(), 15);
+                text::draw(
+                    &mut c,
+                    SRect::new(
+                        tclip.left,
+                        tclip.top,
+                        tclip.width().max(0),
+                        tclip.height().max(0),
+                    ),
+                    cr.left + 6,
+                    cr.top + 4,
+                    title.as_bytes(),
+                    0xFFFFFFFF,
+                    &font_data::semibold(),
+                    15,
+                );
                 if sysmenu {
                     let b = self.close_button(h);
                     put(fb, sw, clip.intersect(&b), 0xFFD4D0C8);
                     for i in 0..8 {
-                        for (x, y) in [(b.left + 5 + i, b.top + 5 + i), (b.left + 12 - i, b.top + 5 + i)] {
+                        for (x, y) in [
+                            (b.left + 5 + i, b.top + 5 + i),
+                            (b.left + 12 - i, b.top + 5 + i),
+                        ] {
                             if clip.contains(Point { x, y }) {
                                 fb[(y * sw + x) as usize] = 0xFF000000;
                             }
@@ -285,7 +356,11 @@ impl Win32k {
         let o = self.client_origin(p);
         let w = &self.wins[&p];
         let r = Rect::new(o.x, o.y, o.x + w.cw, o.y + w.ch);
-        if w.parent == 0 { r } else { r.intersect(&self.parent_clip(w.parent)) }
+        if w.parent == 0 {
+            r
+        } else {
+            r.intersect(&self.parent_clip(w.parent))
+        }
     }
 
     /// COLORREF helper for callers building raw pixels.

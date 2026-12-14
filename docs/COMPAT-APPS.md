@@ -17,7 +17,7 @@ This registry tracks the application ports and their LoOS runtime status.
 | LoCmd | NT command processor, extended for LoOS | `apps/loos-cmd/` | no | ☐ | Linux MinGW-w64 build; network clients/probes removed |
 | LoNotepad | Windows 11 | `apps/loos-notepad/` | no | ◐ | Linux MinGW-w64 build. Boots in QEMU (`boot/gui_test.sh`): window, menu bar + drop-downs, Edit control, typing, File>Open (`shots/notepad_open.png`) and Save As (`shots/notepad_save.png`) against the in-memory guest volume. Missing: real dialog UI (open/save answer from `loos.gui.open/save=`), clipboard, printing, persistence to disk |
 | LoTaskMgr | Windows 7 / early 10 | `apps/loos-taskmgr/` | no | ☐ | Linux MinGW-w64 build; online lookups and unsupported shell/firewall actions removed |
-| CircleCraft | LoOS native game | `apps/circlecraft/` | no | ☐ | Linux MinGW-w64 build (`CircleCraft.exe`); 3D circle-block sandbox on the OpenGL 1.x subset (immediate mode + depth, no textures/lighting) |
+| CircleCraft | LoOS native game | `apps/circlecraft/` | no | ☐ | Rust build via rustc windows-gnu (`CircleCraft.exe`); infinite spherical-block sandbox with gun, survival mode and crafting; uses the 4.6-style GL surface (buffers/VAOs/shaders when available, immediate-mode fallback on the LoOS runtime) |
 
 Columns:
 - **Origin (era):** which Windows version the app came from (drives the
@@ -85,6 +85,7 @@ adds files to the guest volume; `GUI_OPEN`/`GUI_SAVE` answer the file dialogs. C
 | SEH: table-driven unwind, `__try/__except/__finally`, RaiseException, CPU faults -> exceptions, RtlUnwindEx, `__C_specific_handler` | works (C); C++ personality routines use the same RtlUnwindEx path, untested | `tests/win/seh.exe` (clang `-Xclang -fasync-exceptions`) |
 | Winsock: TCP/UDP, blocking + non-blocking, select, DNS, getaddrinfo | works over loos-net + e1000 | `tests/win/nettest.exe` (HTTP GET to the QEMU host) |
 | OpenGL 1.x software subset (immediate mode, matrices, depth, Gouraud, SwapBuffers) | works; no textures, lighting, display lists, near-plane clipping | `shots/gltest.png` |
+| Vulkan 1.4 software device (`vulkan-1.dll` imports + loader proc-address resolution, SPIR-V execution, swapchain present) | works for the core rendering path: textures, MSAA + resolve, stencil, multi-subpass/multi-attachment, dynamic rendering, synchronization2, geometry/tessellation shaders (unequal levels, fractional spacing, quad inner levels), derivatives + implicit LOD, wide lines/large points, physical storage buffers, cooperative matrices, ray query + trace-rays pipelines, mesh shading, cross-process external sharing; video is lifecycle-only and it is not CTS-certified | `crates/loos-winrt/tests/vk.rs`, `tests/win/vktest.exe`; see [VULKAN.md](VULKAN.md) |
 | TLS / HTTPS (schannel, winhttp), DirectX/DXGI, shaders, WoW64 (32-bit PE), preemptive threads, registry, clipboard, real dialog UI | **not implemented** | - |
 
 Test programs in `tests/win/*.c` are bring-up harnesses, not compatibility targets; `apps/loos-notepad/notepad.exe` is the real app.

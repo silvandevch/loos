@@ -4,7 +4,7 @@
 # Keys: Super = Start, F8 during boot = startup menu, Ctrl+Alt+G releases the mouse.
 #   Extra words go to the kernel: loos.look=<id> (loos classic dock tiler paper midnight lean large), loos.night=<0-100>, scale=<pct>.
 #   ./loos qemu bios --look tiler   is shorthand for loos.look=tiler.
-# Env: LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
+# Env: LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$here/../out/boot
 mode=${1:-bios}; shift || true
@@ -48,8 +48,15 @@ trap cleanup EXIT INT TERM
 # Sound: an Intel HD Audio card played through the host (LOOS_AUDIO=pa, pipewire, alsa, wav,path=x.wav, or none).
 audio_args=()
 [ "${LOOS_AUDIO:-pa}" != none ] && audio_args=(-audiodev "${LOOS_AUDIO:-pa},id=snd0" -device intel-hda -device hda-output,audiodev=snd0)
+# LoFox is pre-installed in the compat payload (Programs volume + Start menu)
+# unless LOOS_LOFOX=0; its rootfs lives in guest RAM, so give QEMU more room.
+mem=${QEMU_MEM:-4G}
+if [ -e "$out/lofox-present" ]; then
+    [ -z "${QEMU_MEM:-}" ] && mem=6G
+    echo "LoOS: LoFox (Firefox/Gecko, LoOS defaults) is pre-installed — Start menu, or Files > Programs > usr/bin/lofox." >&2
+fi
 echo "LoOS: $mode boot. Super opens Start, F8 at boot opens the startup menu, Ctrl+Alt+G frees the mouse." >&2
-qemu-system-x86_64 -name LoOS $accel -smp 4 -m ${QEMU_MEM:-4G} -vga std -display gtk -serial stdio \
+qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem -vga std -display gtk -serial stdio \
     -drive "file=$img,format=raw,if=ide" "${web_args[@]}" "${audio_args[@]}" "${fw[@]}"
 rc=$?
 cleanup

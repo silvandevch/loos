@@ -246,14 +246,28 @@ pub struct Notepad {
     bar_caret: i32,
     last_click: u32,
     dragging: bool,
+    /// Line-number gutter (F6).
+    numbers: bool,
 }
 
 const BAR_FIND: u8 = 1;
 const BAR_GOTO: u8 = 2;
+const BAR_REPLACE: u8 = 3;
+
+/// The line-comment leader for a file by extension (Ctrl+/); `# ` for anything unknown.
+pub(crate) fn comment_prefix(path: &str) -> &'static str {
+    match path.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "js" | "ts" | "java" | "go" | "swift" | "cs" | "css") => "// ",
+        Some("sql" | "lua" | "hs") => "-- ",
+        Some("ini" | "asm") => "; ",
+        Some("bat" | "cmd") => "REM ",
+        _ => "# ",
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn loos_notepad_new(be: *const c_void, path: *const c_char) -> *mut Notepad {
-    let mut n = Box::new(Notepad { be: BeHost(be), ed: editor::Editor::default(), path: [0; 160], path_caret: 0, focus_text: true, status: String::new(), bar: 0, bar_buf: [0; 64], bar_caret: 0, last_click: 0, dragging: false });
+    let mut n = Box::new(Notepad { be: BeHost(be), ed: editor::Editor::default(), path: [0; 160], path_caret: 0, focus_text: true, status: String::new(), bar: 0, bar_buf: [0; 64], bar_caret: 0, last_click: 0, dragging: false, numbers: false });
     if !path.is_null() {
         // SAFETY: caller passes a NUL-terminated path.
         let p = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
@@ -329,7 +343,17 @@ impl Notepad {
         let ch = char::from_u32(k).unwrap_or('\0');
         if mods & MOD_CTRL == 0 {
             match k {
+                _ if k == crate::compositor::KEY_F1 + 5 => {
+                    self.numbers = !self.numbers;
+                    self.status = if self.numbers { "Line numbers on (F6)" } else { "Line numbers off (F6)" }.into();
+                }
+                _ if k == crate::compositor::KEY_F1 + 6 => self.ed.title_case(),
+                _ if k == crate::compositor::KEY_F1 + 7 => {
+                    let n = self.ed.dedupe_lines();
+                    self.status = alloc::format!("Removed {n} duplicate line(s)");
+                }
                 _ if k == crate::compositor::KEY_F1 + 8 => self.ed.sort_lines(),
+                _ if k == crate::compositor::KEY_F1 + 9 => self.ed.reverse_lines(),
                 crate::compositor::KEY_INSERT => {
                     self.ed.overwrite = !self.ed.overwrite;
                 }
@@ -367,6 +391,14 @@ impl Notepad {
             'j' => self.ed.join_lines(),
             'f' => self.open_bar(BAR_FIND),
             'g' => self.open_bar(BAR_GOTO),
+            'h' => self.open_bar(BAR_REPLACE),
+            '/' => { let p = comment_prefix(&self.path_str()); self.ed.toggle_comment(p) }
+            't' => {
+                let n = self.ed.trim_trailing();
+                self.status = alloc::format!("Trimmed {n} trailing space(s)");
+            }
+            'b' => if !self.ed.goto_matching() { self.status = "No matching bracket".into() },
+            '\r' => self.ed.open_line(mods & SHIFT == 0),
             'n' => { self.ed = editor::Editor::default(); self.status = "New document".into() }
             'o' => { self.focus_text = true; self.status = "Type a path and press Enter".into() }
             _ => {
@@ -403,16 +435,22 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
     /* find / go to line bar */
     let mut top = 44;
     if n.bar != 0 {
-        let label = if n.bar == BAR_FIND { "Find:" } else { "Go to line:" };
+        let label = match n.bar { BAR_FIND => "Find:", BAR_REPLACE => "Replace:", _ => "Go to line:" };
         ui.text(12, top + 5, label, t.text_dim);
         let lw = Ui::width(label) + 20;
-        let ph = if n.bar == BAR_FIND { "Text to find (Enter or F3: next)" } else { "Line number" };
+        let ph = match n.bar { BAR_FIND => "Text to find (Enter or F3: next)", BAR_REPLACE => "old => new (Enter replaces all)", _ => "Line number" };
         let fr = Rect::new(lw, top, 260, 28);
         ui.focus(Ui::textfield_id(ph, fr));
         n.focus_text = false;
         if ui.textfield(fr, &mut n.bar_buf, &mut n.bar_caret, ph) {
             if n.bar == BAR_FIND {
                 n.find();
+            } else if n.bar == BAR_REPLACE {
+                let q = n.bar_text();
+                n.status = match q.split_once("=>") {
+                    Some((a, b)) => alloc::format!("Replaced {} occurrence(s)", n.ed.replace_all(a.trim(), b.trim())),
+                    None => "Type: old => new".into(),
+                };
             } else {
                 match n.bar_text().trim().parse::<usize>() {
                     Ok(l) => { n.ed.goto_line(l); n.bar = 0; }
@@ -428,10 +466,13 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
     let area = Rect::new(0, top, w, h - top - 26);
     ui.fill(area, t.surface_hi);
     let page = (area.h / LINE).max(1) as usize;
+    // the gutter widens with the line count; text starts after it
+    let gutter = if n.numbers { Ui::width(&alloc::format!("{}", n.ed.lines.len())) + 18 } else { 0 };
+    let tx = 12 + gutter;
     let in_area = area.y <= my && my < area.y + area.h;
     let pos_at = |ed: &editor::Editor| {
         let row = ((ed.top as i32 + (my - area.y - 6) / LINE).max(0) as usize).min(ed.lines.len() - 1);
-        (row, Ui::index_at(&ed.lines[row], mx - 12))
+        (row, Ui::index_at(&ed.lines[row], mx - tx))
     };
     if pressed && in_area {
         n.focus_text = false;
@@ -474,17 +515,35 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
         n.ed.scroll_to_caret(page);
     }
     let sel = n.ed.selection();
+    // the bracket at the caret and its partner are lit
+    let matching = n.ed.matching_bracket();
+    let bracket_here = matching.map(|_| {
+        let l = &n.ed.lines[n.ed.row];
+        let at = if l[n.ed.col..].starts_with(|c| "()[]{}".contains(c)) { n.ed.col } else { n.ed.col - 1 };
+        (n.ed.row, at)
+    });
     for (i, line) in n.ed.lines.iter().enumerate().skip(n.ed.top).take(page) {
         let y = area.y + 6 + (i - n.ed.top) as i32 * LINE;
         if let Some(((r0, c0), (r1, c1))) = sel.filter(|s| s.0 .0 <= i && i <= s.1 .0) {
             let a = if i == r0 { c0 } else { 0 };
             let b = if i == r1 { c1 } else { line.len() };
-            let (x0, x1) = (12 + Ui::width(&line[..a]), 12 + Ui::width(&line[..b]) + if i < r1 { 6 } else { 0 });
+            let (x0, x1) = (tx + Ui::width(&line[..a]), tx + Ui::width(&line[..b]) + if i < r1 { 6 } else { 0 });
             ui.fill(Rect::new(x0, y - 2, (x1 - x0).max(0), LINE), crate::draw::mix(t.surface_hi, t.accent, 90));
         }
-        ui.text(12, y, line, t.text);
+        if i == n.ed.row && sel.is_none() {
+            ui.fill(Rect::new(gutter, y - 2, w - gutter, LINE), crate::draw::mix(t.surface_hi, t.text, 14)); // current line
+        }
+        if n.numbers {
+            let num = alloc::format!("{}", i + 1);
+            ui.text(gutter - 10 - Ui::width(&num), y, &num, if i == n.ed.row { t.text } else { t.text_dim });
+        }
+        for (_, c) in [matching, bracket_here].into_iter().flatten().filter(|m| m.0 == i) {
+            let bx = tx + Ui::width(&line[..c]);
+            ui.fill(Rect::new(bx, y - 2, Ui::width(&line[c..c + 1]).max(6), LINE), crate::draw::mix(t.surface_hi, t.accent, 70));
+        }
+        ui.text(tx, y, line, t.text);
         if i == n.ed.row && !n.focus_text {
-            let cx = 12 + Ui::width(&line[..n.ed.col]);
+            let cx = tx + Ui::width(&line[..n.ed.col]);
             ui.fill(Rect::new(cx, y, if n.ed.overwrite { 8 } else { 2 }, 16), t.accent);
         }
     }
@@ -493,12 +552,13 @@ pub unsafe extern "C" fn loos_notepad_frame(app: *mut c_void, u: *mut UiCtx, w: 
     ui.fill(sb, t.surface);
     let selinfo = n.ed.selected_text().map_or(String::new(), |s| alloc::format!(" ({} selected)", s.chars().count()));
     let st = alloc::format!(
-        "Ln {}, Col {}{}   {} lines, {} words   {}   {}   UTF-8   {}",
+        "Ln {}, Col {}{}   {} lines, {} words, {} chars   {}   {}   UTF-8   {}",
         n.ed.row + 1,
         n.ed.lines[n.ed.row][..n.ed.col].chars().count() + 1,
         selinfo,
         n.ed.lines.len(),
         n.ed.words(),
+        n.ed.chars(),
         if n.ed.overwrite { "OVR" } else { "INS" },
         if n.ed.dirty { "Modified" } else { "Saved" },
         n.status
@@ -586,38 +646,82 @@ pub unsafe extern "C" fn loos_term_frame(app: *mut c_void, u: *mut UiCtx, w: i32
 pub struct Calculator {
     expr: String,
     result: String,
-    /// The last few finished sums ("12+3 = 15"), newest first, shown above the display.
+    /// The last finished sums ("12+3 = 15"), newest first, shown above the display.
     history: Vec<String>,
+    /// Last finished value (the `ans` name).
+    ans: i128,
+    /// Memory register (MC/MR/M+/M-).
+    mem: i128,
+    has_mem: bool,
+    /// Thousands separators in the result (Ctrl+G).
+    grouped: bool,
+    /// Hex/binary/octal line for whole results (Ctrl+H).
+    radix: bool,
+    /// Where Up/Down are in `history`.
+    hist_pos: usize,
 }
 
 #[no_mangle]
 pub extern "C" fn loos_calc_new() -> *mut Calculator {
-    Box::into_raw(Box::new(Calculator { expr: String::new(), result: "0".into(), history: Vec::new() }))
+    Box::into_raw(Box::new(Calculator { expr: String::new(), result: "0".into(), history: Vec::new(), ans: 0, mem: 0, has_mem: false, grouped: false, radix: false, hist_pos: 0 }))
 }
 
+const CALC_HISTORY: usize = 8;
+
 impl Calculator {
+    /// Value of the entry (the expression, else the shown result), or `None` when it does not evaluate.
+    fn value(&self) -> Option<i128> {
+        let e = if self.expr.is_empty() { self.result.as_str() } else { self.expr.as_str() };
+        calc::eval_with(e, self.ans).ok()
+    }
+    fn show(&self, v: i128) -> String {
+        if self.grouped { calc::format_grouped(v) } else { calc::format(v) }
+    }
     fn press(&mut self, k: &str) {
         match k {
-            "C" => { self.expr.clear(); self.result = "0".into(); }
+            "C" => { self.expr.clear(); self.result = "0".into(); self.hist_pos = 0; }
             "\u{232b}" => { self.expr.pop(); }
             "=" => {
-                self.result = match calc::eval(&self.expr) {
+                self.result = match calc::eval_with(&self.expr, self.ans) {
                     Ok(v) => {
                         let r = calc::format(v);
                         if self.expr != r {
                             self.history.insert(0, alloc::format!("{} = {}", self.expr, r));
-                            self.history.truncate(3);
+                            self.history.truncate(CALC_HISTORY);
                         }
+                        self.ans = v;
+                        self.hist_pos = 0;
                         self.expr = r.clone();
-                        r
+                        self.show(v)
                     }
                     Err(calc::CalcError::DivZero) => "Cannot divide by zero".into(),
+                    Err(calc::CalcError::Overflow) => "Result too large".into(),
                     Err(_) => "Invalid input".into(),
                 };
             }
             "\u{b1}" => self.expr = alloc::format!("-({})", self.expr),
             "CE" => self.expr.clear(),
+            // one-key functions wrap the entry and finish the sum, as on a pocket calculator
+            "\u{221a}" => { self.expr = alloc::format!("sqrt({})", self.expr); self.press("=") }
+            "x\u{b2}" => { self.expr = alloc::format!("({})^2", self.expr); self.press("=") }
+            "1/x" => { self.expr = alloc::format!("1/({})", self.expr); self.press("=") }
+            "n!" => { self.expr = alloc::format!("({})!", self.expr); self.press("=") }
+            "MC" => { self.mem = 0; self.has_mem = false; }
+            "MR" if self.has_mem => self.expr.push_str(&calc::format(self.mem)),
+            "M+" | "M-" => if let Some(v) = self.value() {
+                self.mem = if k == "M+" { self.mem.saturating_add(v) } else { self.mem.saturating_sub(v) };
+                self.has_mem = true;
+            },
+            "MR" => {}
             k => self.expr.push_str(k),
+        }
+    }
+    /// Up/Down: steps through the finished sums, putting each one's expression back to edit.
+    fn recall(&mut self, older: bool) {
+        if self.history.is_empty() { return }
+        self.hist_pos = if older { (self.hist_pos + 1).min(self.history.len()) } else { self.hist_pos.saturating_sub(1) };
+        if self.hist_pos > 0 {
+            self.expr = self.history[self.hist_pos - 1].split(" = ").next().unwrap_or("").into();
         }
     }
 }
@@ -631,28 +735,39 @@ pub unsafe extern "C" fn loos_calc_frame(app: *mut c_void, u: *mut UiCtx, w: i32
     while let Some((k, mods, is_char)) = ui.input() {
         if !is_char && mods & MOD_CTRL != 0 {
             match k | 0x20 {
-                0x63 => crate::clipboard::set(c.result.as_bytes()), // Ctrl+C: the result
+                0x63 if mods & editor::mods::SHIFT != 0 => crate::clipboard::set(c.expr.as_bytes()), // Ctrl+Shift+C: the sum
+                0x63 => crate::clipboard::set(c.result.replace(',', "").as_bytes()),                  // Ctrl+C: the result
                 0x76 => {
                     // Ctrl+V: the clipboard's digits and operators
                     let text = crate::clipboard::get().unwrap_or_default();
-                    c.expr.extend(text.iter().map(|&b| b as char).filter(|ch| "0123456789+-*/%().".contains(*ch)));
+                    c.expr.extend(text.iter().map(|&b| b as char).filter(|ch| "0123456789+-*/%().^!;".contains(*ch)));
                 }
+                0x67 => { c.grouped = !c.grouped; c.press("=") }  // Ctrl+G: 1,234
+                0x68 => c.radix = !c.radix,                       // Ctrl+H: hex/bin/oct line
+                0x6c => c.press("MC"),                            // Ctrl+L, Ctrl+R, Ctrl+P, Ctrl+Q: the memory keys
+                0x72 => c.press("MR"),
+                0x70 => c.press("M+"),
+                0x71 => c.press("M-"),
                 _ => {}
             }
             continue;
         }
         match (is_char, k) {
             (true, k) => match char::from_u32(k) {
-                Some(ch @ ('0'..='9' | '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.')) => c.expr.push(ch),
+                Some(ch @ ('0'..='9' | '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.' | '^' | '!' | ';')) => c.expr.push(ch),
                 Some('=') => c.press("="),
+                Some('r') => c.press("\u{221a}"),
+                Some('@') => c.press("x\u{b2}"),
+                Some('p') => c.expr.push_str("pi"),
+                Some('a') => c.expr.push_str("ans"),
                 _ => {}
             },
             (false, editor::key::ENTER) => c.press("="),
             (false, editor::key::BACKSPACE) => c.press("\u{232b}"),
             (false, 27) => c.press("C"),
             (false, editor::key::DELETE) => c.press("CE"),
-            // Up brings back the last finished sum's expression to edit
-            (false, editor::key::UP) => if let Some(e) = c.history.first().and_then(|h| h.split(" = ").next()) { c.expr = e.into() },
+            (false, editor::key::UP) => c.recall(true),
+            (false, editor::key::DOWN) => c.recall(false),
             (false, k) if k == crate::compositor::KEY_F1 + 8 => c.press("\u{b1}"), // F9 negates, as on Windows
             _ => {}
         }
@@ -661,18 +776,99 @@ pub unsafe extern "C" fn loos_calc_frame(app: *mut c_void, u: *mut UiCtx, w: i32
     ui.round(disp, 8, t.surface_hi);
     // right after "=", the top line shows the finished sum ("12+3 = 15") instead of repeating the result
     let e = match c.history.first() {
-        Some(last) if c.expr == c.result => last.as_str(),
+        Some(last) if c.expr == c.result.replace(',', "") && c.hist_pos == 0 => last.as_str(),
         _ if c.expr.is_empty() => "0",
         _ => &c.expr,
     };
     ui.text(disp.x + disp.w - 12 - Ui::width(e), disp.y + 12, e, t.text_dim);
     ui.text(disp.x + disp.w - 12 - Ui::width(&c.result), disp.y + 44, &c.result, t.text);
-    const KEYS: [&str; 20] = ["C", "(", ")", "/", "7", "8", "9", "*", "4", "5", "6", "-", "1", "2", "3", "+", "\u{b1}", "0", ".", "="];
-    let (gx, gy) = (12, disp.y + disp.h + 12);
-    let (bw, bh) = ((w - 24 - 3 * 6) / 4, ((h - gy - 12 - 4 * 6) / 5).max(24));
+    if c.has_mem { ui.text(disp.x + 10, disp.y + 12, "M", t.accent); }
+    let mut top = disp.y + disp.h + 4;
+    if c.radix {
+        let line = c.value().and_then(calc::radix).unwrap_or_else(|| "Hex / bin / oct: whole numbers only".into());
+        ui.text(14, top, &line, t.text_dim);
+        top += 22;
+    }
+    const KEYS: [&str; 28] = [
+        "MC", "MR", "M+", "M-", "\u{221a}", "x\u{b2}", "1/x", "n!",
+        "C", "(", ")", "/", "7", "8", "9", "*", "4", "5", "6", "-", "1", "2", "3", "+", "\u{b1}", "0", ".", "=",
+    ];
+    let (gx, gy) = (12, top + 8);
+    let (bw, bh) = ((w - 24 - 3 * 6) / 4, ((h - gy - 12 - 6 * 6) / 7).max(24));
     for (i, k) in KEYS.iter().enumerate() {
         let r = Rect::new(gx + (i as i32 % 4) * (bw + 6), gy + (i as i32 / 4) * (bh + 6), bw, bh);
         if ui.button(r, k, *k == "=") { c.press(k) }
     }
 }
 
+#[cfg(test)]
+mod notepad_tests {
+    use super::*;
+
+    #[test]
+    fn comment_leaders_follow_the_extension() {
+        assert_eq!(comment_prefix("/home/user/main.RS"), "// ");
+        assert_eq!(comment_prefix("/etc/fstab.conf"), "# ");
+        assert_eq!(comment_prefix("/q.sql"), "-- ");
+        assert_eq!(comment_prefix("run.bat"), "REM ");
+        assert_eq!(comment_prefix("/home/user/notes"), "# ");
+    }
+}
+
+#[cfg(test)]
+mod calc_state_tests {
+    use super::*;
+
+    fn calc() -> Calculator {
+        // SAFETY: loos_calc_new returns a fresh Box.
+        unsafe { *Box::from_raw(loos_calc_new()) }
+    }
+    fn keys(c: &mut Calculator, ks: &[&str]) {
+        for k in ks { c.press(k) }
+    }
+
+    #[test]
+    fn memory_keys() {
+        let mut c = calc();
+        keys(&mut c, &["5", "M+", "C", "3", "M+", "C", "MR"]);
+        assert_eq!(c.expr, "8");
+        keys(&mut c, &["C", "2", "M-", "C", "MR"]);
+        assert_eq!(c.expr, "6");
+        keys(&mut c, &["MC", "C", "MR"]);
+        assert!(c.expr.is_empty() && !c.has_mem);
+    }
+
+    #[test]
+    fn function_keys_finish_the_sum() {
+        let mut c = calc();
+        keys(&mut c, &["9", "\u{221a}"]);
+        assert_eq!(c.result, "3");
+        keys(&mut c, &["x\u{b2}"]);
+        assert_eq!(c.result, "9");
+        keys(&mut c, &["C", "4", "1/x"]);
+        assert_eq!(c.result, "0.25");
+        keys(&mut c, &["C", "5", "n!"]);
+        assert_eq!(c.result, "120");
+        // ans carries into the next sum
+        keys(&mut c, &["C", "a", "n", "s", "+", "1", "="]);
+        assert_eq!(c.result, "121");
+    }
+
+    #[test]
+    fn grouping_and_history_recall() {
+        let mut c = calc();
+        c.grouped = true;
+        keys(&mut c, &["1", "0", "0", "0", "*", "1", "0", "0", "0", "="]);
+        assert_eq!(c.result, "1,000,000");
+        // the expression stays plain so it can be evaluated again
+        assert_eq!(c.expr, "1000000");
+        keys(&mut c, &["C", "1", "+", "1", "=", "C", "2", "*", "2", "="]);
+        c.recall(true);
+        assert_eq!(c.expr, "2*2");
+        c.recall(true);
+        assert_eq!(c.expr, "1+1");
+        c.recall(false);
+        assert_eq!(c.expr, "2*2");
+        assert!(c.history.len() <= CALC_HISTORY);
+    }
+}

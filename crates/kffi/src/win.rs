@@ -158,7 +158,7 @@ fn drive(p: &mut Process, frame: &mut UFrame, mut w: Option<&mut Win32k>) -> Sto
             p.net_poll(now_ms);
             p.regs = g;
             for k in 0..4 {
-                p.xmm[k].copy_from_slice(&frame.fx[152 + 16 * k..168 + 16 * k]);
+                p.xmm[k].copy_from_slice(&frame.fx[160 + 16 * k..176 + 16 * k]);
             }
             p.ret_addr = p.mem.read_u64(frame.rsp).unwrap_or(0);
             let r = match w.as_deref_mut() {
@@ -187,7 +187,7 @@ fn drive(p: &mut Process, frame: &mut UFrame, mut w: Option<&mut Win32k>) -> Sto
                     // A FLOAT result goes to xmm0 (the saved FXSAVE image is restored on the way back to ring 3).
                     frame.gpr[0] = match r {
                         Ret::Float(bits) => {
-                            frame.fx[152..156].copy_from_slice(&bits.to_le_bytes());
+                            frame.fx[160..164].copy_from_slice(&bits.to_le_bytes());
                             u64::from(bits)
                         }
                         Ret::Value(v) => v,

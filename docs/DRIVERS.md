@@ -67,6 +67,12 @@ firmware (UEFI GOP / legacy VBE) sets a linear framebuffer
    `d3dvk` (D3D11-on-Vulkan) — this is how Windows apps get D3D in QEMU.
 3. **Tier 2 (real GPU):** a vendor KMS/miniport driver (below).
 
+Independent of the display tiers, PE programs on the `loos-winrt` runtime also get a
+**native software Vulkan 1.4 device** (`vulkan-1.dll` in `crates/loos-winrt/src/vk.rs`,
+SPIR-V executed on the CPU, swapchain frames presented into the window bitmap) next to
+the OpenGL 1.x subset — see [VULKAN.md](VULKAN.md). On the Wine layer, Vulkan comes from
+the host loader/Mesa stack staged by `tools/wine-runtime.sh`.
+
 ## Vendor GPU compatibility (AMD)
 
 Two very different sources, two different plans.
@@ -175,6 +181,324 @@ is `#![forbid(unsafe_code)]` and unit-tested against device models (`cargo test 
 | `display` | basic display driver: BGRX/RGBX/BGR24/RGB565 scanout, fill, `present` from a `0x00RRGGBB` backbuffer, software cursor with save-under |
 | `e1000` | 8254x legacy rings, MAC from RAL/RAH or EEPROM, TX/RX polled |
 | `virtio_net` | virtio 1.x PCI split virtqueues, `VERSION_1`+`MAC` negotiation, 12-byte net hdr |
+| `compat` | compatibility layer: `DeviceId` hardware IDs + friendly names, INF-style driver ranking, `.loosdrv` manifest parser, shipped + downloadable catalogs |
+| `generic` | default drivers + class interfaces: basic/offscreen display, silent audio, loopback NIC, input queue, per-class self-tests |
+| `manager` | scan → download (HTTPS `Transport`) → verify (size + SHA-256) → probe → swap, with rollback; plain-English device reports for UI |
 
 All NICs implement `hw::Nic` (`mac / link_up / send / recv`). Not yet wired into the C bring-up
 kernel (`src/kernel/boot/ps2.c`, `video.c`): that needs `extern "C"` shims + real port/MMIO/DMA backends.
+
+## Driver compatibility layer (`compat` / `generic` / `manager`, implemented)
+
+The matching rules above are now code — `crates/loos-drivers/src/{compat,generic,manager}.rs`,
+host-tested (`cargo test -p loos-drivers`), and called from the boot kernel
+(`crates/kffi/src/drivers.rs`, driven by the PCI scan in `src/kernel/boot/kmain.c`).
+
+**The one rule: exact beats generic, generic beats nothing.** Every detected device
+becomes a `DeviceId` (PCI/USB/ACPI/platform, with Windows-style hardware IDs such as
+`PCI\VEN_8086&DEV_100E&SUBSYS_…`). Every known driver is a `DriverInfo`. Matching is
+INF-style ranking, highest wins:
+
+| Score | Match |
+|---:|---|
+| 1000 | vendor + device + subsystem |
+| 900 | vendor + device |
+| 700 / 600 | vendor + full class / class base |
+| 500 / 300 | full class / class base |
+| 200 | ACPI `_HID`/`_CID` |
+| 100 | **the generic driver for the class** (always matches, always last) |
+
+Ties break on tier (Generic < Standard < Vendor < Accelerated), then version.
+
+### Default (generic) drivers — shipped, always working
+
+Like Windows' Basic Display / generic HD Audio or Linux' `simpledrm` + `snd-dummy`,
+these need zero vendor code and are what a machine boots on before any download:
+
+| Class | Generic driver | Implementation |
+|---|---|---|
+| Display | LoOS Basic Display (`loos-basic-display`) | firmware GOP/VBE framebuffer (`display.rs`); `OffscreenDisplay` when there is no framebuffer at all |
+| Audio | LoOS Silent Audio (`loos-silent-audio`) | dummy sink over the HDA `Mixer`: accepts sound, plays silence, never errors |
+| Network | LoOS Loopback Net (`loos-loopback-net`) | `LoopbackNic`: frames sent come back; local services always work |
+| Input | LoOS Generic Input (`loos-generic-input`) | PS/2 + USB-HID events into one bounded `InputQueue` |
+
+Default-driver quality details (all class-trait level, so vendor drivers
+inherit the same contracts):
+
+* **Display**: `DisplayDevice::present_rect` copies only a dirty
+  rectangle (`Capabilities::RECT_PRESENT`; the firmware driver already
+  had rect-capable present underneath). `set_mode` (`Capabilities::MODESET`)
+  is real on `OffscreenDisplay` — resize preserving the top-left overlap —
+  and honestly `false` on the firmware framebuffer, whose mode is fixed
+  at this layer.
+* **Audio**: the shared `Mixer` tracks a decaying post-gain **peak meter**
+  (permille), exposed as `AudioDevice::peak_level` for level displays;
+  `SilentAudio::pump` does no work (and no allocation) while idle.
+* **Network**: `Nic::recv` has peek semantics everywhere (trait doc +
+  loopback/e1000/virtio-net): a buffer smaller than the next frame
+  returns `None` *without consuming it* — previously loopback truncated
+  and dropped the frame, and e1000/virtio silently discarded oversize
+  frames while reporting "idle". Malformed frames are still dropped
+  inside the driver.
+* **Input**: the PS/2 keyboard decoder handles the **keypad properly**
+  (NumLock tracking; digits under NumLock/Shift, navigation/Home/End/
+  PgUp/PgDn/Insert/Delete otherwise, E0 keypad `/` and Enter), and mouse
+  init now ends at the standard OS defaults — 100 reports/s, resolution
+  2 (4 counts/mm) — instead of wherever the IntelliMouse handshake left
+  the sample rate (80 Hz).
+
+The OS binds to class interfaces — `DisplayDevice`, `AudioDevice`, and the existing
+`hw::Nic` — never to a chip, so swapping generic → vendor changes no call site.
+Shipped vendor-class drivers in the same catalog: virtio-gpu, QEMU Bochs VGA, Intel
+HDA, Intel e1000/e1000e, virtio-net, PS/2, USB xHCI, NVMe, AHCI, virtio-blk
+(`compat::builtin_catalog()`).
+
+### Downloading the real drivers
+
+`manager::Manager` is the one-button flow (Windows Update / "Additional Drivers"
+without the dialogs):
+
+1. **Scan** — `scan_devices()` reports per device: working, working-on-basic
+   (with the download that would fix it), or no driver. Rows come pre-written in
+   plain English (`headline`, `detail`, `action_label`).
+2. **Fix** — `fix_all()` downloads each better driver through a caller-supplied
+   `Transport` (HTTPS-only and size-capped by `Policy`), verifies size + SHA-256,
+   runs the caller's hardware **probe** (display present / audio pump / NIC
+   loopback self-tests in `generic.rs`), and only then swaps. A failed probe or
+   checksum keeps the driver that was working — the user is never black-screened —
+   and one failure never blocks the others. `rollback()` returns a device to its
+   previous driver in one call.
+3. **Catalog** — `compat::vendor_catalog(mirror)` lists the downloadable vendor
+   drivers users ask for first: AMD `amdgpu`, NVIDIA `nouveau`/NVK (the open
+   Linux-KMS path above, firmware included), Realtek `r8169`, Intel `iwlwifi`.
+   Their mirror publishes SHA-256 hashes in the packages' `.loosdrv` manifests;
+   until a hash is published the manager refuses the install unless policy
+   explicitly allows unverified payloads. Any mirror (or a USB stick) can ship
+   drivers in the manifest format documented on `DriverInfo::parse_manifest`.
+
+Try it on the host — same calls the kernel makes, against a demo machine:
+
+```bash
+cd crates
+cargo run -p loos-drivers --example loos-drivers            # the Devices & drivers screen
+cargo run -p loos-drivers --example loos-drivers -- --fix   # download → verify → probe → swap → rollback
+```
+
+Boot integration: `kmain.c` feeds its PCI scan to `loos_drivers_add_pci`
+(`crates/kffi/src/drivers.rs`) and logs the one-line summary plus every device a
+download would improve. **Settings → Devices & drivers** (`crates/loos-shell/src/settings.rs`,
+page `settings:devices`) renders the same `DeviceReport` rows — status badge,
+plain-English detail, per-device and fix-everything buttons — and calls `fix_all`
+through a desktop backend (`loos-drivers` query/fix slots installed by
+`loos_install_drivers_backend` in `crates/kffi/src/drivers.rs`, using the shell's
+native HTTPS fetch). The user pressing the button is the consent; the generic
+driver underneath stays until the new one passes its probe, as above.
+
+Honest limits: vendor payloads are served by the configured mirror (no payloads are
+vendored in this repo); a signed catalog index (the pkgd `Release` equivalent for
+drivers) is the next trust step beyond per-package SHA-256.
+
+## Windows `.sys` support (`loos-syshost`, implemented slice)
+
+`crates/loos-syshost` loads and runs real Windows driver entry points against a
+Rust implementation of the NT kernel subset. It has three layers:
+
+1. **Analysis** (`pe.rs`, `inf.rs`): a safe PE32+ parser (headers, sections,
+   imports/exports, DIR64 relocations) plus a minimal INF parser. Together they
+   classify a driver — class driver, NDIS miniport, DXGK/WDDM miniport, KMDF —
+   and print a plain verdict ("Network miniport driver: LoOS recognises it, but
+   3 kernel functions it needs … are not implemented yet"). `windows_driver_info`
+   turns an INF + `.sys` pair into a downloadable `DriverInfo`
+   (`DriverKind::WindowsSys`) whose SHA-256 is computed over the actual `.sys`
+   bytes, so the manager above verifies real Windows packages unchanged.
+2. **NT host** (`nt.rs`, `load.rs`): the image is `mmap`-mapped, rebased, and its
+   imports bound to host functions through generated MS→SysV thunks (guest →
+   host), with SysV→MS trampolines for `DriverEntry` and dispatch routines
+   (host → guest). Implemented today: `IoCreateDevice`/`IoDeleteDevice`,
+   symbolic links, IRP allocation/completion, `IoGetCurrentIrpStackLocation`,
+   pool (`ExAllocatePoolWithTag`/`ExFreePool…`), `DbgPrint`, spinlocks,
+   `RtlInitUnicodeString`/`RtlCopyMemory`/`memset`, `MmGetSystemAddressForMdlSafe`,
+   `ZwClose`, `PsGetCurrentProcessId`, `KeBugCheckEx` (recorded, not fatal on the
+   host rig). Struct layouts match the documented x64 offsets for the fields the
+   subset touches (`MajorFunction` at `DRIVER_OBJECT+0x38`, `IoStatus` at
+   `IRP+0x30`, IO_STACK_LOCATION params at `+0x08`); anything a driver reaches
+   beyond the subset reads zeros today and shows up in the assessment's missing
+   list.
+3. **Miniport bridges** (`ndis.rs`, `dxgk.rs`): NDIS registration
+   (`NdisMRegisterMiniportDriver`), initialize/send/receive bridged to
+   `hw::Nic` packet-for-packet; DXGK display-basic registration
+   (`DxgkInitializeDisplayBasicDriver`), add/start lifecycle, and
+   `PresentDisplayOnly` into host scanout via `DxgkGetScanoutBuffer`. The subset
+   layouts are documented in those modules; the synthetic test drivers in
+   `crates/loos-syshost/tests/syshost.rs` are written against them and run
+   end-to-end (class driver create+IOCTL echo, NDIS send/receive through a
+   loopback NIC, DXGK present into scanout). Legacy **NDIS 5.1** miniports are
+  also supported (`NdisInitializeWrapper` + `NdisMRegisterMiniport` with the
+  5.x characteristics layout, v5 `InitializeHandler`, packet-based
+  `SendHandler` via `NdisGetFirstBufferFromPacket`), proven against a real
+  MinGW-built NDIS 5.1 miniport fixture.
+
+What a `.sys` needs beyond this slice, honestly: KMDF (`WdfLdr`) drivers need the
+framework host first — the assessment says so; display miniports that poke the
+GPU aperture need `MmMapIoSpace`-class imports; NDIS miniports that touch
+NET_BUFFER_LIST fields directly need the full versioned layouts; and loading in
+the LoOS kernel itself (rather than the host rig) needs the kernel VA allocator
+plus an executable-data policy exception for driver images — the host code is
+written so that step is a mapping-policy change, not a rewrite. Unsigned-driver
+policy (Windows requires signatures; LoOS follows the `codesign` rule in the
+driver model above) applies before any of this runs it by default.
+
+> **Update:** those four limits are now addressed — see below. The `.sys`
+> assessment (`pe::assess`) reflects the grown host surface.
+
+## KMDF, MmMapIoSpace, versioned NDIS, in-kernel loading (implemented)
+
+* **KMDF host** (`loos-syshost/src/kmdf.rs`): `WdfVersionBind` fills the
+  function table at the **canonical KMDF 1.15+ indexes** (`WdfDriverCreate=116`,
+  `WdfDeviceCreate=75`, `WdfDeviceCreateSymbolicLink=80`, `WdfIoQueueCreate=152`,
+  `WdfRequestComplete=263`, `…WithInformation=265`, `…RetrieveInputBuffer=269`,
+  `WdfObjectDelete=208`; all other slots are NOT_IMPLEMENTED stubs) with the
+  real globals-first PFN signatures. `WdfDriverCreate` captures
+  `EvtDriverDeviceAdd`, the host calls it, and IOCTLs arrive through the
+  registered `EvtIoDeviceControl` queue callback. PnP is covered too:
+  `WdfDeviceInitSetPnpPowerEventCallbacks` (index 55) captures
+  `EvtDevicePrepareHardware`/`EvtDeviceReleaseHardware`, and
+  `WdfCmResourceListGetCount`/`GetDescriptor` (304/305) walk the real
+  `CM_PARTIAL_RESOURCE_LIST` the host delivers (`kmdf_add_device_with_resources`);
+  the synthetic guest maps its BAR in PrepareHardware and checks a magic
+  register before queue creation.
+* **WDM PnP resources + interrupts** (`nt.rs`): `pnp_start_device_with_resources`
+  delivers `IRP_MJ_PNP`/START_DEVICE with a real translated/raw
+  `CM_PARTIAL_RESOURCE_LIST` (memory + interrupt descriptors) at
+  `Parameters.StartDevice` (stack+8/+16); `IoConnectInterrupt`/
+  `IoDisconnectInterrupt` register guest ISRs the host raises with
+  `trigger_interrupt(vector)` (chain stops at the first ISR returning TRUE).
+  The MinGW WDM fixture reads both descriptors, maps the BAR, connects its
+  ISR, and an IOCTL reports the ISR-incremented BAR counter.
+* **`MmMapIoSpace` aperture access** (`nt.rs`): `MmMapIoSpace`/`MmUnmapIoSpace`/
+  `MmGetPhysicalAddress` plus `READ/WRITE_REGISTER_ULONG/USHORT/UCHAR` map
+  host-backed apertures a miniport can poke directly (the DXGK test guest
+  writes its frame through one); mapping a range that is already mapped
+  returns the existing mapping, like real MMIO. NDIS `NdisMMapIoSpace`
+  likewise.
+* **Versioned NDIS layouts** (`ndis.rs`, rewritten): real
+  `NDIS_MINIPORT_DRIVER_CHARACTERISTICS` (Header.Size selects revision
+  1/2/3 → 0x88/0x98/0xA0, bad sizes refused), the real 5-argument
+  `NdisMRegisterMiniportDriver`, `MiniportInitializeEx(handle, ctx,
+  InitParameters)` with a filled `NDIS_MINIPORT_INIT_PARAMETERS`,
+  `NdisMSetMiniportAttributes` reading the adapter context from the embedded
+  registration attributes, and real `NET_BUFFER_LIST`/`NET_BUFFER`/`MDL`
+  field offsets when the host builds packets and when it walks guest-built
+  receive indications. Receive stays guest-driven (no callback exists in
+  the real characteristics): the host polls via `CheckForHangHandlerEx`.
+* **In-kernel loading** (`kffi/src/sysload.rs` + `vm_protect` in `vm.c`):
+  `loos.sys=<boot module>` maps the image with `kalloc`, binds imports,
+  tightens per-section protections (text RX, data RW-) with 2 MiB→4 KiB
+  leaf splitting, and calls `DriverEntry` in ring 0. Proven by
+  `boot/sys_test.sh` in QEMU (serial: `sys: echo IOCTL ok (AB->BC)`).
+
+## Linux kernel modules (`.ko`, `loos-kmod`, implemented)
+
+`crates/loos-kmod` is the Linux twin of `loos-syshost`:
+
+* **Analysis** (`elf.rs`): safe ELF64 ET_REL parser (sections, symtab,
+  RELA relocations), `.modinfo` extraction (license, vermagic, modaliases),
+  `__versions` CRC table checked against the LoOS kernel generation, and
+  PCI/USB modalias parsing into `DeviceId` match fields.
+  `linux_driver_info()` turns a `.ko` + mirror into a downloadable
+  `DriverInfo` (`DriverKind::LinuxKmd`) with a real SHA-256.
+* **Host** (`host.rs`): the Linux kernel API subset guests call directly
+  (SysV — no ABI translation needed): `printk`, `__kmalloc`/`kfree`,
+  string/copy helpers, `misc_register` and chrdev/cdev registration with
+  open/read/write/ioctl delivery, `__pci_register_driver` with
+  `pci_device_id` (32-byte entries) matching and probe calls, and netdev
+  registration (`alloc_etherdev_mqs`/`register_netdev`) with
+  `ndo_start_xmit` bridged to an `ioremap` aperture. `file_operations`,
+  `miscdevice`, `pci_driver`, and `net_device_ops` use their real field
+  offsets; `net_device`/`sk_buff` internals are a documented subset.
+* **Loader** (`load.rs`): section layout in one mapping, symbol resolution
+  with local PLT thunks (PC32 relocations can't reach host text across the
+  address-space gap — required on the host and in-kernel alike), RELA
+  application (ABS64/PC32/PLT32/32/32S/PC64/GOT), then `init_module`.
+  Synthetic guests in `testdata` (misc char driver; PCI+net driver) run
+  end-to-end in `tests/kmod.rs`.
+* **In-kernel**: `loos.ko=<boot module>` (via `kffi/src/komodule.rs`) loads
+  with `kalloc` + per-section `vm_protect`; `boot/ko_test.sh` proves it in
+  QEMU (`ko: echo IOCTL ok (AB->BC)`).
+
+Remaining honest limits for `.ko`: vermagic is reported but only symbol
+CRCs are enforced; `net_device`/`sk_buff` field offsets are the documented
+subset (a driver built for a specific kernel's exact layout needs that
+layout table).
+
+## Real-compiler fixtures, PnP delivery, DMA/IRQ, Authenticode (implemented)
+
+Beyond the hand-assembled guests, both hosts now run **real compiler-built
+drivers** (sources in each crate's `tests/fixtures/`, binaries regenerated by
+`tools/build_driver_fixtures.sh`):
+
+* `wdm.sys` — a MinGW-built WDM driver (`-nostdlib`, subsystem native) whose
+  `DriverEntry` only registers `DriverExtension->AddDevice`. The host PnP
+  manager (`NtHost::pnp_add_device` / `pnp_start_device`) creates the PDO,
+  calls `AddDevice`, delivers a START_DEVICE IRP (major 27), and the FDO
+  then answers the echo IOCTL. NT layouts were verified against the DDK
+  headers (`IO_STACK_LOCATION` is 72 bytes with `FileObject@0x30`;
+  `Tail.Overlay.CurrentStackLocation@0xB8`; `AddDevice` lives in
+  `DRIVER_EXTENSION`, not `DRIVER_OBJECT`).
+* `loos_test.ko` / `pcinet.ko` — clang-built (`-mcmodel=kernel`) Linux
+  modules: misc char echo, and a PCI driver whose probe checks BAR magic
+  via `pci_iomap`, allocates a coherent-DMA counter, registers an IRQ
+  (`request_irq` + host-triggered ISR delivery), and transmits through the
+  BAR aperture. The loader maps images below 4 GiB (`MAP_32BIT`) so
+  `R_X86_64_32S` relocations fit, exactly as in-kernel.
+* `pcinet_msi.ko` — the PCI NIC fixture using **MSI** instead of INTx:
+  `pci_alloc_irq_vectors(PCI_IRQ_MSI)` + `pci_irq_vector` (host assigns
+  message-signaled vectors from 64 up; `pci_enable_msi`/`pci_disable_msi`/
+  `pci_free_irq_vectors` also implemented). The test proves the legacy
+  line stays silent while the MSI vector drives the ISR.
+* `parammod.ko` — clang-built module exercising **module parameters**:
+  `load_and_init_params(host, file, &[("bump","10"), …])` applies insmod-style
+  `name=value` arguments before `init_module` by calling each declared
+  `__param_*` kernel_param's `ops.set` (host `param_ops_int/uint/long/ulong/
+  short/ushort/byte/bool/charp` tables with real kstrto-style parsing;
+  unknown names and bad values are refused, like the kernel).
+  `module_params()` lists a loaded module's declared parameters. The
+  loader resolves extern **data** symbols (ABS64/GOT) to their true host
+  addresses and extern code (PLT32/PC32) through local thunks, so a
+  module's `&param_ops_int` initializer is the host struct, not a
+  trampoline.
+* `kmdf.sys` — a MinGW-built KMDF driver (wdfldr import lib generated by
+  `dlltool` in the build script): standard `WdfVersionBind` glue with the
+  real `WDF_BIND_INFO` layout (FuncTable@32, 48 bytes) and canonical table
+  indexes, PnP `EvtDevicePrepareHardware` over the resource list, and a
+  compiled `EvtIoDeviceControl` that validates queue-callback argument
+  delivery end-to-end. (Getting the fixture to pass fixed two latent
+  host→guest trampoline bugs the synthetic guests never exercised:
+  REX bits in the arg3/arg4 saves, and MS stack slots for SysV register
+  args 5/6.)
+* **WDM remove lifecycle**: `NtHost::pnp_remove_device` delivers
+  IRP_MN_REMOVE_DEVICE; the fixture disconnects its interrupt, calls
+  `IoDetachDevice` + `IoDeleteDevice`, and the device disappears from the
+  host namespace (IOCTLs then fail).
+* **Signatures**: `pe::parse` reads the Authenticode security directory and
+  extracts the PKCS#7 signer CN. LoOS's own `LOOSSIG1` format
+  (`loos_security::codesign`) is verified cryptographically — image digest +
+  RSA PKCS#1 v1.5 over `digest||time` under the leaf certificate
+  (`Policy::verify_signature_only`); tampering is detected and reported in
+  the assessment verdict. `DriverInfo.signature`/`signature_verified` carry
+  it through the manager, where `Policy.require_signature` refuses unsigned
+  or unverifiable `.sys`/`.ko` packages, and the in-kernel loaders
+  (`loos_sys_load`/`loos_ko_load`) refuse images whose LoOS signature is
+  present but invalid. Fixtures are signed with an ephemeral CA→leaf chain
+  by `tools/build_driver_fixtures.sh` (`tools/sign_loos.py`); chain-to-root
+  trust (`codesign::Policy` with a `RootStore`) is the remaining step beyond
+  self-consistency.
+* **Signed driver catalog** (`loos-drivers/src/catalog.rs`): a whole
+  download index in one signature — `LOOSDRV-CATALOG/1` text (one
+  pipe-separated entry per driver: ids, class/kind/tier/bus, SHA-256,
+  URL) wrapped in the same LOOSSIG1 trailer. `Manager::add_signed_catalog`
+  verifies before merging anything (unsigned → `Unsigned`, tampered →
+  `BadSignature`, wholesale refusal); per-package SHA/signature policy in
+  `install_driver` still applies on top at install time.
+  `tools/build_driver_catalog.py` emits the catalog over the fixtures;
+  the build script signs it into `loos-drivers/tests/fixtures/catalog.signed`.

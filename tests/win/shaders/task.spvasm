@@ -1,0 +1,15 @@
+; Task shader: emit one mesh workgroup.
+OpCapability Shader
+OpCapability MeshShadingEXT
+OpExtension "SPV_EXT_mesh_shader"
+OpMemoryModel Logical GLSL450
+OpEntryPoint TaskEXT %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fnty = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%uint_1 = OpConstant %uint 1
+%main = OpFunction %void None %fnty
+%entry = OpLabel
+OpEmitMeshTasksEXT %uint_1 %uint_1 %uint_1
+OpFunctionEnd

@@ -30,6 +30,8 @@ pub mod keys {
     pub const PGUP: u32 = 0x106;
     /// Page down.
     pub const PGDN: u32 = 0x107;
+    /// Insert.
+    pub const INSERT: u32 = 0x108;
     /// First function key (F1); F`n` is `F1 + n - 1`.
     pub const F1: u32 = 0x120;
     /// Super key.

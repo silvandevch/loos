@@ -1,7 +1,7 @@
 //! Settings / privacy control center (C `settings.c`), including the Personalize theme page.
 #![allow(missing_docs)]
 
-use crate::backend::{NetConn, ShellBackend, FwRule};
+use crate::backend::{DriverRow, NetConn, ShellBackend, FwRule};
 use crate::compositor::KEY_ESC;
 use crate::draw::Rect;
 use crate::draw::mix;
@@ -22,10 +22,12 @@ pub const PG_ACCOUNTS: i32 = 6;
 pub const PG_PERSONALIZE: i32 = 7;
 pub const PG_LOOKS: i32 = 8;
 pub const PG_BEHAVIOR: i32 = 9;
-pub const PG_COUNT: usize = 10;
+pub const PG_DEVICES: i32 = 10;
+pub const PG_COUNT: usize = 11;
 
 const MEM_MAX_APPS: usize = 32;
 const MEM_MAX_RULES: usize = 64;
+const MEM_DRIVERS: usize = 16;
 const RES_COUNT: i32 = 5;
 const FW_ALLOW: i32 = 1;
 const FW_DENY: i32 = 2;
@@ -54,6 +56,7 @@ pub static settings_page_name: [CStrPtr; PG_COUNT] = [
     CStrPtr(b"Personalize\0".as_ptr() as *const c_char),
     CStrPtr(b"Looks\0".as_ptr() as *const c_char),
     CStrPtr(b"Behavior\0".as_ptr() as *const c_char),
+    CStrPtr(b"Devices & drivers\0".as_ptr() as *const c_char),
 ];
 const PAGE_NAMES: [&[u8]; PG_COUNT] = [
     b"Privacy\0",
@@ -66,8 +69,9 @@ const PAGE_NAMES: [&[u8]; PG_COUNT] = [
     b"Personalize\0",
     b"Looks\0",
     b"Behavior\0",
+    b"Devices & drivers\0",
 ];
-const PAGE_IDS: [&[u8]; PG_COUNT] = [b"privacy", b"firewall", b"permissions", b"updates", b"appearance", b"accessibility", b"accounts", b"personalize", b"looks", b"behavior"];
+const PAGE_IDS: [&[u8]; PG_COUNT] = [b"privacy", b"firewall", b"permissions", b"updates", b"appearance", b"accessibility", b"accounts", b"personalize", b"looks", b"behavior", b"devices"];
 
 #[no_mangle]
 pub static settings_accents: [u32; 6] = [0xFF3B_82F6, 0xFF8B_5CF6, 0xFF10_B981, 0xFFF5_9E0B, 0xFFEF_4444, 0xFFEC_4899];
@@ -107,6 +111,12 @@ pub struct ShellSettings {
     /// Personalize: the picture wallpaper's path being edited.
     pub p_wall: [u8; 64],
     pub p_wall_caret: i32,
+    /// Devices & drivers page: rows from the backend query.
+    pub drv_rows: [DriverRow; MEM_DRIVERS],
+    pub ndrv: i32,
+    pub drv_scroll: i32,
+    pub drv_summary: [u8; 160],
+    pub drv_msg: [u8; 128],
 }
 
 pub(crate) fn bytes0(a: &[u8]) -> &[u8] {
@@ -212,6 +222,11 @@ pub fn init(s: &mut ShellSettings, b: *const ShellBackend, c: *mut crate::compos
     s.p_io = [0; 480];
     s.p_io_caret = 0;
     s.changes = 0;
+    s.drv_rows = [DriverRow::EMPTY; MEM_DRIVERS];
+    s.ndrv = 0;
+    s.drv_scroll = 0;
+    s.drv_summary = [0; 160];
+    s.drv_msg = [0; 128];
     let b = be(s);
     show_wall_path(s, crate::config::get(b, "ui.wallpaper_image").as_bytes());
     if !b.cfg_get(b"updates.mirror\0", &mut s.mirror) { s.mirror[0] = 0; }
@@ -447,6 +462,76 @@ fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         b"Status: set a mirror first."
     };
     ui::label(u, c.x, c.y + 240, st, t.text);
+}
+
+fn drivers_fix_and_refresh(s: &mut ShellSettings) {
+    let n = be(s).drivers_fix();
+    if n >= 0 {
+        let mut msg = [0u8; 128];
+        let mut k = 0;
+        for &ch in b"Installed " {
+            msg[k] = ch;
+            k += 1;
+        }
+        k += num_str(&mut msg[k..], n as u32);
+        for &ch in b" driver(s). Everything that could be fixed is working now." {
+            if k < msg.len() - 1 {
+                msg[k] = ch;
+                k += 1;
+            }
+        }
+        put(&mut s.drv_msg, &msg[..k]);
+    } else {
+        put(&mut s.drv_msg, b"Nothing could be installed. Your current drivers are unchanged.");
+    }
+    s.ndrv = be(s).drivers_query(&mut s.drv_rows, &mut s.drv_summary).max(0).min(MEM_DRIVERS as i32);
+}
+
+fn page_devices(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
+    let t = unsafe { *u.theme };
+    ui::heading(u, c.x, c.y, b"Devices & drivers");
+    let mut y = c.y + 44;
+    if bytes0(&s.drv_summary).is_empty() {
+        y += ui::paragraph(u, c.x, y, c.w - 8, b"Every device starts on a driver LoOS ships. Where a real vendor driver exists, this page downloads, verifies and tests it for you -- and keeps the working driver if anything fails.", t.text_dim) + 12;
+    } else {
+        y += ui::paragraph(u, c.x, y, c.w - 8, bytes0(&s.drv_summary), t.text_dim) + 12;
+    }
+    let any_action = s.drv_rows[..s.ndrv.max(0) as usize].iter().any(|r| r.action[0] != 0);
+    if any_action && ui::button_accent(u, Rect::new(c.x, y, 280, 32), b"Get the real drivers") {
+        drivers_fix_and_refresh(s);
+    }
+    if any_action {
+        y += 44;
+    }
+    if !bytes0(&s.drv_msg).is_empty() {
+        y += ui::paragraph(u, c.x, y, c.w - 8, bytes0(&s.drv_msg), t.text) + 12;
+    }
+    let view = Rect::new(c.x, y, c.w, (c.y + c.h - y - 8).max(40));
+    let saved = ui::clip_push(u, view);
+    if s.ndrv == 0 {
+        ui::label(u, c.x + 4, view.y + 8, b"No devices scanned yet (the boot scan fills this in).", t.text_dim);
+    }
+    let row_h = 96;
+    for i in 0..s.ndrv.max(0) as usize {
+        let r = s.drv_rows[i];
+        let ry = view.y + i as i32 * row_h - s.drv_scroll;
+        if ry + row_h < view.y || ry > view.y + view.h {
+            continue;
+        }
+        let (badge, bcol): (&[u8], u32) = match r.status {
+            0 => (b"Working", t.text_dim),
+            1 => (b"Basic driver", t.warning),
+            _ => (b"Needs driver", t.danger),
+        };
+        ui::label(u, c.x + 4, ry, bytes0(&r.headline), t.text);
+        ui::label_right(u, c.x + c.w - 18, ry, badge, bcol);
+        ui::paragraph(u, c.x + 4, ry + 22, c.w - 24, bytes0(&r.detail), t.text_dim);
+        if r.action[0] != 0 && ui::button(u, Rect::new(c.x + 4, ry + row_h - 28, 170, 24), b"Get this driver") {
+            drivers_fix_and_refresh(s);
+        }
+    }
+    ui::vscroll(u, b"drv_scroll", view, s.ndrv.max(0) * row_h, &mut s.drv_scroll);
+    ui::clip_pop(u, saved);
 }
 
 fn page_appearance(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
@@ -800,6 +885,7 @@ pub fn frame(s: &mut ShellSettings, u: &mut UiCtx, w: i32, h: i32) {
     let b = be(s);
     s.nconns = b.net_query(s.conns.as_mut_ptr(), 32).max(0).min(32);
     s.napps = b.perm_apps(s.apps.as_mut_ptr() as *mut u8, MEM_MAX_APPS as i32).max(0).min(MEM_MAX_APPS as i32);
+    s.ndrv = b.drivers_query(&mut s.drv_rows, &mut s.drv_summary).max(0).min(MEM_DRIVERS as i32);
     match s.page {
         PG_PRIVACY => page_privacy(s, u, c),
         PG_NETWORK => page_network(s, u, c),
@@ -811,6 +897,7 @@ pub fn frame(s: &mut ShellSettings, u: &mut UiCtx, w: i32, h: i32) {
         PG_PERSONALIZE => page_personalize(s, u, c),
         PG_LOOKS => crate::looks_ui::page_looks(s, u, c),
         PG_BEHAVIOR => crate::looks_ui::page_behavior(s, u, c),
+        PG_DEVICES => page_devices(s, u, c),
         _ => {}
     }
 }
@@ -866,7 +953,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 4952); // + boot_scale, p_wall (no C code uses this struct any more)
+        assert_eq!(size_of::<ShellSettings>(), 11968); // + boot_scale, p_wall, drv_rows (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);
@@ -889,6 +976,7 @@ mod tests {
     fn resolves_launcher_page_ids() {
         assert_eq!(page_by_id(b"settings:privacy"), Some(PG_PRIVACY));
         assert_eq!(page_by_id(b"settings:personalize"), Some(PG_PERSONALIZE));
+        assert_eq!(page_by_id(b"settings:devices"), Some(PG_DEVICES));
         assert_eq!(page_by_id(b"settings:nope"), None);
         assert_eq!(page_by_id(b"privacy"), None);
     }

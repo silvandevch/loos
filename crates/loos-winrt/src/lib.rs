@@ -27,7 +27,9 @@ pub mod k32;
 pub mod pe;
 pub mod rsrc;
 pub mod seh;
+pub mod spirv;
 pub mod thread;
+pub mod vk;
 pub mod ws2;
 
 use alloc::string::String;
@@ -143,6 +145,8 @@ pub struct Process {
     pub xmm: [[u8; 16]; 4],
     pub(crate) gls: Vec<Option<gl::Gl>>,
     pub(crate) gl_cur: Option<usize>,
+    /// Vulkan device objects (see [`vk`]).
+    pub(crate) vk: vk::VkState,
     pub(crate) net: Option<alloc::boxed::Box<dyn ws2::NetOps>>,
     pub(crate) socks: Vec<Option<ws2::Sock>>,
     pub(crate) ws_err: i32,
@@ -225,7 +229,7 @@ impl Process {
         put(&mut tb, 0x1000 + 0x20, teb + 0x2000); // PEB.ProcessParameters
         tb[0x2004..0x2008].copy_from_slice(&0x400u32.to_le_bytes());
         mem.write(teb, &tb).map_err(|_| PeError::NoMemory)?;
-        let mut p = Process { teb, pid, session, mem, entry: loaded.entry, rsp, base: loaded.base, name: name.into(), console: Vec::new(), stdin: Vec::new(), console_host: false, console_title: String::new(), deferred: loaded.deferred, gui_atoms: Vec::new(), dw: Default::default(), cmdline_addr, cb_stub: loaded.cb_stub, soft_stubs: false, trace: false, threads: alloc::vec![thread::Thread::main(pid, teb)], cur: 0, cur_rsp: 0, regs: [0; 16], ret_addr: 0, images: Vec::new(), unhandled_filter: 0, xmm: [[0; 16]; 4], gls: Vec::new(), gl_cur: None, net: None, socks: Vec::new(), ws_err: 0, ws_init: 0, adv: Default::default(), modal: Vec::new(), crt: Default::default(), data: loaded.arena, rsrc: Default::default(), checks: Default::default(), dibs: Default::default(), dns: None, dns_seq: 0, scratch: 0, scratch_next: 0, spawned: Vec::new(), objs: Vec::new(), tls_count: 1, thread_exit_stub: loaded.thread_exit_stub, vfs: Default::default(), open: Vec::new(), finds: Vec::new(), modules: Vec::new(), next_dll_base: Process::dll_area(), pending_init: Vec::new(), stub_cache: Default::default(), stub_next: 0, stub_end: 0, dialog_open: String::new(), dialog_save: String::new(), menus: Default::default(), heap_base: 0, heap_next: 0, tls: alloc::vec![0; 1], cmdline_w: 0, env_w: 0, logged: Vec::new(), unresolved: loaded.unresolved };
+        let mut p = Process { teb, pid, session, mem, entry: loaded.entry, rsp, base: loaded.base, name: name.into(), console: Vec::new(), stdin: Vec::new(), console_host: false, console_title: String::new(), deferred: loaded.deferred, gui_atoms: Vec::new(), dw: Default::default(), cmdline_addr, cb_stub: loaded.cb_stub, soft_stubs: false, trace: false, threads: alloc::vec![thread::Thread::main(pid, teb)], cur: 0, cur_rsp: 0, regs: [0; 16], ret_addr: 0, images: Vec::new(), unhandled_filter: 0, xmm: [[0; 16]; 4], gls: Vec::new(), gl_cur: None, vk: Default::default(), net: None, socks: Vec::new(), ws_err: 0, ws_init: 0, adv: Default::default(), modal: Vec::new(), crt: Default::default(), data: loaded.arena, rsrc: Default::default(), checks: Default::default(), dibs: Default::default(), dns: None, dns_seq: 0, scratch: 0, scratch_next: 0, spawned: Vec::new(), objs: Vec::new(), tls_count: 1, thread_exit_stub: loaded.thread_exit_stub, vfs: Default::default(), open: Vec::new(), finds: Vec::new(), modules: Vec::new(), next_dll_base: Process::dll_area(), pending_init: Vec::new(), stub_cache: Default::default(), stub_next: 0, stub_end: 0, dialog_open: String::new(), dialog_save: String::new(), menus: Default::default(), heap_base: 0, heap_next: 0, tls: alloc::vec![0; 1], cmdline_w: 0, env_w: 0, logged: Vec::new(), unresolved: loaded.unresolved };
         let nt = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
         let rd = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap());
         p.register_image(loaded.base, u64::from(rd(nt + 24 + 56)), rd(nt + 24 + 112 + 24), rd(nt + 24 + 112 + 28));

@@ -3,9 +3,15 @@
 //! guest memory with their Win64 layouts. Window procedures registered by guests become
 //! [`Proc::User`] and run through the kernel's upcall hook.
 
-#[allow(unused_imports)]
-use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 use crate::*;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 /// Guest (user-mode) memory accessor supplied by the kernel.
 pub trait GuestMem {
@@ -27,15 +33,48 @@ macro_rules! svcs {
     )* };
 }
 svcs!(
-    SVC_REGISTER_CLASS = 0, SVC_CREATE_WINDOW = 1, SVC_SHOW_WINDOW = 2, SVC_DESTROY_WINDOW = 3, SVC_GET_MESSAGE = 4,
-    SVC_PEEK_MESSAGE = 5, SVC_TRANSLATE_MESSAGE = 6, SVC_DISPATCH_MESSAGE = 7, SVC_POST_QUIT = 8, SVC_DEF_WINDOW_PROC = 9,
-    SVC_POST_MESSAGE = 10, SVC_SEND_MESSAGE = 11, SVC_BEGIN_PAINT = 12, SVC_END_PAINT = 13, SVC_GET_DC = 14,
-    SVC_RELEASE_DC = 15, SVC_FILL_RECT = 16, SVC_TEXT_OUT = 17, SVC_SET_TEXT_COLOR = 18, SVC_SET_BK_COLOR = 19,
-    SVC_SET_BK_MODE = 20, SVC_CREATE_BRUSH = 21, SVC_CREATE_PEN = 22, SVC_SELECT_OBJECT = 23, SVC_DELETE_OBJECT = 24,
-    SVC_INVALIDATE_RECT = 25, SVC_UPDATE_WINDOW = 26, SVC_GET_CLIENT_RECT = 27, SVC_GET_WINDOW_RECT = 28, SVC_SET_TIMER = 29,
-    SVC_KILL_TIMER = 30, SVC_MESSAGE_BOX = 31, SVC_SET_WINDOW_TEXT = 32, SVC_MOVE_WINDOW = 33, SVC_LINE_TO = 34,
-    SVC_MOVE_TO = 35, SVC_RECTANGLE = 36, SVC_GET_STOCK_OBJECT = 37, SVC_SET_FOCUS = 38, SVC_GET_TICK = 39,
-    SVC_MESSAGE_BOX_RESULT = 40, SVC_GET_LAST_ERROR = 41,
+    SVC_REGISTER_CLASS = 0,
+    SVC_CREATE_WINDOW = 1,
+    SVC_SHOW_WINDOW = 2,
+    SVC_DESTROY_WINDOW = 3,
+    SVC_GET_MESSAGE = 4,
+    SVC_PEEK_MESSAGE = 5,
+    SVC_TRANSLATE_MESSAGE = 6,
+    SVC_DISPATCH_MESSAGE = 7,
+    SVC_POST_QUIT = 8,
+    SVC_DEF_WINDOW_PROC = 9,
+    SVC_POST_MESSAGE = 10,
+    SVC_SEND_MESSAGE = 11,
+    SVC_BEGIN_PAINT = 12,
+    SVC_END_PAINT = 13,
+    SVC_GET_DC = 14,
+    SVC_RELEASE_DC = 15,
+    SVC_FILL_RECT = 16,
+    SVC_TEXT_OUT = 17,
+    SVC_SET_TEXT_COLOR = 18,
+    SVC_SET_BK_COLOR = 19,
+    SVC_SET_BK_MODE = 20,
+    SVC_CREATE_BRUSH = 21,
+    SVC_CREATE_PEN = 22,
+    SVC_SELECT_OBJECT = 23,
+    SVC_DELETE_OBJECT = 24,
+    SVC_INVALIDATE_RECT = 25,
+    SVC_UPDATE_WINDOW = 26,
+    SVC_GET_CLIENT_RECT = 27,
+    SVC_GET_WINDOW_RECT = 28,
+    SVC_SET_TIMER = 29,
+    SVC_KILL_TIMER = 30,
+    SVC_MESSAGE_BOX = 31,
+    SVC_SET_WINDOW_TEXT = 32,
+    SVC_MOVE_WINDOW = 33,
+    SVC_LINE_TO = 34,
+    SVC_MOVE_TO = 35,
+    SVC_RECTANGLE = 36,
+    SVC_GET_STOCK_OBJECT = 37,
+    SVC_SET_FOCUS = 38,
+    SVC_GET_TICK = 39,
+    SVC_MESSAGE_BOX_RESULT = 40,
+    SVC_GET_LAST_ERROR = 41,
 );
 
 fn rd<const N: usize>(m: &mut dyn GuestMem, a: u64) -> Option<[u8; N]> {
@@ -96,7 +135,10 @@ fn get_msg(m: &mut dyn GuestMem, a: u64) -> Option<Msg> {
         wparam: u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize,
         lparam: i64::from_le_bytes(b[24..32].try_into().unwrap()) as isize,
         time: u32::from_le_bytes(b[32..36].try_into().unwrap()),
-        pt: Point { x: i32::from_le_bytes(b[36..40].try_into().unwrap()), y: i32::from_le_bytes(b[40..44].try_into().unwrap()) },
+        pt: Point {
+            x: i32::from_le_bytes(b[36..40].try_into().unwrap()),
+            y: i32::from_le_bytes(b[40..44].try_into().unwrap()),
+        },
     })
 }
 
@@ -118,7 +160,9 @@ impl Win32k {
                     style: u32::from_le_bytes(b[4..8].try_into().unwrap()),
                     proc_: Proc::User(q(8)),
                     background: q(48) as u32,
-                    wnd_extra: (i32::from_le_bytes(b[20..24].try_into().unwrap()).clamp(0, 4096) as usize).div_ceil(8),
+                    wnd_extra: (i32::from_le_bytes(b[20..24].try_into().unwrap()).clamp(0, 4096)
+                        as usize)
+                        .div_ceil(8),
                 };
                 self.register_class(def).map_or(0, |at| at as i64)
             }
@@ -126,11 +170,29 @@ impl Win32k {
                 // a0 -> { exstyle, class*, title*, style, x, y, w, h, parent, id, param } (u64 each)
                 let mut f = [0u64; 11];
                 for (i, s) in f.iter_mut().enumerate() {
-                    let Some(v) = u64_at(m, a[0] + i as u64 * 8) else { return 0 };
+                    let Some(v) = u64_at(m, a[0] + i as u64 * 8) else {
+                        return 0;
+                    };
                     *s = v;
                 }
-                let (Some(class), title) = (wstr(m, f[1]), wstr(m, f[2]).unwrap_or_default()) else { return 0 };
-                self.create_window_ex(f[0] as u32, &class, &title, f[3] as u32, f[4] as i32, f[5] as i32, f[6] as i32, f[7] as i32, f[8] as u32, f[9] as isize, f[10] as isize).map_or(0, |h| h as i64)
+                let (Some(class), title) = (wstr(m, f[1]), wstr(m, f[2]).unwrap_or_default())
+                else {
+                    return 0;
+                };
+                self.create_window_ex(
+                    f[0] as u32,
+                    &class,
+                    &title,
+                    f[3] as u32,
+                    f[4] as i32,
+                    f[5] as i32,
+                    f[6] as i32,
+                    f[7] as i32,
+                    f[8] as u32,
+                    f[9] as isize,
+                    f[10] as isize,
+                )
+                .map_or(0, |h| h as i64)
             }
             SVC_SHOW_WINDOW => self.show_window(h, a[1] as i32).map_or(0, |v| v as i64),
             SVC_DESTROY_WINDOW => ok(self.destroy_window(h)),
@@ -141,30 +203,49 @@ impl Win32k {
                         if !put_msg(m, a[0], &g) {
                             return -1;
                         }
-                        if nr == SVC_GET_MESSAGE && g.message == WM_QUIT { 0 } else { 1 }
+                        if nr == SVC_GET_MESSAGE && g.message == WM_QUIT {
+                            0
+                        } else {
+                            1
+                        }
                     }
                     None if nr == SVC_GET_MESSAGE => WOULD_BLOCK,
                     None => 0,
                 }
             }
-            SVC_TRANSLATE_MESSAGE => get_msg(m, a[0]).map_or(0, |g| self.translate_message(&g) as i64),
-            SVC_DISPATCH_MESSAGE => get_msg(m, a[0]).map_or(0, |g| self.dispatch_message(&g) as i64),
+            SVC_TRANSLATE_MESSAGE => {
+                get_msg(m, a[0]).map_or(0, |g| self.translate_message(&g) as i64)
+            }
+            SVC_DISPATCH_MESSAGE => {
+                get_msg(m, a[0]).map_or(0, |g| self.dispatch_message(&g) as i64)
+            }
             SVC_POST_QUIT => {
                 self.post_quit_message(a[0] as i32);
                 0
             }
-            SVC_DEF_WINDOW_PROC => self.def_window_proc(h, a[1] as u32, a[2] as usize, a[3] as isize) as i64,
+            SVC_DEF_WINDOW_PROC => {
+                self.def_window_proc(h, a[1] as u32, a[2] as usize, a[3] as isize) as i64
+            }
             SVC_POST_MESSAGE => ok(self.post_message(h, a[1] as u32, a[2] as usize, a[3] as isize)),
-            SVC_SEND_MESSAGE => self.send_message(h, a[1] as u32, a[2] as usize, a[3] as isize) as i64,
+            SVC_SEND_MESSAGE => {
+                self.send_message(h, a[1] as u32, a[2] as usize, a[3] as isize) as i64
+            }
             SVC_BEGIN_PAINT => match self.begin_paint(h) {
                 Ok(ps) => {
                     let mut b = [0u8; 72];
                     b[0..8].copy_from_slice(&(ps.hdc as u64).to_le_bytes());
                     b[8..12].copy_from_slice(&(ps.erase as i32).to_le_bytes());
-                    for (i, v) in [ps.rc.left, ps.rc.top, ps.rc.right, ps.rc.bottom].iter().enumerate() {
+                    for (i, v) in [ps.rc.left, ps.rc.top, ps.rc.right, ps.rc.bottom]
+                        .iter()
+                        .enumerate()
+                    {
                         b[12 + i * 4..16 + i * 4].copy_from_slice(&v.to_le_bytes());
                     }
-                    if m.write(a[1], &b) { ps.hdc as i64 } else { 0 }
+                    if m.write(a[1], &b) {
+                        ps.hdc as i64
+                    } else {
+                        0
+                    }
                 }
                 Err(_) => 0,
             },
@@ -175,16 +256,25 @@ impl Win32k {
             }
             SVC_GET_DC => self.get_dc(h).map_or(0, |d| d as i64),
             SVC_RELEASE_DC => self.release_dc(h, a[1] as Hdc) as i64,
-            SVC_FILL_RECT => get_rect(m, a[1]).map_or(0, |r| self.fill_rect(a[0] as Hdc, r, a[2] as Hgdi) as i64),
+            SVC_FILL_RECT => {
+                get_rect(m, a[1]).map_or(0, |r| self.fill_rect(a[0] as Hdc, r, a[2] as Hgdi) as i64)
+            }
             SVC_TEXT_OUT => {
                 // (hdc, x, y, wstr*, count)
                 let n = a[4].min(4096);
                 let mut v = Vec::new();
                 for i in 0..n {
-                    let Some(b) = rd::<2>(m, a[3] + i * 2) else { return 0 };
+                    let Some(b) = rd::<2>(m, a[3] + i * 2) else {
+                        return 0;
+                    };
                     v.push(u16::from_le_bytes(b));
                 }
-                self.text_out(a[0] as Hdc, a[1] as i32, a[2] as i32, &String::from_utf16_lossy(&v)) as i64
+                self.text_out(
+                    a[0] as Hdc,
+                    a[1] as i32,
+                    a[2] as i32,
+                    &String::from_utf16_lossy(&v),
+                ) as i64
             }
             SVC_SET_TEXT_COLOR => self.set_text_color(a[0] as Hdc, a[1] as u32) as i64,
             SVC_SET_BK_COLOR => self.set_bk_color(a[0] as Hdc, a[1] as u32) as i64,
@@ -199,16 +289,25 @@ impl Win32k {
             }
             SVC_UPDATE_WINDOW => ok(self.update_window(h)),
             SVC_GET_CLIENT_RECT | SVC_GET_WINDOW_RECT => {
-                let r = if nr == SVC_GET_CLIENT_RECT { self.get_client_rect(h) } else { self.get_window_rect(h) };
+                let r = if nr == SVC_GET_CLIENT_RECT {
+                    self.get_client_rect(h)
+                } else {
+                    self.get_window_rect(h)
+                };
                 r.map_or(0, |r| put_rect(m, a[1], r) as i64)
             }
             SVC_SET_TIMER => self.set_timer(h, a[1] as usize, a[2] as u32) as i64,
             SVC_KILL_TIMER => self.kill_timer(h, a[1] as usize) as i64,
             SVC_MESSAGE_BOX => {
-                let (Some(t), Some(c)) = (wstr(m, a[1]), wstr(m, a[2])) else { return 0 };
-                self.message_box(h, &t, &c, a[3] as u32).map_or(0, |d| d as i64)
+                let (Some(t), Some(c)) = (wstr(m, a[1]), wstr(m, a[2])) else {
+                    return 0;
+                };
+                self.message_box(h, &t, &c, a[3] as u32)
+                    .map_or(0, |d| d as i64)
             }
-            SVC_MESSAGE_BOX_RESULT => self.message_box_result(a[0] as Hwnd, a[1] as Hwnd).map_or(WOULD_BLOCK, |r| r as i64),
+            SVC_MESSAGE_BOX_RESULT => self
+                .message_box_result(a[0] as Hwnd, a[1] as Hwnd)
+                .map_or(WOULD_BLOCK, |r| r as i64),
             SVC_SET_WINDOW_TEXT => wstr(m, a[1]).map_or(0, |t| ok(self.set_window_text(h, &t))),
             SVC_MOVE_WINDOW => {
                 let (x, y, w, hh) = (a[1] as i32, a[2] as i32, a[3] as i32, a[4] as i32);
@@ -219,7 +318,13 @@ impl Win32k {
                 self.move_to(a[0] as Hdc, a[1] as i32, a[2] as i32);
                 1
             }
-            SVC_RECTANGLE => self.rectangle(a[0] as Hdc, a[1] as i32, a[2] as i32, a[3] as i32, a[4] as i32) as i64,
+            SVC_RECTANGLE => self.rectangle(
+                a[0] as Hdc,
+                a[1] as i32,
+                a[2] as i32,
+                a[3] as i32,
+                a[4] as i32,
+            ) as i64,
             SVC_GET_STOCK_OBJECT => self.get_stock_object(a[0] as i32) as i64,
             SVC_SET_FOCUS => self.set_focus(h) as i64,
             SVC_GET_TICK => self.tick() as i64,

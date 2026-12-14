@@ -137,6 +137,36 @@ fn frame_callbacks_fire_after_presentation() {
 }
 
 #[test]
+fn pending_frame_callbacks_are_reported_until_presented() {
+    // A vsync-paced client (Firefox) blocks on this: the host must be able to tell
+    // "a callback is owed" apart from "nothing is happening", even when the commit
+    // carried no new buffer and produced no frame to present.
+    let mut s = connected();
+    bind(&mut s, "wl_compositor", 5, 10);
+    s.receive(&req(10, 0, u32s(&[11]))).unwrap();
+    s.take_events();
+    assert!(!s.has_pending_frame_callbacks());
+    s.receive(&req(11, 3, u32s(&[12]))).unwrap();
+    assert!(s.has_pending_frame_callbacks(), "requested: a presentation tick is already owed");
+    s.receive(&req(11, 6, vec![])).unwrap();
+    assert!(s.has_pending_frame_callbacks(), "committed: a presentation tick is owed");
+    assert!(s.take_frames().is_empty(), "no buffer, so no frame");
+    s.frames_presented(2000);
+    assert!(!s.has_pending_frame_callbacks());
+    let ev = events(&mut s);
+    assert!(ev.contains(&(12, 0, u32s(&[2000]))));
+    // Vsync pacing (Firefox/WebRender): request first, draw+commit only after the callback.
+    // The tick must still answer it, or the paint transaction deadlocks waiting for a commit
+    // that the callback itself was supposed to trigger.
+    s.receive(&req(11, 3, u32s(&[13]))).unwrap();
+    assert!(s.has_pending_frame_callbacks());
+    s.frames_presented(2016);
+    assert!(!s.has_pending_frame_callbacks());
+    let ev = events(&mut s);
+    assert!(ev.contains(&(13, 0, u32s(&[2016]))), "uncommitted request answered at the tick");
+}
+
+#[test]
 fn malformed_wire_is_rejected_without_partial_event() {
     let mut server = Server::new();
     assert_eq!(server.receive(&[1, 0, 0, 0, 7, 0, 0, 0]), Err(Error::Malformed));

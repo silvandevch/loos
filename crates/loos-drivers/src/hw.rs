@@ -54,7 +54,10 @@ pub trait Nic {
     fn link_up(&mut self) -> bool;
     /// Queue one frame for transmission (14..=1514 bytes). `Busy` when the ring is full.
     fn send(&mut self, frame: &[u8]) -> Result<(), crate::DriverError>;
-    /// Copy the next received frame into `buf`, returning its length, or `None` when idle.
+    /// Copy the next received frame into `buf`, returning its length, or `None` when idle —
+    /// or when `buf` is smaller than the next frame: the frame then stays queued (peek
+    /// semantics, never silently dropped or truncated); retry with a bigger buffer.
+    /// Malformed/errored incoming frames are dropped inside the driver (also `None`).
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
 }
 

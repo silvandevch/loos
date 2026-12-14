@@ -7,7 +7,7 @@
 //! Coordinates are device pixels, the same as the program's buffers.
 #![allow(missing_docs)]
 
-use crate::compositor::{ev, ShellEvent, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR};
+use crate::compositor::{ev, ShellEvent, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR, WF_OPAQUE};
 use crate::desktop::Desktop;
 use crate::draw::Rect;
 use alloc::boxed::Box;
@@ -106,6 +106,7 @@ impl Desktop {
             hw.h = h;
         }
         hw.px.copy_from_slice(&px[..(w * h) as usize]);
+        let opaque = hw.px.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 255;
         let ptr = hw.px.as_mut_ptr();
         if resized {
             let r = self.comp.get(win).map_or(Rect::new(0, 0, 0, 0), |wd| wd.rect);
@@ -119,6 +120,9 @@ impl Desktop {
             self.drain_compositor(win, true);
         }
         self.comp.set_client(win, ptr, w, h, w);
+        if let Some(wd) = self.comp.get_mut(win) {
+            wd.flags = if opaque { wd.flags | WF_OPAQUE } else { wd.flags & !WF_OPAQUE };
+        }
     }
 
     /// Sets the title shown on the taskbar and in Alt+Tab.
@@ -273,7 +277,7 @@ pub fn evdev_to_shell(code: u32, shift: bool) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::{WF_MAXIMIZED, WF_NOTASKBAR, WF_VISIBLE};
+    use crate::compositor::{WF_MAXIMIZED, WF_NOTASKBAR, WF_OPAQUE, WF_VISIBLE};
     use crate::desktop::tests::desk;
 
     fn drain(d: &mut Desktop, win: i32) -> Vec<HostEvent> {
@@ -286,6 +290,26 @@ mod tests {
         d.pointer(x - d.mx, y - d.my, 0);
         d.pointer(0, 0, 1);
         d.pointer(0, 0, 0);
+    }
+
+    #[test]
+    fn opaque_hosted_window_culls_what_is_beneath() {
+        let (mut d, _fb) = desk(1280, 800);
+        let win = d.host_open(b"app", 400, 300, true, Some((100, 100)));
+        d.render_all();
+        let frame = |alpha: u32| alloc::vec![alpha << 24 | 0x336699; 400 * 300];
+        d.host_frame(win, 400, 300, &frame(0xFF));
+        assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE != 0));
+        let before = d.comp.stat_culled;
+        d.render();
+        assert!(d.comp.stat_culled > before, "an opaque client's frame repaints only itself");
+        let mut half = frame(0xFF);
+        half[5] = 0x80336699; // one translucent pixel: what is beneath shows through
+        d.host_frame(win, 400, 300, &half);
+        assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE == 0));
+        let before = d.comp.stat_culled;
+        d.render();
+        assert_eq!(d.comp.stat_culled, before);
     }
 
     #[test]

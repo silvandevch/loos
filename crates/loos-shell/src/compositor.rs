@@ -26,6 +26,9 @@ pub const WF_SNAPPED: u32 = 256;
 pub const WF_NOTASKBAR: u32 = 512;
 /// Minimized by Show desktop; the next Show desktop restores it.
 pub const WF_PEEKED: u32 = 1024;
+/// A chromeless client whose every pixel is opaque (set by the host that owns the buffer): it hides what is
+/// beneath it, so painting can start above it.
+pub const WF_OPAQUE: u32 = 2048;
 
 pub type Zone = i32;
 pub mod zone {
@@ -1628,7 +1631,16 @@ fn draw_window(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window, hover_zone: 
 
 fn window_hides(c: &Compositor, w: &Window, clip: Rect) -> bool {
     if (w.flags & WF_NOCHROME) != 0 {
-        return false;
+        let r = w.rect;
+        return w.flags & WF_OPAQUE != 0
+            && !w.client.is_null()
+            && w.client_w >= r.w
+            && w.client_h >= r.h
+            && !clip.is_empty()
+            && clip.x >= r.x
+            && clip.y >= r.y
+            && clip.x + clip.w <= r.x + r.w
+            && clip.y + clip.h <= r.y + r.h;
     }
     let rad = if (w.flags & WF_MAXIMIZED) != 0 { 0 } else { c.m.corner_r };
     let inside = Rect::new(w.rect.x + rad, w.rect.y + rad, w.rect.w - 2 * rad, w.rect.h - 2 * rad);

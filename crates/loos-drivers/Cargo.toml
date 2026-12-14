@@ -1,3 +1,6 @@
+[dependencies]
+loos-security = { path = "../loos-security" }
+
 [package]
 name = "loos-drivers"
 description = "LoOS device drivers (PS/2 keyboard+mouse, basic framebuffer display, e1000, virtio-net) over abstract hardware traits"

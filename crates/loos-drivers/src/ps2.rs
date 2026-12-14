@@ -24,6 +24,7 @@ pub struct KeyboardDecoder {
     alt: bool,
     sup: bool,
     caps: bool,
+    num: bool,
 }
 
 impl KeyboardDecoder {
@@ -80,27 +81,47 @@ impl KeyboardDecoder {
                 }
                 return None;
             }
+            (false, 0x45) => {
+                if down {
+                    self.num = !self.num;
+                }
+                return None;
+            }
             _ => {}
         }
         let (key, ch) = if e {
-            let k = match code {
-                0x48 => keys::UP,
-                0x50 => keys::DOWN,
-                0x4b => keys::LEFT,
-                0x4d => keys::RIGHT,
-                0x47 => keys::HOME,
-                0x4f => keys::END,
-                0x49 => keys::PGUP,
-                0x51 => keys::PGDN,
-                0x53 => keys::DELETE,
+            match code {
+                0x48 => (keys::UP, 0),
+                0x50 => (keys::DOWN, 0),
+                0x4b => (keys::LEFT, 0),
+                0x4d => (keys::RIGHT, 0),
+                0x47 => (keys::HOME, 0),
+                0x4f => (keys::END, 0),
+                0x49 => (keys::PGUP, 0),
+                0x51 => (keys::PGDN, 0),
+                0x52 => (keys::INSERT, 0),
+                0x53 => (keys::DELETE, 0),
                 0x5b | 0x5c => {
                     self.sup = down;
-                    keys::SUPER
+                    (keys::SUPER, 0)
                 }
-                0x1c => 13, // keypad enter
+                0x1c => (13, 0), // keypad enter
+                0x35 => (b'/' as u32, if self.ctrl { 0 } else { b'/' as u32 }), // keypad divide
                 _ => return None,
-            };
-            (k, 0)
+            }
+        } else if (0x47..=0x53).contains(&code) {
+            // Keypad: digits under NumLock (or Shift), navigation otherwise.
+            const DIGITS: &[u8] = b"789-456+1230.";
+            const NAV: &[u32] = &[keys::HOME, keys::UP, keys::PGUP, b'-' as u32, keys::LEFT, 0, keys::RIGHT, b'+' as u32, keys::END, keys::DOWN, keys::PGDN, keys::INSERT, keys::DELETE];
+            let i = (code - 0x47) as usize;
+            if self.num || self.shift {
+                let d = DIGITS[i] as u32;
+                (d, if self.ctrl { 0 } else { d })
+            } else if NAV[i] == 0 {
+                return None; // keypad 5 with NumLock off: no-op
+            } else {
+                (NAV[i], 0)
+            }
         } else if (0x3b..=0x44).contains(&code) {
             (keys::F1 + (code - 0x3b) as u32, 0)
         } else if code == 0x57 || code == 0x58 {
@@ -268,6 +289,11 @@ impl<P: PortIo> Ps2<P> {
             if self.mouse_cmd(0xf2).is_ok() {
                 self.mouse.wheel = self.wait_read().map(|id| id == 3).unwrap_or(false);
             }
+            // Standard OS defaults once streaming starts: 100 reports/s
+            // and resolution 2 (4 counts/mm). Best-effort: a mouse that
+            // refuses keeps the handshake settings.
+            let _ = self.mouse_set_rate(100);
+            let _ = self.mouse_cmd(0xe8).and_then(|_| self.mouse_cmd(2));
             self.has_mouse = self.mouse_cmd(0xf4).is_ok();
         }
         self.drain();
@@ -445,10 +471,35 @@ mod tests {
     }
 
     #[test]
+    fn keypad_numlock_and_navigation() {
+        let mut k = KeyboardDecoder::new();
+        // NumLock off (power-on state): keypad 7 is Home navigation.
+        assert_eq!(k.feed(0x47), Some(KeyEvent { key: keys::HOME, ch: 0, down: true, mods: 0 }));
+        assert_eq!(k.feed(0xc7), Some(KeyEvent { key: keys::HOME, ch: 0, down: false, mods: 0 }));
+        // Keypad 5 navigation is a no-op; NumLock toggles on its make.
+        assert_eq!(k.feed(0x4c), None);
+        assert_eq!(k.feed(0x45), None);
+        assert_eq!(k.feed(0x47).map(|e| e.ch), Some(b'7' as u32));
+        assert_eq!(k.feed(0xc7).map(|e| e.ch), Some(b'7' as u32));
+        assert_eq!(k.feed(0x52).map(|e| e.ch), Some(b'0' as u32));
+        // NumLock off again: Shift still yields digits (DOS convention).
+        assert_eq!(k.feed(0x45), None);
+        assert_eq!(k.feed(0x2a), None);
+        assert_eq!(k.feed(0x4f).map(|e| e.ch), Some(b'1' as u32));
+        assert_eq!(k.feed(0xaa), None);
+        // Extended keypad divide and Insert.
+        assert_eq!(k.feed(0xe0), None);
+        assert_eq!(k.feed(0x35).map(|e| (e.key, e.ch)), Some((b'/' as u32, b'/' as u32)));
+        assert_eq!(k.feed(0xe0), None);
+        assert_eq!(k.feed(0x52).map(|e| e.key), Some(keys::INSERT));
+    }
+
+    #[test]
     fn controller_init_and_poll() {
         let mut p = Ps2::new(Mock::new(true));
         p.init().unwrap();
         assert!(p.has_mouse() && p.has_wheel());
+        assert_eq!(p.io().rates, [200, 100, 80, 100], "handshake then the 100 Hz OS default");
         p.io().out.extend([(0x1e, false), (0x09, true), (2, true), (2, true), (0, true)]);
         match p.poll() {
             Some(InputEvent::Key(k)) => assert_eq!(k.ch, b'a' as u32),

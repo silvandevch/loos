@@ -45,8 +45,9 @@ them, so a Rust module and a C module link seamlessly.
   Legacy NTFS volumes may be mounted **read-only** for convenience, but are not
   the system FS. All of this is in [BTRFS.md](BTRFS.md).
 - **Win32 subsystem** — the big compatibility surface: kernel32/user32/gdi32,
-  shell32/comctl32/shlwapi, advapi32, ole32/oleaut32, ws2_32, and a
-  DXGI/D3D11 (vulkan-backed) path for games.
+  shell32/comctl32/shlwapi, advapi32, ole32/oleaut32, ws2_32, a software
+  OpenGL 1.x subset, a software Vulkan 1.4 device ([VULKAN.md](VULKAN.md)), and a
+  DXGI/D3D11 (vulkan-backed) path for games on the Wine layer.
 - **API sets & compat** — modern apps import `api-ms-win-*`, not raw DLLs. A
   forwarder resolves those names to our implementations, and a per-app
   *compatibility profile* decides which Windows version we report and which

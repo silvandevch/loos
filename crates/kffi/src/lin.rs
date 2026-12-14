@@ -63,13 +63,15 @@ struct ApSlot {
     tid: AtomicU32,
     state: AtomicU32,
     cr2: AtomicU64,
+    /// TSC cycles the AP spent inside `run_user` on its last slice (read by the BSP at the trap).
+    cycles: AtomicU64,
 }
 // SAFETY: access to `frame` is handed between the BSP and exactly one AP by the `state` protocol
 // (REQ -> WORK -> TRAP -> WORK/IDLE) with acquire/release ordering.
 unsafe impl Sync for ApSlot {}
 impl ApSlot {
     const fn new() -> Self {
-        Self { frame: UnsafeCell::new(EMPTY_FRAME), fs: AtomicU64::new(0), gs: AtomicU64::new(0), tid: AtomicU32::new(0), state: AtomicU32::new(AP_IDLE), cr2: AtomicU64::new(0) }
+        Self { frame: UnsafeCell::new(EMPTY_FRAME), fs: AtomicU64::new(0), gs: AtomicU64::new(0), tid: AtomicU32::new(0), state: AtomicU32::new(AP_IDLE), cr2: AtomicU64::new(0), cycles: AtomicU64::new(0) }
     }
 }
 static AP: [ApSlot; MAX_AP] = [const { ApSlot::new() }; MAX_AP];
@@ -117,7 +119,10 @@ pub(crate) fn lin_ap_worker(cpu: u32) {
             if user_timer_ok_cpu(cpu as u32) != 0 {
                 user_timer_arm_cpu(cpu as u32, SLICE_US);
             }
+            let c0 = rdtsc();
             let v = run_user(frame);
+            let c1 = rdtsc();
+            slot.cycles.store(c1.wrapping_sub(c0), Ordering::Relaxed);
             cr2 = read_cr2();
             user_timer_stop_cpu(cpu as u32);
             if v == VEC_TICK {
@@ -704,11 +709,32 @@ impl Lin {
         }
     }
 
+    /// TSC cycles converted to nanoseconds with this run's calibration (0 before calibration).
+    fn cyc_ns(&self, cycles: u64) -> u64 {
+        ((cycles as u128 * self.tsc_mult as u128) >> 32) as u64
+    }
+
+    /// Charges `cycles` of CPU time (user slice or syscall service) to a process.
+    fn add_cpu(&mut self, pid: Pid, cycles: u64) {
+        if cycles == 0 || self.tsc_mult == 0 {
+            return;
+        }
+        let ns = self.cyc_ns(cycles);
+        if let Some(p) = self.sys.process_mut(pid) {
+            p.cpu_ns = p.cpu_ns.saturating_add(ns);
+        }
+    }
+
     /// A trap from an AP: save its frame, run the syscall/fault on the BSP, and report whether to resume it.
     fn handle_ap_trap(&mut self, cpu: usize, tid: Pid) -> bool {
         self.ap_traps += 1;
         let frame = unsafe { &*AP[cpu].frame.get() };
         let Some(pid) = self.sys.thread(tid).map(|t| t.pid) else { return false };
+        // The AP's slice was user time for this process (measured there, charged here).
+        let ap_cycles = AP[cpu].cycles.load(Ordering::Relaxed);
+        if ap_cycles > 0 {
+            self.add_cpu(pid, ap_cycles);
+        }
         let vector = frame.vector;
         let g = frame.gpr;
         {
@@ -728,7 +754,9 @@ impl Lin {
             let (nr, a) = (g[0], [g[7], g[6], g[2], g[10], g[8], g[9]]);
             self.syscalls += 1;
             *self.hot.entry((tid, nr)).or_insert(0) += 1;
+            let t_sys0 = rdtsc();
             let r = self.sys.syscall(tid, nr, a);
+            self.add_cpu(pid, rdtsc().wrapping_sub(t_sys0));
             match r {
                 Sys::ProcessExit(st) => {
                     if pid == self.main_pid {
@@ -884,7 +912,18 @@ impl Lin {
                 }
             }
             if let Some(d) = self.shell() {
+                let t_hf = rdtsc();
                 d.host_frame(win, frame.width as i32, frame.height as i32, &frame.pixels);
+                // Uploading this process's frame to its window is its display ("GPU") work.
+                let hf = rdtsc().wrapping_sub(t_hf);
+                if hf > 0 {
+                    if let Some(owner) = self.sys.sock_owner(conn) {
+                        let ns = self.cyc_ns(hf);
+                        if let Some(p) = self.sys.process_mut(owner) {
+                            p.gpu_ns = p.gpu_ns.saturating_add(ns);
+                        }
+                    }
+                }
             }
             self.dirty = true;
             self.frames_shown += 1;
@@ -1208,6 +1247,13 @@ impl Lin {
         let t_show = rdtsc();
         if overlay {
             if !self.dirty {
+                // Nothing changed on screen, but a client may be waiting on a frame callback
+                // (committed with no new pixels): answer it at display pace so paint
+                // transactions that pace on vsync (Firefox) never stall.
+                if now.saturating_sub(self.last_present_us) >= 8_000 && self.sys.has_wayland_frame_callbacks() {
+                    self.sys.wayland_presented();
+                    self.last_present_us = now;
+                }
                 return;
             }
             d.render_all();
@@ -1223,10 +1269,17 @@ impl Lin {
             self.render_cycles += t_mid.wrapping_sub(t_show);
             // SAFETY: plain kernel call; gui_vid was set before the session.
             unsafe { gui_present() };
-            self.blit_cycles += rdtsc().wrapping_sub(t_mid);
+            let blit_c = rdtsc().wrapping_sub(t_mid);
+            self.blit_cycles += blit_c;
+            crate::sys::add_kernel_gpu_ns(self.cyc_ns(blit_c));
         } else {
             let r = d.render();
             if r.w <= 0 || r.h <= 0 {
+                // No damage to show, but a frame callback may still be owed (see overlay path).
+                if now.saturating_sub(self.last_present_us) >= 8_000 && self.sys.has_wayland_frame_callbacks() {
+                    self.sys.wayland_presented();
+                    self.last_present_us = now;
+                }
                 self.dirty = false;
                 return;
             }
@@ -1234,7 +1287,9 @@ impl Lin {
             self.render_cycles += t_mid.wrapping_sub(t_show);
             // SAFETY: plain kernel call; the rectangle lies on screen.
             unsafe { gui_present_rect(r.x, r.y, r.w, r.h) };
-            self.blit_cycles += rdtsc().wrapping_sub(t_mid);
+            let blit_c = rdtsc().wrapping_sub(t_mid);
+            self.blit_cycles += blit_c;
+            crate::sys::add_kernel_gpu_ns(self.cyc_ns(blit_c));
         }
         self.present_cycles += rdtsc().wrapping_sub(t_show);
         self.present_n += 1;
@@ -1303,6 +1358,9 @@ impl Lin {
             self.lprof[2] += rdtsc().wrapping_sub(t_pk);
             let Some(tid) = picked else {
                 slice_of = None;
+                // Idle: take any Wayland frames committed while every thread blocked (a client
+                // waiting on its frame callback must not starve here), then show them.
+                self.present_wayland();
                 self.show_inner(true); // idle: show any frame the throttle held back
                 if self.ap_enabled && self.ap_tids.iter().any(Option::is_some) {
                     continue; // APs are running user threads; keep servicing their traps
@@ -1326,6 +1384,10 @@ impl Lin {
             };
             self.last = tid;
             let pid = self.sys.thread(tid).unwrap().pid;
+            // Per-iteration CPU segments (cycles): user slice, syscall service, interpreter.
+            let mut iter_user = 0u64;
+            let mut iter_sys = 0u64;
+            let mut iter_prism = 0u64;
             match self.sys.deliver_signal(tid) {
                 Delivery::Killed(sig) => {
                     if pid == main {
@@ -1339,7 +1401,11 @@ impl Lin {
             if self.prism.is_arm(pid) {
                 // Apple Silicon code never enters ring 3: the interpreter runs it against the same address space.
                 idle_spins = 0;
-                if let Some(Sys::ProcessExit(st)) = self.prism.run_arm(&mut self.sys, tid, 200_000) {
+                let t_pr = rdtsc();
+                let exited = self.prism.run_arm(&mut self.sys, tid, 200_000);
+                iter_prism = rdtsc().wrapping_sub(t_pr);
+                self.add_cpu(pid, iter_prism);
+                if let Some(Sys::ProcessExit(st)) = exited {
                     if pid == main {
                         status = Some(st);
                     }
@@ -1350,10 +1416,15 @@ impl Lin {
                 if status.is_none() && self.sys.process(main).is_none() {
                     status = Some(0);
                 }
+                let kern = rdtsc().wrapping_sub(t_loop).saturating_sub(iter_prism);
+                crate::sys::add_kernel_cpu_ns(self.cyc_ns(kern));
                 continue;
             }
             if self.prism.owns(pid) {
+                let t_pr = rdtsc();
                 self.prism.resume(&mut self.sys, tid);
+                iter_prism = rdtsc().wrapping_sub(t_pr);
+                self.add_cpu(pid, iter_prism);
                 // Finishing a call can exec (posix_spawn's child): the process may now be interpreted.
                 if self.prism.is_arm(pid) || self.sys.thread(tid).is_none() {
                     continue;
@@ -1390,10 +1461,12 @@ impl Lin {
                 let t_in = rdtsc();
                 self.prof[0] += t_in.wrapping_sub(t_loop);
                 let v = run_user(&mut frame);
-                self.prof[1] += rdtsc().wrapping_sub(t_in);
+                iter_user = rdtsc().wrapping_sub(t_in);
+                self.prof[1] += iter_user;
                 v
             };
             let t_out = rdtsc();
+            self.add_cpu(pid, iter_user);
             let g = &frame.gpr;
             {
                 let t = self.sys.thread_mut(tid).unwrap();
@@ -1427,8 +1500,10 @@ impl Lin {
                     self.prism.reap(&self.sys);
                 }
                 let t_sys = rdtsc();
-                self.prof[2] += t_sys.wrapping_sub(t_out);
-                *self.sys_cycles.entry(nr).or_default() += t_sys.wrapping_sub(t_out);
+                iter_sys = t_sys.wrapping_sub(t_out);
+                self.prof[2] += iter_sys;
+                *self.sys_cycles.entry(nr).or_default() += iter_sys;
+                self.add_cpu(pid, iter_sys);
                 // New Wayland frames only arrive through socket I/O (the heartbeat and idle paths present too).
                 if !LinSystem::<MemFs>::io_neutral(nr) {
                     self.present_wayland();
@@ -1529,6 +1604,11 @@ impl Lin {
             let t_fl = rdtsc();
             self.flush_console();
             self.prof[4] += rdtsc().wrapping_sub(t_fl);
+            // Whatever this iteration spent outside the process's own slices is kernel (PID 1) CPU.
+            let kern = rdtsc()
+                .wrapping_sub(t_loop)
+                .saturating_sub(iter_user.saturating_add(iter_sys).saturating_add(iter_prism));
+            crate::sys::add_kernel_cpu_ns(self.cyc_ns(kern));
             if status.is_none() && self.sys.process(main).is_none() {
                 status = Some(0);
             }
@@ -1727,6 +1807,8 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
         lin_set_work_area(&mut sys, wa.w, wa.h);
     }
     let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
+    // The Task Manager (running on this same BSP through the desktop) reads live counters from here.
+    crate::sys::publish_sys(&mut lin.sys as *mut _);
     if lin.input {
         // SAFETY: polled i8042 setup, as the desktop does.
         unsafe { ps2_init() };
@@ -1781,5 +1863,6 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     unsafe { serial_puts(b"lin: program finished, status \0".as_ptr()) };
     dec(st as u32 as u64);
     say("\n");
+    crate::sys::clear_sys();
     (st, core::mem::take(&mut lin.sys.fs))
 }

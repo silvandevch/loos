@@ -133,6 +133,26 @@ The differentiator: Linux apps can use the **LoOS/Win32 API**.
 - Direction 2 (optional): native LoOS apps may spawn and talk to Linux apps via
   the same bridge.
 
+### Graphics: Vulkan and OpenGL in the Linux layer
+
+Linux apps bring their own Mesa stack from the rootfs — the stock
+`libvulkan.so.1` loader, lavapipe/llvmpipe ICDs and EGL/GLX all run unmodified on the
+LoOS kernel, presenting through Wayland `wl_shm`. Two kernel pieces make Mesa's driver
+discovery succeed without real GPU hardware:
+
+- a synthesised DRM render node: `/dev/dri/card0` and `/dev/dri/renderD128`
+  (listed by `getdents64`, stat-able character devices, major 226) answering the
+  probing ioctls libdrm issues (`VERSION` → "LoOS" 2.4.0, `GET_CAP`, `GET_MAGIC`,
+  master/auth no-ops) and `ENODEV` for GEM/modeset, which is exactly the answer that
+  makes Mesa pick its software drivers;
+- the Wayland compositor's `wl_shm` buffers as the present path (Mesa's Wayland EGL
+  platform and the Vulkan WSI both land there).
+
+Runnable proofs live in `boot/lin_app_test.sh`: `vkcube` and `vulkaninfo`
+(Vulkan/lavapipe) and `eglinfo` (OpenGL/EGL surfaceless/llvmpipe — set
+`LIBGL_ALWAYS_SOFTWARE=1`). The Windows layer has its own software Vulkan 1.4 device
+and OpenGL subset for PE programs that don't go through Wine — see [VULKAN.md](VULKAN.md).
+
 ## 6. Running apps
 
 - `lin /usr/bin/ls` — run from the Linux root.

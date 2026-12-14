@@ -1,0 +1,20 @@
+[package]
+name = "loos-syshost"
+description = "Windows .sys driver host for LoOS: PE64 driver analysis, INF parsing, and an NT/NDIS/DXGK host shim that loads and runs real driver entry points"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testdata = []
+
+[dependencies]
+loos-drivers = { path = "../loos-drivers" }
+loos-security = { path = "../loos-security" }
+
+[dev-dependencies]
+loos-syshost = { path = ".", features = ["testdata"] }
+
+[lints]
+workspace = true

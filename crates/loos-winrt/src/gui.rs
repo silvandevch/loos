@@ -59,6 +59,7 @@ const SPECIAL: &[&str] = &[
     "GetClassInfoExW", "CreateBitmap", "GetKeyboardLayout", "GetKeyboardLayoutNameW", "GetKeyboardLayoutList",
     "AddClipboardFormatListener", "RemoveClipboardFormatListener", "SetClipboardViewer", "AreDpiAwarenessContextsEqual",
     "SetProcessDpiAwarenessContext", "GetDisplayConfigBufferSizes", "QueryDisplayConfig", "DisplayConfigGetDeviceInfo",
+    "MsgWaitForMultipleObjects", "MsgWaitForMultipleObjectsEx", "SetCursorPos",
 ];
 
 /// The single display's monitor handle.
@@ -281,6 +282,9 @@ impl Process {
     fn gui_syscall_inner(&mut self, nr: u32, a: [u64; 4], rsp: u64, now_ms: u64, w: &mut Win32k) -> Ret {
         let v = |x: i64| Ret::Value(x as u64);
         w.set_current_thread(self.threads[self.cur].tid as u32);
+        if (crate::vk::VK_BASE..crate::vk::VK_BASE + 0x100).contains(&nr) {
+            return self.vk_syscall(nr, a, rsp, Some(w));
+        }
         if (crate::gl::GL_BASE..crate::gl::GL_BASE + 0x100).contains(&nr) {
             self.cur_rsp = rsp;
             return self.gl_syscall(nr, a, rsp, w);
@@ -554,6 +558,35 @@ impl Process {
                     }
                 }
                 Ret::Yield
+            }
+            "SetCursorPos" => {
+        let x = a[0] as i32;
+        let y = a[1] as i32;
+        v(w.set_cursor_pos(x, y) as i64)
+    }
+    "MsgWaitForMultipleObjects" | "MsgWaitForMultipleObjectsEx" => {
+                // (nCount, pHandles, bWaitAll, dwMilliseconds[, dwWakeMask]):
+                // message-queue waits only (handles are not waited on here);
+                // WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 0x102.
+                if w.peek_message(0, 0, 0, false).is_some() {
+                    v(0)
+                } else if a[3] as u32 == 0xffff_ffff {
+                    Ret::Idle
+                } else {
+                    let ms = (a[3] & 0xffff_ffff) as u64;
+                    let t = self.cur_thread();
+                    if ms == 0 {
+                        v(0x102)
+                    } else {
+                        let d = *t.deadline.get_or_insert(now_ms + ms);
+                        if now_ms >= d {
+                            t.deadline = None;
+                            v(0x102)
+                        } else {
+                            Ret::Yield
+                        }
+                    }
+                }
             }
             "EndDialog" => v(w.end_dialog(a[0] as u32, a[1] as i32) as i64),
             "GetDlgItemTextW" | "SetDlgItemTextW" | "SendDlgItemMessageW" | "CheckDlgButton" | "IsDlgButtonChecked" | "GetDlgItemInt" | "SetDlgItemInt" => {

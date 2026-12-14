@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevel;
+layout(set = 0, binding = 1) buffer Buf { float vals[4]; } buf;
+layout(push_constant) uniform Push { vec3 origin; float tmax; vec3 dir; uint pad; } pc;
+void main() {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevel, gl_RayFlagsNoneEXT, 0xFF, pc.origin, 0.001, pc.dir, pc.tmax);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionEXT) {
+        buf.vals[0] = rayQueryGetIntersectionTEXT(rq, true);
+        buf.vals[1] = float(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        buf.vals[2] = bary.x;
+        buf.vals[3] = bary.y;
+    }
+}

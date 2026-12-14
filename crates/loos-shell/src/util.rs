@@ -156,8 +156,31 @@ pub unsafe extern "C" fn fmt_pct10(x10: u32, out: *mut core::ffi::c_char, cap: u
     pct10(x10, unsafe { core::slice::from_raw_parts_mut(out as *mut u8, cap) });
 }
 
+/// "Tue 14 Dec 2026  09:41" for the clock OSD (the date part is left out when `d` is 0).
+pub fn clock_text(y: i32, mo: i32, d: i32, h: i32, mi: i32) -> alloc::string::String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const DAYS: [&str; 7] = ["Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"];
+    if d == 0 || !(1..=12).contains(&mo) {
+        return alloc::format!("{h:02}:{mi:02}");
+    }
+    // Zeller's congruence (January and February count as months 13 and 14 of the year before)
+    let (m, yy) = if mo < 3 { (mo + 12, y - 1) } else { (mo, y) };
+    let (k, j) = (yy.rem_euclid(100), yy.div_euclid(100));
+    let dow = (d + 13 * (m + 1) / 5 + k + k / 4 + j / 4 + 5 * j).rem_euclid(7);
+    alloc::format!("{} {d} {} {y}  {h:02}:{mi:02}", DAYS[dow as usize], MONTHS[mo as usize - 1])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_text_names_the_weekday() {
+        assert_eq!(super::clock_text(2026, 12, 14, 9, 41), "Mon 14 Dec 2026  09:41");
+        assert_eq!(super::clock_text(2024, 2, 29, 23, 5), "Thu 29 Feb 2024  23:05");
+        assert_eq!(super::clock_text(2000, 1, 1, 0, 0), "Sat 1 Jan 2000  00:00");
+        assert_eq!(super::clock_text(2026, 0, 0, 7, 3), "07:03");
+        assert!(super::clock_text(2026, 12, 14, 9, 41).len() <= 23, "fits the OSD");
+    }
+
     use super::*;
 
     #[test]

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LoFox Start</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #101418; color: #e8eef4; }
+  main { max-width: 760px; margin: 8vh auto; padding: 0 24px; }
+  h1 { font-size: 40px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  h1 .fox { color: #ff8a3d; }
+  p.sub { color: #9fb0c0; margin-top: 0; }
+  form { display: flex; gap: 8px; margin: 28px 0; }
+  input[type="search"] { flex: 1; padding: 12px 14px; font-size: 17px; border-radius: 10px;
+    border: 1px solid #2b3947; background: #171e26; color: #e8eef4; }
+  button { padding: 12px 20px; font-size: 17px; border-radius: 10px; border: 0;
+    background: #ff8a3d; color: #18100a; font-weight: 600; cursor: pointer; }
+  ul { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  a.card { display: block; padding: 14px 16px; border-radius: 12px; background: #171e26;
+    border: 1px solid #2b3947; color: #e8eef4; text-decoration: none; }
+  a.card:hover { border-color: #ff8a3d; }
+  a.card small { display: block; color: #9fb0c0; margin-top: 2px; }
+  footer { color: #7d8fa3; font-size: 13px; margin-top: 36px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Lo<span class="fox">Fox</span></h1>
+  <p class="sub">Firefox, at home on LoOS. No telemetry, no accounts, nothing leaves this machine unless you ask it to.</p>
+  <form action="https://duckduckgo.com/" method="get">
+    <input type="search" name="q" placeholder="Search the web, or type an address" autofocus>
+    <button type="submit">Go</button>
+  </form>
+  <ul>
+    <li><a class="card" href="file:///home/user/Web/guide.html">LoOS Guide<small>What is on this computer</small></a></li>
+    <li><a class="card" href="file:///home/user/Web/index.html">Local site<small>Sample pages in ~/Web</small></a></li>
+    <li><a class="card" href="about:config">about:config<small>Every LoFox default, tunable</small></a></li>
+    <li><a class="card" href="about:policies">about:policies<small>The locked privacy rules</small></a></li>
+  </ul>
+  <footer>LoFox profile: ~/.config/lofox/profile &middot; Gecko via the LoOS Lin layer &middot; see docs/LOFOX.md</footer>
+</main>
+</body>
+</html>

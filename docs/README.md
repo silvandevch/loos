@@ -30,6 +30,7 @@ no accounts, no phone-home. Runs Windows applications. Native filesystem is
 | 15 | [PROVENANCE.md](PROVENANCE.md) | Log of any 1:1 copies (audit trail). |
 | 16 | [PACKAGING.md](PACKAGING.md) | Native package managers: winget + apt on LoOS. |
 | 16b | [DRIVERS.md](DRIVERS.md) | Driver model, default drivers, graphics + AMD/NVIDIA GPU compat. |
+| 16b2 | [VULKAN.md](VULKAN.md) | Vulkan 1.4 on LoOS alongside OpenGL: native software device (loos-winrt) + host/Wine path. |
 | 16c | [LANGUAGE.md](LANGUAGE.md) | Rust-first policy: what's Rust, when C is allowed. |
 | 16d | [API.md](API.md) | The LoOS API / SDK — ultra-easy, AI-friendly, fully documented `loos.h`. |
 | 16e | [API-STYLE.md](API-STYLE.md) | API authoring + doc standard (every symbol documented; enforced). |

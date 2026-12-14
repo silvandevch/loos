@@ -17,6 +17,13 @@ plug into, and the staged plan for bringing Firefox/Gecko to LoOS.
 - Policy: no telemetry, no background connections, nothing leaves the machine
   unless the user starts it ([PRIVACY-EGRESS.md](PRIVACY-EGRESS.md))
 
+> **LoFox (Firefox/Gecko) is now productized** — see [LOFOX.md](LOFOX.md):
+> stock Gecko on the Lin layer with LoOS policies/prefs/launcher under
+> `ports/lofox/`, stock Wayland frame-callback vsync (the stall fix in
+> `crates/kffi/src/lin.rs`), `./loos lofox` to run it and
+> `boot/lofox_test.sh test` as the end-to-end proof. The plan in §4–§5 below
+> remains the roadmap for the native (non-Lin) backend.
+
 ## 1. What ships now (v0.2: real pages in QEMU)
 
 | Area | What works |

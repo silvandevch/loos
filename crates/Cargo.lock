@@ -35,6 +35,9 @@ dependencies = [
 [[package]]
 name = "loos-drivers"
 version = "0.1.0"
+dependencies = [
+ "loos-security",
+]
 
 [[package]]
 name = "loos-ffi"
@@ -94,6 +97,7 @@ dependencies = [
  "loos-kernel",
  "loos-khal",
  "loos-kmem",
+ "loos-kmod",
  "loos-kms",
  "loos-ksync",
  "loos-lin",
@@ -103,6 +107,7 @@ dependencies = [
  "loos-prism",
  "loos-security",
  "loos-shell",
+ "loos-syshost",
  "loos-tasksched",
  "loos-vt",
  "loos-win32k",
@@ -118,6 +123,15 @@ version = "0.1.0"
 [[package]]
 name = "loos-kmem"
 version = "0.1.0"
+
+[[package]]
+name = "loos-kmod"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-kmod",
+ "loos-security",
+]
 
 [[package]]
 name = "loos-kms"
@@ -208,6 +222,15 @@ dependencies = [
 [[package]]
 name = "loos-store"
 version = "0.1.0"
+
+[[package]]
+name = "loos-syshost"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-security",
+ "loos-syshost",
+]
 
 [[package]]
 name = "loos-tasksched"
