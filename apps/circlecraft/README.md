@@ -21,6 +21,10 @@ around you; only your own edits (mined/placed blocks) are stored, in memory.
 - **Crafting** (`E`): planks, sticks, bricks, torches (they glow), bullets for
   the gun — and **TNT** that explodes with knockback, screen shake and chain
   reactions between neighbouring charges.
+- **Day/night cycle**: moving square sun and moon, sunset colours, stars at
+  night — bring the flashlight (`T`). Underground you'll find coal veins
+  (mine them for bullets) and rare gold (+score). Balloon targets drift by
+  for score and combo multipliers, and loot crates spawn out in the world.
 - **Rendering paths:** on hosts with modern GL (Windows/Wine) the sphere
   template is uploaded once as a VBO/VAO and drawn with a small GLSL shader
   (~60 fps in Wine). On the LoOS runtime — where `glGetString` returns null —
@@ -40,7 +44,12 @@ around you; only your own edits (mined/placed blocks) are stored, in memory.
 | RMB / `J` | place the selected block (hold repeats) |
 | arrow keys | look (keyboard fallback) |
 | `W` `A` `S` `D` | move |
-| `Space` | jump / swim up / fly up |
+| `G` | throw grenade (crafted, explodes on impact) |
+| `C` | toggle rainbow fire mode |
+| `L` | toggle low gravity |
+| `N` | skip time of day (day → sunset → night) |
+| `T` | flashlight on/off |
+| `Space` | jump / swim up / fly up (again mid-air: double jump) |
 | `Shift` | fly down / sprint on ground (FOV kick) |
 | `F` | toggle fly mode |
 | `1`..`9` | pick block (grass, dirt, stone, wood, planks, brick, snow, torch, TNT) |

@@ -282,7 +282,7 @@ impl Process {
     fn gui_syscall_inner(&mut self, nr: u32, a: [u64; 4], rsp: u64, now_ms: u64, w: &mut Win32k) -> Ret {
         let v = |x: i64| Ret::Value(x as u64);
         w.set_current_thread(self.threads[self.cur].tid as u32);
-        if (crate::vk::VK_BASE..crate::vk::VK_BASE + 0x100).contains(&nr) {
+        if crate::vk::is_vk(nr) {
             return self.vk_syscall(nr, a, rsp, Some(w));
         }
         if (crate::gl::GL_BASE..crate::gl::GL_BASE + 0x100).contains(&nr) {

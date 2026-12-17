@@ -23,6 +23,13 @@ use loos_win32k::Win32k;
 
 /// First syscall number of the Vulkan table (right after OpenGL's reserved block).
 pub const VK_BASE: u32 = 0xb00;
+/// Second syscall range: `NAMES` entries past the first 0x100.
+pub const VK_BASE2: u32 = 0x1800;
+
+/// Whether syscall `nr` is a Vulkan entry point.
+pub fn is_vk(nr: u32) -> bool {
+    (VK_BASE..VK_BASE + 0x100).contains(&nr) || (VK_BASE2..VK_BASE2 + 0x100).contains(&nr)
+}
 /// The Vulkan version this device reports: newest revision (1.4.371, Dec 2026).
 pub const API_VERSION: u32 = (1 << 22) | (4 << 12) | 371;
 /// Device name reported in `VkPhysicalDeviceProperties`.
@@ -106,6 +113,25 @@ enum Cmd {
     },
     EndPass,
     NextSubpass,
+    SetEvent(u64),
+    ResetEvent(u64),
+    BeginConditionalRendering { buf: u64, off: u64 },
+    PushDescriptor { set: u32, writes: u64, count: u32 },
+    BindTF { entries: Vec<(u32, u64, u64, u64)> },
+    BeginTF,
+    EndTF,
+    EndConditionalRendering,
+    BlitImage {
+        src: u64,
+        dst: u64,
+        regions: Vec<(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32, u32, u32)>,
+        filter: u32,
+    },
+    ResolveImage {
+        src: u64,
+        dst: u64,
+        regions: Vec<(i32, i32, i32, i32, u32, u32, u32, u32, u32, u32)>,
+    },
     SetStencilRef {
         face: u32,
         reference: u32,
@@ -208,6 +234,7 @@ enum Cmd {
         indexed: bool,
     },
     Dispatch(u32, u32, u32),
+    DispatchIndirect { buf: u64, off: u64 },
     CopyBuffer {
         src: u64,
         dst: u64,
@@ -216,12 +243,12 @@ enum Cmd {
     CopyBufferImage {
         src: u64,
         dst: u64,
-        regions: Vec<(u64, u32, u32, i32, i32, u32, u32)>,
+        regions: Vec<(u64, u32, u32, i32, i32, u32, u32, u32, u32, u32)>,
     },
     CopyImageBuffer {
         src: u64,
         dst: u64,
-        regions: Vec<(u64, u32, u32, i32, i32, u32, u32)>,
+        regions: Vec<(u64, u32, u32, i32, i32, u32, u32, u32, u32, u32)>,
     },
     CopyImage {
         src: u64,
@@ -256,6 +283,8 @@ enum Cmd {
         first: u32,
         count: u32,
     },
+    BeginQuery { pool: u64, id: u32 },
+    EndQuery { pool: u64, id: u32 },
 }
 
 #[allow(dead_code)]
@@ -267,6 +296,12 @@ struct PipeSnap {
     attrs: Vec<(u32, u32, u32, u32)>,
     bindings: Vec<(u32, u32, u32)>,
     topology: u32,
+    restart: bool,
+    depth_bias: f32,
+    depth_slope: f32,
+    a2c: bool,
+    tf: Vec<(u32, u64, u32, u64, u32)>,
+    logic_op: i32,
     vp: Option<[f32; 6]>,
     dyn_vp: bool,
     dyn_scissor: bool,
@@ -314,6 +349,12 @@ impl Default for PipeSnap {
             attrs: Vec::new(),
             bindings: Vec::new(),
             topology: 3,
+            restart: false,
+            depth_bias: 0.0,
+            depth_slope: 0.0,
+            a2c: false,
+            tf: Vec::new(),
+            logic_op: -1,
             vp: None,
             dyn_vp: false,
             dyn_scissor: false,
@@ -444,6 +485,8 @@ struct Subpass {
     colors: Vec<u32>,
     depth: Option<u32>,
     resolves: Vec<Option<u32>>,
+    inputs: Vec<u32>,
+    view_mask: u32,
 }
 struct RenderPass {
     attachments: Vec<Attach>,
@@ -466,6 +509,7 @@ struct Semaphore {
 #[allow(dead_code)]
 struct QueryPool {
     count: u32,
+    qtype: u32,
     results: Vec<u64>,
 }
 
@@ -1198,14 +1242,137 @@ const NAMES: &[&str] = &[
     "vkGetPhysicalDeviceVideoCodecOperationPropertiesKHR",
     "vkQueueSubmitKHR",
     "vkGetPhysicalDeviceFormatProperties2",
+    "vkCmdBeginConditionalRenderingEXT",
+    "vkCmdEndConditionalRenderingEXT",
+    "vkCmdBlitImage",
+    "vkCmdResolveImage",
+    "vkCmdDispatchIndirect",
+    "vkCmdPushDescriptorSetKHR",
+    "vkCmdBindTransformFeedbackBuffersEXT",
+    "vkCmdBeginTransformFeedbackEXT",
+    "vkCmdEndTransformFeedbackEXT",
+    "vkEnumerateDeviceLayerProperties",
+    "vkGetDeviceMemoryCommitment",
+    "vkGetPhysicalDeviceSparseImageFormatProperties",
+    "vkGetPhysicalDeviceSparseImageFormatProperties2",
+    "vkGetImageSparseMemoryRequirements2",
+    "vkGetDeviceImageSparseMemoryRequirements",
+    "vkGetImageSubresourceLayout",
+    "vkGetImageSubresourceLayout2",
+    "vkGetDeviceImageSubresourceLayout",
+    "vkGetPipelineCacheData",
+    "vkMergePipelineCaches",
+    "vkResetDescriptorPool",
+    "vkGetRenderAreaGranularity",
+    "vkGetRenderingAreaGranularity",
+    "vkCmdSetDepthBias",
+    "vkCmdSetBlendConstants",
+    "vkCmdSetDepthBounds",
+    "vkCmdUpdateBuffer",
+    "vkCmdClearAttachments",
+    "vkBindBufferMemory2",
+    "vkBindImageMemory2",
+    "vkGetDeviceGroupPeerMemoryFeatures",
+    "vkCmdSetDeviceMask",
+    "vkCmdDispatchBase",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkGetPhysicalDeviceImageFormatProperties2",
+    "vkTrimCommandPool",
+    "vkCreateDescriptorUpdateTemplate",
+    "vkDestroyDescriptorUpdateTemplate",
+    "vkUpdateDescriptorSetWithTemplate",
+    "vkGetPhysicalDeviceExternalBufferProperties",
+    "vkGetPhysicalDeviceExternalFenceProperties",
+    "vkGetPhysicalDeviceExternalSemaphoreProperties",
+    "vkGetDescriptorSetLayoutSupport",
+    "vkCreateRenderPass2",
+    "vkCmdBeginRenderPass2",
+    "vkCmdNextSubpass2",
+    "vkCmdEndRenderPass2",
+    "vkResetQueryPool",
+    "vkGetBufferOpaqueCaptureAddress",
+    "vkGetDeviceMemoryOpaqueCaptureAddress",
+    "vkGetPhysicalDeviceToolProperties",
+    "vkCreatePrivateDataSlot",
+    "vkDestroyPrivateDataSlot",
+    "vkSetPrivateData",
+    "vkGetPrivateData",
+    "vkCmdSetEvent2",
+    "vkCmdResetEvent2",
+    "vkCmdWaitEvents2",
+    "vkCmdWriteTimestamp2",
+    "vkCmdCopyBuffer2",
+    "vkCmdCopyImage2",
+    "vkCmdCopyBufferToImage2",
+    "vkCmdCopyImageToBuffer2",
+    "vkCmdBlitImage2",
+    "vkCmdResolveImage2",
+    "vkCmdSetCullMode",
+    "vkCmdSetFrontFace",
+    "vkCmdSetPrimitiveTopology",
+    "vkCmdSetViewportWithCount",
+    "vkCmdSetScissorWithCount",
+    "vkCmdBindVertexBuffers2",
+    "vkCmdSetDepthTestEnable",
+    "vkCmdSetDepthWriteEnable",
+    "vkCmdSetDepthCompareOp",
+    "vkCmdSetDepthBoundsTestEnable",
+    "vkCmdSetStencilTestEnable",
+    "vkCmdSetStencilOp",
+    "vkCmdSetRasterizerDiscardEnable",
+    "vkCmdSetDepthBiasEnable",
+    "vkCmdSetPrimitiveRestartEnable",
+    "vkGetDeviceBufferMemoryRequirements",
+    "vkGetDeviceImageMemoryRequirements",
+    "vkCmdSetLineStipple",
+    "vkMapMemory2",
+    "vkUnmapMemory2",
+    "vkCmdBindIndexBuffer2",
+    "vkCmdPushDescriptorSet",
+    "vkCmdPushDescriptorSetWithTemplate",
+    "vkCmdSetRenderingAttachmentLocations",
+    "vkCmdSetRenderingInputAttachmentIndices",
+    "vkCmdBindDescriptorSets2",
+    "vkCmdPushConstants2",
+    "vkCmdPushDescriptorSet2",
+    "vkCmdPushDescriptorSetWithTemplate2",
+    "vkCopyMemoryToImage",
+    "vkCopyImageToMemory",
+    "vkCopyImageToImage",
+    "vkTransitionImageLayout",
 ];
 
 /// Syscall number of a vulkan-1.dll import (or a `vkGet*ProcAddr` name).
+///
+/// Promoted entry points also answer to their extension spelling
+/// (`vkCmdBeginRenderingKHR`, `vkCmdSetCullModeEXT`, ...), as on any real
+/// driver: they are the same command.
 pub fn lookup(name: &str) -> Option<u32> {
-    NAMES
-        .iter()
-        .position(|n| *n == name)
-        .map(|i| VK_BASE + i as u32)
+    let pos = |n: &str| NAMES.iter().position(|x| *x == n);
+    pos(name)
+        .or_else(|| {
+            ["KHR", "EXT"]
+                .iter()
+                .find_map(|sfx| name.strip_suffix(sfx))
+                .and_then(pos)
+        })
+        .map(|i| {
+            if i < 0x100 {
+                VK_BASE + i as u32
+            } else {
+                VK_BASE2 + (i - 0x100) as u32
+            }
+        })
+}
+
+/// `NAMES` entry of syscall `nr` (inverse of `lookup`).
+fn name_of(nr: u32) -> &'static str {
+    let i = if nr >= VK_BASE2 {
+        (nr - VK_BASE2) as usize + 0x100
+    } else {
+        nr.wrapping_sub(VK_BASE) as usize
+    };
+    NAMES.get(i).copied().unwrap_or("")
 }
 
 const INST_EXTS: &[(&str, u32)] = &[
@@ -1235,6 +1402,11 @@ const DEV_EXTS: &[(&str, u32)] = &[
     ("VK_EXT_mesh_shader", 1),
     ("VK_KHR_video_queue", 1),
     ("VK_KHR_video_decode_queue", 1),
+    ("VK_EXT_conditional_rendering", 1),
+    ("VK_KHR_push_descriptor", 2),
+    ("VK_KHR_multiview", 1),
+    ("VK_KHR_depth_stencil_resolve", 1),
+    ("VK_EXT_transform_feedback", 1),
 ];
 
 fn res(r: i32) -> Ret {
@@ -1254,7 +1426,7 @@ impl Process {
         rsp: u64,
         w: Option<&mut Win32k>,
     ) -> Ret {
-        let name = NAMES.get((nr - VK_BASE) as usize).copied().unwrap_or("");
+        let name = name_of(nr);
         self.cur_rsp = rsp;
         let mut w = w;
         match name {
@@ -1368,6 +1540,18 @@ impl Process {
                             self.w32(base, 16, 1);
                         }
                         1000190002 => {
+                            self.w32(base, 16, 1);
+                            self.w32(base, 20, 1);
+                        }
+                        1000081001 => {
+                            self.w32(base, 16, 1);
+                        }
+                        1000053001 => {
+                            for i in 0..5 {
+                                self.w32(base, 16 + i * 4, 1);
+                            }
+                        }
+                        1000028000 => {
                             self.w32(base, 16, 1);
                             self.w32(base, 20, 1);
                         }
@@ -1923,7 +2107,7 @@ impl Process {
             }
             "vkCreateEvent" => {
                 let idx = push_new(&mut self.vk.events, false);
-                self.w64(a[2], 0, enc(B_EVENT, idx));
+                self.w64(a[3], 0, enc(B_EVENT, idx));
                 res(OK)
             }
             "vkDestroyEvent" => Self::vk_free(&mut self.vk.events, a[1], B_EVENT),
@@ -1931,8 +2115,12 @@ impl Process {
                 self.vk_set_event(a[1], true);
                 res(OK)
             }
-            "vkResetEvent" | "vkCmdResetEvent" => {
+            "vkResetEvent" => {
                 self.vk_set_event(a[1], false);
+                res(OK)
+            }
+            "vkCmdResetEvent" => {
+                self.vk_push_cmd(a[0], Cmd::ResetEvent(a[1]));
                 res(OK)
             }
             "vkGetEventStatus" => {
@@ -1941,7 +2129,11 @@ impl Process {
                     .unwrap_or(true);
                 res(if sig { EVENT_SET } else { EVENT_RESET })
             }
-            "vkCmdSetEvent" | "vkCmdWaitEvents" => res(OK),
+            "vkCmdSetEvent" => {
+                self.vk_push_cmd(a[0], Cmd::SetEvent(a[1]));
+                res(OK)
+            }
+            "vkCmdWaitEvents" => res(OK),
             "vkCreateCommandPool" => {
                 let idx = push_new(&mut self.vk.cmdpools, ());
                 self.w64(a[3], 0, enc(B_POOL, idx));
@@ -2142,76 +2334,8 @@ impl Process {
             "vkUpdateDescriptorSets" => {
                 let wn = a[1] as u32;
                 let writes = a[2];
-                for i in 0..wn as u64 {
-                    let wd = writes + i * 64;
-                    let set_h = self.g64(wd, 16);
-                    let binding = self.g32(wd, 24);
-                    let elem0 = self.g32(wd, 28);
-                    let cnt = self.g32(wd, 32);
-                    let ty = self.g32(wd, 36);
-                    let pimg = self.g64(wd, 40);
-                    let pbuf = self.g64(wd, 48);
-                    let si = dec(set_h, B_DS).unwrap_or(usize::MAX);
-                    for e in 0..cnt {
-                        let ptex = self.g64(wd, 56);
-                        let accel_handles: Vec<u64> = {
-                            let mut v = Vec::new();
-                            let mut node = wd;
-                            for _ in 0..8 {
-                                node = self.g64(node, 8);
-                                if node == 0 {
-                                    break;
-                                }
-                                if self.gi32(node, 0) == 1000150007 {
-                                    let cnt = self.g32(node, 16);
-                                    let arr = self.g64(node, 24);
-                                    for k in 0..cnt as u64 {
-                                        v.push(self.g64(arr + k * 8, 0));
-                                    }
-                                    break;
-                                }
-                            }
-                            v
-                        };
-                        let desc = if !accel_handles.is_empty() {
-                            Desc::Accel {
-                                accel: dec(
-                                    accel_handles[(e as usize).min(accel_handles.len() - 1)],
-                                    B_AS,
-                                )
-                                .unwrap_or(0),
-                            }
-                        } else if ty == 4 || ty == 5 {
-                            let bv_h = self.mem.read_u64(ptex + (e as u64) * 8).unwrap_or(0);
-                            Desc::TexelBuffer {
-                                view: dec(bv_h, B_BVIEW).unwrap_or(0),
-                            }
-                        } else if ty == 6 || ty == 7 {
-                            let bi = pbuf + (e as u64) * 24;
-                            let bh = self.g64(bi, 0);
-                            Desc::Buffer {
-                                buf: dec(bh, B_BUF).unwrap_or(0),
-                                off: self.g64(bi, 8),
-                                range: self.g64(bi, 16),
-                            }
-                        } else {
-                            let ii = pimg + (e as u64) * 24;
-                            Desc::Image {
-                                view: dec(self.g64(ii, 8), B_VIEW).unwrap_or(0),
-                                sampler: self.g64(ii, 0),
-                                layout: self.g32(ii, 16),
-                            }
-                        };
-                        if si != usize::MAX {
-                            if let Some(s) = self.vk.dsets.get_mut(si).and_then(|x| x.as_mut()) {
-                                s.entries.insert((binding, elem0 + e), desc);
-                            }
-                        }
-                    }
-                }
-                // (device, writeCount, writes, copyCount, copies): copyCount is
-                // the 4th register argument, copies the first stack argument.
-                let cn = a[3] as u32;
+                self.vk_apply_writes(writes, wn, None);
+            let cn = a[3] as u32;
                 let copies = self.stack_arg(rsp, 5);
                 for i in 0..cn as u64 {
                     let cd = copies + i * 56;
@@ -2260,6 +2384,8 @@ impl Process {
                     max_lod: self.gf32(info, 68),
                     border,
                     unnormalized: self.g32(info, 76) != 0,
+                    compare_enable: self.g32(info, 56) != 0,
+                    compare_op: self.g32(info, 60),
                 };
                 let idx = push_new(&mut self.vk.samplers, params);
                 self.w64(a[3], 0, enc(B_SAMPLER, idx));
@@ -2282,10 +2408,12 @@ impl Process {
             "vkDestroySampler" => Self::vk_free(&mut self.vk.samplers, a[1], B_SAMPLER),
             "vkCreateQueryPool" => {
                 let count = self.g32(a[1], 24);
+                let qtype = self.g32(a[1], 20);
                 let idx = push_new(
                     &mut self.vk.queries,
                     QueryPool {
                         count,
+                        qtype,
                         results: alloc::vec![0; count as usize],
                     },
                 );
@@ -3076,10 +3204,11 @@ impl Process {
                 res(OK)
             }
             "vkCmdDrawIndirectCount" | "vkCmdDrawIndexedIndirectCount" => {
-                let count_buf = self.stack_arg(rsp, 5);
-                let count_off = self.stack_arg(rsp, 6);
-                let max = self.stack_arg(rsp, 7) as u32;
-                let stride = self.stack_arg(rsp, 8) as u32;
+                // (cmd, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride)
+                let count_buf = a[3];
+                let count_off = self.stack_arg(rsp, 5);
+                let max = self.stack_arg(rsp, 6) as u32;
+                let stride = self.stack_arg(rsp, 7) as u32;
                 self.vk_push_cmd(
                     a[0],
                     Cmd::DrawIndirectCount {
@@ -3092,6 +3221,10 @@ impl Process {
                         indexed: name.starts_with("vkCmdDrawIndexed"),
                     },
                 );
+                res(OK)
+            }
+            "vkCmdDispatchIndirect" => {
+                self.vk_push_cmd(a[0], Cmd::DispatchIndirect { buf: a[1], off: a[2] });
                 res(OK)
             }
             "vkCmdDispatch" => {
@@ -3132,6 +3265,9 @@ impl Process {
                         self.gi32(r, 36),
                         self.g32(r, 44),
                         self.g32(r, 48),
+                        self.g32(r, 20),
+                        self.g32(r, 24),
+                        self.g32(r, 28),
                     ));
                 }
                 if to_image {
@@ -3142,10 +3278,11 @@ impl Process {
                 res(OK)
             }
             "vkCmdCopyImage" => {
+                // (cmd, src, srcLayout, dst, dstLayout, regionCount, regions)
                 let src = a[1];
                 let dst = a[3];
-                let n = self.stack_arg(rsp, 5) as u32;
-                let rp = self.stack_arg(rsp, 6);
+                let n = self.stack_arg(rsp, 6) as u32;
+                let rp = self.stack_arg(rsp, 7);
                 let mut regions = Vec::new();
                 for i in 0..n as u64 {
                     let r = rp + i * 68;
@@ -3209,6 +3346,105 @@ impl Process {
                 }
                 res(OK)
             }
+            "vkCmdBeginConditionalRenderingEXT" => {
+                let info = a[1];
+                let cbuf = self.g64(info, 16);
+                let coff = self.g64(info, 24);
+                self.vk_push_cmd(
+                    a[0],
+                    Cmd::BeginConditionalRendering { buf: cbuf, off: coff },
+                );
+                res(OK)
+            }
+            "vkCmdEndConditionalRenderingEXT" => {
+                self.vk_push_cmd(a[0], Cmd::EndConditionalRendering);
+                res(OK)
+            }
+            "vkCmdBlitImage" => {
+                // (cmd, src, srcLayout, dst, dstLayout, regionCount, regions, filter):
+                // dstLayout is arg 5 (stack), so count/regions/filter are args 6/7/8.
+                let n = self.stack_arg(rsp, 6) as u32;
+                let rp = self.stack_arg(rsp, 7);
+                let filter = self.stack_arg(rsp, 8) as u32;
+                let mut regions = Vec::new();
+                for i in 0..n as u64 {
+                    let r = rp + i * 80;
+                    regions.push((
+                        self.gi32(r, 16),
+                        self.gi32(r, 20),
+                        self.gi32(r, 28),
+                        self.gi32(r, 32),
+                        self.gi32(r, 56),
+                        self.gi32(r, 60),
+                        self.gi32(r, 68),
+                        self.gi32(r, 72),
+                        self.g32(r, 4),
+                        self.g32(r, 8),
+                        self.g32(r, 44),
+                        self.g32(r, 48),
+                    ));
+                }
+                self.vk_push_cmd(a[0], Cmd::BlitImage { src: a[1], dst: a[3], regions, filter });
+                res(OK)
+            }
+            "vkCmdResolveImage" => {
+                // (cmd, src, srcLayout, dst, dstLayout, regionCount, regions)
+                let n = self.stack_arg(rsp, 6) as u32;
+                let rp = self.stack_arg(rsp, 7);
+                let mut regions = Vec::new();
+                for i in 0..n as u64 {
+                    let r = rp + i * 68;
+                    regions.push((
+                        self.gi32(r, 16),
+                        self.gi32(r, 20),
+                        self.gi32(r, 44),
+                        self.gi32(r, 48),
+                        self.g32(r, 56),
+                        self.g32(r, 60),
+                        self.g32(r, 4),
+                        self.g32(r, 8),
+                        self.g32(r, 32),
+                        self.g32(r, 36),
+                    ));
+                }
+                self.vk_push_cmd(a[0], Cmd::ResolveImage { src: a[1], dst: a[3], regions });
+                res(OK)
+            }
+            "vkCmdPushDescriptorSetKHR" => {
+                // (cmd, bindPoint, layout, set, writeCount@stack5, pWrites@stack6)
+                let set = a[3] as u32;
+                let count = self.stack_arg(rsp, 5) as u32;
+                let writes = self.stack_arg(rsp, 6);
+                self.vk_push_cmd(a[0], Cmd::PushDescriptor { set, writes, count });
+                res(OK)
+            }
+            "vkCmdBindTransformFeedbackBuffersEXT" => {
+                // (cmd, firstBinding, bindingCount, pBuffers, pOffsets@stack5, pSizes@stack6)
+                let first = a[1] as u32;
+                let count = a[2] as u32;
+                let bufs = self.handles(a[3], count);
+                let offs_p = self.stack_arg(rsp, 5);
+                let sizes_p = self.stack_arg(rsp, 6);
+                let mut entries = Vec::new();
+                for i in 0..count as u64 {
+                    entries.push((
+                        first + i as u32,
+                        bufs.get(i as usize).copied().unwrap_or(0),
+                        self.g64(offs_p, i * 8),
+                        self.g64(sizes_p, i * 8),
+                    ));
+                }
+                self.vk_push_cmd(a[0], Cmd::BindTF { entries });
+                res(OK)
+            }
+            "vkCmdBeginTransformFeedbackEXT" => {
+                self.vk_push_cmd(a[0], Cmd::BeginTF);
+                res(OK)
+            }
+            "vkCmdEndTransformFeedbackEXT" => {
+                self.vk_push_cmd(a[0], Cmd::EndTF);
+                res(OK)
+            }
             "vkCmdPipelineBarrier" | "vkCmdPipelineBarrier2" => res(OK),
             "vkCmdExecuteCommands" => {
                 let n = a[1] as u32;
@@ -3254,7 +3490,14 @@ impl Process {
                 );
                 res(OK)
             }
-            "vkCmdBeginQuery" | "vkCmdEndQuery" => res(OK),
+            "vkCmdBeginQuery" => {
+                self.vk_push_cmd(a[0], Cmd::BeginQuery { pool: a[1], id: a[2] as u32 });
+                res(OK)
+            }
+            "vkCmdEndQuery" => {
+                self.vk_push_cmd(a[0], Cmd::EndQuery { pool: a[1], id: a[2] as u32 });
+                res(OK)
+            }
             _ => res(OK),
         }
     }
@@ -3650,6 +3893,78 @@ impl Process {
         0
     }
 
+    fn vk_apply_writes(&mut self, writes: u64, wn: u32, override_target: Option<usize>) {
+            for i in 0..wn as u64 {
+                    let wd = writes + i * 64;
+                    let set_h = self.g64(wd, 16);
+                    let binding = self.g32(wd, 24);
+                    let elem0 = self.g32(wd, 28);
+                    let cnt = self.g32(wd, 32);
+                    let ty = self.g32(wd, 36);
+                    let pimg = self.g64(wd, 40);
+                    let pbuf = self.g64(wd, 48);
+                    let si = override_target.unwrap_or_else(|| dec(set_h, B_DS).unwrap_or(usize::MAX));
+                    for e in 0..cnt {
+                        let ptex = self.g64(wd, 56);
+                        let accel_handles: Vec<u64> = {
+                            let mut v = Vec::new();
+                            let mut node = wd;
+                            for _ in 0..8 {
+                                node = self.g64(node, 8);
+                                if node == 0 {
+                                    break;
+                                }
+                                if self.gi32(node, 0) == 1000150007 {
+                                    let cnt = self.g32(node, 16);
+                                    let arr = self.g64(node, 24);
+                                    for k in 0..cnt as u64 {
+                                        v.push(self.g64(arr + k * 8, 0));
+                                    }
+                                    break;
+                                }
+                            }
+                            v
+                        };
+                        let desc = if !accel_handles.is_empty() {
+                            Desc::Accel {
+                                accel: dec(
+                                    accel_handles[(e as usize).min(accel_handles.len() - 1)],
+                                    B_AS,
+                                )
+                                .unwrap_or(0),
+                            }
+                        } else if ty == 4 || ty == 5 {
+                            let bv_h = self.mem.read_u64(ptex + (e as u64) * 8).unwrap_or(0);
+                            Desc::TexelBuffer {
+                                view: dec(bv_h, B_BVIEW).unwrap_or(0),
+                            }
+                        } else if ty == 6 || ty == 7 {
+                            let bi = pbuf + (e as u64) * 24;
+                            let bh = self.g64(bi, 0);
+                            Desc::Buffer {
+                                buf: dec(bh, B_BUF).unwrap_or(0),
+                                off: self.g64(bi, 8),
+                                range: self.g64(bi, 16),
+                            }
+                        } else {
+                            let ii = pimg + (e as u64) * 24;
+                            Desc::Image {
+                                view: dec(self.g64(ii, 8), B_VIEW).unwrap_or(0),
+                                sampler: self.g64(ii, 0),
+                                layout: self.g32(ii, 16),
+                            }
+                        };
+                        if si != usize::MAX {
+                            if let Some(s) = self.vk.dsets.get_mut(si).and_then(|x| x.as_mut()) {
+                                s.entries.insert((binding, elem0 + e), desc);
+                            }
+                        }
+                    }
+                }
+                // (device, writeCount, writes, copyCount, copies): copyCount is
+                // the 4th register argument, copies the first stack argument.
+        }
+
     fn vk_create_renderpass(&mut self, info: u64, outp: u64) -> Ret {
         let an = self.g32(info, 20);
         let ap = self.g64(info, 24);
@@ -3675,6 +3990,14 @@ impl Process {
             for k in 0..cn as u64 {
                 colors.push(self.g32(cp + k * 8, 0));
             }
+            let icn = self.g32(saddr, 8);
+            let ip = self.g64(saddr, 16);
+            let mut inputs = Vec::new();
+            if ip != 0 {
+                for k in 0..icn as u64 {
+                    inputs.push(self.g32(ip + k * 8, 0));
+                }
+            }
             let dp = self.g64(saddr, 48);
             let depth = if dp != 0 { Some(self.g32(dp, 0)) } else { None };
             let rp = self.g64(saddr, 40);
@@ -3691,7 +4014,21 @@ impl Process {
                 colors,
                 depth,
                 resolves,
+                inputs,
+                view_mask: 1,
             });
+        }
+        let rp_pnext = self.g64(info, 8);
+        for (sty, base) in self.vk_chain(rp_pnext) {
+            if sty == 1000053000 {
+                let cnt = self.g32(base, 16).min(subs.len() as u32);
+                let mp = self.g64(base, 24);
+                if mp != 0 {
+                    for i in 0..cnt as u64 {
+                        subs[i as usize].view_mask = self.g32(mp + i * 4, 0);
+                    }
+                }
+            }
         }
         let idx = push_new(
             &mut self.vk.renderpasses,
@@ -3836,6 +4173,24 @@ impl Process {
         let ia = self.g64(info, 40);
         if ia != 0 {
             snap.topology = self.g32(ia, 20);
+            snap.restart = self.g32(ia, 24) != 0;
+        }
+        let gi_pnext = self.g64(info, 8);
+        for (sty, base) in self.vk_chain(gi_pnext) {
+            if sty == 1000191002 {
+                let cnt = self.g32(base, 16);
+                let arr = self.g64(base, 24);
+                for i in 0..cnt as u64 {
+                    let b = arr + i * 40;
+                    snap.tf.push((
+                        self.g32(b, 0),
+                        self.g64(b, 8),
+                        self.g32(b, 16),
+                        self.g64(b, 24),
+                        self.g64(b, 32) as u32,
+                    ));
+                }
+            }
         }
         let vp = self.g64(info, 56);
         if vp != 0 {
@@ -3858,6 +4213,10 @@ impl Process {
             snap.poly = self.g32(rz, 28);
             snap.cull = self.g32(rz, 32);
             snap.front_face = self.g32(rz, 36);
+            if self.g32(rz, 40) != 0 {
+                snap.depth_bias = self.gf32(rz, 44);
+                snap.depth_slope = self.gf32(rz, 52);
+            }
             snap.line_width = self.gf32(rz, 56);
         }
         if vi != 0 {
@@ -3882,6 +4241,7 @@ impl Process {
         if ms != 0 {
             let s = self.g32(ms, 20);
             snap.samples = if s == 0 { 1 } else { s };
+            snap.a2c = self.g32(ms, 36) != 0;
         }
         let ds = self.g64(info, 80);
         if ds != 0 {
@@ -3907,6 +4267,9 @@ impl Process {
             snap.st_ref_back = self.g32(ds, 92);
         }
         let cb = self.g64(info, 88);
+        if cb != 0 && self.g32(cb, 20) != 0 {
+            snap.logic_op = self.g32(cb, 24) as i32;
+        }
         if cb != 0 && self.g32(cb, 28) > 0 && self.g64(cb, 32) != 0 {
             let p = self.g64(cb, 32);
             snap.blend = self.g32(p, 0) != 0;
@@ -4052,13 +4415,21 @@ impl Process {
 /// writeback lists that flow storage-buffer/image writes back afterwards.
 #[derive(Clone, Default)]
 struct BuiltExternals {
-    buffers: BTreeMap<u32, MemCell>,
-    buf_wb: Vec<(usize, u64, MemCell)>,
-    textures: BTreeMap<u32, Rc<crate::spirv::Texture>>,
-    samplers: BTreeMap<u32, crate::spirv::SamplerParams>,
+    buffers: Rc<BTreeMap<u32, MemCell>>,
+    buf_wb: Vec<(usize, u64, MemCell, usize, usize)>,
+    textures: Rc<BTreeMap<u32, Rc<crate::spirv::Texture>>>,
+    samplers: Rc<BTreeMap<u32, crate::spirv::SamplerParams>>,
     img_wb: Vec<(usize, MemCell)>,
-    phys: BTreeMap<u64, MemCell>,
-    accels: BTreeMap<u32, Rc<crate::spirv::AccelData>>,
+    texel_wb: Vec<(usize, u64, MemCell)>,
+    phys: Rc<BTreeMap<u64, MemCell>>,
+    accels: Rc<BTreeMap<u32, Rc<crate::spirv::AccelData>>>,
+}
+
+#[derive(Default)]
+struct TfState {
+    bufs: BTreeMap<u32, (u64, u64, u64)>,
+    active: bool,
+    index: u32,
 }
 
 struct ExecCtx {
@@ -4086,6 +4457,20 @@ struct ExecCtx {
     stencil_write_mask_front: u32,
     stencil_write_mask_back: u32,
     line_width_dyn: Option<f32>,
+    /// Reusable interpreter scratch shared across vertex/fragment invocations of a submit.
+    scratch: core::cell::RefCell<crate::spirv::Scratch>,
+    /// Active occlusion query (pool idx, query id) counting passing samples.
+    occ: Option<(usize, u32)>,
+    /// Input-attachment textures for the current subpass, by input slot.
+    input_textures: BTreeMap<u32, Rc<crate::spirv::Texture>>,
+    /// Views to render for the current subpass (multiview); [0] when not multiview.
+    mv_views: Vec<u32>,
+    view_index: u32,
+    mv_depth: u32,
+    /// Transform-feedback capture state (bound buffers + active/vertex counter).
+    tf: core::cell::RefCell<TfState>,
+    /// Conditional rendering gate: when true, draw commands are skipped.
+    cond_skip: bool,
 }
 
 impl Default for ExecCtx {
@@ -4115,6 +4500,14 @@ impl Default for ExecCtx {
             stencil_write_mask_front: 0xff,
             stencil_write_mask_back: 0xff,
             line_width_dyn: None,
+            scratch: core::cell::RefCell::new(crate::spirv::Scratch::default()),
+            occ: None,
+            input_textures: BTreeMap::new(),
+            mv_views: alloc::vec![0],
+            view_index: 0,
+            mv_depth: 0,
+            tf: core::cell::RefCell::new(TfState::default()),
+            cond_skip: false,
         }
     }
 }
@@ -4130,6 +4523,20 @@ struct PVtx {
 impl Process {
     fn vk_exec(&mut self, cmds: &[Cmd], ctx: &mut ExecCtx, _w: &mut Option<&mut Win32k>) {
         for cmd in cmds {
+            let is_draw = matches!(cmd, Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DrawIndirect { .. } | Cmd::DrawIndirectCount { .. } | Cmd::DrawMesh { .. } | Cmd::DrawMeshIndirect { .. } | Cmd::DrawMeshIndirectCount { .. } | Cmd::TraceRays { .. } | Cmd::TraceRaysIndirect { .. });
+            if ctx.cond_skip && is_draw {
+                continue;
+            }
+            if ctx.mv_depth == 0 && ctx.mv_views.len() > 1 && is_draw {
+                for v in ctx.mv_views.clone() {
+                    ctx.view_index = v;
+                    ctx.mv_depth += 1;
+                    self.vk_exec(&[cmd.clone()], ctx, _w);
+                    ctx.mv_depth -= 1;
+                }
+                ctx.view_index = 0;
+                continue;
+            }
             match cmd {
                 Cmd::BeginPass {
                     rp,
@@ -4208,6 +4615,58 @@ impl Process {
                     ctx.rp_subs.clear();
                     ctx.rp_atts.clear();
                     ctx.subpass = 0;
+                }
+                Cmd::SetEvent(h) => self.vk_set_event(*h, true),
+                Cmd::ResetEvent(h) => self.vk_set_event(*h, false),
+                Cmd::PushDescriptor { set, writes, count } => {
+                    let idx = match ctx.sets.get(set) {
+                        Some(h) => dec(*h, B_DS).unwrap_or(usize::MAX),
+                        None => {
+                            let i = push_new(&mut self.vk.dsets, DescSet::default());
+                            ctx.sets.insert(*set, enc(B_DS, i));
+                            i
+                        }
+                    };
+                    if idx != usize::MAX {
+                        self.vk_apply_writes(*writes, *count, Some(idx));
+                    }
+                }
+                Cmd::BindTF { entries } => {
+                    let mut tf = ctx.tf.borrow_mut();
+                    for &(b, buf, off, size) in entries {
+                        tf.bufs.insert(b, (buf, off, size));
+                    }
+                }
+                Cmd::BeginTF => {
+                    let mut tf = ctx.tf.borrow_mut();
+                    tf.active = true;
+                    tf.index = 0;
+                }
+                Cmd::EndTF => {
+                    ctx.tf.borrow_mut().active = false;
+                }
+                Cmd::BeginConditionalRendering { buf, off } => {
+                    let cond = dec(*buf, B_BUF).map_or(true, |bi| {
+                        let data = self.vk.buf_data(bi);
+                        let o = *off as usize;
+                        let v = u32::from_le_bytes([
+                            *data.get(o).unwrap_or(&0),
+                            *data.get(o + 1).unwrap_or(&0),
+                            *data.get(o + 2).unwrap_or(&0),
+                            *data.get(o + 3).unwrap_or(&0),
+                        ]);
+                        v == 0
+                    });
+                    ctx.cond_skip = cond;
+                }
+                Cmd::EndConditionalRendering => {
+                    ctx.cond_skip = false;
+                }
+                Cmd::BlitImage { src, dst, regions, filter } => {
+                    self.vk_blit(*src, *dst, regions, *filter);
+                }
+                Cmd::ResolveImage { src, dst, regions } => {
+                    self.vk_resolve(*src, *dst, regions);
                 }
                 Cmd::NextSubpass => {
                     self.vk_resolve_pass(ctx);
@@ -4459,6 +4918,23 @@ impl Process {
                     }
                 }
                 Cmd::Dispatch(x, y, z) => self.vk_dispatch(*x, *y, *z, ctx),
+                Cmd::DispatchIndirect { buf, off } => {
+                    let bi = dec(*buf, B_BUF).unwrap_or(usize::MAX);
+                    if bi != usize::MAX {
+                        let data = self.vk.buf_data(bi);
+                        let o = *off as usize;
+                        let rd = |k: usize| -> u32 {
+                            u32::from_le_bytes([
+                                *data.get(o + k * 4).unwrap_or(&0),
+                                *data.get(o + k * 4 + 1).unwrap_or(&0),
+                                *data.get(o + k * 4 + 2).unwrap_or(&0),
+                                *data.get(o + k * 4 + 3).unwrap_or(&0),
+                            ])
+                        };
+                        let (gx, gy, gz) = (rd(0), rd(1), rd(2));
+                        self.vk_dispatch(gx, gy, gz, ctx);
+                    }
+                }
                 Cmd::CopyBuffer { src, dst, regions } => {
                     let si = dec(*src, B_BUF).unwrap_or(usize::MAX);
                     let di = dec(*dst, B_BUF).unwrap_or(usize::MAX);
@@ -4491,32 +4967,46 @@ impl Process {
                     let di = dec(*dst, B_BUF).unwrap_or(usize::MAX);
                     if si != usize::MAX && di != usize::MAX {
                         let sdata = self.vk.img_data(si).to_vec();
-                        let (iw, ih, fmt, ssamples) = {
+                        let (iw, ih, fmt, ssamples, ilayers) = {
                             let im = self.vk.images[si].as_ref().unwrap();
-                            (im.w, im.h, im.format, im.samples.max(1) as usize)
+                            (
+                                im.w,
+                                im.h,
+                                im.format,
+                                im.samples.max(1) as usize,
+                                im.layers.max(1),
+                            )
                         };
                         let bpp = format_bpp(fmt);
                         let (cell, lo, hi) = self.vk.buf_cell(di);
                         let mut guard = cell.borrow_mut();
                         let d = &mut guard[lo..hi];
-                        for &(boff, row_len, _img_h, ox, oy, w2, h2) in regions {
-                            let bw = (if row_len > 0 {
-                                row_len
-                            } else {
-                                iw * ssamples as u32
-                            }) as usize;
-                            let _ = ih;
-                            for row in 0..h2 as usize {
-                                let srow = (((oy.max(0) as usize) + row) * iw as usize
-                                    + ox.max(0) as usize)
-                                    * ssamples
-                                    * bpp;
-                                let drow = boff as usize + row * bw * bpp;
-                                let n = (w2 as usize * ssamples * bpp)
-                                    .min(sdata.len().saturating_sub(srow))
-                                    .min(d.len().saturating_sub(drow));
-                                if drow < d.len() && srow + n <= sdata.len() {
-                                    d[drow..drow + n].copy_from_slice(&sdata[srow..srow + n]);
+                        for &(boff, row_len, _img_h, ox, oy, w2, h2, mip, base_layer, layer_count) in regions {
+                            let lw = (iw >> mip).max(1) as usize;
+                            let lh = (ih >> mip).max(1) as usize;
+                            let bw = (if row_len > 0 { row_len } else { w2 * ssamples as u32 }) as usize;
+                            let level_base =
+                                image_level_offset(iw, ih, fmt, mip, ilayers, ssamples as u32);
+                            let layer_bytes = lw * lh * ssamples * bpp;
+                            for li in 0..layer_count.max(1) {
+                                let src_base = level_base
+                                    + (base_layer + li) as usize * layer_bytes;
+                                let dst_base = boff as usize
+                                    + li as usize * bw * bpp * h2 as usize;
+                                for row in 0..h2 as usize {
+                                    let srow = src_base
+                                        + (((oy.max(0) as usize) + row) * lw
+                                            + ox.max(0) as usize)
+                                            * ssamples
+                                            * bpp;
+                                    let drow = dst_base + row * bw * bpp;
+                                    let n = (w2 as usize * ssamples * bpp)
+                                        .min(sdata.len().saturating_sub(srow))
+                                        .min(d.len().saturating_sub(drow));
+                                    if drow < d.len() && srow + n <= sdata.len() {
+                                        d[drow..drow + n]
+                                            .copy_from_slice(&sdata[srow..srow + n]);
+                                    }
                                 }
                             }
                         }
@@ -4597,6 +5087,31 @@ impl Process {
                             if (*id as usize) < q.results.len() {
                                 q.results[*id as usize] = t * 1000;
                             }
+                        }
+                    }
+                }
+                Cmd::BeginQuery { pool, id } => {
+                    if let Some(pi) = dec(*pool, B_QUERY) {
+                        let is_occ = self
+                            .vk
+                            .queries
+                            .get(pi)
+                            .and_then(|q| q.as_ref())
+                            .map_or(false, |q| q.qtype == 0);
+                        if is_occ {
+                            if let Some(q) = self.vk.queries.get_mut(pi).and_then(|x| x.as_mut()) {
+                                if (*id as usize) < q.results.len() {
+                                    q.results[*id as usize] = 0;
+                                }
+                            }
+                            ctx.occ = Some((pi, *id));
+                        }
+                    }
+                }
+                Cmd::EndQuery { pool, id } => {
+                    if let Some(pi) = dec(*pool, B_QUERY) {
+                        if ctx.occ == Some((pi, *id)) {
+                            ctx.occ = None;
                         }
                     }
                 }
@@ -5049,11 +5564,12 @@ impl Process {
         let Some(raygen_mod) = rt.raygen.clone() else {
             return;
         };
-        let built = self.vk_build_externals(&raygen_mod, &ctx.sets, &ctx.push);
+        let built = self.vk_build_externals(&raygen_mod, &ctx.sets, &ctx.push, &ctx.input_textures);
         let total = (w as u64) * (h as u64) * (d.max(1) as u64);
         if total > (1 << 22) {
             return;
         }
+        let mut scratch = crate::spirv::Scratch::default();
         for z in 0..d.max(1) {
             for y in 0..h {
                 for x in 0..w {
@@ -5066,7 +5582,7 @@ impl Process {
                     sctx.rt = Some(rt.clone());
                     sctx.launch_id = [x, y, z];
                     sctx.launch_size = [w.max(1), h.max(1), d.max(1)];
-                    let _ = crate::spirv::run(&raygen_mod, 5313, &sctx);
+                    let _ = crate::spirv::run_reuse(&raygen_mod, 5313, sctx, &mut scratch);
                 }
             }
         }
@@ -5110,6 +5626,38 @@ impl Process {
         let Some(sub) = ctx.rp_subs.get(ctx.subpass).cloned() else {
             return;
         };
+        ctx.input_textures.clear();
+        ctx.mv_views = (0..32).filter(|b| (sub.view_mask >> b) & 1 == 1).collect();
+        if ctx.mv_views.is_empty() {
+            ctx.mv_views.push(0);
+        }
+        ctx.view_index = 0;
+        for (slot, &ai) in sub.inputs.iter().enumerate() {
+            let ii = ctx
+                .fb_views
+                .get(ai as usize)
+                .and_then(|vi| self.vk.views.get(*vi).and_then(|v| *v))
+                .map(|(i, _, _)| i);
+            if let Some(ii) = ii {
+                if let Some(im) = self.vk.images.get(ii).and_then(|x| x.as_ref()) {
+                    let tex = Rc::new(crate::spirv::Texture {
+                        data: Rc::new(RefCell::new(self.vk.img_data(ii).to_vec())),
+                        format: im.format,
+                        dim: 1,
+                        layers: 1,
+                        samples: 1,
+                        base_level: 0,
+                        levels: alloc::vec![crate::spirv::Level {
+                            w: im.w,
+                            h: im.h,
+                            d: 1,
+                            off: 0,
+                        }],
+                    });
+                    ctx.input_textures.insert(slot as u32, tex);
+                }
+            }
+        }
         for (ci, &ai) in sub.colors.iter().enumerate() {
             let ii = ctx
                 .fb_views
@@ -5260,38 +5808,184 @@ impl Process {
         }
     }
 
+    fn vk_blit(
+        &mut self,
+        src: u64,
+        dst: u64,
+        regions: &[(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32, u32, u32)],
+        filter: u32,
+    ) {
+        let si = dec(src, B_IMG).unwrap_or(usize::MAX);
+        let di = dec(dst, B_IMG).unwrap_or(usize::MAX);
+        if si == usize::MAX || di == usize::MAX {
+            return;
+        }
+        let (sw, sh, sfmt, slayers) = match self.vk.images.get(si).and_then(|x| x.as_ref()) {
+            Some(im) => (im.w, im.h, im.format, im.layers.max(1)),
+            None => return,
+        };
+        let (dw, dh, dfmt, dlayers) = match self.vk.images.get(di).and_then(|x| x.as_ref()) {
+            Some(im) => (im.w, im.h, im.format, im.layers.max(1)),
+            None => return,
+        };
+        let sdata = self.vk.img_data(si).to_vec();
+        let sbpp = format_bpp(sfmt).max(1);
+        let dbpp = format_bpp(dfmt).max(1);
+        let (dcell, dlo, dhi) = self.vk.img_cell(di);
+        let mut guard = dcell.borrow_mut();
+        let d = &mut guard[dlo..dhi];
+        for &(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, smip, slayer, dmip, dlayer) in regions {
+            let slw = (sw >> smip).max(1) as i32;
+            let slh = (sh >> smip).max(1) as i32;
+            let dlw = (dw >> dmip).max(1) as i32;
+            let dlh = (dh >> dmip).max(1) as i32;
+            let sbase = (image_level_offset(sw, sh, sfmt, smip, slayers, 1) / sbpp)
+                + slayer as usize * (slw as usize) * (slh as usize);
+            let dbase = (image_level_offset(dw, dh, dfmt, dmip, dlayers, 1) / dbpp)
+                + dlayer as usize * (dlw as usize) * (dlh as usize);
+            let s_w = (sx1 - sx0).max(1) as f32;
+            let s_h = (sy1 - sy0).max(1) as f32;
+            let d_w = (dx1 - dx0).max(1) as f32;
+            let d_h = (dy1 - dy0).max(1) as f32;
+            let tap = |ix: i32, iy: i32, sdata: &[u8]| -> [f32; 4] {
+                let cx = ix.clamp(sx0, sx1 - 1).max(0).min(slw - 1);
+                let cy = iy.clamp(sy0, sy1 - 1).max(0).min(slh - 1);
+                read_color(sdata, sbase + (cy as usize) * (slw as usize) + cx as usize, sfmt)
+            };
+            for dy in 0..(dy1 - dy0) {
+                for dx in 0..(dx1 - dx0) {
+                    let dxx = dx0 + dx;
+                    let dyy = dy0 + dy;
+                    if dxx < 0 || dyy < 0 || dxx >= dlw || dyy >= dlh {
+                        continue;
+                    }
+                    let fx = sx0 as f32 + (dx as f32 + 0.5) * s_w / d_w;
+                    let fy = sy0 as f32 + (dy as f32 + 0.5) * s_h / d_h;
+                    let val = if filter == 0 {
+                        tap(floorf(fx) as i32, floorf(fy) as i32, &sdata)
+                    } else {
+                        let gx = fx - 0.5;
+                        let gy = fy - 0.5;
+                        let x0 = floorf(gx) as i32;
+                        let y0 = floorf(gy) as i32;
+                        let tx = gx - x0 as f32;
+                        let ty = gy - y0 as f32;
+                        let c00 = tap(x0, y0, &sdata);
+                        let c10 = tap(x0 + 1, y0, &sdata);
+                        let c01 = tap(x0, y0 + 1, &sdata);
+                        let c11 = tap(x0 + 1, y0 + 1, &sdata);
+                        let mut out = [0.0f32; 4];
+                        for k in 0..4 {
+                            out[k] = (c00[k] * (1.0 - tx) + c10[k] * tx) * (1.0 - ty)
+                                + (c01[k] * (1.0 - tx) + c11[k] * tx) * ty;
+                        }
+                        out
+                    };
+                    write_color(d, dbase + (dyy as usize) * (dlw as usize) + dxx as usize, dfmt, val);
+                }
+            }
+        }
+    }
+
+    fn vk_resolve(
+        &mut self,
+        src: u64,
+        dst: u64,
+        regions: &[(i32, i32, i32, i32, u32, u32, u32, u32, u32, u32)],
+    ) {
+        let si = dec(src, B_IMG).unwrap_or(usize::MAX);
+        let di = dec(dst, B_IMG).unwrap_or(usize::MAX);
+        if si == usize::MAX || di == usize::MAX {
+            return;
+        }
+        let (sw, sh, sfmt, ssamples, slayers) = match self.vk.images.get(si).and_then(|x| x.as_ref()) {
+            Some(im) => (im.w, im.h, im.format, im.samples.max(1) as usize, im.layers.max(1)),
+            None => return,
+        };
+        let (dw, dh, dfmt, dlayers) = match self.vk.images.get(di).and_then(|x| x.as_ref()) {
+            Some(im) => (im.w, im.h, im.format, im.layers.max(1)),
+            None => return,
+        };
+        let sdata = self.vk.img_data(si).to_vec();
+        let sbpp = format_bpp(sfmt).max(1);
+        let dbpp = format_bpp(dfmt).max(1);
+        let (dcell, dlo, dhi) = self.vk.img_cell(di);
+        let mut guard = dcell.borrow_mut();
+        let d = &mut guard[dlo..dhi];
+        for &(sx0, sy0, dx0, dy0, w2, h2, smip, slayer, dmip, dlayer) in regions {
+            let slw = (sw >> smip).max(1) as usize;
+            let dlw = (dw >> dmip).max(1) as usize;
+            let sbase = (image_level_offset(sw, sh, sfmt, smip, slayers, ssamples as u32) / sbpp)
+                + slayer as usize * slw * (sh >> smip).max(1) as usize * ssamples;
+            let dbase = (image_level_offset(dw, dh, dfmt, dmip, dlayers, 1) / dbpp)
+                + dlayer as usize * dlw * (dh >> dmip).max(1) as usize;
+            for dy in 0..h2 as i32 {
+                for dx in 0..w2 as i32 {
+                    let dxx = dx0 + dx;
+                    let dyy = dy0 + dy;
+                    let sxx = sx0 + dx;
+                    let syy = sy0 + dy;
+                    let mut sum = [0.0f32; 4];
+                    for s in 0..ssamples {
+                        let c = read_color(
+                            &sdata,
+                            sbase + ((syy as usize) * slw + sxx as usize) * ssamples + s,
+                            sfmt,
+                        );
+                        for k in 0..4 {
+                            sum[k] += c[k];
+                        }
+                    }
+                    let inv = 1.0 / ssamples as f32;
+                    let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+                    write_color(d, dbase + (dyy as usize) * dlw + dxx as usize, dfmt, avg);
+                }
+            }
+        }
+    }
+
     fn vk_copy_buf_image(
         &mut self,
         sdata: &[u8],
         di: usize,
-        regions: &[(u64, u32, u32, i32, i32, u32, u32)],
+        regions: &[(u64, u32, u32, i32, i32, u32, u32, u32, u32, u32)],
         _to_image: bool,
     ) {
-        let (iw, ih, fmt, dsamples) = {
+        let (iw, ih, fmt, dsamples, ilayers) = {
             let im = self.vk.images[di].as_ref().unwrap();
-            (im.w, im.h, im.format, im.samples.max(1) as usize)
+            (
+                im.w,
+                im.h,
+                im.format,
+                im.samples.max(1) as usize,
+                im.layers.max(1),
+            )
         };
         let bpp = format_bpp(fmt);
         let (cell, lo, hi) = self.vk.img_cell(di);
         let mut guard = cell.borrow_mut();
         let d = &mut guard[lo..hi];
-        for &(boff, row_len, _img_h, ox, oy, w2, h2) in regions {
-            let bw = (if row_len > 0 {
-                row_len
-            } else {
-                iw * dsamples as u32
-            }) as usize;
-            let _ = ih;
-            for row in 0..h2 as usize {
-                let srow = boff as usize + row * bw * bpp;
-                let drow = (((oy.max(0) as usize) + row) * iw as usize + ox.max(0) as usize)
-                    * dsamples
-                    * bpp;
-                let n = (w2 as usize * dsamples * bpp)
-                    .min(sdata.len().saturating_sub(srow))
-                    .min(d.len().saturating_sub(drow));
-                if drow < d.len() && srow + n <= sdata.len() {
-                    d[drow..drow + n].copy_from_slice(&sdata[srow..srow + n]);
+        for &(boff, row_len, _img_h, ox, oy, w2, h2, mip, base_layer, layer_count) in regions {
+            let lw = (iw >> mip).max(1) as usize;
+            let lh = (ih >> mip).max(1) as usize;
+            let bw = (if row_len > 0 { row_len } else { w2 * dsamples as u32 }) as usize;
+            let level_base = image_level_offset(iw, ih, fmt, mip, ilayers, dsamples as u32);
+            let layer_bytes = lw * lh * dsamples * bpp;
+            for li in 0..layer_count.max(1) {
+                let dst_base = level_base + (base_layer + li) as usize * layer_bytes;
+                let src_base = boff as usize + li as usize * bw * bpp * h2 as usize;
+                for row in 0..h2 as usize {
+                    let srow = src_base + row * bw * bpp;
+                    let drow = dst_base
+                        + (((oy.max(0) as usize) + row) * lw + ox.max(0) as usize)
+                            * dsamples
+                            * bpp;
+                    let n = (w2 as usize * dsamples * bpp)
+                        .min(sdata.len().saturating_sub(srow))
+                        .min(d.len().saturating_sub(drow));
+                    if drow < d.len() && srow + n <= sdata.len() {
+                        d[drow..drow + n].copy_from_slice(&sdata[srow..srow + n]);
+                    }
                 }
             }
         }
@@ -5394,7 +6088,7 @@ impl Process {
                 };
                 let cell: MemCell = Rc::new(RefCell::new(bytes));
                 let wb = if storage {
-                    Some((usize::MAX, cell.clone()))
+                    Some((buf, cell.clone()))
                 } else {
                     None
                 };
@@ -5427,13 +6121,42 @@ impl Process {
         module: &Module,
         sets: &BTreeMap<u32, u64>,
         push: &[u8],
+        inputs: &BTreeMap<u32, Rc<crate::spirv::Texture>>,
     ) -> BuiltExternals {
         let mut out = BuiltExternals::default();
+        // Accumulate into locals, wrap as Rc at the end: per-invocation ctx
+        // setup then shares these maps instead of cloning them per invocation.
+        let mut buffers_map: BTreeMap<u32, MemCell> = BTreeMap::new();
+        let mut textures_map: BTreeMap<u32, Rc<crate::spirv::Texture>> = BTreeMap::new();
+        let mut samplers_map: BTreeMap<u32, crate::spirv::SamplerParams> = BTreeMap::new();
+        let mut phys_map: BTreeMap<u64, MemCell> = BTreeMap::new();
+        let mut accels_map: BTreeMap<u32, Rc<crate::spirv::AccelData>> = BTreeMap::new();
         for (&var, info) in module.vars() {
+            if info.storage == 4 {
+                // Workgroup-shared memory: one zeroed cell shared by every
+                // invocation of the dispatch (re-zeroed per workgroup in
+                // vk_dispatch). Sequential execution makes this faithful.
+                let cell: MemCell = Rc::new(RefCell::new(alloc::vec![
+                    0u8;
+                    module.size_of(info.pointee).max(4)
+                ]));
+                buffers_map.insert(var, cell);
+                continue;
+            }
             if info.storage == 9 {
                 let mut b = push.to_vec();
                 b.resize(module.size_of(info.pointee).max(4), 0);
-                out.buffers.insert(var, Rc::new(RefCell::new(b)));
+                buffers_map.insert(var, Rc::new(RefCell::new(b)));
+                continue;
+            }
+            if matches!(
+                module.type_info(info.pointee),
+                Some(crate::spirv::Type::Image { dim: 6, .. })
+            ) {
+                let binding = module.decoration(var, 33).unwrap_or(0);
+                if let Some(tex) = inputs.get(&binding) {
+                    textures_map.insert(var, tex.clone());
+                }
                 continue;
             }
             let binding = module.decoration(var, 33).unwrap_or(0);
@@ -5457,7 +6180,7 @@ impl Process {
             ) {
                 if let Desc::Accel { accel } = desc {
                     if let Some(obj) = self.vk.accels.get(accel).and_then(|o| o.clone()) {
-                        out.accels.insert(
+                        accels_map.insert(
                             var,
                             Rc::new(crate::spirv::AccelData {
                                 tris: obj.tris.clone(),
@@ -5487,25 +6210,75 @@ impl Process {
                     Desc::Image { sampler, .. } => self.vk_sampler_params(*sampler),
                     _ => crate::spirv::SamplerParams::default(),
                 };
-                out.samplers.insert(var, params);
+                samplers_map.insert(var, params);
                 continue;
             }
             if let Some((dim, sampled)) = img_kind {
                 let storage = sampled == 2;
                 if let Some((tex, wb)) = self.vk_make_texture(&desc, dim, storage) {
-                    if let Some((img_idx, cell)) = wb {
-                        if img_idx != usize::MAX {
-                            out.img_wb.push((img_idx, cell));
+                    if let Some((idx, cell)) = wb {
+                        if let Desc::TexelBuffer { view } = &desc {
+                            let voff = self
+                                .vk
+                                .buffer_views
+                                .get(*view)
+                                .and_then(|v| *v)
+                                .map_or(0, |(_, o, _, _)| o);
+                            out.texel_wb.push((idx, voff, cell));
+                        } else if idx != usize::MAX {
+                            out.img_wb.push((idx, cell));
                         }
                     }
-                    out.textures.insert(var, tex);
+                    textures_map.insert(var, tex);
                 }
                 if let Desc::Image { sampler, .. } = &desc {
-                    out.samplers.insert(var, self.vk_sampler_params(*sampler));
+                    samplers_map.insert(var, self.vk_sampler_params(*sampler));
                 }
                 continue;
             }
             if matches!(info.storage, 2 | 12) {
+                if let Desc::Buffer { .. } = desc {
+                    if let Some(elem_ty) = module.array_elem(info.pointee) {
+                        // Descriptor array: expose one combined backing cell
+                        // (elements concatenated) so interpreter access-chain
+                        // offsets land in the right element; writebacks are
+                        // subranges of the combined cell per element.
+                        let elem_size = module.size_of(elem_ty).max(4);
+                        let mut combined: Vec<u8> = Vec::new();
+                        let mut elems: Vec<(usize, u64)> = Vec::new();
+                        let mut e = 0u32;
+                        loop {
+                            let edesc = self
+                                .vk
+                                .dsets
+                                .get(si)
+                                .and_then(|x| x.as_ref())
+                                .and_then(|x| x.entries.get(&(binding, e)).cloned());
+                            match edesc {
+                                Some(Desc::Buffer { buf: eb, off: eo, range: er }) => {
+                                    let src = self.vk.buf_data(eb);
+                                    let lo = eo as usize;
+                                    let hi = lo.saturating_add(er as usize).min(src.len());
+                                    let mut chunk = if lo < hi { src[lo..hi].to_vec() } else { Vec::new() };
+                                    chunk.resize(elem_size, 0);
+                                    combined.extend_from_slice(&chunk);
+                                    elems.push((eb, eo));
+                                    e += 1;
+                                    if e >= 64 { break; }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if e > 0 {
+                            let cell: MemCell = Rc::new(RefCell::new(combined));
+                            for (i, (eb, eo)) in elems.iter().enumerate() {
+                                out.buf_wb.push((*eb, *eo, cell.clone(), i * elem_size, elem_size));
+                            }
+                            buffers_map.insert(var, cell);
+                            continue;
+                        }
+                    }
+                }
                 if let Desc::Buffer { buf, off, range } = desc {
                     let src = self.vk.buf_data(buf);
                     let lo = off as usize;
@@ -5521,11 +6294,11 @@ impl Process {
                     // shaders compiled without the Vulkan memory model put SSBO
                     // blocks in the Uniform class, which real drivers (Mesa)
                     // still accept as writable storage buffers.
-                    out.buf_wb.push((buf, off, cell.clone()));
-                    out.buffers.insert(var, cell);
+                    out.buf_wb.push((buf, off, cell.clone(), 0, usize::MAX));
+                    buffers_map.insert(var, cell);
                 } else if let Desc::TexelBuffer { .. } = desc {
                     if let Some((tex, _)) = self.vk_make_texture(&desc, 5, false) {
-                        out.textures.insert(var, tex);
+                        textures_map.insert(var, tex);
                     }
                 }
             }
@@ -5534,17 +6307,27 @@ impl Process {
             if *q {
                 if self.vk.buffers.get(bi).and_then(|b| b.as_ref()).is_some() {
                     let cell: MemCell = Rc::new(RefCell::new(self.vk.buf_data(bi).to_vec()));
-                    out.buf_wb.push((bi, 0, cell.clone()));
-                    out.phys.insert(buf_addr(bi), cell);
+                    out.buf_wb.push((bi, 0, cell.clone(), 0, usize::MAX));
+                    phys_map.insert(buf_addr(bi), cell);
                 }
             }
         }
+        out.buffers = Rc::new(buffers_map);
+        out.textures = Rc::new(textures_map);
+        out.samplers = Rc::new(samplers_map);
+        out.phys = Rc::new(phys_map);
+        out.accels = Rc::new(accels_map);
         out
     }
 
     fn vk_apply_writebacks(&mut self, built: &BuiltExternals) {
-        for (buf, off, cell) in &built.buf_wb {
-            let bytes = cell.borrow().clone();
+        for (buf, off, cell, cell_off, len) in &built.buf_wb {
+            let bytes = {
+                let b = cell.borrow();
+                let lo = (*cell_off).min(b.len());
+                let hi = lo.saturating_add(*len).min(b.len());
+                if lo < hi { b[lo..hi].to_vec() } else { Vec::new() }
+            };
             let (cell, lo, hi) = self.vk.buf_cell(*buf);
             let mut guard = cell.borrow_mut();
             let d = &mut guard[lo..hi];
@@ -5552,6 +6335,20 @@ impl Process {
             let n = bytes.len().min(d.len().saturating_sub(lo));
             if lo < d.len() {
                 d[lo..lo + n].copy_from_slice(&bytes[..n]);
+            }
+        }
+        for (buf, off, cell) in &built.texel_wb {
+            let bytes = cell.borrow().clone();
+            let (cell2, lo, hi) = self.vk.buf_cell(*buf);
+            let mut guard = cell2.borrow_mut();
+            if guard.len() < lo + hi {
+                guard.resize(lo + hi, 0);
+            }
+            let d = &mut guard[lo..hi];
+            let lo2 = *off as usize;
+            let n = bytes.len().min(d.len().saturating_sub(lo2));
+            if lo2 < d.len() {
+                d[lo2..lo2 + n].copy_from_slice(&bytes[..n]);
             }
         }
         for (img, cell) in &built.img_wb {
@@ -5630,6 +6427,7 @@ impl Process {
                 instance_index: instance_idx,
                 ..Default::default()
             };
+            sctx.view_index = ctx.view_index;
             for (&var, info) in module.vars() {
                 if info.storage == 1 {
                     if let Some(loc) = module.location(var) {
@@ -5639,19 +6437,78 @@ impl Process {
                     }
                 }
             }
-            let built = self.vk_build_externals(module, &ctx.sets, &ctx.push);
+            let built = self.vk_build_externals(module, &ctx.sets, &ctx.push, &ctx.input_textures);
             sctx.externals = built.buffers.clone();
             sctx.phys = built.phys.clone();
             sctx.textures = built.textures.clone();
             sctx.samplers = built.samplers.clone();
-            if let Ok((outcome, _)) = crate::spirv::run(module, 0, &sctx) {
+            let run_res = {
+                let mut sc = ctx.scratch.borrow_mut();
+                crate::spirv::run_reuse(module, 0, sctx, &mut sc)
+            };
+            if let Ok((outcome, _)) = run_res {
+                {
+                    let mut tf = ctx.tf.borrow_mut();
+                    if tf.active {
+                        let mut binding_off: BTreeMap<u32, usize> = BTreeMap::new();
+                        for (&var, info) in module.vars() {
+                            if info.storage != 3 {
+                                continue;
+                            }
+                            let Some(xb) = module.decoration(var, 36) else { continue };
+                            let Some(&(buf_h, base_off, _sz)) = tf.bufs.get(&xb) else { continue };
+                            let tf_off = pipe
+                                .tf
+                                .iter()
+                                .find(|t| t.0 == xb)
+                                .map_or(0, |t| t.1 as usize);
+                            let stride_dec = module.decoration(var, 37).unwrap_or(0) as usize;
+                            let stride = if stride_dec > 0 {
+                                stride_dec
+                            } else {
+                                module.size_of(info.pointee)
+                            };
+                            let cum = *binding_off.get(&xb).unwrap_or(&0);
+                            let sz = module.size_of(info.pointee);
+                            binding_off.insert(xb, cum + sz);
+                            let Some(bytes) = outcome.mem.get(&var).map(|c| {
+                                let b = c.borrow();
+                                b[..sz.min(b.len())].to_vec()
+                            }) else {
+                                continue;
+                            };
+                            let Some(bi) = dec(buf_h, B_BUF) else { continue };
+                            let (dst_cell, dst_lo) = match self.vk.buffers.get(bi).and_then(|b| b.as_ref()) {
+                                Some(b) => match b.bind {
+                                    Some((mi, boff)) => match self.vk.memories.get(mi).and_then(|m| m.as_ref()) {
+                                        Some(mm) => (mm.data.clone(), boff as usize),
+                                        None => continue,
+                                    },
+                                    None => (b.own.clone(), 0usize),
+                                },
+                                None => continue,
+                            };
+                            let dst_off = dst_lo
+                                + base_off as usize
+                                + tf_off
+                                + tf.index as usize * stride
+                                + cum;
+                            let mut g = dst_cell.borrow_mut();
+                            if g.len() < dst_off + bytes.len() {
+                                g.resize(dst_off + bytes.len(), 0);
+                            }
+                            g[dst_off..dst_off + bytes.len()].copy_from_slice(&bytes);
+                        }
+                        tf.index += 1;
+                    }
+                }
                 if let Some((var, off, ty)) = module.output_builtin(1) {
-                    if let Some(v) = outcome.read(module, var, off, ty).first() {
+                    if let Some(v) = outcome.read_at_var(module, var, off, ty).first() {
                         point_size = v.f().clamp(1.0, 1024.0);
                     }
                 }
                 if let Some((var, off, ty)) = module.output_builtin(0) {
-                    let vals = outcome.read(module, var, off, ty);
+                    let vals = outcome.read_at_var(module, var, off, ty);
                     if vals.len() >= 2 {
                         pos = [
                             vals[0].f(),
@@ -5664,7 +6521,7 @@ impl Process {
                 for (&var, info) in module.vars() {
                     if info.storage == 3 {
                         if let Some(loc) = module.location(var) {
-                            let vals = outcome.read(module, var, 0, info.pointee);
+                            let vals = outcome.read_at_var(module, var, 0, info.pointee);
                             vary.insert(loc, vals.iter().map(|s| s.f()).collect());
                         }
                     }
@@ -5701,7 +6558,7 @@ impl Process {
         mut vary: BTreeMap<u32, Vec<f32>>,
     ) -> PVtx {
         if let Some((var, off, ty)) = module.output_builtin(0) {
-            let vals = outcome.read(module, var, off, ty);
+            let vals = outcome.read_at_var(module, var, off, ty);
             if vals.len() >= 2 {
                 pos = [
                     vals[0].f(),
@@ -5714,14 +6571,14 @@ impl Process {
         for (&var, info) in module.vars() {
             if info.storage == 3 {
                 if let Some(loc) = module.location(var) {
-                    let vals = outcome.read(module, var, 0, info.pointee);
+                    let vals = outcome.read_at_var(module, var, 0, info.pointee);
                     vary.insert(loc, vals.iter().map(|s| s.f()).collect());
                 }
             }
         }
         let mut pv = self.vk_make_pvtx(pos, vary);
         if let Some((var, off, ty)) = module.output_builtin(1) {
-            if let Some(v) = outcome.read(module, var, off, ty).first() {
+            if let Some(v) = outcome.read_at_var(module, var, off, ty).first() {
                 pv.point_size = v.f().clamp(1.0, 1024.0);
             }
         }
@@ -5921,19 +6778,19 @@ impl Process {
         if let Some(tcs) = &pipe.tess_ctrl {
             let mut sctx = SpirvCtx::default();
             sctx.input_bytes = self.vk_array_input_bytes(tcs, patch);
-            let built = self.vk_build_externals(tcs, &ctx.sets, &ctx.push);
+            let built = self.vk_build_externals(tcs, &ctx.sets, &ctx.push, &ctx.input_textures);
             sctx.externals = built.buffers.clone();
             sctx.phys = built.phys.clone();
             sctx.textures = built.textures.clone();
             sctx.samplers = built.samplers.clone();
-            if let Ok((outcome, _)) = crate::spirv::run(tcs, 1, &sctx) {
+            if let Ok((outcome, _)) = crate::spirv::run(tcs, 1, sctx) {
                 if let Some((var, off, ty)) = tcs.output_builtin(11) {
-                    for (i, v) in outcome.read(tcs, var, off, ty).iter().enumerate().take(4) {
+                    for (i, v) in outcome.read_at_var(tcs, var, off, ty).iter().enumerate().take(4) {
                         outer[i] = v.f();
                     }
                 }
                 if let Some((var, off, ty)) = tcs.output_builtin(12) {
-                    for (i, v) in outcome.read(tcs, var, off, ty).iter().enumerate().take(2) {
+                    for (i, v) in outcome.read_at_var(tcs, var, off, ty).iter().enumerate().take(2) {
                         inner[i] = v.f();
                     }
                 }
@@ -5951,7 +6808,7 @@ impl Process {
                     .collect::<Vec<u32>>()
             })
             .unwrap_or_default();
-        let built = self.vk_build_externals(tes, &ctx.sets, &ctx.push);
+        let built = self.vk_build_externals(tes, &ctx.sets, &ctx.push, &ctx.input_textures);
         let run_tes = |coord: [f32; 3], patch: &[PVtx]| -> PVtx {
             let mut sctx = SpirvCtx::default();
             sctx.tess_coord = coord;
@@ -5975,7 +6832,7 @@ impl Process {
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             };
-            match crate::spirv::run(tes, 2, &sctx) {
+            match crate::spirv::run(tes, 2, sctx) {
                 Ok((outcome, _)) => self.vk_outcome_pvtx(tes, &outcome, fb_pos, BTreeMap::new()),
                 Err(()) => self.vk_make_pvtx(
                     fb_pos,
@@ -6117,7 +6974,7 @@ impl Process {
         } else {
             0
         };
-        let built = self.vk_build_externals(gs, &ctx.sets, &ctx.push);
+        let built = self.vk_build_externals(gs, &ctx.sets, &ctx.push, &ctx.input_textures);
         let mut gverts: Vec<PVtx> = Vec::new();
         let mut prims: Vec<Prim> = Vec::new();
         let mut prim_id = 0u32;
@@ -6139,7 +6996,7 @@ impl Process {
                 sctx.externals = built.buffers.clone();
                 sctx.textures = built.textures.clone();
                 sctx.samplers = built.samplers.clone();
-                let (outcome, _) = crate::spirv::run(gs, 3, &sctx).ok()?;
+                let (outcome, _) = crate::spirv::run(gs, 3, sctx).ok()?;
                 for prim in &outcome.emitted {
                     let base = gverts.len();
                     for snap in prim {
@@ -6197,9 +7054,36 @@ impl Process {
         }
         let instances = instances.max(1);
         let mut verts: Vec<PVtx> = Vec::with_capacity(indices.len());
+        let restart_val: u32 = if ctx.ibuf.map_or(0, |x| x.2) == 1 {
+            u32::MAX
+        } else {
+            0xFFFF
+        };
+        let runs: Vec<&[u32]> = if pipe.restart {
+            let mut v: Vec<&[u32]> = Vec::new();
+            let mut start = 0usize;
+            for (i, &ix) in indices.iter().enumerate() {
+                if ix == restart_val {
+                    if start < i {
+                        v.push(&indices[start..i]);
+                    }
+                    start = i + 1;
+                }
+            }
+            if start < indices.len() {
+                v.push(&indices[start..]);
+            }
+            if v.is_empty() {
+                v.push(&[]);
+            }
+            v
+        } else {
+            alloc::vec![indices]
+        };
         for inst in 0..instances {
+          for run in &runs {
             verts.clear();
-            for &vi in indices {
+            for &vi in *run {
                 verts.push(self.vk_process_vertex(&pipe, ctx, vi, first_instance + inst));
             }
             // Tessellation: VS outputs are control points; TES generates the fed primitives.
@@ -6234,6 +7118,7 @@ impl Process {
                 }
             }
             self.vk_raster_prims(feed, &prims, &pipe, ctx);
+          }
         }
     }
 
@@ -6260,13 +7145,13 @@ impl Process {
         let Some(mesh_mod) = pipe.mesh.clone() else {
             return;
         };
-        let built_mesh = self.vk_build_externals(&mesh_mod, &ctx.sets, &ctx.push);
+        let built_mesh = self.vk_build_externals(&mesh_mod, &ctx.sets, &ctx.push, &ctx.input_textures);
         let total = (gx.max(1) as u64) * (gy.max(1) as u64) * (gz.max(1) as u64);
         if total > (1 << 20) {
             return;
         }
         if let Some(task_mod) = pipe.task.clone() {
-            let built_task = self.vk_build_externals(&task_mod, &ctx.sets, &ctx.push);
+            let built_task = self.vk_build_externals(&task_mod, &ctx.sets, &ctx.push, &ctx.input_textures);
             let ws = task_mod.workgroup_size;
             for gz2 in 0..gz.max(1) {
                 for gy2 in 0..gy.max(1) {
@@ -6281,7 +7166,7 @@ impl Process {
                         sctx.global_id = [gx2 * ws[0], gy2 * ws[1], gz2 * ws[2]];
                         sctx.num_workgroups = [gx.max(1), gy.max(1), gz.max(1)];
                         sctx.local_index = 0;
-                        let Ok((outcome, _)) = crate::spirv::run(&task_mod, 5364, &sctx) else {
+                        let Ok((outcome, _)) = crate::spirv::run(&task_mod, 5364, sctx) else {
                             continue;
                         };
                         let launched = outcome.mesh_launch.unwrap_or([1, 1, 1]);
@@ -6347,7 +7232,7 @@ impl Process {
         sctx.textures = built.textures.clone();
         sctx.samplers = built.samplers.clone();
         sctx.accels = built.accels.clone();
-        let Ok((outcome, _)) = crate::spirv::run(mesh_mod, 5365, &sctx) else {
+        let Ok((outcome, _)) = crate::spirv::run(mesh_mod, 5365, sctx) else {
             return;
         };
         // Locate the vertex array (array of PerVertex structs) and primitive indices.
@@ -6549,7 +7434,7 @@ impl Process {
             return;
         };
         let ws = module.workgroup_size;
-        let built = self.vk_build_externals(&module, &ctx.sets, &ctx.push);
+        let built = self.vk_build_externals(&module, &ctx.sets, &ctx.push, &ctx.input_textures);
         let total_x = (gx.max(1) as usize) * (ws[0] as usize);
         let total_y = (gy.max(1) as usize) * (ws[1] as usize);
         let total_z = (gz.max(1) as usize) * (ws[2] as usize);
@@ -6557,9 +7442,21 @@ impl Process {
             return;
         }
         let mut local_index = 0u32;
+        let mut scratch = crate::spirv::Scratch::default();
+        let shared_vars: Vec<u32> = module
+            .vars()
+            .iter()
+            .filter(|(_, i)| i.storage == 4)
+            .map(|(v, _)| *v)
+            .collect();
         for gz2 in 0..gz.max(1) {
             for gy2 in 0..gy.max(1) {
                 for gx2 in 0..gx.max(1) {
+                    for &sv in &shared_vars {
+                        if let Some(cell) = built.buffers.get(&sv) {
+                            cell.borrow_mut().fill(0);
+                        }
+                    }
                     for lz in 0..ws[2] {
                         for ly in 0..ws[1] {
                             for lx in 0..ws[0] {
@@ -6575,7 +7472,7 @@ impl Process {
                                 sctx.workgroup_id = [gx2, gy2, gz2];
                                 sctx.num_workgroups = [gx.max(1), gy.max(1), gz.max(1)];
                                 sctx.local_index = local_index;
-                                let _ = crate::spirv::run(&module, 5, &sctx);
+                                let _ = crate::spirv::run_reuse(&module, 5, sctx, &mut scratch);
                                 local_index += 1;
                             }
                         }
@@ -6679,7 +7576,7 @@ impl Process {
             let min_y = (floorf(pa[1].min(pb[1]).min(pc[1])) as i32).max(sci.1);
             let max_y = (ceilf(pa[1].max(pb[1]).max(pc[1])) as i32).min(sci.1 + sci.3 as i32);
             let built = match &pipe.frag {
-                Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push),
+                Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push, &ctx.input_textures),
                 None => BuiltExternals::default(),
             };
             for y in min_y..max_y {
@@ -6716,8 +7613,16 @@ impl Process {
                             continue;
                         }
                         let zt = frag_depth.unwrap_or(z);
-                        if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, front) {
+                        let dz = (pa[2] * dldx[0] + pb[2] * dldx[1] + pc[2] * dldx[2]).abs()
+                            .max((pa[2] * dldy[0] + pb[2] * dldy[1] + pc[2] * dldy[2]).abs());
+                        if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, dz, front) {
                             continue;
+                        }
+                        if pipe.a2c {
+                            let cov = colors.first().map_or(0.0, |c| c[3]) * samples as f32;
+                            if (si as f32 + 0.5) > cov {
+                                continue;
+                            }
                         }
                         self.vk_write_frag(ctx, pipe, x, y, si as u32, &colors);
                     }
@@ -6744,7 +7649,7 @@ impl Process {
         let samples = self.vk_samples(ctx, pipe);
         let positions = sample_positions(samples);
         let built = match &pipe.frag {
-            Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push),
+            Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push, &ctx.input_textures),
             None => BuiltExternals::default(),
         };
         if width <= 1.0 {
@@ -6778,7 +7683,7 @@ impl Process {
                         continue;
                     }
                     let zt = frag_depth.unwrap_or(z);
-                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, true) {
+                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, 0.0, true) {
                         continue;
                     }
                     self.vk_write_frag(ctx, pipe, x, y, si as u32, &colors);
@@ -6834,7 +7739,7 @@ impl Process {
                         continue;
                     }
                     let zt = frag_depth.unwrap_or(z);
-                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, true) {
+                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, 0.0, true) {
                         continue;
                     }
                     self.vk_write_frag(ctx, pipe, x, y, si as u32, &colors);
@@ -6853,7 +7758,7 @@ impl Process {
         let samples = self.vk_samples(ctx, pipe);
         let positions = sample_positions(samples);
         let built = match &pipe.frag {
-            Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push),
+            Some(m) => self.vk_build_externals(m, &ctx.sets, &ctx.push, &ctx.input_textures),
             None => BuiltExternals::default(),
         };
         let (img_w, img_h) = self.vk_target_size(ctx);
@@ -6894,7 +7799,7 @@ impl Process {
                         continue;
                     }
                     let zt = frag_depth.unwrap_or(p[2]);
-                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, true) {
+                    if !self.vk_depth_stencil(ctx, pipe, x, y, si as u32, zt, 0.0, true) {
                         continue;
                     }
                     self.vk_write_frag(ctx, pipe, x, y, si as u32, &colors);
@@ -6970,9 +7875,23 @@ impl Process {
         y: i32,
         sample: u32,
         z: f32,
+        dz: f32,
         front: bool,
     ) -> bool {
+        // Polygon offset (depth bias): biased depth for both test and write.
+        let z = z + (pipe.depth_bias + pipe.depth_slope * dz) * (1.0 / 16777216.0);
+        let occ = ctx.occ;
+        let count_occ = |vk: &mut VkState| {
+            if let Some((pi, id)) = occ {
+                if let Some(q) = vk.queries.get_mut(pi).and_then(|x| x.as_mut()) {
+                    if (id as usize) < q.results.len() {
+                        q.results[id as usize] += 1;
+                    }
+                }
+            }
+        };
         let Some(dt) = ctx.depth_target else {
+            count_occ(&mut self.vk);
             return true;
         };
         let (w, h, fmt, samples) = match self.vk.images.get(dt).and_then(|v| v.as_ref()) {
@@ -6982,7 +7901,8 @@ impl Process {
         if x < 0 || y < 0 || x >= w || y >= h {
             return false;
         }
-        let px = (y * w + x) as usize * samples as usize + sample as usize;
+        let px = (y * w + x) as usize * samples as usize + sample as usize
+            + (ctx.view_index as usize) * ((w * h) as usize) * (samples as usize);
         let cur_depth = depth_read(&self.vk.img_data(dt), px, fmt);
         let cur_stencil = self
             .vk
@@ -7033,6 +7953,7 @@ impl Process {
         if !stencil_pass || !depth_pass {
             return false;
         }
+        count_occ(&mut self.vk);
         if pipe.depth_write {
             let (cell, lo, hi) = self.vk.img_cell(dt);
             let mut guard = cell.borrow_mut();
@@ -7143,20 +8064,25 @@ impl Process {
         sctx.externals = built.buffers.clone();
         sctx.textures = built.textures.clone();
         sctx.samplers = built.samplers.clone();
-        match crate::spirv::run(module, 4, &sctx) {
+        sctx.view_index = _ctx.view_index;
+        let run_res = {
+            let mut sc = _ctx.scratch.borrow_mut();
+            crate::spirv::run_reuse(module, 4, sctx, &mut sc)
+        };
+        match run_res {
             Ok((outcome, discarded)) => {
                 if discarded {
                     return (Vec::new(), None, true);
                 }
                 let frag_depth = module.output_builtin(22).and_then(|(var, off, ty)| {
-                    outcome.read(module, var, off, ty).first().map(|s| s.f())
+                    outcome.read_at_var(module, var, off, ty).first().map(|s| s.f())
                 });
                 let mut colors: Vec<[f32; 4]> = alloc::vec![fallback; 1];
                 let mut found = false;
                 for (&var, info) in module.vars() {
                     if info.storage == 3 {
                         if let Some(loc) = module.location(var) {
-                            let vals = outcome.read(module, var, 0, info.pointee);
+                            let vals = outcome.read_at_var(module, var, 0, info.pointee);
                             let g = |i: usize| {
                                 vals.get(i)
                                     .map_or(if i == 3 { 1.0 } else { 0.0 }, |s| s.f())
@@ -7172,7 +8098,7 @@ impl Process {
                 }
                 if !found {
                     if let Some((var, off, ty)) = module.output_location(0) {
-                        let vals = outcome.read(module, var, off, ty);
+                        let vals = outcome.read_at_var(module, var, off, ty);
                         let g = |i: usize| {
                             vals.get(i)
                                 .map_or(if i == 3 { 1.0 } else { 0.0 }, |s| s.f())
@@ -7209,11 +8135,58 @@ impl Process {
             if x < 0 || y < 0 || x >= w || y >= h {
                 continue;
             }
-            let px = (y * w + x) as usize * samples as usize + sample as usize;
+            let px = (y * w + x) as usize * samples as usize + sample as usize
+                + (ctx.view_index as usize) * ((w * h) as usize) * (samples as usize);
             let (cell, lo, hi) = self.vk.img_cell(t);
             let mut guard = cell.borrow_mut();
             let d = &mut guard[lo..hi];
-            if pipe.blend {
+            if pipe.logic_op >= 0 && (fmt == 37 || fmt == 44) {
+                // Logic ops on the integer framebuffer values (UNORM8 formats).
+                let dstb = [
+                    *d.get(px * 4).unwrap_or(&0),
+                    *d.get(px * 4 + 1).unwrap_or(&0),
+                    *d.get(px * 4 + 2).unwrap_or(&0),
+                    *d.get(px * 4 + 3).unwrap_or(&0),
+                ];
+                let mut tmp = [0u8; 4];
+                write_color(&mut tmp[..], 0, fmt, color);
+                let srcb = tmp;
+                let op = pipe.logic_op as u32;
+                let mut rb = [0u8; 4];
+                for k in 0..4 {
+                    let (sv, dv) = (srcb[k], dstb[k]);
+                    // VkLogicOp values: CLEAR SET COPY COPY_INVERTED NO_OP INVERT
+                    // AND NAND OR NOR XOR EQUIVALENT AND_REVERSE AND_INVERTED
+                    // OR_REVERSE OR_INVERTED are Vulkan-ordered differently:
+                    // 0 CLEAR, 1 AND, 2 AND_REVERSE, 3 COPY, 4 AND_INVERTED,
+                    // 5 NO_OP, 6 XOR, 7 OR, 8 NOR, 9 EQUIVALENT, 10 INVERT,
+                    // 11 OR_REVERSE, 12 COPY_INVERTED, 13 OR_INVERTED, 14 NAND, 15 SET
+                    rb[k] = match op {
+                        0 => 0,
+                        1 => sv & dv,
+                        2 => sv & !dv,
+                        3 => sv,
+                        4 => !sv & dv,
+                        5 => dv,
+                        6 => sv ^ dv,
+                        7 => sv | dv,
+                        8 => !(sv | dv),
+                        9 => !(sv ^ dv),
+                        10 => !dv,
+                        11 => sv | !dv,
+                        12 => !sv,
+                        13 => !sv | dv,
+                        14 => !(sv & dv),
+                        _ => 0xFF,
+                    };
+                }
+                let out = if fmt == 44 {
+                    [rb[2] as f32 / 255.0, rb[1] as f32 / 255.0, rb[0] as f32 / 255.0, rb[3] as f32 / 255.0]
+                } else {
+                    [rb[0] as f32 / 255.0, rb[1] as f32 / 255.0, rb[2] as f32 / 255.0, rb[3] as f32 / 255.0]
+                };
+                write_color(d, px, fmt, out);
+            } else if pipe.blend {
                 let dst = read_color(d, px, fmt);
                 let mut out = [0.0f32; 4];
                 for k in 0..3 {
@@ -7325,9 +8298,9 @@ fn stencil_apply(op: u32, cur: u8, reference: u32, write_mask: u32) -> u8 {
         2 => reference & 0xff,
         3 => (u32::from(cur) + 1).min(0xff),
         4 => u32::from(cur).saturating_sub(1),
-        5 => u32::from(cur).wrapping_add(1) & 0xff,
-        6 => u32::from(cur).wrapping_sub(1) & 0xff,
-        7 => !u32::from(cur) & 0xff,
+        5 => !u32::from(cur) & 0xff,
+        6 => u32::from(cur).wrapping_add(1) & 0xff,
+        7 => u32::from(cur).wrapping_sub(1) & 0xff,
         _ => u32::from(cur),
     };
     let m = write_mask & 0xff;

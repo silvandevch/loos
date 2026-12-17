@@ -81,6 +81,9 @@ pub struct DxgkFullChars {
     /// Captured for registration fidelity; the render `Present` path is
     /// not driven by this host (display-only present is the KMDDOD route).
     pub present: u64,
+    pub create_context: u64,
+    pub destroy_context: u64,
+    pub render: u64,
     pub present_display_only: u64,
 }
 
@@ -112,6 +115,12 @@ pub struct DxgkState {
     pub last_query_output: Vec<u8>,
     /// Device handle from DxgkDdiCreateDevice (0 until created).
     pub device_handle: u64,
+    /// Context handle from DxgkDdiCreateContext (0 = device is the context).
+    pub context_handle: u64,
+    /// ContextInfo.DmaBufferSize the guest reported at CreateContext.
+    pub context_dma_size: u32,
+    /// Render submissions (`dxgk_render` calls completed).
+    pub renders: u32,
 }
 
 /// `DXGK_PRESENT` subset handed to `PresentDisplayOnly`.
@@ -199,6 +208,9 @@ fn dxgk_register_full(h: &mut NtHost, init_data: *const u8, model: DxgkModel) ->
         control_etw_logging: rd(0x80),
         query_adapter_info: rd(0x88),
         create_device: rd(0x90),
+        create_context: rd(0x1D0),
+        destroy_context: rd(0x1D8),
+        render: rd(0x1A8),
         create_allocation: rd(0x98),
         destroy_allocation: rd(0xA0),
         present: rd(0x1B0),
@@ -659,6 +671,110 @@ impl NtHost {
             self.dxgk.allocations = handles;
             return Err(status);
         }
+        Ok(())
+    }
+
+    /// `DxgkDdiCreateContext(hDevice, DXGKARG_CREATECONTEXT)`: node 0,
+    /// engine 0, no private data. Reads back `hContext@0` and
+    /// `ContextInfo.DmaBufferSize@36`.
+    pub fn dxgk_create_context(&mut self) -> Result<u64, u32> {
+        let Some(full) = self.dxgk.full else { return Err(nt::STATUS_INVALID_DEVICE_REQUEST) };
+        if full.create_context == 0 || self.dxgk.device_handle == 0 {
+            return Err(nt::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let arg = self.loader_alloc(72);
+        if arg.is_null() {
+            return Err(nt::STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh loader memory.
+        unsafe { ptr::write_bytes(arg, 0, 72) };
+        let prev = nt::set_current(self);
+        let status = load::call_guest2(full.create_context, self.dxgk.device_handle, arg as u64);
+        nt::set_current(prev);
+        // SAFETY: guest filled hContext@0 and ContextInfo@36.
+        let (handle, dma_size) = unsafe {
+            (
+                ptr::read_unaligned(arg as *const u64),
+                ptr::read_unaligned(arg.add(36) as *const u32),
+            )
+        };
+        self.loader_dealloc(arg);
+        if status != 0 {
+            return Err(status);
+        }
+        self.dxgk.context_handle = handle;
+        self.dxgk.context_dma_size = dma_size;
+        Ok(handle)
+    }
+
+    /// `DxgkDdiDestroyContext(hContext)`.
+    pub fn dxgk_destroy_context(&mut self) -> Result<(), u32> {
+        let Some(full) = self.dxgk.full else { return Err(nt::STATUS_INVALID_DEVICE_REQUEST) };
+        if full.destroy_context == 0 || self.dxgk.context_handle == 0 {
+            return Err(nt::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let prev = nt::set_current(self);
+        let status = load::call_guest2(full.destroy_context, self.dxgk.context_handle, 0);
+        nt::set_current(prev);
+        if status != 0 {
+            return Err(status);
+        }
+        self.dxgk.context_handle = 0;
+        self.dxgk.context_dma_size = 0;
+        Ok(())
+    }
+
+    /// `DxgkDdiRender(hContext, DXGKARG_RENDER*)`: the leading fields
+    /// (`pCommand@0`, `CommandLength@8`, `pDmaBuffer@16` out,
+    /// `DmaSize@24`, `pAllocationList@48`, `AllocationListSize@56`) are
+    /// stable across WDDM versions; the tail is zeroed. The context is
+    /// the created context, or the device handle when the miniport made
+    /// no context (the documented dxgkrnl fallback).
+    pub fn dxgk_render(&mut self, command: &[u8]) -> Result<(), u32> {
+        let Some(full) = self.dxgk.full else { return Err(nt::STATUS_INVALID_DEVICE_REQUEST) };
+        if full.render == 0 || self.dxgk.device_handle == 0 {
+            return Err(nt::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let ctx = if self.dxgk.context_handle != 0 { self.dxgk.context_handle } else { self.dxgk.device_handle };
+        let arg = self.loader_alloc(120);
+        let cmd = self.loader_alloc(command.len().max(1));
+        let dma = self.loader_alloc(4096);
+        let list = self.loader_alloc(48);
+        if arg.is_null() || cmd.is_null() || dma.is_null() || list.is_null() {
+            return Err(nt::STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh loader memory.
+        unsafe {
+            ptr::write_bytes(arg, 0, 120);
+            ptr::write_bytes(dma, 0, 4096);
+            ptr::write_bytes(list, 0, 48);
+            ptr::copy_nonoverlapping(command.as_ptr(), cmd, command.len());
+            ptr::write_unaligned(arg as *mut *mut u8, cmd);
+            ptr::write_unaligned(arg.add(8) as *mut u32, command.len() as u32);
+            ptr::write_unaligned(arg.add(16) as *mut *mut u8, dma);
+            ptr::write_unaligned(arg.add(24) as *mut u32, 4096);
+            ptr::write_unaligned(arg.add(48) as *mut *mut u8, list);
+            ptr::write_unaligned(arg.add(56) as *mut u32, 3); // AllocationListSize
+            // DXGK_ALLOCATIONLIST[0] is NULL by contract; [1]=src, [2]=dst
+            // (hDeviceSpecificAllocation is the first field, stride 16 subset).
+            if !self.dxgk.allocations.is_empty() {
+                let a0 = self.dxgk.allocations[0];
+                let a1 = *self.dxgk.allocations.get(1).unwrap_or(&a0);
+                ptr::write_unaligned(list.add(16) as *mut u64, a0);
+                ptr::write_unaligned(list.add(32) as *mut u64, a1);
+            }
+        }
+        let prev = nt::set_current(self);
+        let status = load::call_guest2(full.render, ctx, arg as u64);
+        nt::set_current(prev);
+        self.loader_dealloc(arg);
+        self.loader_dealloc(cmd);
+        self.loader_dealloc(dma);
+        self.loader_dealloc(list);
+        if status != 0 {
+            return Err(status);
+        }
+        self.dxgk.renders += 1;
         Ok(())
     }
 }

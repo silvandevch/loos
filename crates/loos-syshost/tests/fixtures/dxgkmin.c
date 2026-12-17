@@ -44,14 +44,21 @@ typedef struct _DRIVER_INIT_HEAD {
   PVOID DxgkDdiCreateDevice;           /* 144 */
   PVOID DxgkDdiCreateAllocation;       /* 152 */
   PVOID DxgkDdiDestroyAllocation;      /* 160 */
-  PVOID _mid[33];                      /* 168..424: DescribeAllocation..Render */
+  PVOID _mid[32];                      /* 168..416: DescribeAllocation..RenderKm */
+  PVOID DxgkDdiRender;                 /* 424 */
   PVOID DxgkDdiPresent;                /* 432 */
+  PVOID _pad3[3];                      /* 440..456 */
+  PVOID DxgkDdiCreateContext;          /* 464 */
+  PVOID DxgkDdiDestroyContext;         /* 472 */
   PVOID _tail[8];
 } DRIVER_INIT_HEAD;
 _Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiQueryAdapterInfo) == 136, "full init head layout");
 _Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiCreateAllocation) == 152, "CreateAllocation offset");
 _Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiDestroyAllocation) == 160, "DestroyAllocation offset");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiRender) == 424, "Render offset");
 _Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiPresent) == 432, "Present offset");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiCreateContext) == 464, "CreateContext offset");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiDestroyContext) == 472, "DestroyContext offset");
 
 static volatile unsigned char *g_fb;
 static int g_adapter_ctx;
@@ -144,6 +151,34 @@ static NTSTATUS NTAPI MyPresent(PVOID hctx, void *arg) {
   return 0;
 }
 
+static int g_context_obj;
+/* DXGKARG_CREATECONTEXT: hContext@0 (out), ContextInfo.DmaBufferSize@36 (out). */
+static NTSTATUS NTAPI MyCreateContext(PVOID hdevice, void *arg) {
+  (void)hdevice;
+  *(PVOID *)arg = &g_context_obj;
+  *(unsigned int *)((unsigned char *)arg + 36) = 0x10000;
+  if (g_fb) *(unsigned int *)(g_fb + 36) = 0xC057; /* BAR[9] */
+  return 0;
+}
+static NTSTATUS NTAPI MyDestroyContext(PVOID hctx) {
+  (void)hctx;
+  if (g_fb) *(unsigned int *)(g_fb + 40) = 0xDEAD; /* BAR[10] */
+  return 0;
+}
+/* DXGKARG_RENDER leading fields: pCommand@0, CommandLength@8, pDmaBuffer@16 (out). */
+static NTSTATUS NTAPI MyRender(PVOID hctx, void *arg) {
+  unsigned long long *a = (unsigned long long *)arg;
+  unsigned char *cmd = (unsigned char *)(ULONG_PTR)a[0];
+  unsigned int cmdlen = *(unsigned int *)((unsigned char *)arg + 8);
+  (void)hctx;
+  if (cmd && cmdlen >= 4 && *(unsigned int *)cmd == 0xC0FFEE02u && g_fb) {
+    *(unsigned int *)(g_fb + 44) = 0x9E57; /* BAR[11] */
+    *(unsigned int *)((unsigned char *)(ULONG_PTR)a[2]) = 0xD1A0;
+    a[2] = (unsigned long long)((unsigned char *)(ULONG_PTR)a[2] + 8);
+  }
+  return 0;
+}
+
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
   DRIVER_INIT_HEAD init = {0};
   init.Version = 0x11007;
@@ -158,5 +193,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
   init.DxgkDdiCreateAllocation = (PVOID)MyCreateAllocation;
   init.DxgkDdiDestroyAllocation = (PVOID)MyDestroyAllocation;
   init.DxgkDdiPresent = (PVOID)MyPresent;
+  init.DxgkDdiCreateContext = (PVOID)MyCreateContext;
+  init.DxgkDdiDestroyContext = (PVOID)MyDestroyContext;
+  init.DxgkDdiRender = (PVOID)MyRender;
   return DxgkInitialize(drv, reg, &init);
 }

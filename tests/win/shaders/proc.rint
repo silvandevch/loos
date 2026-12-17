@@ -1,0 +1,10 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+hitAttributeEXT float attr;
+// Three procedural hits, out of order: t=5.5 (kind 2), t=4.0 (kind 5, any-hit
+// rejects it), t=4.5 (kind 3). The closest surviving one is t=4.5.
+void main() {
+    attr = 0.25; reportIntersectionEXT(5.5, 2u);
+    attr = 0.5;  reportIntersectionEXT(4.0, 5u);
+    attr = 0.75; reportIntersectionEXT(4.5, 3u);
+}

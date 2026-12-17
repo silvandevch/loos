@@ -1833,81 +1833,6 @@ fn vulkan_compute_ssbo_stays_mapped() {
     assert_eq!(sum, 1240, "compute ssbo sum of i*i");
 }
 
-    #[test]
-    #[ignore]
-    fn spirv_perf_empty() {
-        use loos_winrt::spirv::{Ctx, Module};
-        use std::time::Instant;
-        let code: &[u8] = include_bytes!("/tmp/opencode/perfempty.comp.spv");
-        let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let m = Module::parse(&words).unwrap();
-        let n = 200_000u32;
-        let t0 = Instant::now();
-        let mut ok = 0u32;
-        for _ in 0..n {
-            let ctx = Ctx::default();
-            if loos_winrt::spirv::run(&m, 5, &ctx).is_ok() { ok += 1; }
-        }
-        eprintln!("PERF empty: {} ok in {:?} = {:.0}/s", ok, t0.elapsed(), n as f64 / t0.elapsed().as_secs_f64());
-    }
-
-    // TEMP perf probe (ignored): interpreter invocations/sec for comp.comp.
-    #[test]
-    #[ignore]
-    fn spirv_perf_probe() {
-        use loos_winrt::spirv::{Ctx, Module};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        use std::time::Instant;
-        let words: Vec<u32> = COMP_COMP
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let m = Module::parse(&words).unwrap();
-        let ssbo_var = m
-            .vars()
-            .iter()
-            .find(|(_, i)| i.storage == 12)
-            .map(|(id, _)| *id)
-            .expect("ssbo var");
-        let cell = Rc::new(RefCell::new(vec![0u8; 64]));
-        // overhead-only loop: build/drop a Ctx with one external, no run()
-        {
-            let t0 = Instant::now();
-            for i in 0..200_000u32 {
-                let mut ctx = Ctx::default();
-                ctx.externals.insert(ssbo_var, cell.clone());
-                ctx.global_id = [i % 16, 0, 0];
-                std::hint::black_box(&ctx);
-            }
-            eprintln!("PERF ctx-only loop: {:?}", t0.elapsed());
-        }
-        let n = 200_000u32;
-        let t0 = Instant::now();
-        let mut ok = 0u32;
-        for i in 0..n {
-            let mut ctx = Ctx::default();
-            ctx.externals.insert(ssbo_var, cell.clone());
-            ctx.global_id = [i % 16, 0, 0];
-            if loos_winrt::spirv::run(&m, 5, &ctx).is_ok() {
-                ok += 1;
-            }
-        }
-        let dt = t0.elapsed();
-        let d = cell.borrow();
-        let mut sum = 0f32;
-        for i in 0..16 {
-            sum += f32::from_le_bytes([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
-        }
-        eprintln!(
-            "PERF comp invocations: {} ok in {:?} = {:.0}/s sum={}",
-            ok,
-            dt,
-            n as f64 / dt.as_secs_f64(),
-            sum
-        );
-    }
-
 const DERIV_FRAG: &[u8] = include_bytes!("../../../tests/win/shaders/deriv.frag.spv");
 const TEXDERIV_FRAG: &[u8] = include_bytes!("../../../tests/win/shaders/texderiv.frag.spv");
 const PT_VERT: &[u8] = include_bytes!("../../../tests/win/shaders/pt.vert.spv");
@@ -3297,6 +3222,7 @@ fn make_pipeline(
     stencil_cmp: u32,
     depth_cmp: u32,
     frag_depth_shader: bool,
+    logic_op: i32,
 ) -> u64 {
     let main_c = t.cstr("main");
     let stages = t.mem(96);
@@ -3348,6 +3274,10 @@ fn make_pipeline(
     t.put32(blend_att, 28, 0xf);
     let cbstate = t.mem(56);
     t.put32(cbstate, 0, 26);
+    if logic_op >= 0 {
+        t.put32(cbstate, 20, 1);
+        t.put32(cbstate, 24, logic_op as u32);
+    }
     t.put32(cbstate, 28, 1);
     t.put64(cbstate, 32, blend_att);
     let gpi = t.mem(144);
@@ -3375,6 +3305,168 @@ fn make_pipeline(
         "CreateGraphicsPipelines",
     );
     t.rd64(pipe_arr)
+}
+
+#[test]
+fn vulkan_logic_op_xor() {
+    let mut t = T::new();
+    let (_inst, dev, queue) = setup_device(&mut t);
+    // offscreen_rp variant with fmt 44 (B8G8R8A8_UNORM), like the PE test
+    let (img, rp, fb) = {
+        let (img, _) = make_image(&mut t, dev, 64, 64, 44, 0x11, 1, 1);
+        let view = make_view(&mut t, dev, img, 44);
+        let att = t.mem(36);
+        t.put32(att, 4, 44);
+        t.put32(att, 12, 1);
+        t.put32(att, 16, 1);
+        t.put32(att, 32, 7);
+        let attref = t.mem(8);
+        t.put32(attref, 0, 0);
+        t.put32(attref, 4, 2);
+        let sub = t.mem(72);
+        t.put32(sub, 24, 1);
+        t.put64(sub, 32, attref);
+        let rpi = t.mem(64);
+        t.put32(rpi, 0, 38);
+        t.put32(rpi, 20, 1);
+        t.put64(rpi, 24, att);
+        t.put32(rpi, 32, 1);
+        t.put64(rpi, 40, sub);
+        let rp_out = t.mem(8);
+        ok(t.call("vkCreateRenderPass", [dev, rpi, 0, rp_out], &[]), "rp44");
+        let rp = t.rd64(rp_out);
+        let view_arr = t.mem(8);
+        t.put64(view_arr, 0, view);
+        let fbi = t.mem(64);
+        t.put32(fbi, 0, 37);
+        t.put64(fbi, 24, rp);
+        t.put32(fbi, 32, 1);
+        t.put64(fbi, 40, view_arr);
+        t.put32(fbi, 48, 64);
+        t.put32(fbi, 52, 64);
+        t.put32(fbi, 56, 1);
+        let fb_out = t.mem(8);
+        ok(t.call("vkCreateFramebuffer", [dev, fbi, 0, fb_out], &[]), "fb44");
+        (img, rp, t.rd64(fb_out))
+    };
+    let vert_mod = make_shader(&mut t, dev, MS_VERT);
+    let frag_mod = make_shader(&mut t, dev, MS_FRAG);
+    let pl_info = t.mem(48);
+    t.put32(pl_info, 0, 30);
+    let layout_out = t.mem(8);
+    ok(
+        t.call("vkCreatePipelineLayout", [dev, pl_info, 0, layout_out], &[]),
+        "CreatePipelineLayout",
+    );
+    let layout = t.rd64(layout_out);
+    // depth_cmp 7 = ALWAYS; logic_op 6 = VK_LOGIC_OP_XOR
+    let pipe = make_pipeline(
+        &mut t, dev, rp, 0, vert_mod, frag_mod, layout, 0, 2, 7, false, 6,
+    );
+    let (vb, _vbm, _vbva) = make_vertex_buffer(&mut t, dev, &[-1.0f32, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0]);
+    let pool_info = t.mem(24);
+    t.put32(pool_info, 0, 39);
+    let pool_out = t.mem(8);
+    ok(
+        t.call("vkCreateCommandPool", [dev, pool_info, 0, pool_out], &[]),
+        "CreateCommandPool",
+    );
+    let pool = t.rd64(pool_out);
+    let alloc_info = t.mem(32);
+    t.put32(alloc_info, 0, 40);
+    t.put64(alloc_info, 16, pool);
+    t.put32(alloc_info, 28, 1);
+    let cmd_out = t.mem(8);
+    ok(
+        t.call("vkAllocateCommandBuffers", [dev, alloc_info, cmd_out, 0], &[]),
+        "AllocateCommandBuffers",
+    );
+    let cmd = t.rd64(cmd_out);
+    let begin_info = t.mem(32);
+    t.put32(begin_info, 0, 42);
+    ok(
+        t.call("vkBeginCommandBuffer", [cmd, begin_info, 0, 0], &[]),
+        "BeginCommandBuffer",
+    );
+    let clear = t.mem(16);
+    t.putf(clear, 0, 1.0);
+    t.putf(clear, 12, 1.0);
+    let rpbegin = t.mem(64);
+    t.put32(rpbegin, 0, 43);
+    t.put64(rpbegin, 16, rp);
+    t.put64(rpbegin, 24, fb);
+    t.put32(rpbegin, 40, 64);
+    t.put32(rpbegin, 44, 64);
+    t.put32(rpbegin, 48, 1);
+    t.put64(rpbegin, 56, clear);
+    ok(
+        t.call("vkCmdBeginRenderPass", [cmd, rpbegin, 0, 0], &[]),
+        "BeginRenderPass",
+    );
+    ok(
+        t.call("vkCmdBindPipeline", [cmd, 0, pipe, 0], &[]),
+        "BindPipeline",
+    );
+    let push = t.mem(16);
+    t.putf(push, 4, 1.0);
+    t.putf(push, 12, 1.0);
+    ok(
+        t.call("vkCmdPushConstants", [cmd, layout, 0x11, 0], &[16, push]),
+        "PushConstants",
+    );
+    let vb_arr = t.mem(8);
+    t.put64(vb_arr, 0, vb);
+    let off_arr = t.mem(8);
+    ok(
+        t.call("vkCmdBindVertexBuffers", [cmd, 0, 1, vb_arr], &[off_arr]),
+        "BindVertexBuffers",
+    );
+    ok(t.call("vkCmdDraw", [cmd, 3, 1, 0], &[]), "Draw");
+    ok(t.call("vkCmdEndRenderPass", [cmd, 0, 0, 0], &[]), "EndRenderPass");
+    let rb_info = t.mem(56);
+    t.put32(rb_info, 0, 12);
+    t.put64(rb_info, 24, 64 * 64 * 4);
+    t.put32(rb_info, 32, 0x3);
+    let rb_out = t.mem(8);
+    ok(
+        t.call("vkCreateBuffer", [dev, rb_info, 0, rb_out], &[]),
+        "ReadbackCreate",
+    );
+    let rb = t.rd64(rb_out);
+    let (rb_mem, rb_va) = alloc_map(&mut t, dev, 64 * 64 * 4, 1);
+    ok(
+        t.call("vkBindBufferMemory", [dev, rb, rb_mem, 0], &[]),
+        "ReadbackBind",
+    );
+    let region = t.mem(56);
+    t.put32(region, 44, 64);
+    t.put32(region, 48, 64);
+    ok(
+        t.call("vkCmdCopyImageToBuffer", [cmd, img, 7, rb], &[1, region]),
+        "CopyOut",
+    );
+    ok(t.call("vkEndCommandBuffer", [cmd, 0, 0, 0], &[]), "EndCommandBuffer");
+    let cmd_arr = t.mem(8);
+    t.put64(cmd_arr, 0, cmd);
+    let submit = t.mem(72);
+    t.put32(submit, 0, 4);
+    t.put32(submit, 40, 1);
+    t.put64(submit, 48, cmd_arr);
+    ok(t.call("vkQueueSubmit", [queue, 1, submit, 0], &[]), "Submit");
+    let range = t.mem(48);
+    t.put32(range, 0, 6);
+    t.put64(range, 16, rb_mem);
+    t.put64(range, 32, (64 * 64 * 4) as u64);
+    ok(
+        t.call("vkInvalidateMappedMemoryRanges", [dev, 1, range, 0], &[]),
+        "Invalidate",
+    );
+    let img_bytes = t.p.mem.read_vec(rb_va, 64 * 64 * 4).unwrap();
+    let raw = px_of(&img_bytes, 32, 32); // fmt44 file order: [B,G,R,A]
+    assert!(
+        raw[2] > 200 && raw[1] > 200,
+        "XOR(red clear, green draw) should be yellow, got raw {raw:?}"
+    );
 }
 
 #[test]
@@ -3484,10 +3576,10 @@ fn vulkan_msaa_stencil_multisubpass_fragdepth() {
     let layout = t.rd64(layout_out);
     // pipe0: stencil REPLACE pass, depth LEQUAL write; pipe1: stencil EQUAL keep, depth ALWAYS, FragDepth shader
     let pipe0 = make_pipeline(
-        &mut t, dev, rp, 0, vert_mod, frag_red, layout, 2, 7, 3, false,
+        &mut t, dev, rp, 0, vert_mod, frag_red, layout, 2, 7, 3, false, -1,
     );
     let pipe1 = make_pipeline(
-        &mut t, dev, rp, 1, vert_mod, frag_depth, layout, 0, 2, 7, true,
+        &mut t, dev, rp, 1, vert_mod, frag_depth, layout, 0, 2, 7, true, -1,
     );
 
     let pool_info = t.mem(24);

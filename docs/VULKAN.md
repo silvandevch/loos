@@ -68,6 +68,20 @@ the vertex stage, per pixel in the fragment stage, per thread for compute dispat
 opcode outside the interpreter's set, the draw falls back to fixed attribute passthrough
 (location 0 → position, location 1 → colour) instead of failing.
 
+Performance work in the interpreter (it is still an interpreter — no JIT — so it is
+not competitive with Mesa's LLVM-JIT lavapipe on raw throughput): SSA values use inline
+small-vector storage (no heap allocation per operand/result for ≤4 scalars), the
+register file is a module-wide id-indexed array cleared per activation instead of
+per-activation maps, global backing storage is likewise id-indexed (no per-invocation
+map rebuilds), type layouts (sizes/aligns/member offsets/array strides) are
+precomputed at module parse, access-chain constant prefixes, arithmetic result kinds
+and branch targets are predecoded per instruction, loads avoid whole-buffer clones,
+and the per-invocation context moves (rather than clones) its descriptor/texture/phys
+maps into the execution environment, shared as `Rc` maps built once per draw.
+Vertex/fragment/compute invocations within a draw also reuse a `Scratch` (register
+storage + global backing buffers) instead of reallocating per invocation, and the
+rasterizer reads shader outputs clone-free from the borrowed backing bytes.
+
 Rasterisation is the fast path: `f32` (the OpenGL subset is `f64`), homogeneous
 Sutherland–Hodgman clipping with perspective-correct attribute interpolation
 (attributes are carried premultiplied by `1/w`), edge-function triangle coverage
@@ -174,13 +188,15 @@ mip levels, array layers, multisampled images), render passes with **multiple
 subpasses and colour attachments**, framebuffers, dynamic rendering (incl. depth
 resolve), graphics/compute/geometry/tessellation pipelines, descriptor sets
 (uniform/storage buffers, sampled/storage images, texel buffers, separate textures
-and samplers), push constants, draw/draw-indexed/indirect/indirect-count/dispatch,
-buffer↔image copies (sample-aware strides), fills, clears, queries (timestamps),
+and samplers), push constants, draw/draw-indexed/indirect/indirect-count/dispatch (incl.
+primitive restart), atomics, workgroup shared memory + barriers,
+buffer↔image copies (mip-level/array-layer addressing, sample-aware strides),
+fills, clears, queries (timestamps),
 events, fences, binary + timeline semaphores, secondary command buffers via
 `vkCmdExecuteCommands`, MSAA rasterisation + resolve, stencil operations,
 `gl_FragDepth`, fractional tessellation spacing, quad inner levels, physical
 storage buffers, cooperative matrices, ray query + ray tracing pipelines
-(BLAS/TLAS build, SBT, payloads), mesh shading (task+mesh, indirect), cross-process
+(BLAS/TLAS build, SBT, payloads, procedural AABB hits), mesh shading (task+mesh, indirect), cross-process
 external memory/semaphore/fence sharing, video object lifecycle (no decode).
 
 Not covered — this is a software implementation of the core 1.4 rendering surface,
@@ -189,8 +205,7 @@ feature: it requires running the full Khronos CTS (thousands of tests across eve
 extension and edge case) against the driver and submitting results to Khronos; our
 guest-ABI tests exercise the paths above but are not the CTS, and no CTS claim is
 made. Remaining gaps beyond the advertised set: ray tracing extras (motion blur,
-opacity micromaps, procedural intersection-shader hits in pipeline traces —
-intersection shaders run but their reported hits aren't generated yet), video
+opacity micromaps), video
 bitstream decoding (lifecycle only), extensions beyond the advertised list
 (fragment density/shading-rate maps, multiview, conditional rendering, transform
 feedback, descriptor buffering/indexing beyond the core model), and protected
@@ -216,6 +231,13 @@ unsupported feature bits stay 0, so well-behaved apps fall back instead of crash
   pipeline (closest-hit and miss payloads), task+mesh shading, two-process external
   memory/semaphore sharing, and the video object lifecycle. Unit tests in
   `vk.rs` pin the fractional-spacing subdivision formulas.
+- `crates/loos-winrt/tests/rt_proc.rs` — procedural geometry in a trace-rays pipeline,
+  run straight on the SPIR-V interpreter: an intersection shader (`tests/win/shaders/
+  proc.rint`) reports three hits out of order, any-hit ignores one by hit kind at report
+  time, and closest-hit must see the nearest survivor's `gl_HitTEXT`, `gl_HitKindEXT`
+  and `hitAttributeEXT` value. Each accepted `reportIntersectionEXT` narrows tmax;
+  any-hit's verdict is the call's return value; a box with no intersection shader
+  yields no hit.
 - `tests/win/vktest.c` (+ checked-in `vktest.exe`, built like the other `tests/win/*.exe`:
   `x86_64-w64-mingw32-gcc -O2 -nostdlib -Wl,-e,start -o vktest.exe vktest.c -lkernel32 -luser32 -lgdi32`) —
   the same triangle as a real PE program using the loader pattern
@@ -245,23 +267,38 @@ python3 tests/win/vkcmp_compare.py \
     /tmp/opencode/loos-vkcmp/vkcmp_loos.txt
 ```
 
-45 checks run: API/memory discovery, mapping, clears, triangles, push
+80 checks run: API/memory discovery, mapping, clears, triangles, push
 constants, compute, texturing, `gl_FragDepth`, derivatives, wide lines, large
 points, MSAA resolve, ray query, physical buffer dereference, buffer copy/fill,
 indexed/instanced draws, geometry shaders, tessellation, depth ordering,
 stencil replace/equal, alpha blending, dynamic scissor, dynamic rendering,
 secondary command buffers, timeline semaphores, fence status, timestamp
 queries, uniform buffers, multiple render targets, storage images, vertex
-buffer offsets and triangle strips. **43/43 required checks match lavapipe**
-(tests 23 cooperative matrix and 24 mesh shaders are bonus: lavapipe returns
-only the first element for the hand-encoded KHR cooperative-matrix shader —
-LoOS computes the full dense 8×8 product, 2080 — and faults executing the mesh
-pipeline, while LoOS completes both). This functional comparison found and
-fixed real bugs: several Win64 stack-argument errors (`vkMapMemory`,
-`vkGetQueryPoolResults`, `vkCmdCopyBufferToImage`, ray-tracing pipeline
-creation), `VkFormatProperties` field widths, SSBO writeback for
-Uniform-class storage blocks, trace-rays-indirect device addresses, and a
-mapped-memory sync that could clobber device-written data on the next submit.
+buffer offsets and triangle strips, `vkQueueSubmit2` timeline chains, indirect
+and indirect-count draws, command-buffer events, dynamic viewport offsets,
+backface culling, line strips, triangle fans, primitive restart, atomic adds,
+workgroup-shared-memory reduction, fragment-stage uniform buffers, separate
+texture/sampler descriptors, texel fetch, storage-image load-after-store,
+physical-address offsets, cube textures, vertex pulling from storage buffers,
+fragment discard, explicit mip LOD, border-color sampling, timestamp ordering,
+fence reset/reuse, command-buffer event reset, renderpass LOAD_OP_LOAD
+preservation, linear filtering, repeat/mirrored-repeat addressing, texture
+gather, texture-size queries, texel buffers, descriptor arrays, polygon-offset
+depth bias, color logic ops and occlusion queries. **78/78 required
+checks match lavapipe** (tests 23 cooperative matrix and 24 mesh shaders are
+bonus: lavapipe returns only the first element for the hand-encoded KHR
+cooperative-matrix shader — LoOS computes the full dense 8×8 product, 2080 —
+and faults executing the mesh pipeline, while LoOS completes both). This
+functional comparison found and fixed real bugs: several Win64 stack-argument
+errors (`vkMapMemory`, `vkGetQueryPoolResults`, `vkCmdCopyBufferToImage`,
+`vkCmdDrawIndirectCount`, ray-tracing pipeline creation), `vkCreateEvent`'s
+out-pointer, `VkFormatProperties` field widths, SSBO writeback for
+Uniform-class storage blocks, trace-rays-indirect device addresses,
+mip-level/array-layer addressing in buffer↔image copies, a mapped-memory sync
+that could clobber device-written data on the next submit, and missing
+atomics, workgroup barriers/shared memory, recorded events, primitive
+restart, polygon-offset depth bias, color logic ops, occlusion queries,
+descriptor-array storage buffers and the `OpImageGather` component operand.
 
 ### Host (Wine) Vulkan
 

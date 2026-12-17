@@ -141,7 +141,7 @@ impl Process {
             18 => ok(self.pid),
             19 => ok(u64::MAX),
             DWRITE_CREATE_FACTORY => self.dwrite_create_factory(a),
-            n if (crate::vk::VK_BASE..crate::vk::VK_BASE + 0x100).contains(&n) => self.vk_syscall(n, a, self.cur_rsp, None),
+            n if crate::vk::is_vk(n) => self.vk_syscall(n, a, self.cur_rsp, None),
             n if (crate::com::COM_BASE..UNRESOLVED_BASE).contains(&n) => self.com_call(n, a, self.cur_rsp).unwrap_or(ok(crate::com::E_NOTIMPL)),
             n if n >= UNRESOLVED_BASE => {
                 let i = (n - UNRESOLVED_BASE) as usize;

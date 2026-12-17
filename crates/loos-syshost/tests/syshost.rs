@@ -244,6 +244,24 @@ fn dxgk_full_model_fixture_registers_and_starts() {
     assert!(host.mmio_read(0xF800_0020, &mut bar));
     assert_eq!(u32::from_le_bytes(bar), 0x9E57, "guest Present consumed the DMA buffer magic");
 
+    // Context lifecycle + Render: create reports DMA size, render validates
+    // the command magic, destroy stamps its marker.
+    let ctx = host.dxgk_create_context().expect("create context");
+    assert_ne!(ctx, 0);
+    assert_eq!(host.dxgk.context_dma_size, 0x10000, "ContextInfo.DmaBufferSize round-tripped");
+    assert!(host.mmio_read(0xF800_0024, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0xC057, "CreateContext stamped BAR[9]");
+    let mut cmd = vec![0u8; 32];
+    cmd[0..4].copy_from_slice(&0xC0FF_EE02u32.to_le_bytes());
+    host.dxgk_render(&cmd).expect("render");
+    assert_eq!(host.dxgk.renders, 1);
+    assert!(host.mmio_read(0xF800_002C, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0x9E57, "Render consumed the command magic");
+    host.dxgk_destroy_context().expect("destroy context");
+    assert_eq!(host.dxgk.context_handle, 0);
+    assert!(host.mmio_read(0xF800_0028, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0xDEAD, "DestroyContext stamped BAR[10]");
+
     host.dxgk_stop_adapter().expect("stop/remove");
 }
 

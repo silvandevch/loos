@@ -25,13 +25,19 @@ pub enum SmallVals {
 
 impl SmallVals {
     pub fn new() -> Self {
-        SmallVals::Inline { buf: [Scalar::U(0); 4], len: 0 }
+        SmallVals::Inline {
+            buf: [Scalar::U(0); 4],
+            len: 0,
+        }
     }
     pub fn from_slice(s: &[Scalar]) -> Self {
         if s.len() <= 4 {
             let mut buf = [Scalar::U(0); 4];
             buf[..s.len()].copy_from_slice(s);
-            SmallVals::Inline { buf, len: s.len() as u8 }
+            SmallVals::Inline {
+                buf,
+                len: s.len() as u8,
+            }
         } else {
             SmallVals::Heap(s.to_vec())
         }
@@ -323,12 +329,12 @@ struct Instr {
     /// Predecoded at parse end: arith result kind (0 int, 1 float, 2 double;
     /// for OpLoad: 1 = result type is a pointer).
     kind: u8,
-    /// Constant operands of this instruction (operand id -> value), so the
-    /// hot get! path avoids the module consts map.
-    cvals: Vec<(u32, Val)>,
     /// Predecoded constant prefix of an access chain:
     /// (byte offset, type after prefix, final elem type, #constant indices).
     chain: Option<(usize, u32, u32, usize)>,
+    /// Predecoded branch targets (true, false) as instruction indices;
+    /// u32::MAX = unresolved (fall back to the labels map at runtime).
+    branch: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -463,8 +469,8 @@ impl Module {
                     op,
                     ops: o.to_vec(),
                     kind: 0,
-                    cvals: Vec::new(),
                     chain: None,
+                    branch: (u32::MAX, u32::MAX),
                 });
                 if op == 248 {
                     if let Some(&lab) = o.first() {
@@ -496,7 +502,9 @@ impl Module {
             match m.types.get(id) {
                 Some(Type::Struct(ms)) => {
                     let ms = ms.clone();
-                    let offs: Vec<usize> = (0..ms.len() as u32).map(|i| m.struct_member_offset(*id, i)).collect();
+                    let offs: Vec<usize> = (0..ms.len() as u32)
+                        .map(|i| m.struct_member_offset(*id, i))
+                        .collect();
                     m.offsets.insert(*id, offs);
                 }
                 Some(Type::Array { .. }) | Some(Type::RuntimeArray { .. }) => {
@@ -1139,26 +1147,30 @@ impl Module {
         }
     }
     fn store_flat(&self, ty: u32, mem: &mut Vec<u8>, off: usize, vals: &[Scalar], cur: &mut usize) {
-        match self.types.get(&ty).cloned().unwrap_or(Type::Opaque) {
-            Type::Vector { elem, count } => {
+        match self.types.get(&ty) {
+            Some(Type::Vector { elem, count }) => {
+                let (elem, count) = (*elem, *count);
                 let es = self.size_of(elem);
                 for i in 0..count {
                     self.store_flat(elem, mem, off + i as usize * es, vals, cur);
                 }
             }
-            Type::Matrix { col, count } => {
+            Some(Type::Matrix { col, count }) => {
+                let (col, count) = (*col, *count);
                 let stride = self.matrix_col_stride_ty(&Type::Matrix { col, count });
                 for i in 0..count {
                     self.store_flat(col, mem, off + i as usize * stride, vals, cur);
                 }
             }
-            Type::Array { elem, len } => {
+            Some(Type::Array { elem, len }) => {
+                let (elem, len) = (*elem, *len);
                 let stride = self.array_stride(elem, Some(ty));
                 for i in 0..len as usize {
                     self.store_flat(elem, mem, off + i * stride, vals, cur);
                 }
             }
-            Type::RuntimeArray { elem } => {
+            Some(Type::RuntimeArray { elem }) => {
+                let elem = *elem;
                 let stride = self.array_stride(elem, Some(ty));
                 let mut p = off;
                 while *cur < vals.len() && stride > 0 {
@@ -1166,7 +1178,7 @@ impl Module {
                     p += stride;
                 }
             }
-            Type::Struct(ms) => {
+            Some(Type::Struct(ms)) => {
                 for (i, mt) in ms.iter().enumerate() {
                     self.store_flat(
                         *mt,
@@ -1178,23 +1190,110 @@ impl Module {
                 }
             }
             _ => {
+                let size = self.size_of(ty).max(4);
+                if mem.len() < off + size {
+                    mem.resize(off + size, 0);
+                }
                 let v = vals.get(*cur).copied().unwrap_or(Scalar::U(0));
-                *cur += 1;
                 self.write_scalar(ty, mem, off, v);
+                *cur += 1;
             }
         }
     }
 
-    /// Reads the flattened scalars of `ty` at `off` in `mem`.
     pub fn read_at(&self, ty: u32, mem: &[u8], off: usize) -> SmallVals {
-        let mut v = SmallVals::new();
-        self.load_flat(ty, mem, off, &mut v);
-        v
+        // Fast paths for scalars and scalar vectors (the overwhelmingly common
+        // load shapes): one type lookup, then direct little-endian decodes.
+        let get = |off: usize, n: usize| -> u64 {
+            let mut v = 0u64;
+            for k in 0..n {
+                v |= u64::from(*mem.get(off + k).unwrap_or(&0)) << (8 * k);
+            }
+            v
+        };
+        let decode = |elem_ty: &Type, off: usize| -> Scalar {
+            match elem_ty {
+                Type::Float { bits: 64 } => Scalar::D(f64::from_bits(get(off, 8))),
+                Type::Float { .. } => Scalar::F(f32::from_bits(get(off, 4) as u32)),
+                Type::Int {
+                    bits: 64,
+                    signed: true,
+                } => Scalar::I(get(off, 8) as i64),
+                Type::Int { bits: 64, .. } => Scalar::U(get(off, 8)),
+                Type::Int {
+                    bits: 32,
+                    signed: true,
+                } => Scalar::I(get(off, 4) as u32 as i32 as i64),
+                Type::Int { signed: true, .. } => Scalar::I(get(off, 2) as u16 as i16 as i64),
+                _ => Scalar::U(get(off, 4)),
+            }
+        };
+        match self.types.get(&ty) {
+            Some(t @ (Type::Float { .. } | Type::Int { .. })) => {
+                SmallVals::from_slice(&[decode(t, off)])
+            }
+            Some(Type::Vector { elem, count }) => {
+                let (elem, count) = (*elem, *count);
+                match self.types.get(&elem) {
+                    Some(et @ (Type::Float { .. } | Type::Int { .. })) => {
+                        let es = self.size_of(elem);
+                        let mut v = SmallVals::new();
+                        for i in 0..count {
+                            v.push(decode(et, off + i as usize * es));
+                        }
+                        v
+                    }
+                    _ => {
+                        let mut v = SmallVals::new();
+                        self.load_flat(ty, mem, off, &mut v);
+                        v
+                    }
+                }
+            }
+            _ => {
+                let mut v = SmallVals::new();
+                self.load_flat(ty, mem, off, &mut v);
+                v
+            }
+        }
     }
     /// Writes flattened scalars of `ty` at `off` in `mem`.
     pub fn write_at(&self, ty: u32, mem: &mut Vec<u8>, off: usize, vals: &[Scalar]) {
-        let mut cur = 0;
-        self.store_flat(ty, mem, off, vals, &mut cur);
+        // Fast paths mirroring read_at (scalar / scalar-vector shapes).
+        match self.types.get(&ty) {
+            Some(Type::Float { .. } | Type::Int { .. }) => {
+                let size = self.size_of(ty).max(4);
+                if mem.len() < off + size {
+                    mem.resize(off + size, 0);
+                }
+                let v = vals.first().copied().unwrap_or(Scalar::U(0));
+                self.write_scalar(ty, mem, off, v);
+            }
+            Some(Type::Vector { elem, count }) => {
+                let (elem, count) = (*elem, *count);
+                if matches!(
+                    self.types.get(&elem),
+                    Some(Type::Float { .. } | Type::Int { .. })
+                ) {
+                    let es = self.size_of(elem);
+                    let total = self.size_of(ty).max(4);
+                    if mem.len() < off + total {
+                        mem.resize(off + total, 0);
+                    }
+                    for i in 0..count {
+                        let v = vals.get(i as usize).copied().unwrap_or(Scalar::U(0));
+                        self.write_scalar(elem, mem, off + i as usize * es, v);
+                    }
+                } else {
+                    let mut cur = 0;
+                    self.store_flat(ty, mem, off, vals, &mut cur);
+                }
+            }
+            _ => {
+                let mut cur = 0;
+                self.store_flat(ty, mem, off, vals, &mut cur);
+            }
+        }
     }
 }
 
@@ -1282,6 +1381,10 @@ pub struct SamplerParams {
     pub border: [f32; 4],
     /// Unnormalized coordinates (texel-space sampling).
     pub unnormalized: bool,
+    /// Shadow-map comparison sampling (sampler compareEnable).
+    pub compare_enable: bool,
+    /// VkCompareOp for shadow comparison.
+    pub compare_op: u32,
 }
 
 impl Default for SamplerParams {
@@ -1296,6 +1399,8 @@ impl Default for SamplerParams {
             max_lod: 0.0,
             border: [0.0, 0.0, 0.0, 0.0],
             unnormalized: false,
+            compare_enable: false,
+            compare_op: 7,
         }
     }
 }
@@ -1370,7 +1475,7 @@ pub struct Ctx {
     pub inputs: BTreeMap<u32, Vec<Scalar>>,
     /// External variable backing (uniform/push-constant/storage buffers), by variable id.
     /// Shared so compute writes are visible to the caller afterwards.
-    pub externals: BTreeMap<u32, Mem>,
+    pub externals: Rc<BTreeMap<u32, Mem>>,
     /// `gl_VertexIndex` / `gl_VertexID` value.
     pub vertex_index: u32,
     /// `gl_InstanceIndex` / `gl_InstanceID` value.
@@ -1387,6 +1492,12 @@ pub struct Ctx {
     pub num_workgroups: [u32; 3],
     /// `gl_LocalInvocationIndex` (compute).
     pub local_index: u32,
+    /// `gl_ViewIndex` (multiview).
+    pub view_index: u32,
+    /// `gl_BaseVertex`, `gl_BaseInstance`, `gl_DrawID` (shader draw parameters).
+    pub base_vertex: u32,
+    pub base_instance: u32,
+    pub draw_index: u32,
     /// `gl_FragCoord` xyzw.
     pub frag_coord: [f32; 4],
     /// `gl_FrontFacing`.
@@ -1398,9 +1509,9 @@ pub struct Ctx {
     /// `gl_InvocationID` (geometry/tessellation-control stages).
     pub invocation_id: u32,
     /// Textures by image variable id (sampled and storage images).
-    pub textures: BTreeMap<u32, Rc<Texture>>,
+    pub textures: Rc<BTreeMap<u32, Rc<Texture>>>,
     /// Sampler parameters by sampler variable id.
-    pub samplers: BTreeMap<u32, SamplerParams>,
+    pub samplers: Rc<BTreeMap<u32, SamplerParams>>,
     /// Raw backing bytes for input variables (geometry/tessellation array inputs),
     /// applied after `inputs`.
     pub input_bytes: BTreeMap<u32, Vec<u8>>,
@@ -1408,9 +1519,9 @@ pub struct Ctx {
     /// computed analytically by the rasterizer from varying gradients.
     pub derivatives: BTreeMap<u32, (Vec<f32>, Vec<f32>)>,
     /// Physical storage-buffer backing by base device address (buffer_device_address).
-    pub phys: BTreeMap<u64, Mem>,
+    pub phys: Rc<BTreeMap<u64, Mem>>,
     /// Acceleration structures by variable id (flattened world-space geometry).
-    pub accels: BTreeMap<u32, Rc<AccelData>>,
+    pub accels: Rc<BTreeMap<u32, Rc<AccelData>>>,
     /// Ray-tracing pipeline (stages + SBT records) for OpTraceRayKHR.
     pub rt: Option<Rc<RtInfo>>,
     /// gl_LaunchId / gl_LaunchSize for ray generation invocations.
@@ -1430,6 +1541,17 @@ pub struct Ctx {
     pub obj_ray_dir: [f32; 3],
     pub obj_to_world: [f32; 12],
     pub world_to_obj: [f32; 12],
+    /// Set for intersection invocations: the AABB candidate being tested, so
+    /// `OpReportIntersectionKHR` can run any-hit at report time.
+    pub isect: Option<Rc<Isect>>,
+}
+
+/// Intersection-shader context: the box candidate, its hit group's any-hit
+/// shader, and the ray payload any-hit reads and writes.
+pub struct Isect {
+    pub hit: RqHit,
+    pub anyhit: Option<Rc<Module>>,
+    pub payload: RefCell<Vec<u8>>,
 }
 
 /// The outcome of an invocation: every global variable's memory.
@@ -1440,8 +1562,8 @@ pub struct Outcome {
     /// emitted vertices; each emitted vertex is a snapshot of the output variables'
     /// memories as `(variable id, bytes)` pairs.
     pub emitted: Vec<Vec<Vec<(u32, u32, Vec<u8>)>>>,
-    /// `OpReportIntersectionKHR` value captured during this invocation, if any.
-    pub reported_t: Option<f32>,
+    /// Accepted `OpReportIntersectionKHR` calls of an intersection invocation, in order.
+    pub reports: Vec<RtReport>,
     /// `OpEmitMeshTasksEXT` launch counts captured by a task shader.
     pub mesh_launch: Option<[u32; 3]>,
     /// `OpSetMeshOutputsEXT` (vertex count, primitive count), when called.
@@ -1452,6 +1574,15 @@ pub struct Outcome {
 
 impl Outcome {
     /// Flattened scalars of type `ty` at byte `off` of variable `var`.
+    /// Clone-free variant of `read`: decodes scalars straight from the
+    /// borrowed backing bytes (hot in the rasterizer's per-invocation reads).
+    pub fn read_at_var(&self, m: &Module, var: u32, off: usize, ty: u32) -> SmallVals {
+        match self.mem.get(&var) {
+            Some(cell) => m.read_at(ty, &cell.borrow(), off),
+            None => m.read_at(ty, &[], off),
+        }
+    }
+
     pub fn read(&self, m: &Module, var: u32, off: usize, ty: u32) -> SmallVals {
         let empty: &[u8] = &[];
         let bytes = self
@@ -1467,6 +1598,15 @@ impl Outcome {
 const TEXEL_FRAME: u64 = u64::MAX - 1;
 /// Frame id marking physical storage-buffer pointers (addresses, not variables).
 const PHYS_FRAME: u64 = u64::MAX - 2;
+
+/// One accepted `OpReportIntersectionKHR` from an intersection shader: the hit
+/// distance, the user hit kind, and a snapshot of the hit-attribute variable.
+#[derive(Clone, Debug)]
+pub struct RtReport {
+    pub t: f32,
+    pub kind: u32,
+    pub attrs: Option<Vec<u8>>,
+}
 
 /// One traversal hit (candidate or committed) inside a ray query.
 #[derive(Clone, Debug)]
@@ -1486,6 +1626,9 @@ pub struct RqHit {
     pub obj_dir: [f32; 3],
     pub o2w: [f32; 12],
     pub w2o: [f32; 12],
+    /// Procedural hits: the intersection shader's hit kind and attribute bytes.
+    pub kind: u32,
+    pub attrs: Option<Vec<u8>>,
 }
 
 /// Per-variable ray-query traversal state.
@@ -1663,6 +1806,8 @@ pub fn trace_hits(
                 obj_dir: xform3(&tri.w2o, dir, true),
                 o2w: tri.o2w,
                 w2o: tri.w2o,
+                kind: 0,
+                attrs: None,
             });
             let _ = hp;
         }
@@ -1701,6 +1846,8 @@ pub fn trace_hits(
                 obj_dir: xform3(&ab.w2o, dir, true),
                 o2w: ab.o2w,
                 w2o: ab.w2o,
+                kind: 0,
+                attrs: None,
             });
         }
     }
@@ -1710,16 +1857,17 @@ pub fn trace_hits(
 
 struct Env<'a> {
     m: &'a Module,
-    globals: BTreeMap<u32, Mem>,
-    textures: BTreeMap<u32, Rc<Texture>>,
-    samplers: BTreeMap<u32, SamplerParams>,
-    deriv_src: BTreeMap<u32, (Vec<f32>, Vec<f32>)>,
-    phys: BTreeMap<u64, Mem>,
-    accels: BTreeMap<u32, Rc<AccelData>>,
+    globals: Vec<Option<Mem>>,
+    discarded: bool,
+    textures: Rc<BTreeMap<u32, Rc<Texture>>>,
+    samplers: Rc<BTreeMap<u32, SamplerParams>>,
+    deriv_src: Rc<BTreeMap<u32, (Vec<f32>, Vec<f32>)>>,
+    phys: Rc<BTreeMap<u64, Mem>>,
+    accels: Rc<BTreeMap<u32, Rc<AccelData>>>,
     rt: Option<Rc<RtInfo>>,
     template: Ctx,
     rayqueries: BTreeMap<(u64, u32), RqState>,
-    reported_t: Option<f32>,
+    reports: Vec<RtReport>,
     last_op: u32,
     mesh_launch: Option<[u32; 3]>,
     mesh_outputs: Option<(u32, u32)>,
@@ -1730,32 +1878,19 @@ struct Env<'a> {
     /// Pointer values stored into variables, keyed by (frame, variable): memory only
     /// holds bytes, so pointer identity (e.g. physical storage pointers) lives here.
     ptr_vars: BTreeMap<(u64, u32), Ptr>,
+    /// Module-wide SSA register file indexed by value id (grown on demand).
+    /// Activations record the ids they wrote and clear them on return;
+    /// global-variable pointer slots are seeded per call and never cleared.
+    regs: Vec<Option<Val>>,
     steps: u32,
     depth: u32,
     next_frame: u64,
 }
 
-/// Register file of one activation: a small linear map (SSA counts per
-/// function are small, and a Vec avoids a BTreeMap node allocation per result).
-#[derive(Default)]
-struct RegMap(Vec<(u32, Val)>);
-
-impl RegMap {
-    fn get(&self, id: &u32) -> Option<&Val> {
-        self.0.iter().find(|(k, _)| k == id).map(|(_, v)| v)
-    }
-    fn insert(&mut self, id: u32, val: Val) -> Option<Val> {
-        if let Some(e) = self.0.iter_mut().find(|(k, _)| *k == id) {
-            return Some(core::mem::replace(&mut e.1, val));
-        }
-        self.0.push((id, val));
-        None
-    }
-}
-
 struct Activation {
     frame: u64,
-    regs: RegMap,
+    /// Register ids written by this activation (cleared from Env.regs on return).
+    written: Vec<u32>,
     locals: Vec<(u32, Mem)>,
     /// Per-register screen-space derivatives (dFdx, dFdy) aligned with the value's
     /// components, for registers derived from fragment inputs by affine ops.
@@ -1765,7 +1900,7 @@ struct Activation {
 impl<'a> Env<'a> {
     fn resolve_phys(&self, addr: u64) -> Option<(Mem, usize)> {
         let mut best: Option<(u64, Mem)> = None;
-        for (base, cell) in &self.phys {
+        for (base, cell) in self.phys.iter() {
             if *base <= addr && best.as_ref().map_or(true, |(b, _)| *base > *b) {
                 best = Some((*base, cell.clone()));
             }
@@ -1779,6 +1914,14 @@ impl<'a> Env<'a> {
         }
     }
 
+    fn set_reg(&mut self, id: u32, v: Val) {
+        let i = id as usize;
+        if self.regs.len() <= i {
+            self.regs.resize(i + 1, None);
+        }
+        self.regs[i] = Some(v);
+    }
+
     fn mem_for(&mut self, acts: &[Activation], ptr: &Ptr) -> Option<Mem> {
         if ptr.frame == PHYS_FRAME {
             return self.resolve_phys(ptr.off as u64).map(|(m, _)| m);
@@ -1787,31 +1930,75 @@ impl<'a> Env<'a> {
             return self.textures.get(&ptr.var).map(|t| t.data.clone());
         }
         if ptr.frame == 0 {
-            return self.globals.get(&ptr.var).cloned();
+            return self
+                .globals
+                .get(ptr.var as usize)
+                .and_then(|o| o.as_ref())
+                .cloned();
         }
         acts.iter()
             .rev()
             .find(|a| a.frame == ptr.frame)
-            .and_then(|a| a.locals.iter().find(|(k, _)| *k == ptr.var).map(|(_, v)| v.clone()))
+            .and_then(|a| {
+                a.locals
+                    .iter()
+                    .find(|(k, _)| *k == ptr.var)
+                    .map(|(_, v)| v.clone())
+            })
     }
 }
 
 /// Runs the entry point for `model` once. `Err(())` = unsupported opcode/shape (caller falls back).
 /// `Ok(true)` = discarded (`OpKill`), `Ok(false)` = completed.
-pub fn run(m: &Module, model: u32, ctx: &Ctx) -> Result<(Outcome, bool), ()> {
+/// Reusable per-draw execution scratch: register file storage and global
+/// variable backing buffers, retained across invocations of one draw/dispatch
+/// so per-invocation setup doesn't reallocate them.
+#[derive(Default)]
+pub struct Scratch {
+    regs: Vec<Option<Val>>,
+    buffers: Vec<Option<Mem>>,
+}
+
+pub fn run(m: &Module, model: u32, ctx: Ctx) -> Result<(Outcome, bool), ()> {
+    run_inner(m, model, ctx, None)
+}
+
+/// Like `run`, but reuses `scratch` allocations across invocations.
+pub fn run_reuse(
+    m: &Module,
+    model: u32,
+    ctx: Ctx,
+    scratch: &mut Scratch,
+) -> Result<(Outcome, bool), ()> {
+    run_inner(m, model, ctx, Some(scratch))
+}
+
+fn run_inner(
+    m: &Module,
+    model: u32,
+    mut ctx: Ctx,
+    mut scratch: Option<&mut Scratch>,
+) -> Result<(Outcome, bool), ()> {
     let entry = m.entry(model).ok_or(())?;
+    let regs0 = match scratch.as_deref_mut() {
+        Some(sc) => core::mem::take(&mut sc.regs),
+        None => Vec::new(),
+    };
+    // Move (don't clone) the per-invocation maps into Env; the remaining ctx
+    // becomes the template after seeding below.
     let mut env = Env {
         m,
-        globals: BTreeMap::new(),
+        globals: Vec::new(),
+        discarded: false,
         textures: ctx.textures.clone(),
         samplers: ctx.samplers.clone(),
-        deriv_src: ctx.derivatives.clone(),
+        deriv_src: Rc::new(ctx.derivatives.clone()),
         phys: ctx.phys.clone(),
         accels: ctx.accels.clone(),
         rt: ctx.rt.clone(),
-        template: ctx.clone(),
+        template: Ctx::default(),
         rayqueries: BTreeMap::new(),
-        reported_t: None,
+        reports: Vec::new(),
         last_op: 0,
         mesh_launch: None,
         mesh_outputs: None,
@@ -1823,15 +2010,50 @@ pub fn run(m: &Module, model: u32, ctx: &Ctx) -> Result<(Outcome, bool), ()> {
         steps: 0,
         depth: 0,
         next_frame: 1,
+        regs: regs0,
     };
+    if scratch.is_some() {
+        // Reused register slots hold the previous module's values; clear this
+        // module's constant ids so stale values can't shadow its constants
+        // (ids are only unique within a module).
+        for id in m.consts.keys() {
+            if let Some(slot) = env.regs.get_mut(*id as usize) {
+                *slot = None;
+            }
+        }
+    }
+    let mut own_ids: Vec<u32> = Vec::new();
     // Initialise globals: externally supplied backing wins, then declared inputs and built-ins.
     for (&var, info) in &m.vars {
-        let mem: Mem = match ctx.externals.get(&var) {
-            Some(e) => e.clone(),
-            None => Rc::new(RefCell::new(
-                alloc::vec![0u8; m.size_of(info.pointee).max(4)],
-            )),
+        let need = m.size_of(info.pointee).max(4);
+        let (mem, from_reuse) = match ctx.externals.get(&var) {
+            Some(e) => (e.clone(), false),
+            None => {
+                let taken = match scratch.as_deref_mut() {
+                    Some(sc) => {
+                        if sc.buffers.len() <= var as usize {
+                            sc.buffers.resize(var as usize + 1, None);
+                        }
+                        sc.buffers[var as usize].take()
+                    }
+                    None => None,
+                };
+                match taken {
+                    Some(cell) => {
+                        {
+                            let mut b = cell.borrow_mut();
+                            b.clear();
+                            b.resize(need, 0);
+                        }
+                        (cell, true)
+                    }
+                    None => (Rc::new(RefCell::new(alloc::vec![0u8; need])), true),
+                }
+            }
         };
+        if from_reuse {
+            own_ids.push(var);
+        }
         {
             let mut b = mem.borrow_mut();
             if let Some(vals) = ctx.inputs.get(&var) {
@@ -1843,21 +2065,43 @@ pub fn run(m: &Module, model: u32, ctx: &Ctx) -> Result<(Outcome, bool), ()> {
                 }
                 b[..raw.len()].copy_from_slice(raw);
             }
-            fill_builtins(m, ctx, var, info.pointee, 0, &mut b);
+            fill_builtins(m, &ctx, var, info.pointee, 0, &mut b);
         }
-        env.globals.insert(var, mem);
+        if env.globals.len() <= var as usize {
+            env.globals.resize(var as usize + 1, None);
+        }
+        env.globals[var as usize] = Some(mem);
     }
+    env.template = ctx;
     let mut acts: Vec<Activation> = Vec::new();
-    let _ = exec(&mut env, &mut acts, entry.func, &[], 0)?;
-    let discarded = env.globals.remove(&0xFFFF_FFFEu32).is_some();
+    let exec_res = exec(&mut env, &mut acts, entry.func, &[], 0);
+    let discarded = env.discarded;
     if !env.cur_emit.is_empty() {
         env.emitted.push(core::mem::take(&mut env.cur_emit));
     }
+    let mut outcome_mem = BTreeMap::new();
+    for (var, slot) in env.globals.iter().enumerate() {
+        if let Some(cell) = slot {
+            outcome_mem.insert(var as u32, cell.clone());
+        }
+    }
+    if let Some(sc) = scratch.as_deref_mut() {
+        sc.regs = core::mem::take(&mut env.regs);
+        for v in own_ids {
+            if let Some(cell) = env.globals.get_mut(v as usize).and_then(|o| o.take()) {
+                if sc.buffers.len() <= v as usize {
+                    sc.buffers.resize(v as usize + 1, None);
+                }
+                sc.buffers[v as usize] = Some(cell);
+            }
+        }
+    }
+    exec_res?;
     Ok((
         Outcome {
-            mem: env.globals,
+            mem: outcome_mem,
             emitted: core::mem::take(&mut env.emitted),
-            reported_t: env.reported_t.take(),
+            reports: core::mem::take(&mut env.reports),
             mesh_launch: env.mesh_launch.take(),
             mesh_outputs: env.mesh_outputs.take(),
             mesh_payload: env.mesh_payload.take(),
@@ -1880,11 +2124,19 @@ fn mat_cols(m: &[f32; 12]) -> Vec<Scalar> {
 fn builtin_values(ctx: &Ctx, builtin: u32, ty: u32, m: &Module) -> Option<SmallVals> {
     let n = m.scalar_count(ty);
     let f = |xs: &[f32]| xs.iter().map(|v| Scalar::F(*v)).collect::<SmallVals>();
-    let u = |xs: &[u32]| xs.iter().map(|v| Scalar::U(u64::from(*v))).collect::<SmallVals>();
+    let u = |xs: &[u32]| {
+        xs.iter()
+            .map(|v| Scalar::U(u64::from(*v)))
+            .collect::<SmallVals>()
+    };
     let v = match builtin {
         42 => u(&[ctx.vertex_index]),   // VertexIndex
         5 => u(&[ctx.vertex_index]),    // VertexId
         43 => u(&[ctx.instance_index]), // InstanceIndex
+        4440 => u(&[ctx.view_index]),   // ViewIndex
+        4424 => u(&[ctx.base_vertex]),   // BaseVertex
+        4425 => u(&[ctx.base_instance]), // BaseInstance
+        4426 => u(&[ctx.draw_index]),    // DrawIndex
         6 => u(&[ctx.instance_index]),  // InstanceId
         7 => u(&[ctx.primitive_id]),    // PrimitiveId
         15 => f(&ctx.frag_coord),       // FragCoord
@@ -1955,14 +2207,14 @@ fn exec(
     env.next_frame += 1;
     let mut act = Activation {
         frame,
-        regs: RegMap::default(),
+        written: Vec::new(),
         locals: Vec::new(),
         derivs: BTreeMap::new(),
     };
     // Parameters are bound here; constants are resolved lazily from the module in `get!`.
     // Global variables are pre-seeded as frame-0 pointers so loads/stores resolve.
     for (&var, info) in env.m.vars() {
-        act.regs.insert(
+        env.set_reg(
             var,
             Val {
                 ty: info.ptr_ty,
@@ -1982,11 +2234,18 @@ fn exec(
     let mut arg_iter = args.iter();
     for &id in &fun.params {
         let a = arg_iter.next().cloned().ok_or(())?;
-        act.regs.insert(id, a);
+        env.set_reg(id, a);
+        act.written.push(id);
     }
     acts.push(act);
     let result = exec_body(env, acts, &fun);
-    acts.pop();
+    if let Some(done) = acts.pop() {
+        for id in done.written {
+            if let Some(slot) = env.regs.get_mut(id as usize) {
+                *slot = None;
+            }
+        }
+    }
     env.depth -= 1;
     result
 }
@@ -2006,11 +2265,13 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
         let o: &[u32] = &fun.instrs[pc - 1].ops;
         let ikind = fun.instrs[pc - 1].kind;
         let ichain = fun.instrs[pc - 1].chain;
-        let cv: &[(u32, Val)] = &fun.instrs[pc - 1].cvals;
         macro_rules! put {
-            ($id:expr, $val:expr) => {
-                acts.last_mut().ok_or(())?.regs.insert($id, $val)
-            };
+            ($id:expr, $val:expr) => {{
+                let id = $id;
+                let v = $val;
+                env.set_reg(id, v);
+                acts.last_mut().ok_or(())?.written.push(id);
+            }};
         }
         macro_rules! putd {
             ($id:expr, $val:expr) => {
@@ -2023,15 +2284,15 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
             };
         }
         macro_rules! get {
-            ($id:expr) => {
-                acts.last()
-                    .ok_or(())?
-                    .regs
-                    .get(&$id)
+            ($id:expr) => {{
+                acts.last().ok_or(())?;
+                env.regs
+                    .get($id as usize)
+                    .and_then(|o| o.as_ref())
                     .cloned()
                     .or_else(|| env.m.consts.get(&$id).cloned())
                     .ok_or(())
-            };
+            }};
         }
         match opcode {
             248 => {
@@ -2047,9 +2308,11 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                     let mut j = 2;
                     while j + 1 < phi.ops.len() {
                         if phi.ops[j + 1] == prev {
-                            chosen = acts
-                                .last()
-                                .and_then(|a| a.regs.get(&phi.ops[j]).cloned())
+                            chosen = env
+                                .regs
+                                .get(phi.ops[j] as usize)
+                                .and_then(|o| o.as_ref())
+                                .cloned()
                                 .or_else(|| env.m.consts.get(&phi.ops[j]).cloned());
                         }
                         j += 2;
@@ -2062,17 +2325,32 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 cur_label = lab;
             }
             249 => {
-                jump(fun, &mut pc, o[0], &mut cur_label)?;
+                let t = fun.instrs[pc - 1].branch.0;
+                if t != u32::MAX {
+                    pc = t as usize;
+                } else {
+                    jump(fun, &mut pc, o[0], &mut cur_label)?;
+                }
             }
             250 => {
                 // OpBranchConditional cond true false [weights]
                 let c = get!(o[0])?;
+                let br = fun.instrs[pc - 1].branch;
                 let t = if c.v.first().map_or(false, |s| s.truthy()) {
-                    o[1]
+                    br.0
                 } else {
-                    o[2]
+                    br.1
                 };
-                jump(fun, &mut pc, t, &mut cur_label)?;
+                if t != u32::MAX {
+                    pc = t as usize;
+                } else {
+                    let lab = if c.v.first().map_or(false, |s| s.truthy()) {
+                        o[1]
+                    } else {
+                        o[2]
+                    };
+                    jump(fun, &mut pc, lab, &mut cur_label)?;
+                }
             }
             251 => {
                 // OpSwitch selector default (literal, id)...
@@ -2088,6 +2366,126 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 }
                 jump(fun, &mut pc, target, &mut cur_label)?;
             }
+            224 | 225 => {
+                // OpControlBarrier / OpMemoryBarrier: sequential execution already
+                // orders workgroup threads (shared memory is genuinely shared, see
+                // vk_build_externals), so these are no-ops here.
+            }
+            228 => {
+                // OpAtomicStore ptr scope semantics value (no result)
+                let ptr = get!(o[0])?.ptr.ok_or(())?;
+                let val = get!(o[3])?;
+                let (cell, off) = if ptr.frame == PHYS_FRAME {
+                    env.resolve_phys(ptr.off as u64).ok_or(())?
+                } else {
+                    (env.mem_for(acts, &ptr).ok_or(())?, ptr.off)
+                };
+                let newv = val.v.first().copied().unwrap_or(Scalar::U(0));
+                env.m
+                    .write_at(ptr.elem, &mut cell.borrow_mut(), off, &[newv]);
+            }
+            227 | 229..=242 | 318 => {
+                // OpAtomicLoad/Exchange/CompareExchange/IIncrement/IDecrement/
+                // IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/Xor/FlagTestAndSet:
+                // result = previous value at ptr (sequential semantics).
+                let ptr = get!(o[2])?.ptr.ok_or(())?;
+                let (cell, off) = if ptr.frame == PHYS_FRAME {
+                    env.resolve_phys(ptr.off as u64).ok_or(())?
+                } else {
+                    (env.mem_for(acts, &ptr).ok_or(())?, ptr.off)
+                };
+                let old = {
+                    let b = cell.borrow();
+                    env.m
+                        .read_at(ptr.elem, &b, off)
+                        .first()
+                        .copied()
+                        .unwrap_or(Scalar::U(0))
+                };
+                let operand = |i: usize| -> Scalar {
+                    env.regs
+                        .get(o[i] as usize)
+                        .and_then(|x| x.as_ref())
+                        .and_then(|v| v.v.first().copied())
+                        .or_else(|| env.m.consts.get(&o[i]).and_then(|v| v.v.first().copied()))
+                        .unwrap_or(Scalar::U(0))
+                };
+                let newv = match opcode {
+                    227 => old,
+                    229 => operand(5),
+                    230 | 231 => {
+                        if old.u() == operand(6).u() {
+                            operand(7)
+                        } else {
+                            old
+                        }
+                    }
+                    232 => match old {
+                        Scalar::I(x) => Scalar::I(x.wrapping_add(1)),
+                        Scalar::F(x) => Scalar::F(x + 1.0),
+                        _ => Scalar::U(old.u().wrapping_add(1)),
+                    },
+                    233 => match old {
+                        Scalar::I(x) => Scalar::I(x.wrapping_sub(1)),
+                        Scalar::F(x) => Scalar::F(x - 1.0),
+                        _ => Scalar::U(old.u().wrapping_sub(1)),
+                    },
+                    318 => Scalar::U(1),
+                    _ => {
+                        let v = operand(5);
+                        match old {
+                            Scalar::I(x) => Scalar::I(match opcode {
+                                234 => x.wrapping_add(v.i()),
+                                235 => x.wrapping_sub(v.i()),
+                                236 => x.min(v.i()),
+                                238 => x.max(v.i()),
+                                240 => x & v.i(),
+                                241 => x | v.i(),
+                                _ => x ^ v.i(),
+                            }),
+                            Scalar::F(x) => Scalar::F(match opcode {
+                                234 => x + v.f(),
+                                235 => x - v.f(),
+                                _ => x,
+                            }),
+                            _ => Scalar::U(match opcode {
+                                234 => old.u().wrapping_add(v.u()),
+                                235 => old.u().wrapping_sub(v.u()),
+                                236 => (old.u() as i64).min(v.u() as i64) as u64,
+                                237 => old.u().min(v.u()),
+                                238 => (old.u() as i64).max(v.u() as i64) as u64,
+                                239 => old.u().max(v.u()),
+                                240 => old.u() & v.u(),
+                                241 => old.u() | v.u(),
+                                _ => old.u() ^ v.u(),
+                            }),
+                        }
+                    }
+                };
+                if opcode != 227 {
+                    env.m
+                        .write_at(ptr.elem, &mut cell.borrow_mut(), off, &[newv]);
+                }
+                put!(
+                    o[1],
+                    Val {
+                        ty: o[0],
+                        v: SmallVals::from_slice(&[old]),
+                        ptr: None
+                    }
+                );
+            }
+            319 => {
+                // OpAtomicFlagClear ptr scope semantics: store 0, no result.
+                let ptr = get!(o[0])?.ptr.ok_or(())?;
+                let (cell, off) = if ptr.frame == PHYS_FRAME {
+                    env.resolve_phys(ptr.off as u64).ok_or(())?
+                } else {
+                    (env.mem_for(acts, &ptr).ok_or(())?, ptr.off)
+                };
+                env.m
+                    .write_at(ptr.elem, &mut cell.borrow_mut(), off, &[Scalar::U(0)]);
+            }
             253 => return Ok(None),
             254 => {
                 let v = get!(o[0])?;
@@ -2100,11 +2498,29 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 // a global-var side channel: variable 0xFFFF_FFFE frame 0 - created lazily below.
                 let frame = acts.last().ok_or(())?.frame;
                 let _ = frame;
-                if !env.globals.contains_key(&0xFFFF_FFFEu32) {
-                    env.globals
-                        .insert(0xFFFF_FFFE, Rc::new(RefCell::new(alloc::vec![1u8])));
-                }
+                env.discarded = true;
                 return Ok(None);
+            }
+            4416 => {
+                // OpTerminateInvocation: same observable effect as OpKill.
+                env.discarded = true;
+                return Ok(None);
+            }
+            5380 => {
+                // OpDemoteToHelperInvocation: the fragment's outputs are dropped,
+                // but it keeps executing (derivatives stay defined).
+                env.discarded = true;
+            }
+            5381 => {
+                // OpIsHelperInvocationEXT type id
+                put!(
+                    o[1],
+                    Val {
+                        ty: o[0],
+                        v: SmallVals::from_slice(&[Scalar::U(env.discarded as u64)]),
+                        ptr: None
+                    }
+                );
             }
             255 => return Err(()),
             246 | 247 | 54 | 55 | 56 | 8 | 3 | 5 | 6 | 10 | 17 | 14 | 0 => {}
@@ -2148,7 +2564,7 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 // OpLoad result-type result-id pointer [memory access]
                 let p = get!(o[2])?;
                 let ptr = p.ptr.ok_or(())?;
-                if matches!(env.m.types.get(&o[0]), Some(Type::Pointer { .. })) {
+                if ikind == 1 {
                     if let Some(inner) = env.ptr_vars.get(&(ptr.frame, ptr.var)).copied() {
                         put!(
                             o[1],
@@ -2336,7 +2752,12 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                     ptr.off = (ptr.off as i64 + e * env.m.size_of(cur_ty) as i64).max(0) as usize;
                     start = 4;
                 }
-                let _ = ichain;
+                if let Some((coff, cty, ety, nc)) = ichain {
+                    ptr.off += coff;
+                    cur_ty = cty;
+                    elem_ty = ety;
+                    start += nc;
+                }
                 for idx_i in start..o.len() {
                     let idx = get!(o[idx_i])?.v.first().map_or(0, |s| s.i());
                     let (noff, nty) = offset_index(env.m, cur_ty, idx, ptr.off).ok_or(())?;
@@ -2770,7 +3191,7 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 let mut snap: Vec<(u32, u32, Vec<u8>)> = Vec::new();
                 for (&var, info) in env.m.vars() {
                     if info.storage == 3 {
-                        if let Some(mem) = env.globals.get(&var) {
+                        if let Some(Some(mem)) = env.globals.get(var as usize) {
                             let bytes = mem.borrow().clone();
                             if env.m.array_elem(info.pointee).is_some() {
                                 let idx = env.last_arr_idx.get(&var).copied().unwrap_or(0);
@@ -3154,10 +3575,7 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
             }
             4448 | 5335 => {
                 // OpIgnoreIntersectionKHR/NV: drop this candidate (any-hit) by discarding.
-                if !env.globals.contains_key(&0xFFFF_FFFEu32) {
-                    env.globals
-                        .insert(0xFFFF_FFFE, Rc::new(RefCell::new(alloc::vec![1u8])));
-                }
+                env.discarded = true;
                 return Ok(None);
             }
             4449 | 5336 => {
@@ -3165,14 +3583,59 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
                 return Ok(None);
             }
             5334 => {
-                // OpReportIntersectionKHR hitT -> bool
+                // OpReportIntersectionKHR hitT hitKind -> bool. Accepted when inside
+                // [tmin, tmax] (tmax shrinks to each accepted report) and, for a
+                // non-opaque box, not ignored by any-hit, which runs right here
+                // with the snapshotted hit-attribute variable.
                 let t = get!(o[2])?.v.first().map_or(0.0, |s| s.f());
-                env.reported_t = Some(t);
+                let kind = get!(o[3])?.v.first().map_or(0, |s| s.u() as u32);
+                let tmax = env
+                    .reports
+                    .iter()
+                    .fold(env.template.ray_tmax, |m, r| m.min(r.t));
+                let mut accept = t >= env.template.ray_tmin && t <= tmax;
+                if accept {
+                    let attrs = payload_var(env.m, 5339).and_then(|hv| {
+                        env.globals
+                            .get(hv as usize)
+                            .and_then(|g| g.as_ref())
+                            .map(|mem| mem.borrow().clone())
+                    });
+                    if let Some(is) = env.template.isect.clone() {
+                        if let (false, Some(amod)) = (is.hit.opaque, &is.anyhit) {
+                            let cand = RqHit {
+                                t,
+                                kind,
+                                attrs: attrs.clone(),
+                                ..is.hit.clone()
+                            };
+                            let mut payload = is.payload.borrow().clone();
+                            let tpl = &env.template;
+                            let (ignored, _) = run_rt_stage(
+                                env,
+                                amod,
+                                5315,
+                                Some(&cand),
+                                tpl.ray_origin,
+                                tpl.ray_dir,
+                                tpl.ray_tmin,
+                                tmax,
+                                tpl.incoming_flags,
+                                &mut payload,
+                            )?;
+                            *is.payload.borrow_mut() = payload;
+                            accept = !ignored;
+                        }
+                    }
+                    if accept {
+                        env.reports.push(RtReport { t, kind, attrs });
+                    }
+                }
                 put!(
                     o[1],
                     Val {
                         ty: o[0],
-                        v: SmallVals::from_slice(&[Scalar::U(1)]),
+                        v: SmallVals::from_slice(&[Scalar::U(accept as u64)]),
                         ptr: None
                     }
                 );
@@ -3305,7 +3768,7 @@ fn exec_body(env: &mut Env, acts: &mut Vec<Activation>, fun: &Function) -> Resul
             }
             109..=205 => {
                 let v = arith(env, acts, opcode, o, ikind)?;
-                let d = propagate_deriv(env.m, acts, opcode, o, &v);
+                let d = propagate_deriv(env.m, &env.regs, acts, opcode, o, &v);
                 put!(o[1], v);
                 if let Some(d) = d {
                     putd!(o[1], d);
@@ -3789,8 +4252,9 @@ fn sample_texture(
         v = fv * 0.5 + 0.5;
         layer = face;
         w3 = 0.0;
-    } else if tex.dim == 2 && tex.layers > 1 {
+    } else if tex.dim == 1 && tex.layers > 1 {
         layer = floor_f(coord[2]).max(0.0) as u32;
+        w3 = 0.0;
     } else if tex.dim == 0 {
         layer = floor_f(coord[1]).max(0.0) as u32;
         v = 0.0;
@@ -3823,7 +4287,7 @@ fn sample_texture(
         w3,
         spat_linear,
     );
-    if frac <= 0.0 || samp.mip_mode == 0 || samp.min < 2 {
+    if frac <= 0.0 || samp.mip_mode == 0 {
         return c_lo;
     }
     let c_hi = sample_level(
@@ -3860,8 +4324,10 @@ fn parse_img_operands(env: &Env, acts: &[Activation], ops: &[u32], start: usize)
         return out;
     }
     let getv = |id: u32| -> Option<Scalar> {
-        acts.last()
-            .and_then(|a| a.regs.get(&id).cloned())
+        env.regs
+            .get(id as usize)
+            .and_then(|o| o.as_ref())
+            .cloned()
             .or_else(|| env.m.consts.get(&id).cloned())
             .and_then(|v| v.v.into_iter().next())
     };
@@ -3957,8 +4423,10 @@ fn texel_coords(tex: &Texture, c: &[i64; 4]) -> (i64, i64, i64, u32) {
 
 fn img_op(env: &mut Env, acts: &[Activation], opcode: u32, o: &[u32]) -> Result<Option<Val>, ()> {
     let getv = |id: u32| -> Result<Val, ()> {
-        acts.last()
-            .and_then(|a| a.regs.get(&id).cloned())
+        env.regs
+            .get(id as usize)
+            .and_then(|o| o.as_ref())
+            .cloned()
             .or_else(|| env.m.consts.get(&id).cloned())
             .ok_or(())
     };
@@ -4009,7 +4477,7 @@ fn img_op(env: &mut Env, acts: &[Activation], opcode: u32, o: &[u32]) -> Result<
                 ty: o[0],
                 v: SmallVals::from_slice(&[
                     Scalar::U(u64::from(img_var_of(&im))),
-                    Scalar::U(u64::from(img_var_of(&sa)))
+                    Scalar::U(u64::from(img_var_of(&sa))),
                 ]),
                 ptr: None,
             }))
@@ -4077,6 +4545,21 @@ fn img_op(env: &mut Env, acts: &[Activation], opcode: u32, o: &[u32]) -> Result<
             };
             if result_kind == 0 || result_kind == 1 {
                 let mut col = sample_texture(env, &tex, &samp, coord, lod, operands.bias);
+                if samp.compare_enable {
+                    // Shadow sampling: coord.z is the reference depth;
+                    // result = compareOp(ref, sampled depth) ? 1 : 0.
+                    let pass = match samp.compare_op {
+                        0 => false,
+                        1 => coord[2] < col[0],
+                        2 => coord[2] == col[0],
+                        3 => coord[2] <= col[0],
+                        4 => coord[2] > col[0],
+                        5 => coord[2] != col[0],
+                        6 => coord[2] >= col[0],
+                        _ => true,
+                    };
+                    col = [if pass { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+                }
                 if matches!(opcode, 89 | 90 | 93 | 94 | 307 | 308 | 311 | 312) {
                     col = [col[0], 0.0, 0.0, 0.0];
                 }
@@ -4096,7 +4579,7 @@ fn img_op(env: &mut Env, acts: &[Activation], opcode: u32, o: &[u32]) -> Result<
                     uu *= tw as f32;
                     vv *= th as f32;
                 }
-                let layer = if tex.dim == 2 && tex.layers > 1 {
+                let layer = if tex.dim == 1 && tex.layers > 1 {
                     floor_f(coord[2]).max(0.0) as u32
                 } else {
                     0
@@ -4152,20 +4635,27 @@ fn img_op(env: &mut Env, acts: &[Activation], opcode: u32, o: &[u32]) -> Result<
             };
             let samp = env.samplers.get(&samp_id).cloned().unwrap_or_default();
             let coord = val_f(&getv(o[3])?);
-            let comp = *o.get(4).unwrap_or(&0) as usize;
+            // Component is an id of an integer scalar constant, not a literal.
+            let comp = o
+                .get(4)
+                .and_then(|id| getv(*id).ok())
+                .and_then(|v| v.v.first().copied())
+                .map_or(0, |s| s.u() as usize);
             let lv = tex.levels[0];
             let (tw, th) = (lv.w.max(1) as i64, lv.h.max(1) as i64);
             let (ci, cj) = (
                 floor_f(coord[0] * tw as f32) as i64,
                 floor_f(coord[1] * th as f32) as i64,
             );
-            let layer = if tex.dim == 2 && tex.layers > 1 {
+            let layer = if tex.dim == 1 && tex.layers > 1 {
                 floor_f(coord[2]).max(0.0) as u32
             } else {
                 0
             };
             let mut vals = [Scalar::F(0.0); 4];
-            for (k, (dx, dy)) in [(-1i64, 1i64), (1, 1), (1, -1), (-1, -1)]
+            // Vulkan gather order from the floor() base texel:
+            // (i,j+1), (i+1,j+1), (i+1,j), (i,j) -> x,y,z,w.
+            for (k, (dx, dy)) in [(0i64, 1i64), (1, 1), (1, 0), (0, 0)]
                 .into_iter()
                 .enumerate()
             {
@@ -4292,7 +4782,11 @@ fn dims_result(env: &Env, ty: u32, tex: &Texture, lv: Level) -> Result<Option<Va
     for i in 0..n.max(1) {
         v.push(Scalar::U(u64::from(*all.get(i).unwrap_or(&1))));
     }
-    Ok(Some(Val { ty, v: v.into(), ptr: None }))
+    Ok(Some(Val {
+        ty,
+        v: v.into(),
+        ptr: None,
+    }))
 }
 
 fn jump(fun: &Function, pc: &mut usize, label: u32, cur: &mut u32) -> Result<(), ()> {
@@ -4330,15 +4824,27 @@ fn enrich_function(m: &Module, fun: &mut Function) {
     for ins in fun.instrs.iter_mut() {
         let ty0 = ins.ops.first().copied().unwrap_or(0);
         ins.kind = if ins.op == 61 {
-            if matches!(m.types.get(&ty0), Some(Type::Pointer { .. })) { 1 } else { 0 }
+            if matches!(m.types.get(&ty0), Some(Type::Pointer { .. })) {
+                1
+            } else {
+                0
+            }
         } else {
             result_kind(m, ty0)
         };
-        ins.cvals = ins
-            .ops
-            .iter()
-            .filter_map(|id| m.consts.get(id).map(|v| (*id, v.clone())))
-            .collect();
+        if ins.op == 249 && ins.ops.len() >= 1 {
+            if let Some(&at) = fun.labels.get(&ins.ops[0]) {
+                ins.branch.0 = at as u32;
+            }
+        }
+        if ins.op == 250 && ins.ops.len() >= 3 {
+            if let Some(&at) = fun.labels.get(&ins.ops[1]) {
+                ins.branch.0 = at as u32;
+            }
+            if let Some(&at) = fun.labels.get(&ins.ops[2]) {
+                ins.branch.1 = at as u32;
+            }
+        }
         if matches!(ins.op, 65 | 66 | 67 | 70) && ins.ops.len() >= 3 {
             let res_ty = ins.ops[0];
             let base_id = ins.ops[2];
@@ -4348,9 +4854,13 @@ fn enrich_function(m: &Module, fun: &mut Function) {
                 let mut off = 0usize;
                 let mut n = 0usize;
                 for pos in start..ins.ops.len() {
-                    let Some(cv) = m.consts.get(&ins.ops[pos]) else { break };
+                    let Some(cv) = m.consts.get(&ins.ops[pos]) else {
+                        break;
+                    };
                     let Some(s0) = cv.v.first() else { break };
-                    let Some((noff, nty)) = offset_index(m, cur_ty, s0.i(), off) else { break };
+                    let Some((noff, nty)) = offset_index(m, cur_ty, s0.i(), off) else {
+                        break;
+                    };
                     off = noff;
                     cur_ty = nty;
                     n += 1;
@@ -4437,8 +4947,10 @@ fn ext_inst(env: &Env, acts: &[Activation], o: &[u32]) -> Result<Val, ()> {
     // o: result type, result id, set id, instruction, operands...
     let inst = o[3];
     let getv = |id: &u32| {
-        acts.last()
-            .and_then(|act| act.regs.get(id).cloned())
+        env.regs
+            .get(*id as usize)
+            .and_then(|o| o.as_ref())
+            .cloned()
             .or_else(|| env.m.consts.get(id).cloned())
     };
     let a = getv(&o[4]).ok_or(())?;
@@ -4877,6 +5389,7 @@ fn atan2_f(y: f32, x: f32) -> f32 {
 /// operands' derivatives using the usual dual-number rules per component.
 fn propagate_deriv(
     m: &Module,
+    regs: &[Option<Val>],
     acts: &[Activation],
     op: u32,
     o: &[u32],
@@ -4885,8 +5398,8 @@ fn propagate_deriv(
     let act = acts.last()?;
     let getd = |id: u32| -> Option<(Vec<f32>, Vec<f32>)> { act.derivs.get(&id).cloned() };
     let getv = |id: u32| -> Option<Val> {
-        act.regs
-            .get(&id)
+        regs.get(id as usize)
+            .and_then(|o| o.as_ref())
             .cloned()
             .or_else(|| m.consts.get(&id).cloned())
     };
@@ -5024,6 +5537,7 @@ fn ptr_mem_off(env: &Env, acts: &[Activation], ptr: &Ptr) -> Option<(Mem, usize)
     let mut env2 = Env {
         m: env.m,
         globals: env.globals.clone(),
+        discarded: false,
         textures: env.textures.clone(),
         samplers: env.samplers.clone(),
         deriv_src: env.deriv_src.clone(),
@@ -5036,7 +5550,7 @@ fn ptr_mem_off(env: &Env, acts: &[Activation], ptr: &Ptr) -> Option<(Mem, usize)
         rt: env.rt.clone(),
         template: env.template.clone(),
         rayqueries: BTreeMap::new(),
-        reported_t: None,
+        reports: Vec::new(),
         last_op: 0,
         mesh_launch: None,
         mesh_outputs: None,
@@ -5044,6 +5558,7 @@ fn ptr_mem_off(env: &Env, acts: &[Activation], ptr: &Ptr) -> Option<(Mem, usize)
         steps: 0,
         depth: 0,
         next_frame: 1,
+        regs: Vec::new(),
     };
     let mem = env2.mem_for(acts, ptr)?;
     Some((mem, ptr.off))
@@ -5087,7 +5602,53 @@ fn run_rt_stage(
     tmax: f32,
     flags: u32,
     payload: &mut Vec<u8>,
-) -> Result<bool, ()> {
+) -> Result<(bool, Vec<RtReport>), ()> {
+    run_stage(
+        env, module, model, hit, origin, dir, tmin, tmax, flags, payload, None,
+    )
+}
+
+/// Runs an intersection shader on box candidate `hit`; returns its accepted reports.
+fn run_isect_stage(
+    env: &Env,
+    module: &Module,
+    hit: &RqHit,
+    isect: Rc<Isect>,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    tmin: f32,
+    tmax: f32,
+    flags: u32,
+) -> Result<(bool, Vec<RtReport>), ()> {
+    let mut no_payload = Vec::new();
+    run_stage(
+        env,
+        module,
+        5314,
+        Some(hit),
+        origin,
+        dir,
+        tmin,
+        tmax,
+        flags,
+        &mut no_payload,
+        Some(isect),
+    )
+}
+
+fn run_stage(
+    env: &Env,
+    module: &Module,
+    model: u32,
+    hit: Option<&RqHit>,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    tmin: f32,
+    tmax: f32,
+    flags: u32,
+    payload: &mut Vec<u8>,
+    isect: Option<Rc<Isect>>,
+) -> Result<(bool, Vec<RtReport>), ()> {
     let mut sctx = env.template.clone();
     sctx.inputs.clear();
     sctx.input_bytes.clear();
@@ -5097,8 +5658,13 @@ fn run_rt_stage(
     if let Some(h) = hit {
         if let Some(hv) = payload_var(module, 5339) {
             let mut b = Vec::new();
-            b.extend_from_slice(&h.bary[0].to_le_bytes());
-            b.extend_from_slice(&h.bary[1].to_le_bytes());
+            match &h.attrs {
+                Some(a) => b.extend_from_slice(a),
+                None => {
+                    b.extend_from_slice(&h.bary[0].to_le_bytes());
+                    b.extend_from_slice(&h.bary[1].to_le_bytes());
+                }
+            }
             b.resize(
                 module
                     .size_of(module.vars().get(&hv).map_or(0, |i| i.pointee))
@@ -5110,7 +5676,7 @@ fn run_rt_stage(
         sctx.instance_custom = h.custom;
         sctx.hit_t = h.t;
         sctx.hit_kind = if h.aabb {
-            0xfc
+            h.kind
         } else if h.front {
             0xfe
         } else {
@@ -5125,15 +5691,28 @@ fn run_rt_stage(
     sctx.ray_origin = origin;
     sctx.ray_dir = dir;
     sctx.ray_tmin = tmin;
-    sctx.ray_tmax = tmax;
+    // In any-hit/closest-hit, gl_RayTmaxEXT is the hit distance.
+    sctx.ray_tmax = match (model, hit) {
+        (5315 | 5316, Some(h)) => h.t,
+        _ => tmax,
+    };
     sctx.incoming_flags = flags;
-    let (outcome, discarded) = run(module, model, &sctx)?;
+    sctx.isect = isect;
+    // run() moves the maps out of its ctx; refill from this Env (whose maps
+    // came from the original ctx) for the nested stage run.
+    sctx.textures = env.textures.clone();
+    sctx.samplers = env.samplers.clone();
+    sctx.phys = env.phys.clone();
+    sctx.accels = env.accels.clone();
+    sctx.rt = env.rt.clone();
+    sctx.derivatives = (*env.deriv_src).clone();
+    let (outcome, discarded) = run(module, model, sctx)?;
     if let Some(pv) = payload_var(module, 5342) {
         if let Some(mem) = outcome.mem.get(&pv) {
             *payload = mem.borrow().clone();
         }
     }
-    Ok(discarded)
+    Ok((discarded, outcome.reports))
 }
 
 fn trace_ray_exec(
@@ -5162,56 +5741,87 @@ fn trace_ray_exec(
             alloc::vec![0u8; psz]
         }
     };
+    // Hits arrive sorted by entry distance. Triangles are candidates as-is;
+    // an AABB yields the hits its intersection shader reports (none without
+    // one). Non-opaque candidates go through any-hit; the closest survivor
+    // wins. A box entered beyond the current closest hit cannot hold a nearer
+    // one, which bounds the walk.
     let mut closest: Option<RqHit> = None;
     let mut closest_group: Option<RtHitGroup> = None;
     for hit in hits.iter_mut() {
+        if closest.as_ref().is_some_and(|c| hit.t > c.t) {
+            break;
+        }
         let Some(&(_kind, gidx)) = rt.hit_sbt.get(hit.sbt as usize) else {
             continue;
         };
         let Some(group) = rt.hits.get(gidx as usize).cloned() else {
             continue;
         };
-        if hit.aabb {
-            if let Some(imod) = &group.intersection {
-                let mut p2 = payload.clone();
-                let _ = run_rt_stage(
-                    env,
-                    imod,
-                    5314,
-                    Some(hit),
-                    origin,
-                    dir,
-                    tmin,
-                    tmax,
-                    flags,
-                    &mut p2,
-                );
-                // Intersection shaders report via a thread-local side channel in Outcome;
-                // run_rt_stage discards it, so procedural hits fall through as-is here.
+        let cands: Vec<RqHit> = if hit.aabb {
+            let Some(imod) = &group.intersection else {
+                continue;
+            };
+            let limit = closest.as_ref().map_or(tmax, |c| c.t);
+            let isect = Rc::new(Isect {
+                hit: hit.clone(),
+                anyhit: group.anyhit.clone(),
+                payload: RefCell::new(payload.clone()),
+            });
+            let (_, reports) = run_isect_stage(
+                env,
+                imod,
+                hit,
+                isect.clone(),
+                origin,
+                dir,
+                tmin,
+                limit,
+                flags,
+            )?;
+            payload = isect.payload.take();
+            reports
+                .into_iter()
+                .map(|r| RqHit {
+                    t: r.t,
+                    kind: r.kind,
+                    attrs: r.attrs,
+                    ..hit.clone()
+                })
+                .collect()
+        } else {
+            alloc::vec![hit.clone()]
+        };
+        for cand in cands {
+            if closest.as_ref().is_some_and(|c| cand.t >= c.t) {
+                continue;
             }
-        }
-        if !hit.opaque {
-            if let Some(amod) = &group.anyhit {
-                let discarded = run_rt_stage(
-                    env,
-                    amod,
-                    5315,
-                    Some(hit),
-                    origin,
-                    dir,
-                    tmin,
-                    tmax,
-                    flags,
-                    &mut payload,
-                )?;
-                if discarded {
-                    continue;
+            // Procedural candidates already passed any-hit at report time.
+            if !cand.opaque && !cand.aabb {
+                if let Some(amod) = &group.anyhit {
+                    let (discarded, _) = run_rt_stage(
+                        env,
+                        amod,
+                        5315,
+                        Some(&cand),
+                        origin,
+                        dir,
+                        tmin,
+                        tmax,
+                        flags,
+                        &mut payload,
+                    )?;
+                    if discarded {
+                        continue;
+                    }
                 }
             }
+            closest = Some(cand);
+            closest_group = Some(group.clone());
         }
-        closest = Some(hit.clone());
-        closest_group = Some(group);
-        break;
+        if closest.is_some() && flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT != 0 {
+            break;
+        }
     }
     if let (Some(hit), Some(group)) = (closest, closest_group) {
         if flags & RAY_FLAG_SKIP_CLOSEST_HIT != 0 {
@@ -5264,8 +5874,9 @@ fn arith(env: &mut Env, acts: &[Activation], op: u32, o: &[u32], kind: u8) -> Re
     let m = env.m;
     let act = acts.last().ok_or(())?;
     let get = |i: usize| -> Result<Val, ()> {
-        act.regs
-            .get(&o[i])
+        env.regs
+            .get(o[i] as usize)
+            .and_then(|o2| o2.as_ref())
             .cloned()
             .or_else(|| env.m.consts.get(&o[i]).cloned())
             .ok_or(())
@@ -5280,11 +5891,8 @@ fn arith(env: &mut Env, acts: &[Activation], op: u32, o: &[u32], kind: u8) -> Re
             .unwrap_or(Scalar::U(0))
     };
     let mut out = SmallVals::new();
-    let _ = kind;
-    let is_float_result = matches!(m.types.get(&o[0]), Some(Type::Float { .. }))
-        || matches!(m.types.get(&o[0]), Some(Type::Vector { elem, .. }) if matches!(m.types.get(elem), Some(Type::Float { .. })));
-    let is_double = matches!(m.types.get(&o[0]), Some(Type::Float { bits: 64 }))
-        || matches!(m.types.get(&o[0]), Some(Type::Vector { elem, .. }) if matches!(m.types.get(elem), Some(Type::Float { bits: 64 })));
+    let is_float_result = kind != 0;
+    let is_double = kind == 2;
     let fscalar = |s: Scalar| -> Scalar {
         if is_double {
             Scalar::D(s.f() as f64)
@@ -5633,7 +6241,7 @@ fn arith(env: &mut Env, acts: &[Activation], op: u32, o: &[u32], kind: u8) -> Re
                 .map_or(0, |s| s.i() as u32);
             let cnt = o
                 .get(5)
-                .and_then(|id| act.regs.get(id))
+                .and_then(|id| env.regs.get(*id as usize).and_then(|o| o.as_ref()))
                 .and_then(|v| v.v.first())
                 .map_or(0, |s| s.i() as u32);
             let mask = if cnt >= 64 {

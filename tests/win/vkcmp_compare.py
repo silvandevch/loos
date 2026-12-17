@@ -2,7 +2,7 @@
 """Compare normalized VKTEST lines from the Linux oracle (real libvulkan +
 lavapipe) and the LoOS VM (loos-winrt vulkan-1.dll). One line per test number.
 
-Required set: 01-22, 25 and 26-45 must match exactly. Tests 23 (cooperative matrix:
+Required set: 01-22, 25 and 26-80 must match exactly. Tests 23 (cooperative matrix:
 lavapipe reports no FP32 KHR cooperative-matrix shape and rejects the pipeline)
 and 24 (mesh shaders: lavapipe faults executing the mesh pipeline) are bonus:
 reported, but excluded from the pass criterion because the oracle itself
@@ -13,7 +13,7 @@ usage: vkcmp_compare.py oracle.txt loos.txt   (exit 0 iff all required match)
 import re
 import sys
 
-REQUIRED = list(range(1, 23)) + [25] + list(range(26, 46))
+REQUIRED = list(range(1, 23)) + [25] + list(range(26, 111))
 BONUS = [23, 24]
 
 

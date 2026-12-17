@@ -19,7 +19,8 @@
 //  Controls
 //    mouse        look (click to capture), LMB fire gun, RMB place block
 //    W A S D      move            space  jump / swim up / fly up
-//    shift        fly down        F      toggle fly
+//    shift        fly down/sprint F      toggle fly
+//    G/C/L/N/T    grenade/rainbow/low-g/time-skip/flashlight
 //    1 .. 9       pick block      K / J  fire / place (keyboard fallback)
 //    E            crafting panel (1..6 craft while open)
 //    Q            eat an apple    M      toggle Creative / Survival
@@ -159,6 +160,7 @@ extern "system" {
     fn glColor3f(r: f32, g: f32, b: f32);
     fn glColor4f(r: f32, g: f32, b: f32, a: f32);
     fn glLineWidth(width: f32);
+    fn glPointSize(size: f32);
     fn glCullFace(mode: u32);
     fn glFrontFace(mode: u32);
     fn glBlendFunc(sf: u32, df: u32);
@@ -272,6 +274,9 @@ uniform float u_radius;
 uniform vec3 u_base;
 uniform vec3 u_eye;
 uniform vec3 u_sun;
+uniform float u_light;
+uniform float u_flash;
+uniform vec3 u_fwd;
 attribute vec3 a_pos;
 attribute vec3 a_norm;
 varying vec4 v_col;
@@ -282,8 +287,14 @@ void main() {
     vec3 hv = normalize(u_sun + toEye);
     float d = clamp((dot(a_norm, u_sun) + 0.2) / 1.2, 0.0, 1.0);
     float diff = 0.32 + 0.70 * d * sqrt(d);
+    float shade = 0.10 + (diff - 0.10) * u_light;
     float s = clamp(dot(a_norm, hv), 0.0, 1.0);
-    vec3 col = u_base * diff + vec3(1.0, 0.98, 0.92) * pow(s, 14.0) * 0.45;
+    vec3 col = u_base * shade + vec3(1.0, 0.98, 0.92) * pow(s, 14.0) * 0.45 * u_light;
+    vec3 dv = wp - u_eye;
+    float dist = length(dv);
+    float cone = smoothstep(0.86, 0.97, dot(normalize(dv), u_fwd));
+    float atten = clamp(1.0 - dist / 16.0, 0.0, 1.0);
+    col += u_base * (cone * atten * u_flash * 0.55);
     v_col = vec4(col, 1.0);
     vec4 ev = gl_ModelViewMatrix * vec4(wp, 1.0);
     v_depth = -ev.z;
@@ -315,16 +326,20 @@ const WATER: u8 = 9;
 const PLANKS: u8 = 10;
 const TORCH: u8 = 11;
 const TNTB: u8 = 12;
+const COALB: u8 = 13;
+const GOLDB: u8 = 14;
 const TNT: usize = 12;
-const APPLE: usize = 13;
-const STICK: usize = 14;
-const BULLET: usize = 15;
-const GRENADE: usize = 16;
-const NTHING: usize = 17;
+const COAL: usize = 13;
+const GOLD: usize = 14;
+const APPLE: usize = 15;
+const STICK: usize = 16;
+const BULLET: usize = 17;
+const GRENADE: usize = 18;
+const NTHING: usize = 19;
 const HOTBAR_N: usize = 9;
 const HOTBAR: [usize; HOTBAR_N] = [GRASS as usize, DIRT as usize, STONE as usize, WOOD as usize, PLANKS as usize, BRICK as usize, SNOW as usize, TORCH as usize, TNT];
 
-const BLOCK_RGB: [[f32; 3]; 13] = [
+const BLOCK_RGB: [[f32; 3]; 15] = [
     [0.00, 0.00, 0.00],
     [0.33, 0.65, 0.25],
     [0.48, 0.32, 0.19],
@@ -338,16 +353,18 @@ const BLOCK_RGB: [[f32; 3]; 13] = [
     [0.72, 0.55, 0.32],
     [1.00, 0.72, 0.25],
     [0.85, 0.25, 0.15],
+    [0.22, 0.22, 0.25],
+    [0.95, 0.75, 0.25],
 ];
 const THING_RGB: [[f32; 3]; NTHING] = [
-    BLOCK_RGB[0], BLOCK_RGB[1], BLOCK_RGB[2], BLOCK_RGB[3], BLOCK_RGB[4], BLOCK_RGB[5], BLOCK_RGB[6], BLOCK_RGB[7], BLOCK_RGB[8], BLOCK_RGB[9], BLOCK_RGB[10], BLOCK_RGB[11], BLOCK_RGB[12],
+    BLOCK_RGB[0], BLOCK_RGB[1], BLOCK_RGB[2], BLOCK_RGB[3], BLOCK_RGB[4], BLOCK_RGB[5], BLOCK_RGB[6], BLOCK_RGB[7], BLOCK_RGB[8], BLOCK_RGB[9], BLOCK_RGB[10], BLOCK_RGB[11], BLOCK_RGB[12], BLOCK_RGB[13], BLOCK_RGB[14],
     [0.85, 0.22, 0.18],
     [0.55, 0.38, 0.20],
     [0.90, 0.70, 0.30],
     [0.25, 0.42, 0.20],
 ];
 const THING_NAME: [&str; NTHING] = [
-    "Air", "Grass", "Dirt", "Stone", "Sand", "Wood", "Leaf", "Brick", "Snow", "Water", "Planks", "Torch", "TNT", "Apple", "Stick", "Bullet", "Grenade",
+    "Air", "Grass", "Dirt", "Stone", "Sand", "Wood", "Leaf", "Brick", "Snow", "Water", "Planks", "Torch", "TNT", "Coal Ore", "Gold Ore", "Apple", "Stick", "Bullet", "Grenade",
 ];
 
 const RECIPES: [(&str, &[(usize, u32)], (usize, u32)); 7] = [
@@ -365,7 +382,7 @@ fn thing_rgb(t: usize) -> [f32; 3] {
 }
 fn block_hp_of(t: u8) -> i32 {
     match t {
-        STONE | BRICK => 3,
+        STONE | BRICK | COALB | GOLDB => 3,
         WOOD | PLANKS | DIRT => 2,
         _ => 1,
     }
@@ -436,7 +453,7 @@ fn surface_block(seed: u32, x: i32, z: i32, h: i32) -> u8 {
         GRASS
     }
 }
-fn terrain_col(h: i32, surf: u8, y: i32) -> u8 {
+fn terrain_col(seed: u32, x: i32, h: i32, surf: u8, y: i32, z: i32) -> u8 {
     if y < 0 || y >= WY {
         return AIR;
     }
@@ -450,7 +467,14 @@ fn terrain_col(h: i32, surf: u8, y: i32) -> u8 {
         return if y <= WATER_LVL { WATER } else { AIR };
     }
     if y >= h - 3 {
-        DIRT
+        return DIRT;
+    }
+    // deep stone hosts coal (→ bullets) and gold (→ score) veins
+    let r = hash3(seed, x, y, z, 0x0E57) % 1000;
+    if r < 12 {
+        COALB
+    } else if r < 17 {
+        GOLDB
     } else {
         STONE
     }
@@ -680,6 +704,12 @@ struct Game {
     tr_cr: f32,
     tr_cg: f32,
     tr_cb: f32,
+    tod: f32,
+    flash_on: bool,
+    star_dirs: Vec<[f32; 3]>,
+    loc_light: i32,
+    loc_flash: i32,
+    loc_fwd: i32,
     fps_frames: i32,
     fps_shown: i32,
     fps_clock: f32,
@@ -788,6 +818,13 @@ impl Game {
     fn new() -> Game {
         let seed = 1337u32;
         let spawn = find_spawn(seed);
+        let mut star_dirs: Vec<[f32; 3]> = Vec::new();
+        for i in 0..260 {
+            let y = rnd01(seed, i * 7 + 1, 99) * 0.92 + 0.04;
+            let th = rnd01(seed, 31, i * 13 + 5) * 6.283185307;
+            let rr = (1.0 - y * y).max(0.0).sqrt();
+            star_dirs.push([rr * th.cos(), y, rr * th.sin()]);
+        }
         let mut inv = [0u32; NTHING];
         inv[BULLET] = 12;
         inv[APPLE] = 2;
@@ -889,6 +926,12 @@ impl Game {
             tr_cr: 1.0,
             tr_cg: 0.85,
             tr_cb: 0.4,
+            tod: 0.16,
+            flash_on: true,
+            star_dirs,
+            loc_light: -1,
+            loc_flash: -1,
+            loc_fwd: -1,
             fps_frames: 0,
             fps_shown: 0,
             fps_clock: 0.0,
@@ -914,7 +957,7 @@ impl Game {
         }
         let h = column_h(self.seed, x, z);
         let surf = if y == h { surface_block(self.seed, x, z, h) } else { GRASS };
-        terrain_col(h, surf, y)
+        terrain_col(self.seed, x, h, surf, y, z)
     }
 
     fn set_block(&mut self, x: i32, y: i32, z: i32, t: u8) {
@@ -1097,6 +1140,7 @@ impl Game {
 
     fn update(&mut self, dt: f32) {
         self.time += dt;
+        self.tod = (self.tod + dt / 480.0) % 1.0;
         // particles always simulate
         for p in self.parts.iter_mut() {
             if p.life > 0.0 {
@@ -1713,6 +1757,13 @@ impl Game {
                 }
             }
             GRASS => self.spawn_item(center[0], center[1], center[2], DIRT as usize),
+            COALB => {
+                self.spawn_item(center[0], center[1], center[2], BULLET);
+                self.spawn_item(center[0], center[1], center[2], BULLET);
+            }
+            GOLDB => {
+                self.score += 25;
+            }
             WATER | AIR | TNTB => {}
             t => self.spawn_item(center[0], center[1], center[2], t as usize),
         }
@@ -1914,28 +1965,29 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn ball_color(base: [f32; 3], n: [f32; 3], hvec: [f32; 3]) -> [f32; 3] {
-    let d = n[0] * SUN_DIR[0] + n[1] * SUN_DIR[1] + n[2] * SUN_DIR[2];
+fn ball_color(base: [f32; 3], n: [f32; 3], hvec: [f32; 3], sun: [f32; 3], light: f32) -> [f32; 3] {
+    let d = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
     let t = ((d + 0.2) / 1.2).clamp(0.0, 1.0);
     let diff = 0.32 + 0.70 * t * t.sqrt();
+    let shade = 0.10 + (diff - 0.10) * light;
     let s = (n[0] * hvec[0] + n[1] * hvec[1] + n[2] * hvec[2]).max(0.0);
     let s2 = s * s;
     let s4 = s2 * s2;
-    let spec = s4 * s4 * s2 * s * 0.45;
+    let spec = s4 * s4 * s2 * s * 0.45 * light;
     [
-        (base[0] * diff + spec).min(1.0),
-        (base[1] * diff + spec * 0.98).min(1.0),
-        (base[2] * diff + spec * 0.92).min(1.0),
+        (base[0] * shade + spec).min(1.0),
+        (base[1] * shade + spec * 0.98).min(1.0),
+        (base[2] * shade + spec * 0.92).min(1.0),
     ]
 }
 
-fn draw_sphere(tpl: &[[f32; 6]], c: [f32; 3], radius: f32, base: [f32; 3], eye: [f32; 3]) {
+fn draw_sphere(tpl: &[[f32; 6]], c: [f32; 3], radius: f32, base: [f32; 3], eye: [f32; 3], sun: [f32; 3], light: f32) {
     let to_eye = normalize3([eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]]);
-    let hvec = normalize3([SUN_DIR[0] + to_eye[0], SUN_DIR[1] + to_eye[1], SUN_DIR[2] + to_eye[2]]);
+    let hvec = normalize3([sun[0] + to_eye[0], sun[1] + to_eye[1], sun[2] + to_eye[2]]);
     unsafe {
         glBegin(GL_TRIANGLES);
         for v in tpl {
-            let col = ball_color(base, [v[3], v[4], v[5]], hvec);
+            let col = ball_color(base, [v[3], v[4], v[5]], hvec, sun, light);
             glColor3f(col[0], col[1], col[2]);
             glVertex3f(c[0] + v[0] * radius, c[1] + v[1] * radius, c[2] + v[2] * radius);
         }
@@ -1991,7 +2043,7 @@ fn fill_volume(g: &Game, ex: f32, ey: f32, ez: f32) -> Vol {
                 let mut t = match g.edits.get(&(wx, wy, wz)) {
                     Some(&e) => e,
                     None => {
-                        let mut t = terrain_col(h, surf, wy);
+                        let mut t = terrain_col(g.seed, wx, h, surf, wy, wz);
                         for &(tx, tz, base, top) in &trees {
                             if wx == tx && wz == tz && (base..=top).contains(&wy) {
                                 t = WOOD;
@@ -2027,6 +2079,39 @@ fn fill_volume(g: &Game, ex: f32, ey: f32, ez: f32) -> Vol {
 }
 
 impl Game {
+    fn sun_now(&self) -> [f32; 3] {
+        let a = self.tod * 6.283185307;
+        normalize3([a.cos() * 0.55, a.sin(), 0.45])
+    }
+
+    fn light_now(&self) -> f32 {
+        (self.sun_now()[1] * 1.7 + 0.28).clamp(0.10, 1.0)
+    }
+
+    fn day_colors(&self) -> ([f32; 3], [f32; 4]) {
+        const STOPS: [(f32, [f32; 3], [f32; 4]); 7] = [
+            (0.00, [0.55, 0.62, 0.85], [0.62, 0.66, 0.88, 1.0]),
+            (0.06, [0.95, 0.62, 0.38], [0.92, 0.62, 0.42, 1.0]),
+            (0.14, [0.47, 0.66, 0.90], [0.55, 0.72, 0.93, 1.0]),
+            (0.45, [0.47, 0.66, 0.90], [0.55, 0.72, 0.93, 1.0]),
+            (0.55, [0.98, 0.55, 0.32], [0.95, 0.58, 0.38, 1.0]),
+            (0.65, [0.04, 0.06, 0.14], [0.08, 0.10, 0.20, 1.0]),
+            (0.92, [0.04, 0.06, 0.14], [0.08, 0.10, 0.20, 1.0]),
+        ];
+        let t = self.tod;
+        for w in STOPS.windows(2) {
+            let (t0, s0, f0) = w[0];
+            let (t1, s1, f1) = w[1];
+            if t >= t0 && t <= t1 {
+                let m = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+                let sky = [s0[0] + (s1[0] - s0[0]) * m, s0[1] + (s1[1] - s0[1]) * m, s0[2] + (s1[2] - s0[2]) * m];
+                let fog = [f0[0] + (f1[0] - f0[0]) * m, f0[1] + (f1[1] - f0[1]) * m, f0[2] + (f1[2] - f0[2]) * m, 1.0];
+                return (sky, fog);
+            }
+        }
+        (STOPS[0].1, STOPS[0].2)
+    }
+
     fn cam_basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let (sy, cy) = (self.yaw.sin(), self.yaw.cos());
         let (sp, cp) = (self.pitch.sin(), self.pitch.cos());
@@ -2152,6 +2237,9 @@ impl Game {
             self.loc_sun = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_sun\0".as_ptr());
             self.loc_fog_color = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_fog_color\0".as_ptr());
             self.loc_fog_range = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_fog_range\0".as_ptr());
+            self.loc_light = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_light\0".as_ptr());
+            self.loc_flash = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_flash\0".as_ptr());
+            self.loc_fwd = extcall!(self.ext, get_uniform_location, unsafe extern "system" fn(u32, *const u8) -> i32, prog, "u_fwd\0".as_ptr());
             self.vbo_ok = true;
         }
     }
@@ -2172,7 +2260,7 @@ impl Game {
             }
         } else {
             let tpl = if near { &self.sphere } else { &self.sphere_low };
-            draw_sphere(tpl, c, radius, base, eye);
+            draw_sphere(tpl, c, radius, base, eye, self.sun_now(), self.light_now());
         }
     }
 
@@ -2181,13 +2269,18 @@ impl Game {
         let (fwd, right, up) = self.cam_basis();
         self.ensure_vbo();
         self.last_vao = 0;
+        let sun = self.sun_now();
         if self.vbo_ok {
             unsafe {
+                let fog_c = self.day_colors().1;
                 extcall!(self.ext, use_program, unsafe extern "system" fn(u32), self.prog);
                 extcall!(self.ext, uniform3f, unsafe extern "system" fn(i32, f32, f32, f32), self.loc_eye, eye[0], eye[1], eye[2]);
-                extcall!(self.ext, uniform3f, unsafe extern "system" fn(i32, f32, f32, f32), self.loc_sun, SUN_DIR[0], SUN_DIR[1], SUN_DIR[2]);
-                extcall!(self.ext, uniform4f, unsafe extern "system" fn(i32, f32, f32, f32, f32), self.loc_fog_color, FOG_COL[0], FOG_COL[1], FOG_COL[2], FOG_COL[3]);
+                extcall!(self.ext, uniform3f, unsafe extern "system" fn(i32, f32, f32, f32), self.loc_sun, sun[0], sun[1], sun[2]);
+                extcall!(self.ext, uniform4f, unsafe extern "system" fn(i32, f32, f32, f32, f32), self.loc_fog_color, fog_c[0], fog_c[1], fog_c[2], fog_c[3]);
                 extcall!(self.ext, uniform2f, unsafe extern "system" fn(i32, f32, f32), self.loc_fog_range, 5.0, 18.0);
+                extcall!(self.ext, uniform1f, unsafe extern "system" fn(i32, f32), self.loc_light, self.light_now());
+                extcall!(self.ext, uniform1f, unsafe extern "system" fn(i32, f32), self.loc_flash, if self.flash_on { 1.0 } else { 0.0 });
+                extcall!(self.ext, uniform3f, unsafe extern "system" fn(i32, f32, f32, f32), self.loc_fwd, fwd[0], fwd[1], fwd[2]);
             }
         }
         let vol = fill_volume(self, eye[0], eye[1], eye[2]);
@@ -2258,6 +2351,25 @@ impl Game {
                     }
                     if t == TORCH {
                         base = [1.0, 0.78, 0.32];
+                    }
+                    if t == GOLDB {
+                        base = [1.0, 0.85, 0.35];
+                    }
+                    if self.flash_on {
+                        let vd = d2.sqrt();
+                        if vd > 0.01 && vd < 16.0 {
+                            let align = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / vd;
+                            let mut cone = ((align - 0.86) / 0.11).clamp(0.0, 1.0);
+                            cone = cone * cone * (3.0 - 2.0 * cone);
+                            let boost = cone * (1.0 - vd / 16.0) * 0.55;
+                            if boost > 0.0 {
+                                base = [
+                                    (base[0] * (1.0 + boost)).min(1.0),
+                                    (base[1] * (1.0 + boost)).min(1.0),
+                                    (base[2] * (1.0 + boost)).min(1.0),
+                                ];
+                            }
+                        }
                     }
                     let radius = match t {
                         WOOD => 0.62,
@@ -2417,21 +2529,42 @@ impl Game {
         // ---- transparent pass: sun, clouds, water surface, tracer ----
         unsafe {
             glDepthMask(0);
-            // square Minecraft sun (two nested billboards toward the light)
-            for (dist, half, col) in [(115.0f32, 7.0f32, [1.0, 0.93, 0.52, 0.95]), (114.0, 4.2, [1.0, 0.98, 0.78, 1.0])] {
-                let c = [eye[0] + SUN_DIR[0] * dist, eye[1] + SUN_DIR[1] * dist, eye[2] + SUN_DIR[2] * dist];
-                glColor4f(col[0], col[1], col[2], col[3]);
-                glBegin(GL_QUADS);
-                for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                    glVertex3f(
-                        c[0] + (right[0] * a + up[0] * b) * half,
-                        c[1] + (right[1] * a + up[1] * b) * half,
-                        c[2] + (right[2] * a + up[2] * b) * half,
-                    );
+            // square Minecraft sun + moon (two nested billboards each)
+            for (dir, ho, hi, co, ci) in [
+                (sun, 7.0f32, 4.2f32, [1.0, 0.93, 0.52, 0.95], [1.0, 0.98, 0.78, 1.0]),
+                ([-sun[0], -sun[1], -sun[2]], 5.0f32, 3.0f32, [0.80, 0.85, 0.95, 0.95], [0.95, 0.97, 1.0, 1.0]),
+            ] {
+                for (dist, half, col) in [(115.0f32, ho, co), (114.0f32, hi, ci)] {
+                    let c = [eye[0] + dir[0] * dist, eye[1] + dir[1] * dist, eye[2] + dir[2] * dist];
+                    glColor4f(col[0], col[1], col[2], col[3]);
+                    glBegin(GL_QUADS);
+                    for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                        glVertex3f(
+                            c[0] + (right[0] * a + up[0] * b) * half,
+                            c[1] + (right[1] * a + up[1] * b) * half,
+                            c[2] + (right[2] * a + up[2] * b) * half,
+                        );
+                    }
+                    glEnd();
                 }
-                glEnd();
+            }
+            // stars fade in as the sun sets
+            {
+                let night = (0.35 - sun[1]).clamp(0.0, 1.0);
+                if night > 0.02 {
+                    glPointSize(2.0);
+                    glColor4f(1.0, 1.0, 1.0, night);
+                    glBegin(GL_POINTS);
+                    for d in &self.star_dirs {
+                        glVertex3f(eye[0] + d[0] * 118.0, eye[1] + d[1] * 118.0, eye[2] + d[2] * 118.0);
+                    }
+                    glEnd();
+                    glPointSize(1.0);
+                }
             }
             // chunky drifting clouds (deterministic per 16-cell patch, infinite)
+            let sky_c = self.day_colors().0;
+            let cl = 0.25 + 0.75 * self.light_now();
             let drift = (self.time * 1.1) % 16.0;
             let cx0 = ((eye[0] - 64.0) / 16.0).floor() as i32;
             let cx1 = ((eye[0] + 64.0) / 16.0).floor() as i32;
@@ -2456,9 +2589,9 @@ impl Game {
                     let dist = dist2.sqrt();
                     let ff = ((dist - 20.0) / 50.0).clamp(0.0, 0.7);
                     let (r, gg, b) = (
-                        0.95 + (SKY[0] - 0.95) * ff,
-                        0.97 + (SKY[1] - 0.97) * ff,
-                        1.00 + (SKY[2] - 1.00) * ff,
+                        (0.95 + (sky_c[0] - 0.95) * ff) * cl,
+                        (0.97 + (sky_c[1] - 0.97) * ff) * cl,
+                        (1.00 + (sky_c[2] - 1.00) * ff) * cl,
                     );
                     glColor4f(r, gg, b, 0.92);
                     glBegin(GL_QUADS);
@@ -2905,14 +3038,15 @@ impl Game {
             glFrontFace(GL_CCW);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            let (sky_c, fog_c) = self.day_colors();
             if !self.vbo_ok {
                 glEnable(GL_FOG);
                 glFogf(GL_FOG_MODE, GL_LINEAR as f32);
                 glFogf(GL_FOG_START, 5.0);
                 glFogf(GL_FOG_END, 18.0);
-                glFogfv(GL_FOG_COLOR, FOG_COL.as_ptr());
+                glFogfv(GL_FOG_COLOR, fog_c.as_ptr());
             }
-            glClearColor(SKY[0], SKY[1], SKY[2], 1.0);
+            glClearColor(sky_c[0], sky_c[1], sky_c[2], 1.0);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             glMatrixMode(GL_PROJECTION);
             glLoadIdentity();
@@ -3095,6 +3229,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 x if x == b'L' as usize => {
                                     g.low_g = !g.low_g;
                                     g.update_title();
+                                }
+                                x if x == b'N' as usize => {
+                                    g.tod = (g.tod + 0.25) % 1.0;
+                                }
+                                x if x == b'T' as usize => {
+                                    g.flash_on = !g.flash_on;
                                 }
                                 x if x == b'Q' as usize => g.eat_apple(),
                                 x if (b'1' as usize..=b'9' as usize).contains(&x) => {

@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 0) buffer Buf { uint v[16]; } buf;
+shared uint s[16];
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    s[i] = i + 1u;
+    barrier();
+    if (i == 15u) {
+        uint sum = 0u;
+        for (uint k = 0u; k < 16u; k++) sum += s[k];
+        buf.v[0] = sum;
+        buf.v[1] = s[3];
+    }
+}
