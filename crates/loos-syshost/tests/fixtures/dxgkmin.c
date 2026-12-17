@@ -123,6 +123,27 @@ static NTSTATUS NTAPI MyDestroyAllocation(PVOID ctx, void *arg) {
   return 0;
 }
 
+static int g_device_obj;
+/* DXGKARG_CREATEDEVICE: hDevice@0 (out), Flags@8. */
+static NTSTATUS NTAPI MyCreateDevice(PVOID ctx, void *arg) {
+  (void)ctx;
+  *(PVOID *)arg = &g_device_obj;
+  return 0;
+}
+/* DXGKARG_PRESENT (leading layout): pDmaBuffer@0 (in/out), DmaSize@8.
+   Validates the command-buffer magic and stamps BAR[8]. */
+static NTSTATUS NTAPI MyPresent(PVOID hctx, void *arg) {
+  unsigned long long *a = (unsigned long long *)arg;
+  unsigned char *dmabuf = (unsigned char *)(ULONG_PTR)a[0];
+  unsigned int dmasize = (unsigned int)a[1];
+  (void)hctx;
+  if (dmabuf && dmasize >= 4 && *(unsigned int *)dmabuf == 0xC0FFEE01u && g_fb) {
+    *(unsigned int *)(g_fb + 32) = 0x9E57;
+    a[0] = (unsigned long long)(dmabuf + dmasize);
+  }
+  return 0;
+}
+
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
   DRIVER_INIT_HEAD init = {0};
   init.Version = 0x11007;
@@ -133,7 +154,9 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
   init.DxgkDdiQueryChildRelations = (PVOID)MyQueryChildRelations;
   init.DxgkDdiQueryChildStatus = (PVOID)MyQueryChildStatus;
   init.DxgkDdiQueryAdapterInfo = (PVOID)MyQueryAdapterInfo;
+  init.DxgkDdiCreateDevice = (PVOID)MyCreateDevice;
   init.DxgkDdiCreateAllocation = (PVOID)MyCreateAllocation;
   init.DxgkDdiDestroyAllocation = (PVOID)MyDestroyAllocation;
+  init.DxgkDdiPresent = (PVOID)MyPresent;
   return DxgkInitialize(drv, reg, &init);
 }

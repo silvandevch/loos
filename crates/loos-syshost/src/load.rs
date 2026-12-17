@@ -94,8 +94,8 @@ fn unmap(p: *mut u8, len: usize) {
     }
 }
 
-/// Bytes per generated import thunk (69 used, 80 allocated).
-pub const THUNK: usize = 80;
+/// Bytes per generated import thunk (~100 used, 112 allocated).
+pub const THUNK: usize = 112;
 
 /// MS x64 → SysV import thunk calling `target` (see module docs).
 ///
@@ -119,8 +119,13 @@ fn import_thunk(target: u64) -> [u8; THUNK] {
         0x48, 0x8B, 0x4C, 0x24, 0x10, // mov rcx,[rsp+0x10]  (saved r9 = arg4)
         0x4C, 0x8B, 0x44, 0x24, 0x58, // mov r8,[rsp+0x58]   (arg5: E+0x28)
         0x4C, 0x8B, 0x4C, 0x24, 0x60, // mov r9,[rsp+0x60]   (arg6: E+0x30) -- ModRM reg=001
-        0x48, 0x8B, 0x44, 0x24, 0x68, // mov rax,[rsp+0x68]  (arg7)
-        0x50, // push rax (SysV 7th-arg slot for the call below)
+        // Push MS stack args arg11..arg7 (SysV stack slots 7..11): each push
+        // moves rsp by 8, so the displacement to the next arg stays 0x88.
+        0xFF, 0xB4, 0x24, 0x88, 0x00, 0x00, 0x00, // push qword [rsp+0x88] (arg11)
+        0xFF, 0xB4, 0x24, 0x88, 0x00, 0x00, 0x00, // push qword [rsp+0x88] (arg10)
+        0xFF, 0xB4, 0x24, 0x88, 0x00, 0x00, 0x00, // push qword [rsp+0x88] (arg9)
+        0xFF, 0xB4, 0x24, 0x88, 0x00, 0x00, 0x00, // push qword [rsp+0x88] (arg8)
+        0xFF, 0xB4, 0x24, 0x88, 0x00, 0x00, 0x00, // push qword [rsp+0x88] (arg7)
         0x48, 0xB8, // mov rax,imm64 (patched below)
     ];
     t[..code.len()].copy_from_slice(code);
@@ -128,7 +133,7 @@ fn import_thunk(target: u64) -> [u8; THUNK] {
     let tail_at = code.len() + 8;
     let tail: &[u8] = &[
         0xFF, 0xD0, // call rax
-        0x48, 0x83, 0xC4, 0x08, // add rsp,8 (drop arg7 slot)
+        0x48, 0x83, 0xC4, 0x28, // add rsp,40 (drop arg7..arg11 slots)
         0x5E, // pop rsi
         0x5F, // pop rdi
         0x41, 0x59, // pop r9

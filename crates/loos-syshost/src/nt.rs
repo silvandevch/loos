@@ -332,6 +332,10 @@ pub struct NtHost {
     pub registry: Vec<RegKeyRec>,
     /// Open registry key handles: (token, normalized path).
     pub reg_handles: Vec<(u64, String)>,
+    /// In-memory file system for ZwCreateFile & friends: (normalized path, bytes).
+    pub fs: Vec<(String, Vec<u8>)>,
+    /// Open file handles: (token, normalized path, current position).
+    pub file_handles: Vec<(u64, String, u64)>,
     /// Deferred procedure calls by guest address: (dpc, routine, context).
     pub dpc_funcs: Vec<(u64, u64, u64)>,
     /// Queued DPC invocations: (dpc, routine, context, arg1, arg2).
@@ -372,6 +376,8 @@ impl NtHost {
             sync: Vec::new(),
             registry: Vec::new(),
             reg_handles: Vec::new(),
+            fs: Vec::new(),
+            file_handles: Vec::new(),
             dpc_funcs: Vec::new(),
             dpc_queue: Vec::new(),
             host_time_100ns: 0,
@@ -813,6 +819,119 @@ impl NtHost {
     pub fn reg_get_value(&self, path: &str, name: &str) -> Option<(u32, Vec<u8>)> {
         let (p, n) = (reg_norm(path), reg_norm(name));
         self.registry.iter().find(|k| k.path == p)?.values.iter().find(|(vn, _, _)| *vn == n).map(|(_, t, d)| (*t, d.clone()))
+    }
+
+    /// Seed a file in the host FS (test/boot API). Paths are normalized
+    /// like the registry (uppercase; `\??\`/`\DosDevices\` prefixes stripped).
+    pub fn fs_seed(&mut self, path: &str, bytes: &[u8]) {
+        let p = fs_norm_path(path);
+        match self.fs.iter_mut().find(|(f, _)| *f == p) {
+            Some(e) => e.1 = bytes.to_vec(),
+            None => self.fs.push((p, bytes.to_vec())),
+        }
+    }
+
+    /// Read a seeded file back (test assertions).
+    pub fn fs_read(&self, path: &str) -> Option<&[u8]> {
+        let p = fs_norm_path(path);
+        self.fs.iter().find(|(f, _)| *f == p).map(|(_, b)| b.as_slice())
+    }
+
+    fn fs_path_from_attrs(&self, attrs: *const u8) -> Result<String, u32> {
+        if attrs.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        // SAFETY: guest OBJECT_ATTRIBUTES (RootDirectory@8, ObjectName@16).
+        let (root, name_us) = unsafe {
+            (
+                ptr::read_unaligned(attrs.add(8) as *const u64),
+                ptr::read_unaligned(attrs.add(16) as *const *const UnicodeString),
+            )
+        };
+        if name_us.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let name = unicode_to_string(name_us);
+        let full = if root != 0 {
+            match self.file_handles.iter().find(|(t, _, _)| *t == root) {
+                Some((_, base, _)) => {
+                    let dir = base.rsplit_once('\\').map(|(d, _)| d).unwrap_or("");
+                    format!("{}\\{}", dir, name)
+                }
+                None => return Err(STATUS_INVALID_HANDLE),
+            }
+        } else {
+            name
+        };
+        Ok(fs_norm_path(&full))
+    }
+
+    /// Deliver IRP_MJ_CREATE to a device's dispatch with a subset
+    /// FILE_OBJECT in the stack location (FsContext@24 zeroed for the
+    /// driver to claim; FileName inline at +112). Returns the file object.
+    pub fn nt_open_file(&mut self, device_name: &str, file_name_us: *const UnicodeString) -> Result<u64, u32> {
+        let Some(dev) = self.find_device(device_name) else {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        };
+        let fo = self.pool_alloc(256);
+        if fo.is_null() {
+            return Err(STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh zeroed pool memory; inline UNICODE_STRING at +112.
+        unsafe {
+            ptr::write_unaligned(fo.add(112) as *mut u16, (*file_name_us).len);
+            ptr::write_unaligned(fo.add(114) as *mut u16, (*file_name_us).max_len);
+            ptr::write_unaligned(fo.add(120) as *mut *const u16, (*file_name_us).buffer);
+        }
+        let irp = self.new_irp(0, 0);
+        let stack = self.irp_stack(irp);
+        if !stack.is_null() {
+            // SAFETY: host IO_STACK_LOCATION.
+            unsafe { (*stack).file_object = fo as *mut c_void };
+        }
+        let dispatch = self.driver_object.major_function[0] as usize;
+        let status = if dispatch == default_dispatch_addr() {
+            0
+        } else {
+            let prev = set_current(self);
+            let s = load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+            s
+        };
+        let final_status = self.irp_status(irp, status);
+        self.free_irp(irp);
+        if final_status != 0 {
+            self.pool_free(fo);
+            return Err(final_status);
+        }
+        Ok(fo as u64)
+    }
+
+    /// Deliver IRP_MJ_CLOSE for an nt_open_file file object, then free it.
+    pub fn nt_close_file(&mut self, file_object: u64) -> Result<(), u32> {
+        if file_object == 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        // The owning device is the one whose dispatch created it; for the
+        // close we need any live device with a CREATE dispatch — use the
+        // first non-deleted device (single-driver host).
+        let dev = self.devices.iter().find(|d| !d.deleted).map(|d| d.obj.as_ref() as *const DeviceObject as *mut DeviceObject);
+        let Some(dev) = dev else { return Err(STATUS_OBJECT_NAME_NOT_FOUND) };
+        let irp = self.new_irp(2, 0);
+        let stack = self.irp_stack(irp);
+        if !stack.is_null() {
+            // SAFETY: host IO_STACK_LOCATION.
+            unsafe { (*stack).file_object = file_object as *mut c_void };
+        }
+        let dispatch = self.driver_object.major_function[2] as usize;
+        if dispatch != default_dispatch_addr() {
+            let prev = set_current(self);
+            load::call_guest2(dispatch as u64, dev as u64, irp as u64);
+            set_current(prev);
+        }
+        self.free_irp(irp);
+        self.pool_free(file_object as *mut u8);
+        Ok(())
     }
 
     fn reg_path_from_attrs(&self, attrs: *const u8) -> Result<String, u32> {
@@ -1651,8 +1770,176 @@ fn reg_norm(s: &str) -> String {
 extern "C" fn zw_close(handle: *mut c_void) -> u32 {
     let _ = with_host(|h| {
         h.reg_handles.retain(|(tok, _)| *tok != handle as u64);
+        if let Some(pos) = h.file_handles.iter().position(|(t, _, _)| *t == handle as u64) {
+            h.file_handles.remove(pos);
+            h.pool_free(handle as *mut u8);
+        }
     });
     STATUS_SUCCESS
+}
+
+/// Normalize an FS path for the host table (uppercase, `\??\`/`\DosDevices\`
+/// prefixes stripped, single leading backslash).
+fn fs_norm_path(s: &str) -> String {
+    let up = s.trim().to_ascii_uppercase();
+    let t = up.strip_prefix("\\??\\").or_else(|| up.strip_prefix("\\DOSDEVICES\\")).unwrap_or(&up);
+    format!("\\{}", t.trim_start_matches('\\'))
+}
+
+fn iosb_write(iosb: *mut u8, status: u32, information: u64) {
+    if iosb.is_null() {
+        return;
+    }
+    // SAFETY: guest IO_STATUS_BLOCK {Status@0, Information@8}.
+    unsafe {
+        ptr::write_unaligned(iosb as *mut u32, status);
+        ptr::write_unaligned(iosb.add(8) as *mut u64, information);
+    }
+}
+
+/// ZwCreateFile dispositions: OPEN=1, CREATE=2, OPEN_IF=3, OVERWRITE=4, SUPERSEDE=5.
+extern "C" fn zw_create_file(out_handle: *mut *mut c_void, _desired: u32, attrs: *const u8, iosb: *mut u8, _alloc_size: *const i64, _file_attrs: u32, _share: u32, disposition: u32, _options: u32, _ea: *mut c_void, _ea_len: u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        if out_handle.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let path = match h.fs_path_from_attrs(attrs) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        let exists = h.fs.iter().any(|(p, _)| *p == path);
+        let (info, truncate) = match disposition {
+            1 => {
+                if !exists {
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+                (1u64, false) // FILE_OPENED
+            }
+            2 => {
+                if exists {
+                    return STATUS_OBJECT_NAME_COLLISION;
+                }
+                (2u64, false) // FILE_CREATED
+            }
+            3 => {
+                if exists {
+                    (1u64, false)
+                } else {
+                    (2u64, false)
+                }
+            }
+            4 => {
+                if !exists {
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+                (3u64, true) // FILE_OVERWRITTEN
+            }
+            5 => {
+                if exists {
+                    (0u64, true) // FILE_SUPERSEDED
+                } else {
+                    (2u64, false)
+                }
+            }
+            _ => return STATUS_INVALID_PARAMETER,
+        };
+        if truncate {
+            if let Some(e) = h.fs.iter_mut().find(|(p, _)| *p == path) {
+                e.1.clear();
+            }
+        }
+        if !exists || disposition == 2 {
+            h.fs.push((path.clone(), Vec::new()));
+        }
+        let tok = h.pool_alloc(16);
+        if tok.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        h.file_handles.push((tok as u64, path, 0));
+        iosb_write(iosb, STATUS_SUCCESS, info);
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_handle = tok as *mut c_void };
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn zw_read_file(file: *mut c_void, _event: *mut c_void, _apc: usize, _ctx: usize, iosb: *mut u8, buffer: *mut u8, length: u32, byte_offset: *const i64, _key: *mut u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        let Some(pos) = h.file_handles.iter().position(|(t, _, _)| *t == file as u64) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let path = h.file_handles[pos].1.clone();
+        let cur = h.file_handles[pos].2;
+        let offset = if byte_offset.is_null() {
+            cur
+        } else {
+            // SAFETY: guest passes a valid byte-offset pointer.
+            let v = unsafe { ptr::read_unaligned(byte_offset) };
+            if v < 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            v as u64
+        };
+        let Some((_, data)) = h.fs.iter().find(|(p, _)| *p == path) else {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        };
+        let avail = (data.len() as u64).saturating_sub(offset) as usize;
+        let n = avail.min(length as usize);
+        if !buffer.is_null() && n > 0 {
+            // SAFETY: buffer holds `length` bytes; data slice is live.
+            unsafe { ptr::copy_nonoverlapping(data[offset as usize..].as_ptr(), buffer, n) };
+        }
+        if byte_offset.is_null() {
+            h.file_handles[pos].2 = cur + n as u64;
+        }
+        iosb_write(iosb, STATUS_SUCCESS, n as u64);
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn zw_write_file(file: *mut c_void, _event: *mut c_void, _apc: usize, _ctx: usize, iosb: *mut u8, buffer: *const u8, length: u32, byte_offset: *const i64, _key: *mut u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        let Some(pos) = h.file_handles.iter().position(|(t, _, _)| *t == file as u64) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let path = h.file_handles[pos].1.clone();
+        let cur = h.file_handles[pos].2;
+        let offset = if byte_offset.is_null() {
+            cur
+        } else {
+            // SAFETY: guest passes a valid byte-offset pointer.
+            let v = unsafe { ptr::read_unaligned(byte_offset) };
+            if v < 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            v as u64
+        };
+        let Some(entry) = h.fs.iter_mut().find(|(p, _)| *p == path) else {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        };
+        let end = offset as usize + length as usize;
+        if entry.1.len() < end {
+            entry.1.resize(end, 0);
+        }
+        if !buffer.is_null() && length > 0 {
+            // SAFETY: buffer holds `length` readable bytes.
+            unsafe { ptr::copy_nonoverlapping(buffer, entry.1[offset as usize..].as_mut_ptr(), length as usize) };
+        }
+        if byte_offset.is_null() {
+            h.file_handles[pos].2 = cur + length as u64;
+        }
+        iosb_write(iosb, STATUS_SUCCESS, length as u64);
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
 }
 
 extern "C" fn zw_create_key(out_handle: *mut *mut c_void, _desired: u32, attrs: *const u8, _title: u32, _class: *mut c_void, _options: u32, disposition: *mut u32) -> u32 {
@@ -1938,6 +2225,9 @@ pub fn resolve_import(dll: &str, name: Option<&str>) -> Option<usize> {
         ("ntoskrnl.exe", "ZwOpenKey") => zw_open_key as *const () as usize,
         ("ntoskrnl.exe", "ZwSetValueKey") => zw_set_value_key as *const () as usize,
         ("ntoskrnl.exe", "ZwQueryValueKey") => zw_query_value_key as *const () as usize,
+        ("ntoskrnl.exe", "ZwCreateFile") => zw_create_file as *const () as usize,
+        ("ntoskrnl.exe", "ZwReadFile") => zw_read_file as *const () as usize,
+        ("ntoskrnl.exe", "ZwWriteFile") => zw_write_file as *const () as usize,
         ("ntoskrnl.exe", "KeInitializeSpinLock") => ke_initialize_spin_lock as *const () as usize,
         ("ntoskrnl.exe", "KeAcquireSpinLock") => ke_acquire_spin_lock as *const () as usize,
         ("ntoskrnl.exe", "KeReleaseSpinLock") => ke_release_spin_lock as *const () as usize,
@@ -2021,6 +2311,9 @@ pub const KNOWN_IMPORTS: &[&str] = &[
     "ntoskrnl.exe!ZwOpenKey",
     "ntoskrnl.exe!ZwSetValueKey",
     "ntoskrnl.exe!ZwQueryValueKey",
+    "ntoskrnl.exe!ZwCreateFile",
+    "ntoskrnl.exe!ZwReadFile",
+    "ntoskrnl.exe!ZwWriteFile",
     "ntoskrnl.exe!KeInitializeSpinLock",
     "ntoskrnl.exe!KeAcquireSpinLock",
     "ntoskrnl.exe!KeReleaseSpinLock",

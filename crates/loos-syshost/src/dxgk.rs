@@ -75,6 +75,7 @@ pub struct DxgkFullChars {
     pub query_interface: u64,
     pub control_etw_logging: u64,
     pub query_adapter_info: u64,
+    pub create_device: u64,
     pub create_allocation: u64,
     pub destroy_allocation: u64,
     /// Captured for registration fidelity; the render `Present` path is
@@ -109,6 +110,8 @@ pub struct DxgkState {
     pub allocations: Vec<u64>,
     /// Last DxgkDdiQueryAdapterInfo output buffer contents.
     pub last_query_output: Vec<u8>,
+    /// Device handle from DxgkDdiCreateDevice (0 until created).
+    pub device_handle: u64,
 }
 
 /// `DXGK_PRESENT` subset handed to `PresentDisplayOnly`.
@@ -195,6 +198,7 @@ fn dxgk_register_full(h: &mut NtHost, init_data: *const u8, model: DxgkModel) ->
         query_interface: rd(0x78),
         control_etw_logging: rd(0x80),
         query_adapter_info: rd(0x88),
+        create_device: rd(0x90),
         create_allocation: rd(0x98),
         destroy_allocation: rd(0xA0),
         present: rd(0x1B0),
@@ -560,6 +564,64 @@ impl NtHost {
             return Err(status);
         }
         Ok(handles)
+    }
+
+    /// `DxgkDdiCreateDevice(ctx, DXGKARG_CREATEDEVICE{hDevice@0, Flags@8})`.
+    pub fn dxgk_create_device(&mut self) -> Result<u64, u32> {
+        let Some(full) = self.dxgk.full else { return Err(nt::STATUS_INVALID_DEVICE_REQUEST) };
+        if full.create_device == 0 {
+            return Err(nt::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let arg = self.loader_alloc(16);
+        if arg.is_null() {
+            return Err(nt::STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh loader memory.
+        unsafe { ptr::write_bytes(arg, 0, 16) };
+        let prev = nt::set_current(self);
+        let status = load::call_guest2(full.create_device, self.dxgk.adapter_ctx, arg as u64);
+        nt::set_current(prev);
+        // SAFETY: guest wrote hDevice at +0.
+        let handle = unsafe { ptr::read_unaligned(arg as *const u64) };
+        self.loader_dealloc(arg);
+        if status != 0 {
+            return Err(status);
+        }
+        self.dxgk.device_handle = handle;
+        Ok(handle)
+    }
+
+    /// `DxgkDdiPresent(hDevice, DXGKARG_PRESENT*)`: the arg's leading fields
+    /// (`pDmaBuffer@0`, `DmaSize@8`) are stable across WDDM versions; the
+    /// tail is zeroed. The DMA buffer is a host copy the guest consumes
+    /// (and updates `pDmaBuffer` past, per the DDI contract).
+    pub fn dxgk_present_full(&mut self, cmdbuf: &[u8]) -> Result<(), u32> {
+        let Some(full) = self.dxgk.full else { return Err(nt::STATUS_INVALID_DEVICE_REQUEST) };
+        if full.present == 0 || self.dxgk.device_handle == 0 {
+            return Err(nt::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let arg = self.loader_alloc(256);
+        let dma = self.loader_alloc(cmdbuf.len().max(1));
+        if arg.is_null() || dma.is_null() {
+            return Err(nt::STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh loader memory; arg leading layout per DXGKARG_PRESENT.
+        unsafe {
+            ptr::write_bytes(arg, 0, 256);
+            ptr::copy_nonoverlapping(cmdbuf.as_ptr(), dma, cmdbuf.len());
+            ptr::write_unaligned(arg as *mut *mut u8, dma);
+            ptr::write_unaligned(arg.add(8) as *mut u32, cmdbuf.len() as u32);
+        }
+        let prev = nt::set_current(self);
+        let status = load::call_guest2(full.present, self.dxgk.device_handle, arg as u64);
+        nt::set_current(prev);
+        self.loader_dealloc(arg);
+        self.loader_dealloc(dma);
+        if status != 0 {
+            return Err(status);
+        }
+        self.dxgk.presents += 1;
+        Ok(())
     }
 
     /// `DxgkDdiDestroyAllocation(ctx, DXGKARG_DESTROYALLOCATION)` for every

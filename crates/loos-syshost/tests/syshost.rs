@@ -234,6 +234,16 @@ fn dxgk_full_model_fixture_registers_and_starts() {
     assert!(host.mmio_read(0xF800_001C, &mut bar));
     assert_eq!(u32::from_le_bytes(bar), 2, "guest destroyed 2 allocations");
 
+    // Render present plumbing: CreateDevice, then Present validates the
+    // host-supplied DMA buffer magic and stamps BAR[8].
+    let dev = host.dxgk_create_device().expect("create device");
+    assert_ne!(dev, 0);
+    let mut cmd = vec![0u8; 64];
+    cmd[0..4].copy_from_slice(&0xC0FF_EE01u32.to_le_bytes());
+    host.dxgk_present_full(&cmd).expect("present");
+    assert!(host.mmio_read(0xF800_0020, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0x9E57, "guest Present consumed the DMA buffer magic");
+
     host.dxgk_stop_adapter().expect("stop/remove");
 }
 
@@ -279,6 +289,7 @@ fn wdm_real_fixture_pnp_flow() {
     // maps the BAR (MmMapIoSpace) and connects its ISR from the list.
     // The guest also reads its PollMs config DWORD from the registry.
     host.reg_set_dword("\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\LoosWdm", "PollMs", 1234);
+    host.fs_seed("\\LoOS\\config.txt", &0xCAFE_BABEu32.to_le_bytes());
     assert_eq!(host.pnp_start_device_with_resources("\\Device\\LoosWdm", 0xF800_0000, 0x1000, 11, 11), 0);
     assert!(host.mmio_write(0xF800_0000, &0x4C4F_4F53u32.to_le_bytes()), "guest mapped the BAR");
     assert_eq!(host.trigger_interrupt(11), 1, "guest ISR ran");
@@ -289,6 +300,20 @@ fn wdm_real_fixture_pnp_flow() {
     assert!(host.mmio_read(0xF800_0010, &mut regv));
     assert_eq!(u32::from_le_bytes(regv), 1, "guest wrote Started=1 and read it back");
     assert_eq!(host.reg_get_value("\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\LoosWdm", "Started"), Some((4, 1u32.to_le_bytes().to_vec())));
+    // File read in START: ZwCreateFile + ZwReadFile stamped BAR[5]=bytes, BAR[6]=first dword.
+    assert!(host.mmio_read(0xF800_0014, &mut regv));
+    assert_eq!(u32::from_le_bytes(regv), 4, "guest read 4 config bytes");
+    assert!(host.mmio_read(0xF800_0018, &mut regv));
+    assert_eq!(u32::from_le_bytes(regv), 0xCAFE_BABE, "first config dword");
+    // IRP_MJ_CREATE delivery: the guest claims an FsContext marker on the
+    // stack FileObject; nt_close_file delivers MJ_CLOSE afterwards.
+    let cname_utf16: Vec<u16> = "\\LoOS\\config.txt".encode_utf16().chain(std::iter::once(0)).collect();
+    let cname_us = loos_syshost::nt::UnicodeString { len: ((cname_utf16.len() - 1) * 2) as u16, max_len: (cname_utf16.len() * 2) as u16, buffer: cname_utf16.as_ptr() as *mut u16 };
+    let fo = host.nt_open_file("\\Device\\LoosWdm", &cname_us).expect("MJ_CREATE delivery");
+    assert_ne!(fo, 0);
+    assert!(host.mmio_read(0xF800_001C, &mut regv));
+    assert_eq!(u32::from_le_bytes(regv), 0xCF57, "CREATE handler stamped the FsContext marker");
+    host.nt_close_file(fo).expect("MJ_CLOSE delivery");
 
     let mut out = [0u8; 4];
     let (st, n) = host.device_control("\\DosDevices\\LoosWdm", 0x222004, &[], &mut out);

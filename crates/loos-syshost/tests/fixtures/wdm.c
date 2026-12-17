@@ -76,6 +76,9 @@ __declspec(dllimport) NTSTATUS NTAPI ZwCreateKey(PVOID *, ULONG, POBJECT_ATTRIBU
 __declspec(dllimport) NTSTATUS NTAPI ZwSetValueKey(PVOID, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
 __declspec(dllimport) NTSTATUS NTAPI ZwQueryValueKey(PVOID, PUNICODE_STRING, ULONG, PVOID, ULONG, PVOID);
 __declspec(dllimport) NTSTATUS NTAPI ZwClose(PVOID);
+typedef struct _IO_STATUS_BLOCK { NTSTATUS Status; ULONG_PTR Information; } IO_STATUS_BLOCK;
+__declspec(dllimport) NTSTATUS NTAPI ZwCreateFile(PVOID *, ULONG, POBJECT_ATTRIBUTES, IO_STATUS_BLOCK *, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+__declspec(dllimport) NTSTATUS NTAPI ZwReadFile(PVOID, PVOID, PVOID, PVOID, IO_STATUS_BLOCK *, PVOID, ULONG, PLARGE_INTEGER, PVOID);
 
 static volatile unsigned int *bar_reg;
 static PVOID int_obj;
@@ -107,6 +110,8 @@ static WCHAR startedname[] = L"Started";
 static UNICODE_STRING regkey_us = { sizeof(regkeyname) - 2, sizeof(regkeyname), regkeyname };
 static UNICODE_STRING poll_us = { sizeof(pollname) - 2, sizeof(pollname), pollname };
 static UNICODE_STRING started_us = { sizeof(startedname) - 2, sizeof(startedname), startedname };
+static WCHAR cfgname[] = L"\\LoOS\\config.txt";
+static UNICODE_STRING cfg_us = { sizeof(cfgname) - 2, sizeof(cfgname), cfgname };
 static PDEVICE_OBJECT g_fdo;
 static PDEVICE_OBJECT g_pdo;
 
@@ -119,6 +124,15 @@ static NTSTATUS NTAPI complete(PIRP irp, NTSTATUS status, ULONG_PTR info) {
 
 static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT dev, PIRP irp) {
   PIO_STACK_LOCATION stack = (PIO_STACK_LOCATION)irp->CurrentStackLocation;
+  if (stack->MajorFunction == 0) {
+    /* IRP_MJ_CREATE: claim an FsContext marker the host can read back. */
+    unsigned char *fo = (unsigned char *)stack->FileObject;
+    if (fo) {
+      *(unsigned int *)(fo + 24) = 0xCF57;
+      if (bar_reg) bar_reg[7] = *(unsigned int *)(fo + 24);
+    }
+    return complete(irp, 0, 0);
+  }
   if (stack->MajorFunction == 27) {
     if (stack->MinorFunction == 2) {
       /* IRP_MN_REMOVE_DEVICE: tear down in reverse order of AddDevice. */
@@ -172,6 +186,23 @@ static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT dev, PIRP irp) {
             bar_reg[4] = *(unsigned int *)(buf + 16);
           }
           ZwClose(hkey);
+        }
+      }
+      if (st == 0) {
+        /* Config file: ZwCreateFile + ZwReadFile, stamp BAR[5]=bytes, BAR[6]=first dword. */
+        OBJECT_ATTRIBUTES oa = {0};
+        IO_STATUS_BLOCK iosb;
+        PVOID hfile = NULL;
+        unsigned char fbuf[32];
+        LARGE_INTEGER off = {0};
+        oa.Length = sizeof(oa);
+        oa.ObjectName = &cfg_us;
+        if (ZwCreateFile(&hfile, 0x80000000UL /*GENERIC_READ*/, &oa, &iosb, NULL, 0x80, 7, 1 /*FILE_OPEN*/, 0, NULL, 0) == 0 && hfile) {
+          if (ZwReadFile(hfile, NULL, NULL, NULL, &iosb, fbuf, sizeof(fbuf), &off, NULL) == 0 && bar_reg) {
+            bar_reg[5] = (unsigned int)iosb.Information;
+            if (iosb.Information >= 4) bar_reg[6] = *(unsigned int *)fbuf;
+          }
+          ZwClose(hfile);
         }
       }
     }
