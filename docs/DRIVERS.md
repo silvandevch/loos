@@ -326,10 +326,18 @@ Rust implementation of the NT kernel subset. It has three layers:
    list.
 3. **Miniport bridges** (`ndis.rs`, `dxgk.rs`): NDIS registration
    (`NdisMRegisterMiniportDriver`), initialize/send/receive bridged to
-   `hw::Nic` packet-for-packet; DXGK display-basic registration
-   (`DxgkInitializeDisplayBasicDriver`), add/start lifecycle, and
-   `PresentDisplayOnly` into host scanout via `DxgkGetScanoutBuffer`. The subset
-   layouts are documented in those modules; the synthetic test drivers in
+   `hw::Nic` packet-for-packet; DXGK in **all three registration models** —
+   the legacy display-basic subset (`DxgkInitializeDisplayBasicDriver` +
+   `DxgkGetScanoutBuffer` scanout), the real **KMDDOD display-only**
+   miniport (`DxgkInitializeDisplayOnlyDriver` +
+   `KMDDOD_INITIALIZATION_DATA`, `PresentDisplayOnly` at offset 256 with
+   the real `DXGKARG_PRESENT_DISPLAYONLY` layout), and **full WDDM**
+   registration (`DxgkInitialize` + `DRIVER_INITIALIZATION_DATA`) — with
+   the shared add/start/stop/remove lifecycle, `DXGK_START_INFO` +
+   `DXGKRNL_INTERFACE` hand-off, and `QueryChildRelations`/`QueryChildStatus`
+   enumeration. Layouts are documented in the module; two compiled
+   fixtures (`dxgkfull.sys` KMDDOD, `dxgkmin.sys` full) plus the synthetic
+   test drivers in
    `crates/loos-syshost/tests/syshost.rs` are written against them and run
    end-to-end (class driver create+IOCTL echo, NDIS send/receive through a
    loopback NIC, DXGK present into scanout). Legacy **NDIS 5.1** miniports are
@@ -366,7 +374,28 @@ driver model above) applies before any of this runs it by default.
   `WdfCmResourceListGetCount`/`GetDescriptor` (304/305) walk the real
   `CM_PARTIAL_RESOURCE_LIST` the host delivers (`kmdf_add_device_with_resources`);
   the synthetic guest maps its BAR in PrepareHardware and checks a magic
-  register before queue creation.
+  register before queue creation. Also implemented: `WdfDeviceInitAssignName`
+  (67), `WdfIoQueueGetDevice` (157), `WdfObjectGetTypedContextWorker` (202) +
+  `WdfObjectAllocateContext` (203) with real `WDF_OBJECT_ATTRIBUTES`/
+  `WDF_OBJECT_CONTEXT_TYPE_INFO` layouts (cleanup callbacks run on
+  `WdfObjectDelete`), `WdfRequestGetIoQueue` (282, valid during
+  `EvtIoDeviceControl`), the `WdfSpinLock*` trio (315–317), and
+  `WdfTimerCreate`/`Start`/`Stop` (318–320) + `WdfDpcCreate`/`Enqueue`/
+  `Cancel` (111–113) built on the NT timer/DPC machinery below — 27 real
+  table entries; the MinGW KMDF fixture exercises all of them (it assigns
+  its own device name over the host placeholder, round-trips
+  request → queue → device → typed context per IOCTL, queues a DPC from
+  `EvtIoDeviceControl`, and runs a periodic 50 ms `WDF_TIMER_CONFIG`
+  timer whose `EvtTimerFunc` stamps the BAR). File objects too:
+  `WdfDeviceInitSetFileObjectConfig` (71) stages
+  `EvtDeviceFileCreate`/`EvtFileCleanup`/`EvtFileClose` against the
+  device-init token; the host delivers CREATE (allocating the subset
+  FILE_OBJECT and an MJ_CREATE request the callback completes, with
+  typed-context allocation available inside the callback — the real
+  `WdfFileObjectGetFileContext` is a macro over
+  `WdfObjectGetTypedContextWorker`) and CLOSE (cleanup → close →
+  context cleanups) via `kmdf_create_file`/`kmdf_close_file`, plus
+  `WdfFileObjectGetFileName` (137) / `GetDevice` (139).
 * **WDM PnP resources + interrupts** (`nt.rs`): `pnp_start_device_with_resources`
   delivers `IRP_MJ_PNP`/START_DEVICE with a real translated/raw
   `CM_PARTIAL_RESOURCE_LIST` (memory + interrupt descriptors) at
@@ -375,6 +404,24 @@ driver model above) applies before any of this runs it by default.
   `trigger_interrupt(vector)` (chain stops at the first ISR returning TRUE).
   The MinGW WDM fixture reads both descriptors, maps the BAR, connects its
   ISR, and an IOCTL reports the ISR-incremented BAR counter.
+* **NT synchronization, timers, DPCs** (`nt.rs`): the `Ke*` dispatcher-object
+  surface real drivers actually live on — `KeInitializeEvent`/`KeSetEvent`/
+  `KeResetEvent`/`KeWaitForSingleObject`, mutexes, semaphores, `IoCreate{Notification,
+  Synchronization}Event`, periodic `KeSetTimerEx` timers on a host clock
+  (`KeQuerySystemTime`, `KeDelayExecutionThread`), and `KDPC`s the host runs
+  via `run_dpcs()` after `advance_time_ms()` expires timers. The host is
+  single-threaded, so an unsignaled wait reports `STATUS_TIMEOUT` instead of
+  blocking (signal-then-wait is the supported pattern); `SignalState` (+8) is
+  mirrored into guest objects. The WDM fixture arms a 50 ms periodic timer
+  whose DPC stamps the BAR and signals an event an IOCTL waits on.
+  `ExAllocatePool2` and `KeGetCurrentThread` are covered too.
+* **NT registry** (`nt.rs`): an in-memory hive behind `ZwCreateKey`/
+  `ZwOpenKey`/`ZwSetValueKey`/`ZwQueryValueKey` (partial-information
+  class, `STATUS_BUFFER_TOO_SMALL` probing included) with
+  case-insensitive paths, `RootDirectory`-relative names, and
+  created/opened disposition reporting. Tests/tools pre-seed values with
+  `reg_set_dword`/`reg_set_sz`; the WDM fixture reads its `PollMs` config
+  DWORD at START_DEVICE and writes+reads back a `Started` flag.
 * **`MmMapIoSpace` aperture access** (`nt.rs`): `MmMapIoSpace`/`MmUnmapIoSpace`/
   `MmGetPhysicalAddress` plus `READ/WRITE_REGISTER_ULONG/USHORT/UCHAR` map
   host-backed apertures a miniport can poke directly (the DXGK test guest
@@ -467,6 +514,33 @@ drivers** (sources in each crate's `tests/fixtures/`, binaries regenerated by
   addresses and extern code (PLT32/PC32) through local thunks, so a
   module's `&param_ops_int` initializer is the host struct, not a
   trampoline.
+* `workmod.ko` — clang-built module exercising **deferred execution**:
+  `__queue_work`/`queue_work`/`queue_work_on` + `cancel_work_sync`/
+  `flush_work` (host runs pending work via `run_work()`), `mod_timer`/
+  `add_timer`/`del_timer` on a host `jiffies` clock (`advance_jiffies(ms)`
+  fires due timers; the `jiffies` variable itself is an image-local cell
+  the loader syncs, since PC32 data references cannot reach host memory),
+  `complete`/`complete_all`/`wait_for_completion_timeout` (host cannot
+  block: an uncompleted wait reports an instant timeout), and `mutex_*`.
+  The fixture queues work + a 50-tick timer in init and reads the counters
+  and completion state back over its misc IOCTLs.
+* `inputmod.ko` — clang-built module exercising the **input subsystem**:
+  `input_allocate_device`/`input_register_device`/`input_unregister_device`/
+  `input_free_device` (+ devm alias), `input_set_capability` writing the
+  evbit/keybit/relbit/absbit bitmaps of the documented subset
+  `struct input_dev` layout, and `input_report_key`/`rel`/`abs`/`sw` +
+  `input_sync` captured into `host.input_events` verbatim. The fixture
+  reports a key press + relative motion at init and more on a misc ioctl.
+* `platmod.ko` — clang-built module exercising the **platform bus**:
+  `__platform_driver_register`/`platform_driver_unregister` with
+  name-based matching against host-registered platform devices
+  (`add_platform_device` test API), `platform_get_resource` over the
+  documented subset resource layout, and
+  `devm_platform_ioremap_resource` (sharing pre-mapped apertures through
+  the same overlap-reuse `ioremap` now guarantees). The fixture's probe
+  ioremaps its MEM resource, verifies the host-poked magic, and stamps
+  the BAR; `remove()` runs on unregister. `platform_device_register`/
+  `unregister` (driver-created devices) are covered too.
 * `kmdf.sys` — a MinGW-built KMDF driver (wdfldr import lib generated by
   `dlltool` in the build script): standard `WdfVersionBind` glue with the
   real `WDF_BIND_INFO` layout (FuncTable@32, 48 bytes) and canonical table
@@ -476,6 +550,17 @@ drivers** (sources in each crate's `tests/fixtures/`, binaries regenerated by
   host→guest trampoline bugs the synthetic guests never exercised:
   REX bits in the arg3/arg4 saves, and MS stack slots for SysV register
   args 5/6.)
+* `dxgkfull.sys` / `dxgkmin.sys` — MinGW-built DXGK miniports (dxgkrnl
+  import lib generated by `dlltool`): KMDDOD display-only registration
+  with dirty-rect `PresentDisplayOnly` blitting into the mapped BAR, and
+  full-model `DxgkInitialize` registration with the same lifecycle;
+  both report one video-output child as connected. The full-model fixture
+  also exercises `DxgkDdiQueryAdapterInfo` (real `DXGKARG_QUERYADAPTERINFO`
+  layout — guest fills the output buffer, host reads it back) and
+  `DxgkDdiCreateAllocation`/`DestroyAllocation` bookkeeping (88-byte
+  `DXGK_ALLOCATION_INFO` stride, `hAllocation` written at +0x38).
+  The render `DxgkDdiPresent` path is captured at registration but not
+  driven (its arg layout lives in `dxgkkmd.h`, not available here).
 * **WDM remove lifecycle**: `NtHost::pnp_remove_device` delivers
   IRP_MN_REMOVE_DEVICE; the fixture disconnects its interrupt, calls
   `IoDetachDevice` + `IoDeleteDevice`, and the device disappears from the

@@ -5,8 +5,13 @@
 #   crates/loos-kmod/tests/fixtures/pcinet.ko      (clang PCI/net/DMA/IRQ)
 #   crates/loos-kmod/tests/fixtures/pcinet_msi.ko  (clang PCI/net, MSI)
 #   crates/loos-kmod/tests/fixtures/parammod.ko    (clang module params)
+#   crates/loos-kmod/tests/fixtures/workmod.ko     (clang work/timer/completion)
+#   crates/loos-kmod/tests/fixtures/inputmod.ko    (clang input device)
+#   crates/loos-kmod/tests/fixtures/platmod.ko     (clang platform driver)
 #   crates/loos-syshost/tests/fixtures/wdm.sys     (MinGW WDM PnP driver)
 #   crates/loos-syshost/tests/fixtures/kmdf.sys    (MinGW KMDF driver)
+#   crates/loos-syshost/tests/fixtures/dxgkfull.sys (MinGW KMDDOD miniport)
+#   crates/loos-syshost/tests/fixtures/dxgkmin.sys  (MinGW full WDDM miniport)
 # Requires clang and x86_64-w64-mingw32-gcc (with libntoskrnl).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
@@ -32,6 +37,18 @@ $clang --target=x86_64-linux-gnu -c -ffreestanding -nostdlib -mno-red-zone \
   -mcmodel=kernel -fno-pie -O2 \
   -o "$root/crates/loos-kmod/tests/fixtures/parammod.ko" \
      "$root/crates/loos-kmod/tests/fixtures/parammod.c"
+$clang --target=x86_64-linux-gnu -c -ffreestanding -nostdlib -mno-red-zone \
+  -mcmodel=kernel -fno-pie -O2 \
+  -o "$root/crates/loos-kmod/tests/fixtures/workmod.ko" \
+     "$root/crates/loos-kmod/tests/fixtures/workmod.c"
+$clang --target=x86_64-linux-gnu -c -ffreestanding -nostdlib -mno-red-zone \
+  -mcmodel=kernel -fno-pie -O2 \
+  -o "$root/crates/loos-kmod/tests/fixtures/inputmod.ko" \
+     "$root/crates/loos-kmod/tests/fixtures/inputmod.c"
+$clang --target=x86_64-linux-gnu -c -ffreestanding -nostdlib -mno-red-zone \
+  -mcmodel=kernel -fno-pie -O2 \
+  -o "$root/crates/loos-kmod/tests/fixtures/platmod.ko" \
+     "$root/crates/loos-kmod/tests/fixtures/platmod.c"
 $mingw -shared -nostdlib -fno-stack-protector \
   -Wl,--subsystem,native -Wl,-e,DriverEntry \
   -o "$root/crates/loos-syshost/tests/fixtures/wdm.sys" \
@@ -54,6 +71,18 @@ $mingw -shared -nostdlib -fno-stack-protector \
      "$root/crates/loos-syshost/tests/fixtures/kmdf.c" \
   -L"$wdf_tmp" -lwdfldr -L"$libdir" -lntoskrnl
 rm -rf "$wdf_tmp"
+# DXGK fixtures: same dlltool trick for the dxgkrnl.sys import library.
+dxk_tmp=$(mktemp -d)
+printf 'LIBRARY dxgkrnl.sys\nEXPORTS\n DxgkInitialize\n DxgkInitializeDisplayOnlyDriver\n DxgkInitializeDisplayBasicDriver\n DxgkGetScanoutBuffer\n' > "$dxk_tmp/dxgkrnl.def"
+"$dlltool" -d "$dxk_tmp/dxgkrnl.def" -l "$dxk_tmp/libdxgkrnl.a"
+for dxk in dxgkfull dxgkmin; do
+  $mingw -shared -nostdlib -fno-stack-protector \
+    -Wl,--subsystem,native -Wl,-e,DriverEntry \
+    -o "$root/crates/loos-syshost/tests/fixtures/$dxk.sys" \
+       "$root/crates/loos-syshost/tests/fixtures/$dxk.c" \
+    -L"$dxk_tmp" -ldxgkrnl -L"$libdir" -lntoskrnl
+done
+rm -rf "$dxk_tmp"
 # LoOS-signed variants (ephemeral CA -> leaf test chain; CN is asserted).
 tmpkey=$(mktemp -d)
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
