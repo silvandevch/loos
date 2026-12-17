@@ -86,6 +86,9 @@ pub struct LoadedKo {
     section_addrs: Vec<u64>,
     pub init_addr: u64,
     pub cleanup_addr: u64,
+    /// Image-local `jiffies` cell address (0 when the module does not
+    /// reference it); the host syncs tick values into it.
+    pub jiffies_cell: u64,
     /// Undefined symbols with no host implementation: `name`.
     pub unresolved: Vec<String>,
 }
@@ -138,7 +141,12 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
     let got_base_off = align_up(offset, 0x1000);
     let ngot = image.symbols.len();
     let nundef = image.symbols.iter().filter(|s| s.is_undefined()).count();
-    let thunk_base_off = align_up(got_base_off + ngot * 8, 0x1000);
+    // Image-local cells for extern *data* symbols (jiffies & friends): a
+    // guest PC32 data reference cannot reach host memory across the gap,
+    // so those symbols resolve to a nearby cell the host keeps in sync.
+    let ndata = image.symbols.iter().filter(|s| s.is_undefined() && host::is_data_symbol(&s.name)).count();
+    let cell_base_off = align_up(got_base_off + ngot * 8, 8);
+    let thunk_base_off = align_up(cell_base_off + ndata * 8, 0x1000);
     let total = thunk_base_off + nundef * 16 + 0x1000;
 
     let base = alloc_exec_mem(total);
@@ -172,6 +180,8 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
     let mut unresolved: Vec<String> = Vec::new();
     let got_addr = |idx: usize| (base as u64) + (got_base_off + idx * 8) as u64;
     let mut thunk_ord = 0usize;
+    let mut cell_ord = 0usize;
+    let mut jiffies_cell = 0u64;
     for (i, sym) in image.symbols.iter().enumerate() {
         if sym.shndx == 0xfff1 {
             sym_values[i] = sym.value; // ABS (SHN_ABS)
@@ -188,17 +198,29 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
                 }
             };
             sym_targets[i] = target;
-            // Local PLT thunk: jmp [rip+0]; .quad target
-            let thunk_off = thunk_base_off + thunk_ord * 16;
-            thunk_ord += 1;
-            let thunk_addr = (base as u64) + thunk_off as u64;
-            // SAFETY: thunk area is inside the image allocation.
-            unsafe {
-                let t = base.add(thunk_off);
-                ptr::copy_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), t, 6);
-                ptr::write_unaligned(t.add(6) as *mut u64, target);
+            if host::is_data_symbol(&sym.name) {
+                // Data symbol: PC32 references land on an image-local
+                // cell (zeroed with the image; the host syncs values
+                // such as jiffies ticks into it after load).
+                let cell = (base as u64) + (cell_base_off + cell_ord * 8) as u64;
+                cell_ord += 1;
+                if sym.name == "jiffies" {
+                    jiffies_cell = cell;
+                }
+                sym_values[i] = cell;
+            } else {
+                // Local PLT thunk: jmp [rip+0]; .quad target
+                let thunk_off = thunk_base_off + thunk_ord * 16;
+                thunk_ord += 1;
+                let thunk_addr = (base as u64) + thunk_off as u64;
+                // SAFETY: thunk area is inside the image allocation.
+                unsafe {
+                    let t = base.add(thunk_off);
+                    ptr::copy_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), t, 6);
+                    ptr::write_unaligned(t.add(6) as *mut u64, target);
+                }
+                sym_values[i] = thunk_addr;
             }
-            sym_values[i] = thunk_addr;
             // SAFETY: GOT slot inside the image tail. Contents are the true
             // target (data semantics); indirect calls through it still work.
             unsafe { ptr::write_unaligned((got_addr(i)) as *mut u64, target) };
@@ -284,6 +306,7 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
         size: total,
         init_addr: sym_addr("init_module"),
         cleanup_addr: sym_addr("cleanup_module"),
+        jiffies_cell,
         image,
         section_addrs,
         unresolved,
@@ -402,7 +425,14 @@ pub fn apply_module_params(host: &mut LinuxHost, loaded: &LoadedKo, params: &[(S
 /// Load, apply module parameters, and initialize a module against `host`.
 /// Returns the image and the `init_module` status (0 = success).
 pub fn load_and_init_params(host: &mut LinuxHost, file: &[u8], params: &[(String, String)]) -> Result<(LoadedKo, i32), String> {
-    let loaded = load_ko(file)?;
+    // Host is current during relocation too: per-host symbols (jiffies)
+    // resolve against this host's state.
+    let prev = host::set_current(host);
+    let loaded = load_ko(file);
+    host::set_current(prev);
+    let loaded = loaded?;
+    // Point the guest-visible jiffies cell at this image's local cell.
+    host::set_jiffies_cell(host, loaded.jiffies_cell);
     apply_module_params(host, &loaded, params)?;
     let prev = host::set_current(host);
     let status = call_entry(loaded.init_addr);

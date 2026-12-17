@@ -100,6 +100,29 @@ pub struct MiscDev {
     pub unlocked_ioctl: u64,
 }
 
+/// A registered input device on this host.
+#[derive(Debug, Clone)]
+pub struct InputDevRec {
+    pub ptr: u64,
+    pub name: String,
+}
+
+/// A platform device on this host (subset `struct platform_device`).
+#[derive(Debug, Clone)]
+pub struct PlatDevRec {
+    pub ptr: u64,
+    pub name: String,
+    pub id: i32,
+}
+
+/// A registered platform driver and the devices it bound to.
+#[derive(Debug, Clone)]
+pub struct PlatDriverRec {
+    pub ptr: u64,
+    pub name: String,
+    pub bound: Vec<u64>,
+}
+
 /// A bound PCI device on this host.
 #[derive(Debug, Clone)]
 pub struct PciDevRec {
@@ -119,6 +142,14 @@ pub struct PciDevRec {
     pub msi_base: u32,
     /// Number of allocated MSI/MSI-X vectors.
     pub msi_count: u32,
+}
+
+/// A pending guest timer (struct timer_list by address).
+#[derive(Debug, Clone)]
+pub struct KoTimerRec {
+    pub ptr: u64,
+    pub func: u64,
+    pub expires: u64,
 }
 
 /// A registered IRQ handler.
@@ -172,18 +203,35 @@ pub struct LinuxHost {
     allocs: Vec<(*mut u8, usize)>,
     pub misc: Vec<MiscDev>,
     pub chrdevs: Vec<MiscDev>,
+    /// Registered input devices (input_register_device).
+    pub input_devices: Vec<InputDevRec>,
+    /// Input events reported by guest drivers: (device name, type, code, value).
+    pub input_events: Vec<(String, u16, u16, i32)>,
     cdev_map: Vec<(u64, u64)>, // cdev ptr -> fops ptr
     devt_map: Vec<(u64, MiscDev)>, // dev_t -> device by cdev_add
     name_map: Vec<(String, MiscDev)>, // device_create name -> device
     next_major: u32,
     next_dynamic_minor: u32,
     pub pci_devices: Vec<PciDevRec>,
+    /// Platform devices (add_platform_device / platform_device_register).
+    pub platform_devices: Vec<PlatDevRec>,
+    /// Registered platform drivers and their bound devices.
+    pub plat_drivers: Vec<PlatDriverRec>,
     pub pci_drivers: Vec<PciDriverRec>,
     /// Next host-assigned MSI/MSI-X vector (legacy lines stay < 32).
     next_msi_vector: u32,
     pub irqs: Vec<IrqRec>,
     dma_map: Vec<(u64, *mut u8, usize)>,
     dma_next: u64,
+    /// Pending work items: (func, work_struct ptr).
+    work_queue: Vec<(u64, u64)>,
+    /// Pending timers.
+    timers: Vec<KoTimerRec>,
+    /// Mutex held-state by guest address.
+    mutexes: Vec<(u64, bool)>,
+    /// Guest-visible `jiffies` cell (pool memory; 1 tick = 1 ms here).
+    jiffies_ptr: u64,
+    jiffies_ms: u64,
     pub netdevs: Vec<NetDevRec>,
     pub received_frames: Vec<Vec<u8>>,
     pub open_files: Vec<ChrHandle>,
@@ -200,17 +248,21 @@ impl Default for LinuxHost {
 impl LinuxHost {
     /// A fresh host with no devices.
     pub fn new() -> Self {
-        LinuxHost {
+        let mut host = LinuxHost {
             log: Vec::new(),
             allocs: Vec::new(),
             misc: Vec::new(),
             chrdevs: Vec::new(),
+            input_devices: Vec::new(),
+            input_events: Vec::new(),
             cdev_map: Vec::new(),
             devt_map: Vec::new(),
             name_map: Vec::new(),
             next_major: 200,
             next_dynamic_minor: 0,
             pci_devices: Vec::new(),
+            platform_devices: Vec::new(),
+            plat_drivers: Vec::new(),
             pci_drivers: Vec::new(),
             next_msi_vector: 64,
             irqs: Vec::new(),
@@ -221,7 +273,16 @@ impl LinuxHost {
             open_files: Vec::new(),
             mmio: Vec::new(),
             unresolved_calls: Vec::new(),
-        }
+            work_queue: Vec::new(),
+            timers: Vec::new(),
+            mutexes: Vec::new(),
+            jiffies_ptr: 0,
+            jiffies_ms: 0,
+        };
+        // The guest-visible `jiffies` cell (1 tick = 1 ms, HZ=1000):
+        // modules read it directly at this address.
+        host.jiffies_ptr = host.pool_alloc(8) as u64;
+        host
     }
 
     fn pool_alloc(&mut self, size: usize) -> *mut u8 {
@@ -302,6 +363,31 @@ impl LinuxHost {
         self.pci_devices.push(PciDevRec { vendor, device, subsystem_vendor, subsystem, class_code, dev_ptr: mem as u64, bar0_phys, bar0_size, irq, msi_base: 0, msi_count: 0 });
     }
 
+    /// Add a fake platform device with MEM/IO resources (test/boot API).
+    /// Subset `struct platform_device`: name@0, id@8, resource@16,
+    /// num_resources@24; each `struct resource` is 32 B
+    /// (start@0, end@8 inclusive, flags@16, name@24).
+    pub fn add_platform_device(&mut self, name: &str, id: i32, resources: &[(u64, u64, u64)]) {
+        let mem = self.pool_alloc(256);
+        let res_array = self.pool_alloc((32 * resources.len()).max(1));
+        let name_c = alloc::ffi::CString::new(name).unwrap_or_default();
+        let name_ptr = alloc::boxed::Box::leak(alloc::boxed::Box::new(name_c)).as_ptr() as *mut u8;
+        // SAFETY: fresh zeroed pool memory sized for the subset structs.
+        unsafe {
+            ptr::write_unaligned(mem as *mut *mut u8, name_ptr);
+            ptr::write_unaligned(mem.add(8) as *mut i32, id);
+            ptr::write_unaligned(mem.add(16) as *mut *mut u8, res_array);
+            ptr::write_unaligned(mem.add(24) as *mut u32, resources.len() as u32);
+            for (i, &(phys, size, flags)) in resources.iter().enumerate() {
+                let r = res_array.add(i * 32);
+                ptr::write_unaligned(r as *mut u64, phys);
+                ptr::write_unaligned(r.add(8) as *mut u64, phys + size.saturating_sub(1));
+                ptr::write_unaligned(r.add(16) as *mut u64, flags);
+            }
+        }
+        self.platform_devices.push(PlatDevRec { ptr: mem as u64, name: name.to_string(), id });
+    }
+
     /// Deliver an IRQ to every registered handler for `irq` (guest ISR
     /// runs synchronously, as on the host rig). Returns handlers invoked.
     pub fn trigger_irq(&mut self, irq: u32) -> usize {
@@ -315,6 +401,49 @@ impl LinuxHost {
             set_current(prev);
         }
         n
+    }
+
+    /// Run pending workqueue items (guest `work_func_t(work)`) until the
+    /// queue drains, including work queued by work. Returns items run.
+    pub fn run_work(&mut self) -> usize {
+        let mut ran = 0;
+        while ran < 10_000 && !self.work_queue.is_empty() {
+            let batch: Vec<(u64, u64)> = core::mem::take(&mut self.work_queue);
+            for (func, work) in batch {
+                type WorkFn = extern "C" fn(*mut u8);
+                let f: WorkFn = unsafe { core::mem::transmute(func as usize) };
+                let prev = set_current(self);
+                f(work as *mut u8);
+                set_current(prev);
+                ran += 1;
+            }
+        }
+        ran
+    }
+
+    /// Advance the jiffies clock by `ms` (1 tick = 1 ms), firing due
+    /// timers (their functions may re-arm via mod_timer). Returns timers fired.
+    pub fn advance_jiffies(&mut self, ms: u64) -> usize {
+        self.jiffies_ms = self.jiffies_ms.saturating_add(ms);
+        // SAFETY: jiffies_ptr is host pool memory holding the tick count.
+        unsafe { ptr::write_unaligned(self.jiffies_ptr as *mut u64, self.jiffies_ms) };
+        let mut fired = 0;
+        loop {
+            let due: Vec<KoTimerRec> = self.timers.iter().filter(|t| t.expires <= self.jiffies_ms).cloned().collect();
+            if due.is_empty() || fired >= 10_000 {
+                break;
+            }
+            for t in due {
+                self.timers.retain(|x| x.ptr != t.ptr || x.expires != t.expires);
+                type TimerFn = extern "C" fn(*mut u8);
+                let f: TimerFn = unsafe { core::mem::transmute(t.func as usize) };
+                let prev = set_current(self);
+                f(t.ptr as *mut u8);
+                set_current(prev);
+                fired += 1;
+            }
+        }
+        fired
     }
 
     /// Read a coherent-DMA allocation by its bus address (test/boot API).
@@ -348,6 +477,20 @@ impl LinuxHost {
         let ptr = self.pool_alloc(dev.bar0_size.max(1) as usize);
         if !ptr.is_null() {
             self.mmio.push(MmioRec { phys: dev.bar0_phys, size: dev.bar0_size as usize, ptr });
+        }
+        ptr
+    }
+
+    /// Pre-create an MMIO aperture at `phys` (test/boot API): pokes land
+    /// in the same memory a later ioremap hands out.
+    pub fn mmio_pre_map(&mut self, phys: u64, size: usize) -> *mut u8 {
+        if let Some(rec) = self.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) {
+            // SAFETY: rec.ptr is a live mapping.
+            return unsafe { rec.ptr.add((phys - rec.phys) as usize) };
+        }
+        let ptr = self.pool_alloc(size.max(1));
+        if !ptr.is_null() {
+            self.mmio.push(MmioRec { phys, size, ptr });
         }
         ptr
     }
@@ -1081,17 +1224,24 @@ extern "C" fn k_netif_rx(skb: *mut u8) -> i32 {
     r
 }
 
+fn ioremap_inner(h: &mut LinuxHost, phys: u64, size: usize) -> *mut u8 {
+    // Mapping a physical range that is already mapped returns the existing
+    // mapping (real MMIO semantics: two ioremaps of one aperture alias).
+    if let Some(rec) = h.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) {
+        // SAFETY: rec.ptr is a live mapping.
+        return unsafe { rec.ptr.add((phys - rec.phys) as usize) };
+    }
+    let ptr = h.pool_alloc(size.max(1));
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    h.mmio.push(MmioRec { phys, size, ptr });
+    h.log.push(format!("ioremap({phys:#x}, {size:#x})"));
+    ptr
+}
+
 extern "C" fn k_ioremap(phys: u64, size: usize) -> *mut u8 {
-    with_host(|h| {
-        let ptr = h.pool_alloc(size.max(1));
-        if ptr.is_null() {
-            return ptr::null_mut();
-        }
-        h.mmio.push(MmioRec { phys, size, ptr });
-        h.log.push(format!("ioremap({phys:#x}, {size:#x})"));
-        ptr
-    })
-    .unwrap_or(ptr::null_mut())
+    with_host(|h| ioremap_inner(h, phys, size)).unwrap_or(ptr::null_mut())
 }
 
 extern "C" fn k_iounmap(va: *mut u8) {
@@ -1287,6 +1437,469 @@ extern "C" fn k_free_irq(irq: u32, dev_id: *mut c_void) {
     });
 }
 
+// ---------------------------------------------------- deferred work & timers
+// struct work_struct: data@0, entry@8 (16 B), func@24. struct timer_list:
+// entry@0 (16 B), expires@16, function@24. struct completion: done@0 (u32).
+
+fn work_func_of(work: *mut u8) -> u64 {
+    if work.is_null() {
+        return 0;
+    }
+    // SAFETY: guest work_struct per layout above.
+    unsafe { ptr::read_unaligned(work.add(24) as *const u64) }
+}
+
+fn queue_work_inner(h: &mut LinuxHost, work: *mut u8) -> i32 {
+    let func = work_func_of(work);
+    if func == 0 || work.is_null() {
+        return 0;
+    }
+    if h.work_queue.iter().any(|(_, w)| *w == work as u64) {
+        return 0; // already pending
+    }
+    h.work_queue.push((func, work as u64));
+    1
+}
+
+extern "C" fn k_queue_work(_wq: *mut c_void, work: *mut u8) -> i32 {
+    with_host(|h| queue_work_inner(h, work)).unwrap_or(0)
+}
+
+extern "C" fn k_queue_work_on(_cpu: i32, _wq: *mut c_void, work: *mut u8) -> i32 {
+    with_host(|h| queue_work_inner(h, work)).unwrap_or(0)
+}
+
+extern "C" fn k_cancel_work_sync(work: *mut u8) -> i32 {
+    with_host(|h| {
+        let before = h.work_queue.len();
+        h.work_queue.retain(|(_, w)| *w != work as u64);
+        (h.work_queue.len() != before) as i32
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn k_flush_work(work: *mut u8) -> i32 {
+    with_host(|h| {
+        if let Some(pos) = h.work_queue.iter().position(|(_, w)| *w == work as u64) {
+            let (func, w) = h.work_queue.remove(pos);
+            type WorkFn = extern "C" fn(*mut u8);
+            let f: WorkFn = unsafe { core::mem::transmute(func as usize) };
+            let prev = set_current(h);
+            f(w as *mut u8);
+            set_current(prev);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+fn arm_timer(h: &mut LinuxHost, timer: *mut u8, expires: u64) -> i32 {
+    if timer.is_null() {
+        return 0;
+    }
+    // SAFETY: guest timer_list per layout above.
+    let func = unsafe { ptr::read_unaligned(timer.add(24) as *const u64) };
+    unsafe { ptr::write_unaligned(timer.add(16) as *mut u64, expires) };
+    if func == 0 {
+        return 0;
+    }
+    let was = h.timers.iter().any(|t| t.ptr == timer as u64) as i32;
+    h.timers.retain(|t| t.ptr != timer as u64);
+    h.timers.push(KoTimerRec { ptr: timer as u64, func, expires });
+    was
+}
+
+extern "C" fn k_mod_timer(timer: *mut u8, expires: u64) -> i32 {
+    with_host(|h| arm_timer(h, timer, expires)).unwrap_or(0)
+}
+
+extern "C" fn k_add_timer(timer: *mut u8) -> i32 {
+    with_host(|h| {
+        if timer.is_null() {
+            return 0;
+        }
+        // SAFETY: guest timer_list per layout above.
+        let expires = unsafe { ptr::read_unaligned(timer.add(16) as *const u64) };
+        arm_timer(h, timer, expires)
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn k_del_timer(timer: *mut u8) -> i32 {
+    with_host(|h| {
+        let before = h.timers.len();
+        h.timers.retain(|t| t.ptr != timer as u64);
+        (h.timers.len() != before) as i32
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn k_complete(c: *mut u8) {
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: completion.done is the first u32.
+    unsafe {
+        let d: *mut u32 = c as *mut u32;
+        *d = (*d).saturating_add(1);
+    }
+}
+
+extern "C" fn k_complete_all(c: *mut u8) {
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: completion.done is the first u32.
+    unsafe { *(c as *mut u32) = 0x7fff_ffff };
+}
+
+/// The host cannot block: a not-yet-completed wait reports an instant
+/// timeout (0 remaining). Signal first (complete/work/IRQ), then wait.
+extern "C" fn k_wait_for_completion_timeout(c: *mut u8, timeout: i64) -> i64 {
+    if c.is_null() {
+        return 0;
+    }
+    // SAFETY: completion.done is the first u32.
+    let done = unsafe { ptr::read_unaligned(c as *const u32) };
+    if done == 0 {
+        return 0;
+    }
+    // SAFETY: completion.done is the first u32.
+    unsafe { ptr::write_unaligned(c as *mut u32, done - 1) };
+    if timeout < 0 { 1 } else { timeout }
+}
+
+extern "C" fn k_wait_for_completion(c: *mut u8) {
+    let _ = k_wait_for_completion_timeout(c, -1);
+}
+
+fn mutex_slot(h: &mut LinuxHost, m: *mut u8) -> &mut bool {
+    let idx = match h.mutexes.iter().position(|(p, _)| *p == m as u64) {
+        Some(i) => i,
+        None => {
+            h.mutexes.push((m as u64, false));
+            h.mutexes.len() - 1
+        }
+    };
+    &mut h.mutexes[idx].1
+}
+
+extern "C" fn k_mutex_lock(m: *mut u8) {
+    let _ = with_host(|h| {
+        *mutex_slot(h, m) = true;
+    });
+}
+
+extern "C" fn k_mutex_unlock(m: *mut u8) {
+    let _ = with_host(|h| {
+        *mutex_slot(h, m) = false;
+    });
+}
+
+extern "C" fn k_mutex_trylock(m: *mut u8) -> i32 {
+    with_host(|h| {
+        let held = mutex_slot(h, m);
+        if *held {
+            0
+        } else {
+            *held = true;
+            1
+        }
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn k_mutex_lock_interruptible(m: *mut u8) -> i32 {
+    k_mutex_lock(m);
+    0
+}
+
+// ------------------------------------------------------------ input subsystem
+// Subset `struct input_dev` layout (x86_64): name@0, phys@8, uniq@16,
+// id{bustype@24, vendor@26, product@28, version@30}, evbit@32 (2*u64),
+// keybit@48 (12*u64 = 768 bits), relbit@144 (2*u64), absbit@160 (2*u64),
+// swbit@176, open@184, close@192, private@200. The real struct is larger
+// and version-dependent past `private`; allocate_device hands out 256 B.
+const IDEV_SIZE: usize = 256;
+const IDEV_EVBIT: usize = 32;
+const IDEV_KEYBIT: usize = 48;
+const IDEV_RELBIT: usize = 144;
+const IDEV_ABSBIT: usize = 160;
+const IDEV_SWBIT: usize = 176;
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+const EV_SW: u16 = 5;
+
+extern "C" fn k_input_allocate_device() -> *mut u8 {
+    with_host(|h| h.pool_alloc(IDEV_SIZE)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn k_input_free_device(dev: *mut u8) {
+    let _ = with_host(|h| {
+        h.input_devices.retain(|d| d.ptr != dev as u64);
+        h.pool_free(dev);
+    });
+}
+
+extern "C" fn k_input_register_device(dev: *mut u8) -> i32 {
+    if dev.is_null() {
+        return -22;
+    }
+    // SAFETY: guest input_dev.name is a NUL-terminated string when set.
+    let name_ptr = unsafe { ptr::read_unaligned(dev as *const *const u8) };
+    if name_ptr.is_null() {
+        return -22;
+    }
+    let name = unsafe { core::ffi::CStr::from_ptr(name_ptr as *const core::ffi::c_char) }.to_string_lossy().into_owned();
+    with_host(|h| {
+        if !h.input_devices.iter().any(|d| d.ptr == dev as u64) {
+            h.input_devices.push(InputDevRec { ptr: dev as u64, name: name.clone() });
+        }
+        h.log.push(format!("input: registered {name}"));
+        0
+    })
+    .unwrap_or(-38)
+}
+
+extern "C" fn k_input_unregister_device(dev: *mut u8) {
+    let _ = with_host(|h| {
+        h.input_devices.retain(|d| d.ptr != dev as u64);
+    });
+}
+
+extern "C" fn k_input_set_capability(dev: *mut u8, ty: u32, code: u32) {
+    if dev.is_null() {
+        return;
+    }
+    let set_bit = |base: usize, c: u32| {
+        // SAFETY: bitmaps live inside the 256 B subset struct.
+        unsafe {
+            let w = dev.add(base + (c / 64) as usize * 8) as *mut u64;
+            *w |= 1u64 << (c % 64);
+        }
+    };
+    set_bit(IDEV_EVBIT, ty);
+    match ty as u16 {
+        EV_KEY => set_bit(IDEV_KEYBIT, code),
+        EV_REL => set_bit(IDEV_RELBIT, code),
+        EV_ABS => set_bit(IDEV_ABSBIT, code),
+        EV_SW => set_bit(IDEV_SWBIT, code),
+        _ => {}
+    }
+}
+
+fn input_report(dev: *mut u8, ty: u16, code: u16, value: i32) {
+    if dev.is_null() {
+        return;
+    }
+    let _ = with_host(|h| {
+        let name = h
+            .input_devices
+            .iter()
+            .find(|d| d.ptr == dev as u64)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "?".to_string());
+        h.input_events.push((name, ty, code, value));
+    });
+}
+
+extern "C" fn k_input_event(dev: *mut u8, ty: u32, code: u32, value: i32) {
+    input_report(dev, ty as u16, code as u16, value);
+}
+
+extern "C" fn k_input_report_key(dev: *mut u8, code: u32, value: i32) {
+    input_report(dev, EV_KEY, code as u16, value);
+}
+
+extern "C" fn k_input_report_rel(dev: *mut u8, code: u32, value: i32) {
+    input_report(dev, EV_REL, code as u16, value);
+}
+
+extern "C" fn k_input_report_abs(dev: *mut u8, code: u32, value: i32) {
+    input_report(dev, EV_ABS, code as u16, value);
+}
+
+extern "C" fn k_input_report_sw(dev: *mut u8, code: u32, value: i32) {
+    input_report(dev, EV_SW, code as u16, value);
+}
+
+extern "C" fn k_input_sync(dev: *mut u8) {
+    input_report(dev, EV_SYN, 0, 0);
+}
+
+// ------------------------------------------------------- platform bus driver
+// Subset layouts: platform_driver { probe@0, remove@8, name@16, id_table@24 }
+// (the real struct embeds device_driver after the callbacks; the host
+// reads only these fields). Matching is by device name (or "name.id").
+const IORESOURCE_MEM: u64 = 0x200;
+
+fn plat_read_name(struct_ptr: *mut u8, off: usize) -> Option<String> {
+    if struct_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: guest subset struct field per layouts above.
+    let p = unsafe { ptr::read_unaligned(struct_ptr.add(off) as *const *const u8) };
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { core::ffi::CStr::from_ptr(p as *const core::ffi::c_char) }.to_string_lossy().into_owned())
+}
+
+fn plat_name_matches(drv_name: &str, dev: &PlatDevRec) -> bool {
+    dev.name == drv_name || (dev.id >= 0 && dev.name == format!("{drv_name}.{}", dev.id))
+}
+
+fn plat_probe_one(h: &mut LinuxHost, drv_rec: &mut PlatDriverRec, dev: &PlatDevRec, probe: u64) -> bool {
+    type ProbeFn = extern "C" fn(*mut u8) -> i32;
+    let f: ProbeFn = unsafe { core::mem::transmute(probe as usize) };
+    let prev = set_current(h);
+    let rc = f(dev.ptr as *mut u8);
+    set_current(prev);
+    if rc == 0 {
+        drv_rec.bound.push(dev.ptr);
+        true
+    } else {
+        false
+    }
+}
+
+extern "C" fn k___platform_driver_register(drv: *mut u8, _owner: *mut c_void) -> i32 {
+    if drv.is_null() {
+        return -22;
+    }
+    // SAFETY: guest subset platform_driver per layout above.
+    let probe = unsafe { ptr::read_unaligned(drv as *const u64) };
+    let Some(drv_name) = plat_read_name(drv, 16) else { return -22 };
+    if probe == 0 {
+        return -22;
+    }
+    with_host(|h| {
+        let mut rec = PlatDriverRec { ptr: drv as u64, name: drv_name.clone(), bound: Vec::new() };
+        let devs: Vec<PlatDevRec> = h.platform_devices.iter().filter(|d| plat_name_matches(&drv_name, d)).cloned().collect();
+        for dev in &devs {
+            plat_probe_one(h, &mut rec, dev, probe);
+        }
+        h.log.push(format!("platform: driver {drv_name} registered ({} bound)", rec.bound.len()));
+        h.plat_drivers.retain(|d| d.ptr != drv as u64);
+        h.plat_drivers.push(rec);
+        0
+    })
+    .unwrap_or(-38)
+}
+
+extern "C" fn k_platform_driver_unregister(drv: *mut u8) -> i32 {
+    let _ = with_host(|h| {
+        if let Some(pos) = h.plat_drivers.iter().position(|d| d.ptr == drv as u64) {
+            let rec = h.plat_drivers.remove(pos);
+            let remove_fn = if drv.is_null() {
+                0
+            } else {
+                // SAFETY: guest subset platform_driver remove@8.
+                unsafe { ptr::read_unaligned(drv.add(8) as *const u64) }
+            };
+            if remove_fn != 0 {
+                type RemoveFn = extern "C" fn(*mut u8) -> i32;
+                let f: RemoveFn = unsafe { core::mem::transmute(remove_fn as usize) };
+                for dev_ptr in &rec.bound {
+                    let prev = set_current(h);
+                    let _ = f(*dev_ptr as *mut u8);
+                    set_current(prev);
+                }
+            }
+        }
+    });
+    0 // void in the kernel; 0 keeps the caller's eax deterministic
+}
+
+extern "C" fn k_platform_get_resource(dev: *mut u8, ty: u32, num: u32) -> *mut u8 {
+    with_host(|h| {
+        let _ = h;
+        if dev.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: guest subset platform_device fields.
+        let (res_ptr, count) = unsafe {
+            (
+                ptr::read_unaligned(dev.add(16) as *const *mut u8),
+                ptr::read_unaligned(dev.add(24) as *const u32),
+            )
+        };
+        let mut seen = 0u32;
+        for i in 0..count as usize {
+            let entry = unsafe { res_ptr.add(i * 32) };
+            // SAFETY: resource entries per subset layout (flags@16).
+            let flags = unsafe { ptr::read_unaligned(entry.add(16) as *const u64) };
+            if flags & ty as u64 != 0 {
+                if seen == num {
+                    return entry;
+                }
+                seen += 1;
+            }
+        }
+        ptr::null_mut()
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn k_devm_platform_ioremap_resource(dev: *mut u8, index: u32) -> *mut u8 {
+    let res = k_platform_get_resource(dev, IORESOURCE_MEM as u32, index);
+    if res.is_null() {
+        return (-19isize) as *mut u8; // ERR_PTR(-ENODEV)
+    }
+    // SAFETY: resource entry per subset layout (start@0, end@8).
+    let (start, end) = unsafe {
+        (
+            ptr::read_unaligned(res as *const u64),
+            ptr::read_unaligned(res.add(8) as *const u64),
+        )
+    };
+    with_host(|h| ioremap_inner(h, start, (end - start + 1) as usize)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn k_platform_device_register(pdev: *mut u8) -> i32 {
+    if pdev.is_null() {
+        return -22;
+    }
+    let Some(name) = plat_read_name(pdev, 0) else { return -22 };
+    // SAFETY: guest subset platform_device id@8.
+    let id = unsafe { ptr::read_unaligned(pdev.add(8) as *const i32) };
+    with_host(|h| {
+        let rec = PlatDevRec { ptr: pdev as u64, name: name.clone(), id };
+        h.platform_devices.push(rec.clone());
+        // Probe already-registered matching drivers.
+        let mut bound_to: Vec<usize> = Vec::new();
+        for (i, drv) in h.plat_drivers.iter().enumerate() {
+            if plat_name_matches(&drv.name, &rec) {
+                bound_to.push(i);
+            }
+        }
+        for i in bound_to {
+            let drv_ptr = h.plat_drivers[i].ptr;
+            let probe = unsafe { ptr::read_unaligned(drv_ptr as *const u64) };
+            if probe != 0 {
+                let mut dummy = PlatDriverRec { ptr: 0, name: String::new(), bound: Vec::new() };
+                dummy.bound = h.plat_drivers[i].bound.clone();
+                let ok = plat_probe_one(h, &mut dummy, &rec, probe);
+                if ok {
+                    h.plat_drivers[i].bound = dummy.bound;
+                }
+            }
+        }
+        0
+    })
+    .unwrap_or(-38)
+}
+
+extern "C" fn k_platform_device_unregister(pdev: *mut u8) {
+    let _ = with_host(|h| {
+        h.platform_devices.retain(|d| d.ptr != pdev as u64);
+    });
+}
+
 extern "C" fn k_panic_stub() -> i64 {
     let _ = with_host(|h| h.log.push("panic() called by guest module".to_string()));
     0
@@ -1470,8 +2083,31 @@ static PARAM_OPS_BYTE: KernelParamOps = param_ops(param_set_byte, param_get_byte
 static PARAM_OPS_BOOL: KernelParamOps = param_ops(param_set_bool, param_get_bool);
 static PARAM_OPS_CHARP: KernelParamOps = param_ops(param_set_charp, param_get_charp);
 
+/// True for symbols that are variables, not functions. The loader gives
+/// these image-local cells (a guest PC32 data reference cannot reach
+/// host memory across the >2 GiB gap); ABS64/GOT references still get
+/// the true host address.
+pub fn is_data_symbol(name: &str) -> bool {
+    matches!(name, "jiffies")
+}
+
+/// Point the guest-visible `jiffies` cell at `addr` (a loaded module's
+/// image-local cell) and publish the current tick count into it.
+pub fn set_jiffies_cell(h: &mut LinuxHost, addr: u64) {
+    if addr != 0 {
+        h.jiffies_ptr = addr;
+        // SAFETY: addr is a writable cell inside the loaded guest image.
+        unsafe { ptr::write_unaligned(addr as *mut u64, h.jiffies_ms) };
+    }
+}
+
 /// Resolve a kernel symbol name to a host address, if implemented.
 pub fn resolve_symbol(name: &str) -> Option<usize> {
+    // `jiffies` is per-host state (the tick cell modules read directly),
+    // so it resolves against whichever host is current during load.
+    if name == "jiffies" {
+        return with_host(|h| h.jiffies_ptr as usize).filter(|&p| p != 0);
+    }
     Some(match name {
         "printk" => k_printk as *const () as usize,
         "__kmalloc" | "kmalloc" => k_kmalloc as *const () as usize,
@@ -1528,6 +2164,38 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
         "dma_free_coherent" => k_dma_free_coherent as *const () as usize,
         "request_irq" => k_request_irq as *const () as usize,
         "free_irq" => k_free_irq as *const () as usize,
+        "__queue_work" | "queue_work" => k_queue_work as *const () as usize,
+        "queue_work_on" => k_queue_work_on as *const () as usize,
+        "cancel_work_sync" => k_cancel_work_sync as *const () as usize,
+        "flush_work" => k_flush_work as *const () as usize,
+        "mod_timer" => k_mod_timer as *const () as usize,
+        "add_timer" => k_add_timer as *const () as usize,
+        "del_timer" => k_del_timer as *const () as usize,
+        "complete" => k_complete as *const () as usize,
+        "complete_all" => k_complete_all as *const () as usize,
+        "wait_for_completion_timeout" => k_wait_for_completion_timeout as *const () as usize,
+        "wait_for_completion" => k_wait_for_completion as *const () as usize,
+        "mutex_lock" => k_mutex_lock as *const () as usize,
+        "mutex_unlock" => k_mutex_unlock as *const () as usize,
+        "mutex_trylock" => k_mutex_trylock as *const () as usize,
+        "mutex_lock_interruptible" => k_mutex_lock_interruptible as *const () as usize,
+        "input_allocate_device" | "devm_input_allocate_device" => k_input_allocate_device as *const () as usize,
+        "input_free_device" => k_input_free_device as *const () as usize,
+        "input_register_device" => k_input_register_device as *const () as usize,
+        "input_unregister_device" => k_input_unregister_device as *const () as usize,
+        "input_set_capability" => k_input_set_capability as *const () as usize,
+        "input_event" => k_input_event as *const () as usize,
+        "input_report_key" => k_input_report_key as *const () as usize,
+        "input_report_rel" => k_input_report_rel as *const () as usize,
+        "input_report_abs" => k_input_report_abs as *const () as usize,
+        "input_report_sw" => k_input_report_sw as *const () as usize,
+        "input_sync" => k_input_sync as *const () as usize,
+        "__platform_driver_register" | "platform_driver_register" => k___platform_driver_register as *const () as usize,
+        "platform_driver_unregister" => k_platform_driver_unregister as *const () as usize,
+        "platform_get_resource" => k_platform_get_resource as *const () as usize,
+        "devm_platform_ioremap_resource" => k_devm_platform_ioremap_resource as *const () as usize,
+        "platform_device_register" => k_platform_device_register as *const () as usize,
+        "platform_device_unregister" => k_platform_device_unregister as *const () as usize,
         "__devm_kzalloc" | "devm_kzalloc" => k_kzalloc as *const () as usize,
         "devm_kfree" => k_kfree as *const () as usize,
         "wake_up" | "__wake_up" => k_wake_up as *const () as usize,
@@ -1557,7 +2225,7 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
 
 /// Every kernel symbol the host implements (for `elf::assess`).
 pub const KNOWN_SYMBOLS: &[&str] = &[
-    "printk", "__kmalloc", "kmalloc", "kzalloc", "kcalloc", "kfree", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp", "copy_to_user", "copy_from_user", "misc_register", "misc_deregister", "register_chrdev", "unregister_chrdev", "alloc_chrdev_region", "unregister_chrdev_region", "cdev_init", "cdev_add", "cdev_del", "__class_create", "class_create", "device_create", "device_destroy", "__pci_register_driver", "pci_register_driver", "pci_unregister_driver", "alloc_etherdev_mqs", "alloc_etherdev", "register_netdev", "unregister_netdev", "free_netdev", "__alloc_skb", "dev_alloc_skb", "alloc_skb", "skb_put", "skb_pull", "kfree_skb", "netif_rx", "__netif_rx", "ioremap", "iounmap", "pci_enable_device", "pci_disable_device", "pci_iomap", "pci_iounmap", "pci_resource_start", "pci_resource_len", "pci_alloc_irq_vectors", "pci_free_irq_vectors", "pci_irq_vector", "pci_enable_msi", "pci_disable_msi", "dma_alloc_coherent", "dma_free_coherent", "request_irq", "free_irq", "__devm_kzalloc", "devm_kzalloc", "devm_kfree", "wake_up", "__wake_up", "panic", "module_layout",
+    "printk", "__kmalloc", "kmalloc", "kzalloc", "kcalloc", "kfree", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp", "copy_to_user", "copy_from_user", "misc_register", "misc_deregister", "register_chrdev", "unregister_chrdev", "alloc_chrdev_region", "unregister_chrdev_region", "cdev_init", "cdev_add", "cdev_del", "__class_create", "class_create", "device_create", "device_destroy", "__pci_register_driver", "pci_register_driver", "pci_unregister_driver", "alloc_etherdev_mqs", "alloc_etherdev", "register_netdev", "unregister_netdev", "free_netdev", "__alloc_skb", "dev_alloc_skb", "alloc_skb", "skb_put", "skb_pull", "kfree_skb", "netif_rx", "__netif_rx", "ioremap", "iounmap", "pci_enable_device", "pci_disable_device", "pci_iomap", "pci_iounmap", "pci_resource_start", "pci_resource_len", "pci_alloc_irq_vectors", "pci_free_irq_vectors", "pci_irq_vector", "pci_enable_msi", "pci_disable_msi", "dma_alloc_coherent", "dma_free_coherent", "request_irq", "free_irq", "__queue_work", "queue_work", "queue_work_on", "cancel_work_sync", "flush_work", "mod_timer", "add_timer", "del_timer", "complete", "complete_all", "wait_for_completion_timeout", "wait_for_completion", "mutex_lock", "mutex_unlock", "mutex_trylock", "mutex_lock_interruptible", "jiffies", "input_allocate_device", "devm_input_allocate_device", "input_free_device", "input_register_device", "input_unregister_device", "input_set_capability", "input_event", "input_report_key", "input_report_rel", "input_report_abs", "input_report_sw", "input_sync", "__platform_driver_register", "platform_driver_register", "platform_driver_unregister", "platform_get_resource", "devm_platform_ioremap_resource", "platform_device_register", "platform_device_unregister", "__devm_kzalloc", "devm_kzalloc", "devm_kfree", "wake_up", "__wake_up", "panic", "module_layout",
     "param_ops_int", "param_ops_uint", "param_ops_long", "param_ops_ulong", "param_ops_short", "param_ops_ushort", "param_ops_byte", "param_ops_bool", "param_ops_charp",
     "param_set_int", "param_set_uint", "param_set_long", "param_set_ulong", "param_set_short", "param_set_ushort", "param_set_byte", "param_set_bool", "param_set_charp",
 ];
@@ -1610,6 +2278,42 @@ pub fn kernel_crcs() -> BTreeMap<String, u32> {
         ("pci_free_irq_vectors", 0xA001_002A),
         ("pci_enable_msi", 0xA001_002B),
         ("pci_disable_msi", 0xA001_002C),
+        ("__queue_work", 0xA001_002D),
+        ("mod_timer", 0xA001_002E),
+        ("complete", 0xA001_002F),
+        ("wait_for_completion_timeout", 0xA001_0030),
+        ("jiffies", 0xA001_0031),
+        ("queue_work", 0xA001_0032),
+        ("cancel_work_sync", 0xA001_0033),
+        ("flush_work", 0xA001_0034),
+        ("add_timer", 0xA001_0035),
+        ("del_timer", 0xA001_0036),
+        ("complete_all", 0xA001_0037),
+        ("wait_for_completion", 0xA001_0038),
+        ("mutex_lock", 0xA001_0039),
+        ("mutex_unlock", 0xA001_003A),
+        ("mutex_trylock", 0xA001_003B),
+        ("mutex_lock_interruptible", 0xA001_003C),
+        ("queue_work_on", 0xA001_003D),
+        ("input_allocate_device", 0xA001_003E),
+        ("input_register_device", 0xA001_003F),
+        ("input_unregister_device", 0xA001_0040),
+        ("input_free_device", 0xA001_0041),
+        ("input_set_capability", 0xA001_0042),
+        ("input_report_key", 0xA001_0043),
+        ("input_report_rel", 0xA001_0044),
+        ("input_report_abs", 0xA001_0045),
+        ("input_sync", 0xA001_0046),
+        ("input_event", 0xA001_0047),
+        ("devm_input_allocate_device", 0xA001_0048),
+        ("input_report_sw", 0xA001_0049),
+        ("__platform_driver_register", 0xA001_004A),
+        ("platform_driver_register", 0xA001_004B),
+        ("platform_driver_unregister", 0xA001_004C),
+        ("platform_get_resource", 0xA001_004D),
+        ("devm_platform_ioremap_resource", 0xA001_004E),
+        ("platform_device_register", 0xA001_004F),
+        ("platform_device_unregister", 0xA001_0050),
     ];
     TABLE.iter().map(|(n, c)| ((*n).to_string(), *c)).collect()
 }

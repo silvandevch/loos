@@ -165,6 +165,123 @@ fn real_clang_pci_msi_fixture_runs() {
 }
 
 #[test]
+fn real_clang_platform_driver_fixture_runs() {
+    // Platform bus end to end: the host registers a platform device with a
+    // MEM resource; the driver's probe fetches it with
+    // platform_get_resource, ioremaps it (sharing the pre-mapped aperture),
+    // checks the magic, and stamps BAR[1]; remove() stamps BAR[2].
+    let file = include_bytes!("fixtures/platmod.ko");
+    let img = parse(file).unwrap();
+    let a = assess(&img, KNOWN_SYMBOLS, &kernel_crcs());
+    assert_eq!(a.level, KoLevel::Runnable, "{}", a.plain);
+
+    let mut host = LinuxHost::new();
+    host.add_platform_device("loos-plat", 0, &[(0xF800_0000, 0x1000, 0x200 /* IORESOURCE_MEM */)]);
+    assert!(!host.mmio_pre_map(0xF800_0000, 0x1000).is_null());
+    assert!(host.mmio_write(0xF800_0000, &0x4C4F_4F53u32.to_le_bytes()), "poke BAR magic");
+    let (loaded, status) = load_and_init(&mut host, file).expect("load");
+    assert_eq!(status, 0, "log: {:?}", host.log);
+    assert!(host.log.iter().any(|l| l == "platmod: probed"), "log: {:?}", host.log);
+    assert_eq!(host.plat_drivers.len(), 1);
+    assert_eq!(host.plat_drivers[0].name, "loos-plat");
+    assert_eq!(host.plat_drivers[0].bound.len(), 1, "probe bound to the platform device");
+    let mut v = [0u8; 4];
+    assert!(host.mmio_read(0xF800_0004, &mut v));
+    assert_eq!(u32::from_le_bytes(v), 1, "probe incremented BAR[1]");
+
+    assert_eq!(call_cleanup(&mut host, &loaded), 0);
+    assert!(host.plat_drivers.is_empty(), "unregister dropped the driver");
+    assert!(host.mmio_read(0xF800_0008, &mut v));
+    assert_eq!(u32::from_le_bytes(v), 0xBEEF, "remove() stamped BAR[2] on unregister");
+}
+
+#[test]
+fn real_clang_input_device_fixture_runs() {
+    // The input subsystem, end to end: allocate + configure + register an
+    // input_dev, capability bits land in the guest bitmaps, and reported
+    // key/relative/sync events are captured by the host verbatim.
+    let file = include_bytes!("fixtures/inputmod.ko");
+    let img = parse(file).unwrap();
+    let a = assess(&img, KNOWN_SYMBOLS, &kernel_crcs());
+    assert_eq!(a.kind, KoKind::CharDevice, "{}", a.plain);
+    assert_eq!(a.level, KoLevel::Runnable, "{}", a.plain);
+
+    let mut host = LinuxHost::new();
+    let (loaded, status) = load_and_init(&mut host, file).expect("load");
+    assert_eq!(status, 0, "log: {:?}", host.log);
+    assert!(host.log.iter().any(|l| l == "inputmod: registered"), "log: {:?}", host.log);
+    assert_eq!(host.input_devices.len(), 1);
+    assert_eq!(host.input_devices[0].name, "loos-test-input");
+    assert_eq!(
+        host.input_events,
+        [
+            ("loos-test-input".to_string(), 1u16, 30u16, 1),  // EV_KEY KEY_A down
+            ("loos-test-input".to_string(), 2u16, 0u16, 5),   // EV_REL REL_X +5
+            ("loos-test-input".to_string(), 0u16, 0u16, 0),   // EV_SYN SYN_REPORT
+        ],
+        "init-time reports captured in order"
+    );
+    // Capability bits written into the guest struct: evbit has KEY|REL|ABS,
+    // keybit has A(30) and B(48), relbit/absbit have X(0).
+    let idev = loaded.symbol_addr("idev").expect("idev symbol");
+    let idev_val = unsafe { *(idev as *const u64) };
+    let evbit = unsafe { *((idev_val + 32) as *const u64) };
+    assert_eq!(evbit, (1 << 1) | (1 << 2) | (1 << 3), "EV_KEY|EV_REL|EV_ABS");
+    let keybit = unsafe { *((idev_val + 48) as *const u64) };
+    assert_eq!(keybit, (1u64 << 30) | (1u64 << 48), "KEY_A|KEY_B");
+    let relbit = unsafe { *((idev_val + 144) as *const u64) };
+    assert_eq!(relbit, 1, "REL_X");
+    let absbit = unsafe { *((idev_val + 160) as *const u64) };
+    assert_eq!(absbit, 1, "ABS_X");
+
+    // Ioctl-triggered second report burst.
+    let idx = host.chr_open("loos_input").expect("open");
+    assert_eq!(host.chr_ioctl(idx, 0x222030, 0), 0);
+    assert_eq!(host.input_events.len(), 6);
+    assert_eq!(host.input_events[3], ("loos-test-input".to_string(), 1, 48, 1));
+    assert_eq!(host.input_events[4], ("loos-test-input".to_string(), 1, 48, 0));
+    assert_eq!(host.input_events[5], ("loos-test-input".to_string(), 0, 0, 0));
+
+    assert_eq!(call_cleanup(&mut host, &loaded), 0);
+    assert!(host.input_devices.is_empty(), "cleanup unregistered the device");
+}
+
+#[test]
+fn real_clang_deferred_work_timer_completion() {
+    // Deferred execution, the way real drivers use it every day: init
+    // queues work and arms a timer; work completes a completion; the
+    // timer callback re-queues the work. The host drives time and work
+    // explicitly (advance_jiffies / run_work), like hardware would.
+    let file = include_bytes!("fixtures/workmod.ko");
+    let img = parse(file).unwrap();
+    let a = assess(&img, KNOWN_SYMBOLS, &kernel_crcs());
+    assert_eq!(a.kind, KoKind::CharDevice, "{}", a.plain);
+    assert_eq!(a.level, KoLevel::Runnable, "{}", a.plain);
+
+    let mut host = LinuxHost::new();
+    let (loaded, status) = load_and_init(&mut host, file).expect("load");
+    assert_eq!(status, 0, "log: {:?}", host.log);
+    let idx = host.chr_open("workmod").expect("open");
+    let count = |host: &mut LinuxHost, idx: usize, code: u32| -> u32 {
+        let mut v = 0u32;
+        assert_eq!(host.chr_ioctl(idx, code, &mut v as *mut u32 as u64), 4);
+        v
+    };
+    assert_eq!(count(&mut host, idx, 0x222010), 0, "work queued but not run yet");
+    assert_eq!(host.chr_ioctl(idx, 0x222012, 0), 0, "completion wait times out (nothing ran)");
+    assert_eq!(host.run_work(), 1, "work_fn ran");
+    assert_eq!(count(&mut host, idx, 0x222010), 1);
+    assert_eq!(host.chr_ioctl(idx, 0x222012, 0), 100, "completion consumed (full timeout remains)");
+    assert_eq!(host.chr_ioctl(idx, 0x222012, 0), 0, "second wait times out again");
+    assert_eq!(count(&mut host, idx, 0x222011), 0, "timer not due yet");
+    assert_eq!(host.advance_jiffies(60), 1, "50 ms timer fired");
+    assert_eq!(count(&mut host, idx, 0x222011), 1);
+    assert_eq!(host.run_work(), 1, "timer callback re-queued the work");
+    assert_eq!(count(&mut host, idx, 0x222010), 2);
+    assert_eq!(call_cleanup(&mut host, &loaded), 0);
+}
+
+#[test]
 fn real_clang_module_params_applied_before_init() {
     let file = include_bytes!("fixtures/parammod.ko");
     let img = parse(file).unwrap();
