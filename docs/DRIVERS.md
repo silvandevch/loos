@@ -422,6 +422,15 @@ driver model above) applies before any of this runs it by default.
   created/opened disposition reporting. Tests/tools pre-seed values with
   `reg_set_dword`/`reg_set_sz`; the WDM fixture reads its `PollMs` config
   DWORD at START_DEVICE and writes+reads back a `Started` flag.
+* **NT file I/O** (`nt.rs`): `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
+  `ZwClose` over an in-memory file table (`fs_seed` test API) with the
+  five create dispositions and `IO_STATUS_BLOCK` information codes, plus
+  IRP_MJ_CREATE/MJ_CLOSE delivery (`nt_open_file`/`nt_close_file`) with a
+  subset FILE_OBJECT (`FsContext@24`, inline `FileName@112`) in the stack
+  location. The WDM fixture reads `/LoOS/config.txt` into the BAR at
+  START and claims an FsContext marker on CREATE. (This round also fixed
+  the import thunk to forward MS stack args 8–11 — `ZwCreateFile`'s
+  11-parameter signature was arriving with garbage disposition.)
 * **`MmMapIoSpace` aperture access** (`nt.rs`): `MmMapIoSpace`/`MmUnmapIoSpace`/
   `MmGetPhysicalAddress` plus `READ/WRITE_REGISTER_ULONG/USHORT/UCHAR` map
   host-backed apertures a miniport can poke directly (the DXGK test guest
