@@ -29,6 +29,10 @@ pub const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xC000_0010;
 pub const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
+pub const STATUS_TIMEOUT: u32 = 0x0000_0102;
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 
 /// IRP offsets (real x64 layout, verified against the DDK headers:
 /// AssociatedIrp.SystemBuffer@0x18, IoStatus.Status@0x30,
@@ -261,6 +265,32 @@ pub struct IrqRec {
     pub interrupt_object: u64,
 }
 
+/// One registry key in the host's in-memory hive (path normalized to
+/// uppercase; values keyed by uppercase name: (type, raw bytes)).
+#[derive(Debug, Clone)]
+pub struct RegKeyRec {
+    pub path: String,
+    pub values: Vec<(String, u32, Vec<u8>)>,
+}
+
+/// One registered dispatcher object (KEVENT/KMUTEX/KSEMAPHORE/KTIMER) the
+/// guest initialized through the Ke* APIs or IoCreate*Event. The host
+/// registry is authoritative; the guest-visible `SignalState` (+8) is
+/// mirrored for drivers that peek at it.
+#[derive(Debug, Clone)]
+pub struct SyncRec {
+    pub ptr: u64,
+    pub kind: SyncKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum SyncKind {
+    Event { sync: bool, signaled: bool },
+    Mutex { held: bool },
+    Semaphore { count: i32, max: i32 },
+    Timer { due_100ns: i64, period_ms: u32, dpc: u64, active: bool, signaled: bool },
+}
+
 /// `CM_PARTIAL_RESOURCE_LIST` (real layout: Version@0, Revision@2,
 /// Count@4, descriptors@8; descriptor: Type@0, ShareDisposition@1,
 /// Flags@2, Memory{Start@8, Length@16} / Interrupt{Level@8, Vector@12}).
@@ -296,6 +326,18 @@ pub struct NtHost {
     pub kmdf: crate::kmdf::KmdfState,
     mmio: Vec<MmioRec>,
     pub irqs: Vec<IrqRec>,
+    /// Dispatcher objects by guest address (Ke*/IoCreate*Event registry).
+    pub sync: Vec<SyncRec>,
+    /// The in-memory registry hive (ZwCreateKey/ZwOpenKey/…).
+    pub registry: Vec<RegKeyRec>,
+    /// Open registry key handles: (token, normalized path).
+    pub reg_handles: Vec<(u64, String)>,
+    /// Deferred procedure calls by guest address: (dpc, routine, context).
+    pub dpc_funcs: Vec<(u64, u64, u64)>,
+    /// Queued DPC invocations: (dpc, routine, context, arg1, arg2).
+    pub dpc_queue: Vec<(u64, u64, u64, u64, u64)>,
+    /// Host clock in 100 ns units (KeQuerySystemTime epoch; starts at 0).
+    pub host_time_100ns: i64,
 }
 
 impl Default for NtHost {
@@ -327,6 +369,12 @@ impl NtHost {
             kmdf: crate::kmdf::KmdfState::default(),
             mmio: Vec::new(),
             irqs: Vec::new(),
+            sync: Vec::new(),
+            registry: Vec::new(),
+            reg_handles: Vec::new(),
+            dpc_funcs: Vec::new(),
+            dpc_queue: Vec::new(),
+            host_time_100ns: 0,
         }
     }
 
@@ -392,7 +440,7 @@ impl NtHost {
         self.devices.iter().filter(|d| !d.deleted).map(|d| d.name.as_str()).collect()
     }
 
-    fn new_irp(&mut self, major: u8, buffer_len: usize) -> *mut u8 {
+    pub(crate) fn new_irp(&mut self, major: u8, buffer_len: usize) -> *mut u8 {
         let irp = self.buffer_alloc(IRP_BYTES);
         let buf = if buffer_len > 0 { self.buffer_alloc(buffer_len) } else { ptr::null_mut() };
         let mut stack = Box::new(IoStackLocation::new());
@@ -406,7 +454,7 @@ impl NtHost {
         irp
     }
 
-    fn free_irp(&mut self, irp: *mut u8) {
+    pub(crate) fn free_irp(&mut self, irp: *mut u8) {
         if let Some(i) = self.irps.iter().position(|r| r.irp == irp) {
             let rec = self.irps.remove(i);
             if !rec.buffer.is_null() {
@@ -444,7 +492,7 @@ impl NtHost {
         Ok(dev)
     }
 
-    fn irp_status(&self, irp: *mut u8, fallback: u32) -> u32 {
+    pub(crate) fn irp_status(&self, irp: *mut u8, fallback: u32) -> u32 {
         // SAFETY: irp is a host IRP of IRP_BYTES.
         let st = unsafe { ptr::read_unaligned(irp.add(IRP_IO_STATUS_OFF) as *const u32) };
         if st == 0 && fallback != 0 {
@@ -653,6 +701,152 @@ impl NtHost {
             }
         }
         invoked
+    }
+
+    /// Advance the host clock by `ms` milliseconds, expiring due timers:
+    /// each signals its KTIMER object and enqueues its DPC (coalesced per
+    /// DPC, like real hardware). Periodic timers re-arm. DPCs themselves
+    /// run only via [`run_dpcs`](Self::run_dpcs).
+    pub fn advance_time_ms(&mut self, ms: u64) {
+        self.advance_time_100ns((ms * 10_000) as i64);
+    }
+
+    /// Advance the host clock by `delta` 100 ns units (see `advance_time_ms`).
+    pub fn advance_time_100ns(&mut self, delta: i64) {
+        self.host_time_100ns = self.host_time_100ns.saturating_add(delta);
+        let now = self.host_time_100ns;
+        let mut fired: Vec<(u64, u64)> = Vec::new();
+        for rec in self.sync.iter_mut() {
+            if let SyncKind::Timer { due_100ns, period_ms, dpc, active, signaled } = &mut rec.kind {
+                if *active && *due_100ns <= now {
+                    *signaled = true;
+                    fired.push((rec.ptr, *dpc));
+                    if *period_ms > 0 {
+                        let p = (*period_ms as i64) * 10_000;
+                        while *due_100ns <= now {
+                            *due_100ns += p;
+                        }
+                    } else {
+                        *active = false;
+                    }
+                }
+            }
+        }
+        for (obj, dpc) in fired {
+            write_signal_state(obj, 1);
+            self.queue_dpc(dpc, 0, 0);
+        }
+    }
+
+    /// Enqueue a DPC invocation by guest DPC-object address (no-op when
+    /// the DPC was never initialized, or is already queued).
+    pub fn queue_dpc(&mut self, dpc: u64, arg1: u64, arg2: u64) {
+        if dpc == 0 || self.dpc_queue.iter().any(|(p, ..)| *p == dpc) {
+            return;
+        }
+        if let Some(&(_, routine, ctx)) = self.dpc_funcs.iter().find(|(p, ..)| *p == dpc) {
+            self.dpc_queue.push((dpc, routine, ctx, arg1, arg2));
+        }
+    }
+
+    /// Run queued DPCs (guest `PKDEFERRED_ROUTINE(dpc, ctx, arg1, arg2)`)
+    /// until the queue drains, including DPCs queued by DPCs. Returns the
+    /// number executed.
+    pub fn run_dpcs(&mut self) -> usize {
+        let mut ran = 0;
+        while ran < 10_000 {
+            if self.dpc_queue.is_empty() {
+                break;
+            }
+            let batch: Vec<_> = core::mem::take(&mut self.dpc_queue);
+            for (dpc, routine, ctx, a1, a2) in batch {
+                let prev = set_current(self);
+                if routine == crate::kmdf::kmdf_timer_marker() {
+                    // KMDF timer expiry: direct SysV call into the KMDF shim,
+                    // which calls the guest EvtTimerFunc properly.
+                    type DirectFn = extern "C" fn(u64);
+                    let f: DirectFn = unsafe { core::mem::transmute(routine as usize) };
+                    f(ctx);
+                } else {
+                    load::call_guest4(routine, dpc, ctx, a1, a2);
+                }
+                set_current(prev);
+                ran += 1;
+            }
+        }
+        ran
+    }
+
+    /// Pre-seed a REG_DWORD value (test/boot API: the hive a driver reads
+    /// at START_DEVICE). Creates the key path if needed.
+    pub fn reg_set_dword(&mut self, path: &str, name: &str, v: u32) {
+        self.reg_set_value(path, name, 4, &v.to_le_bytes());
+    }
+
+    /// Pre-seed a REG_SZ value (UTF-16LE + NUL, like the real store).
+    pub fn reg_set_sz(&mut self, path: &str, name: &str, v: &str) {
+        let mut b: Vec<u8> = v.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        b.extend_from_slice(&[0, 0]);
+        self.reg_set_value(path, name, 1, &b);
+    }
+
+    pub fn reg_set_value(&mut self, path: &str, name: &str, ty: u32, data: &[u8]) {
+        let (path, name) = (reg_norm(path), reg_norm(name));
+        let idx = match self.registry.iter().position(|k| k.path == path) {
+            Some(i) => i,
+            None => {
+                self.registry.push(RegKeyRec { path: path.clone(), values: Vec::new() });
+                self.registry.len() - 1
+            }
+        };
+        let rec = &mut self.registry[idx];
+        match rec.values.iter_mut().find(|(n, _, _)| *n == name) {
+            Some(e) => {
+                e.1 = ty;
+                e.2 = data.to_vec();
+            }
+            None => rec.values.push((name, ty, data.to_vec())),
+        }
+    }
+
+    /// Read a seeded value back (test assertions).
+    pub fn reg_get_value(&self, path: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+        let (p, n) = (reg_norm(path), reg_norm(name));
+        self.registry.iter().find(|k| k.path == p)?.values.iter().find(|(vn, _, _)| *vn == n).map(|(_, t, d)| (*t, d.clone()))
+    }
+
+    fn reg_path_from_attrs(&self, attrs: *const u8) -> Result<String, u32> {
+        if attrs.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        // SAFETY: guest OBJECT_ATTRIBUTES (RootDirectory@8, ObjectName@16).
+        let (root, name_us) = unsafe {
+            (
+                ptr::read_unaligned(attrs.add(8) as *const u64),
+                ptr::read_unaligned(attrs.add(16) as *const *const UnicodeString),
+            )
+        };
+        if name_us.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let name = unicode_to_string(name_us);
+        let full = if root != 0 {
+            match self.reg_handles.iter().find(|(h, _)| *h == root) {
+                Some((_, base)) => format!("{}\\{}", base.trim_end_matches('\\'), name),
+                None => return Err(STATUS_INVALID_HANDLE),
+            }
+        } else {
+            name
+        };
+        Ok(reg_norm(&full))
+    }
+
+    fn reg_open_handle(&mut self, path: String) -> *mut u8 {
+        let tok = self.pool_alloc(16);
+        if !tok.is_null() {
+            self.reg_handles.push((tok as u64, path));
+        }
+        tok
     }
 
     /// Pre-create an MMIO aperture at `phys` (test/boot API: poke device
@@ -963,6 +1157,331 @@ extern "C" fn io_disconnect_interrupt(interrupt_object: *mut u8) {
     });
 }
 
+/// Mirror a dispatcher object's SignalState (+8) into guest memory.
+fn write_signal_state(ptr: u64, v: i32) {
+    if ptr != 0 {
+        // SAFETY: dispatcher objects are guest-owned structs; +8 is SignalState.
+        unsafe { ptr::write_unaligned((ptr as *mut u8).add(8) as *mut i32, v) };
+    }
+}
+
+fn sync_register(h: &mut NtHost, ptr: u64, kind: SyncKind) {
+    if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == ptr) {
+        rec.kind = kind;
+    } else {
+        h.sync.push(SyncRec { ptr, kind });
+    }
+}
+
+extern "C" fn ke_initialize_event(event: *mut c_void, event_type: u8, initial_state: u8) {
+    let _ = with_host(|h| {
+        let signaled = initial_state != 0;
+        sync_register(h, event as u64, SyncKind::Event { sync: event_type != 0, signaled });
+        write_signal_state(event as u64, signaled as i32);
+    });
+}
+
+extern "C" fn ke_set_event(event: *mut c_void, _increment: i32, _wait: u8) -> i32 {
+    with_host(|h| {
+        if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == event as u64) {
+            if let SyncKind::Event { signaled, .. } = &mut rec.kind {
+                let prev = *signaled as i32;
+                *signaled = true;
+                write_signal_state(rec.ptr, 1);
+                return prev;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_reset_event(event: *mut c_void) -> u8 {
+    with_host(|h| {
+        if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == event as u64) {
+            if let SyncKind::Event { signaled, .. } = &mut rec.kind {
+                let prev = *signaled;
+                *signaled = false;
+                write_signal_state(rec.ptr, 0);
+                return prev as u8;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_clear_event(event: *mut c_void) -> i32 {
+    ke_reset_event(event) as i32
+}
+
+/// Wait on a dispatcher object. The host is single-threaded: an object
+/// that is ready returns immediately (consuming synchronization events /
+/// semaphore counts / mutex ownership as the kernel would); anything
+/// else returns STATUS_TIMEOUT instead of blocking — including "infinite"
+/// waits, which the host cannot honor. Tests signal before waiting.
+extern "C" fn ke_wait_for_single_object(obj: *mut c_void, _wait_mode: u8, _alertable: u8, _timeout: *const i64) -> u32 {
+    let Some(r) = with_host(|h| {
+        let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == obj as u64) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        match &mut rec.kind {
+            SyncKind::Event { sync, signaled } => {
+                if !*signaled {
+                    return STATUS_TIMEOUT;
+                }
+                if *sync {
+                    *signaled = false;
+                    write_signal_state(rec.ptr, 0);
+                }
+                WAIT_OBJECT_0
+            }
+            SyncKind::Mutex { held } => {
+                if *held {
+                    return STATUS_TIMEOUT;
+                }
+                *held = true;
+                write_signal_state(rec.ptr, 1);
+                WAIT_OBJECT_0
+            }
+            SyncKind::Semaphore { count, .. } => {
+                if *count <= 0 {
+                    return STATUS_TIMEOUT;
+                }
+                *count -= 1;
+                let c = *count;
+                write_signal_state(rec.ptr, c);
+                WAIT_OBJECT_0
+            }
+            SyncKind::Timer { signaled, .. } => {
+                if *signaled { WAIT_OBJECT_0 } else { STATUS_TIMEOUT }
+            }
+        }
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn ke_initialize_mutex(mutex: *mut c_void, _level: u32) {
+    let _ = with_host(|h| {
+        sync_register(h, mutex as u64, SyncKind::Mutex { held: false });
+        write_signal_state(mutex as u64, 1); // a free mutex is signaled
+    });
+}
+
+extern "C" fn ke_release_mutex(mutex: *mut c_void, _wait: u8) -> i32 {
+    with_host(|h| {
+        if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == mutex as u64) {
+            if let SyncKind::Mutex { held } = &mut rec.kind {
+                let prev = *held as i32;
+                *held = false;
+                write_signal_state(rec.ptr, 0);
+                return prev;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_initialize_semaphore(sem: *mut c_void, initial_count: i32, max_count: i32) {
+    let _ = with_host(|h| {
+        let count = initial_count.max(0);
+        sync_register(h, sem as u64, SyncKind::Semaphore { count, max: max_count.max(count) });
+        write_signal_state(sem as u64, count);
+    });
+}
+
+extern "C" fn ke_release_semaphore(sem: *mut c_void, increment: i32, _wait: u8) -> i32 {
+    with_host(|h| {
+        if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == sem as u64) {
+            if let SyncKind::Semaphore { count, max } = &mut rec.kind {
+                let prev = *count;
+                *count = (*count + increment.max(0)).min(*max);
+                let c = *count;
+                write_signal_state(rec.ptr, c);
+                return prev;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_initialize_timer(timer: *mut c_void) {
+    let _ = with_host(|h| {
+        sync_register(
+            h,
+            timer as u64,
+            SyncKind::Timer { due_100ns: 0, period_ms: 0, dpc: 0, active: false, signaled: false },
+        );
+    });
+}
+
+fn ke_arm_timer(timer: *mut c_void, due_time: *const i64, period_ms: u32, dpc: *mut c_void) -> u8 {
+    with_host(|h| {
+        if timer.is_null() || due_time.is_null() {
+            return 0;
+        }
+        // SAFETY: guest passes a valid LARGE_INTEGER due time.
+        let v = unsafe { ptr::read_unaligned(due_time) };
+        let due = if v < 0 { h.host_time_100ns.saturating_sub(v) } else { v };
+        let was = if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == timer as u64) {
+            if let SyncKind::Timer { due_100ns, period_ms: p, dpc: d, active, signaled } = &mut rec.kind {
+                let was = *active as u8;
+                *due_100ns = due;
+                *p = period_ms;
+                *d = dpc as u64;
+                *active = true;
+                *signaled = false;
+                write_signal_state(rec.ptr, 0);
+                was
+            } else {
+                0
+            }
+        } else {
+            sync_register(
+                h,
+                timer as u64,
+                SyncKind::Timer { due_100ns: due, period_ms, dpc: dpc as u64, active: true, signaled: false },
+            );
+            0
+        };
+        was
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_set_timer(timer: *mut c_void, due_time: *const i64, dpc: *mut c_void) -> u8 {
+    ke_arm_timer(timer, due_time, 0, dpc)
+}
+
+extern "C" fn ke_set_timer_ex(timer: *mut c_void, due_time: *const i64, period_ms: i32, dpc: *mut c_void) -> u8 {
+    ke_arm_timer(timer, due_time, period_ms.max(0) as u32, dpc)
+}
+
+extern "C" fn ke_cancel_timer(timer: *mut c_void) -> u8 {
+    with_host(|h| {
+        if let Some(rec) = h.sync.iter_mut().find(|r| r.ptr == timer as u64) {
+            if let SyncKind::Timer { active, signaled, .. } = &mut rec.kind {
+                let was = *active as u8;
+                *active = false;
+                *signaled = false;
+                write_signal_state(rec.ptr, 0);
+                return was;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_initialize_dpc(dpc: *mut c_void, routine: usize, context: usize) {
+    let _ = with_host(|h| {
+        if let Some(e) = h.dpc_funcs.iter_mut().find(|(p, ..)| *p == dpc as u64) {
+            e.1 = routine as u64;
+            e.2 = context as u64;
+        } else {
+            h.dpc_funcs.push((dpc as u64, routine as u64, context as u64));
+        }
+    });
+}
+
+extern "C" fn ke_insert_queue_dpc(dpc: *mut c_void, arg1: usize, arg2: usize) -> u8 {
+    with_host(|h| {
+        let before = h.dpc_queue.len();
+        h.queue_dpc(dpc as u64, arg1 as u64, arg2 as u64);
+        (h.dpc_queue.len() > before) as u8
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_remove_queue_dpc(dpc: *mut c_void) -> u8 {
+    with_host(|h| {
+        let before = h.dpc_queue.len();
+        h.dpc_queue.retain(|(p, ..)| *p != dpc as u64);
+        (h.dpc_queue.len() != before) as u8
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn ke_flush_queued_dpcs() {
+    let _ = with_host(|h| {
+        h.run_dpcs();
+    });
+}
+
+fn io_create_event(out: *mut *mut c_void, _sec: *mut c_void, _name: *const c_void, initial: u8, sync: bool) -> u32 {
+    let Some(r) = with_host(|h| {
+        if out.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let obj = h.pool_alloc(48);
+        if obj.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        let signaled = initial != 0;
+        sync_register(h, obj as u64, SyncKind::Event { sync, signaled });
+        write_signal_state(obj as u64, signaled as i32);
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out = obj as *mut c_void };
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn io_create_notification_event(out: *mut *mut c_void, sec: *mut c_void, name: *const c_void, initial: u8) -> u32 {
+    io_create_event(out, sec, name, initial, false)
+}
+
+extern "C" fn io_create_synchronization_event(out: *mut *mut c_void, sec: *mut c_void, name: *const c_void, initial: u8) -> u32 {
+    io_create_event(out, sec, name, initial, true)
+}
+
+extern "C" fn ke_query_system_time(out: *mut i64) {
+    if out.is_null() {
+        return;
+    }
+    let now = with_host(|h| h.host_time_100ns).unwrap_or(0);
+    // SAFETY: guest out pointer per contract.
+    unsafe { ptr::write_unaligned(out, now) };
+}
+
+extern "C" fn ke_stall_execution_processor(microseconds: u32) {
+    // Bounded busy-wait: the host has no real time to burn, and guest
+    // polling loops must not hang the rig.
+    let spins = (microseconds as u64 * 10).min(10_000_000);
+    for _ in 0..spins {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn ke_delay_execution_thread(_mode: u8, _alertable: u8, timeout: *const i64) -> u32 {
+    if timeout.is_null() {
+        return STATUS_TIMEOUT; // an infinite delay cannot be honored here
+    }
+    // SAFETY: guest passes a valid LARGE_INTEGER timeout.
+    let v = unsafe { ptr::read_unaligned(timeout) };
+    let delta = if v < 0 {
+        (-v).min(600_000_000) // cap at 60 s of fake time
+    } else {
+        0 // absolute time already past
+    };
+    let _ = with_host(|h| h.advance_time_100ns(delta));
+    STATUS_SUCCESS
+}
+
+extern "C" fn ke_get_current_thread() -> usize {
+    with_host(|h| h as *mut NtHost as usize).unwrap_or(0)
+}
+
+extern "C" fn ex_allocate_pool2(_options: u64, number_of_bytes: usize, _tag: u32) -> *mut u8 {
+    with_host(|h| h.pool_alloc(number_of_bytes)).unwrap_or(ptr::null_mut())
+}
+
 extern "C" fn io_attach_device_to_device_stack(device: *mut DeviceObject, target_device: *mut DeviceObject) -> *mut DeviceObject {
     if device.is_null() || target_device.is_null() {
         return ptr::null_mut();
@@ -1124,8 +1643,140 @@ extern "C" fn mm_get_system_address_for_mdl_safe(mdl: *mut Mdl) -> *mut u8 {
     unsafe { (*mdl).mapped_system_va }
 }
 
-extern "C" fn zw_close(_handle: *mut c_void) -> u32 {
+/// Normalize a registry path/value name (Windows names are case-insensitive).
+fn reg_norm(s: &str) -> String {
+    s.to_ascii_uppercase()
+}
+
+extern "C" fn zw_close(handle: *mut c_void) -> u32 {
+    let _ = with_host(|h| {
+        h.reg_handles.retain(|(tok, _)| *tok != handle as u64);
+    });
     STATUS_SUCCESS
+}
+
+extern "C" fn zw_create_key(out_handle: *mut *mut c_void, _desired: u32, attrs: *const u8, _title: u32, _class: *mut c_void, _options: u32, disposition: *mut u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        if out_handle.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let path = match h.reg_path_from_attrs(attrs) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        let created = !h.registry.iter().any(|k| k.path == path);
+        if created {
+            h.registry.push(RegKeyRec { path: path.clone(), values: Vec::new() });
+        }
+        if !disposition.is_null() {
+            // SAFETY: guest out pointer per contract. 1 = REG_CREATED_NEW_KEY, 2 = REG_OPENED_EXISTING_KEY.
+            unsafe { *disposition = if created { 1 } else { 2 } };
+        }
+        let tok = h.reg_open_handle(path);
+        if tok.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_handle = tok as *mut c_void };
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn zw_open_key(out_handle: *mut *mut c_void, _desired: u32, attrs: *const u8) -> u32 {
+    let Some(r) = with_host(|h| {
+        if out_handle.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let path = match h.reg_path_from_attrs(attrs) {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        if !h.registry.iter().any(|k| k.path == path) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        let tok = h.reg_open_handle(path);
+        if tok.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_handle = tok as *mut c_void };
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn zw_set_value_key(key: *mut c_void, value_name: *const UnicodeString, _title: u32, ty: u32, data: *const u8, data_len: u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        let Some((_, path)) = h.reg_handles.iter().find(|(t, _)| *t == key as u64).cloned() else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let name = if value_name.is_null() {
+            String::new()
+        } else {
+            unicode_to_string(value_name)
+        };
+        let bytes: Vec<u8> = if data_len == 0 || data.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: guest passes data_len readable bytes.
+            unsafe { core::slice::from_raw_parts(data, data_len as usize) }.to_vec()
+        };
+        h.reg_set_value(&path, &name, ty, &bytes);
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+/// KeyValuePartialInformation (class 2): TitleIndex@0, Type@4, DataOffset@8,
+/// DataLength@12, Data@16. Other classes are refused like an unimplemented kernel.
+extern "C" fn zw_query_value_key(key: *mut c_void, value_name: *const UnicodeString, info_class: u32, buffer: *mut u8, length: u32, result_len: *mut u32) -> u32 {
+    let Some(r) = with_host(|h| {
+        if info_class != 2 {
+            return 0xC000_0003; // STATUS_INVALID_INFO_CLASS
+        }
+        let Some((_, path)) = h.reg_handles.iter().find(|(t, _)| *t == key as u64).cloned() else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let name = if value_name.is_null() {
+            String::new()
+        } else {
+            unicode_to_string(value_name)
+        };
+        let Some((ty, data)) = h.registry.iter()
+            .find(|k| k.path == path)
+            .and_then(|k| k.values.iter().find(|(n, _, _)| *n == reg_norm(&name)))
+            .map(|(_, t, d)| (*t, d.clone()))
+        else {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        };
+        let needed = (16 + data.len()) as u32;
+        if !result_len.is_null() {
+            // SAFETY: guest out pointer per contract.
+            unsafe { *result_len = needed };
+        }
+        if buffer.is_null() || length < needed {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: buffer holds `length` >= needed bytes.
+        unsafe {
+            ptr::write_unaligned(buffer as *mut u32, 0); // TitleIndex
+            ptr::write_unaligned(buffer.add(4) as *mut u32, ty);
+            ptr::write_unaligned(buffer.add(8) as *mut u32, 16); // DataOffset
+            ptr::write_unaligned(buffer.add(12) as *mut u32, data.len() as u32);
+            ptr::copy_nonoverlapping(data.as_ptr(), buffer.add(16), data.len());
+        }
+        STATUS_SUCCESS
+    }) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    r
 }
 
 extern "C" fn ke_initialize_spin_lock(lock: *mut u64) {
@@ -1283,9 +1934,38 @@ pub fn resolve_import(dll: &str, name: Option<&str>) -> Option<usize> {
         ("ntoskrnl.exe", "READ_REGISTER_UCHAR") => read_register_uchar as *const () as usize,
         ("ntoskrnl.exe", "WRITE_REGISTER_UCHAR") => write_register_uchar as *const () as usize,
         ("ntoskrnl.exe", "ZwClose") => zw_close as *const () as usize,
+        ("ntoskrnl.exe", "ZwCreateKey") => zw_create_key as *const () as usize,
+        ("ntoskrnl.exe", "ZwOpenKey") => zw_open_key as *const () as usize,
+        ("ntoskrnl.exe", "ZwSetValueKey") => zw_set_value_key as *const () as usize,
+        ("ntoskrnl.exe", "ZwQueryValueKey") => zw_query_value_key as *const () as usize,
         ("ntoskrnl.exe", "KeInitializeSpinLock") => ke_initialize_spin_lock as *const () as usize,
         ("ntoskrnl.exe", "KeAcquireSpinLock") => ke_acquire_spin_lock as *const () as usize,
         ("ntoskrnl.exe", "KeReleaseSpinLock") => ke_release_spin_lock as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeEvent") => ke_initialize_event as *const () as usize,
+        ("ntoskrnl.exe", "KeSetEvent") => ke_set_event as *const () as usize,
+        ("ntoskrnl.exe", "KeResetEvent") => ke_reset_event as *const () as usize,
+        ("ntoskrnl.exe", "KeClearEvent") => ke_clear_event as *const () as usize,
+        ("ntoskrnl.exe", "KeWaitForSingleObject") => ke_wait_for_single_object as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeMutex") => ke_initialize_mutex as *const () as usize,
+        ("ntoskrnl.exe", "KeReleaseMutex") => ke_release_mutex as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeSemaphore") => ke_initialize_semaphore as *const () as usize,
+        ("ntoskrnl.exe", "KeReleaseSemaphore") => ke_release_semaphore as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeTimer") => ke_initialize_timer as *const () as usize,
+        ("ntoskrnl.exe", "KeSetTimer") => ke_set_timer as *const () as usize,
+        ("ntoskrnl.exe", "KeSetTimerEx") => ke_set_timer_ex as *const () as usize,
+        ("ntoskrnl.exe", "KeCancelTimer") => ke_cancel_timer as *const () as usize,
+        ("ntoskrnl.exe", "KeInitializeDpc") => ke_initialize_dpc as *const () as usize,
+        ("ntoskrnl.exe", "KeInsertQueueDpc") => ke_insert_queue_dpc as *const () as usize,
+        ("ntoskrnl.exe", "KeRemoveQueueDpc") => ke_remove_queue_dpc as *const () as usize,
+        ("ntoskrnl.exe", "KeFlushQueuedDpcs") => ke_flush_queued_dpcs as *const () as usize,
+        ("ntoskrnl.exe", "IoCreateNotificationEvent") => io_create_notification_event as *const () as usize,
+        ("ntoskrnl.exe", "IoCreateSynchronizationEvent") => io_create_synchronization_event as *const () as usize,
+        ("ntoskrnl.exe", "KeQuerySystemTime") => ke_query_system_time as *const () as usize,
+        ("ntoskrnl.exe", "KeQueryInterruptTime") => ke_query_system_time as *const () as usize,
+        ("ntoskrnl.exe", "KeStallExecutionProcessor") => ke_stall_execution_processor as *const () as usize,
+        ("ntoskrnl.exe", "KeDelayExecutionThread") => ke_delay_execution_thread as *const () as usize,
+        ("ntoskrnl.exe", "KeGetCurrentThread") => ke_get_current_thread as *const () as usize,
+        ("ntoskrnl.exe", "ExAllocatePool2") => ex_allocate_pool2 as *const () as usize,
         ("ntoskrnl.exe", "PsGetCurrentProcessId") => ps_get_current_process_id as *const () as usize,
         ("ntoskrnl.exe", "KeBugCheckEx") => ke_bug_check_ex as *const () as usize,
         ("ndis.sys", _) => return crate::ndis::resolve(name),
@@ -1337,11 +2017,40 @@ pub const KNOWN_IMPORTS: &[&str] = &[
     "ntoskrnl.exe!READ_REGISTER_UCHAR",
     "ntoskrnl.exe!WRITE_REGISTER_UCHAR",
     "ntoskrnl.exe!ZwClose",
+    "ntoskrnl.exe!ZwCreateKey",
+    "ntoskrnl.exe!ZwOpenKey",
+    "ntoskrnl.exe!ZwSetValueKey",
+    "ntoskrnl.exe!ZwQueryValueKey",
     "ntoskrnl.exe!KeInitializeSpinLock",
     "ntoskrnl.exe!KeAcquireSpinLock",
     "ntoskrnl.exe!KeReleaseSpinLock",
     "ntoskrnl.exe!PsGetCurrentProcessId",
     "ntoskrnl.exe!KeBugCheckEx",
+    "ntoskrnl.exe!KeInitializeEvent",
+    "ntoskrnl.exe!KeSetEvent",
+    "ntoskrnl.exe!KeResetEvent",
+    "ntoskrnl.exe!KeClearEvent",
+    "ntoskrnl.exe!KeWaitForSingleObject",
+    "ntoskrnl.exe!KeInitializeMutex",
+    "ntoskrnl.exe!KeReleaseMutex",
+    "ntoskrnl.exe!KeInitializeSemaphore",
+    "ntoskrnl.exe!KeReleaseSemaphore",
+    "ntoskrnl.exe!KeInitializeTimer",
+    "ntoskrnl.exe!KeSetTimer",
+    "ntoskrnl.exe!KeSetTimerEx",
+    "ntoskrnl.exe!KeCancelTimer",
+    "ntoskrnl.exe!KeInitializeDpc",
+    "ntoskrnl.exe!KeInsertQueueDpc",
+    "ntoskrnl.exe!KeRemoveQueueDpc",
+    "ntoskrnl.exe!KeFlushQueuedDpcs",
+    "ntoskrnl.exe!IoCreateNotificationEvent",
+    "ntoskrnl.exe!IoCreateSynchronizationEvent",
+    "ntoskrnl.exe!KeQuerySystemTime",
+    "ntoskrnl.exe!KeQueryInterruptTime",
+    "ntoskrnl.exe!KeStallExecutionProcessor",
+    "ntoskrnl.exe!KeDelayExecutionThread",
+    "ntoskrnl.exe!KeGetCurrentThread",
+    "ntoskrnl.exe!ExAllocatePool2",
     "ndis.sys!NdisMRegisterMiniportDriver",
     "ndis.sys!NdisMSetMiniportAttributes",
     "ndis.sys!NdisGetDataBuffer",
@@ -1355,6 +2064,8 @@ pub const KNOWN_IMPORTS: &[&str] = &[
     "ndis.sys!NdisFreeNetBuffer",
     "dxgkrnl.sys!DxgkInitializeDisplayBasicDriver",
     "dxgkrnl.sys!DxgkGetScanoutBuffer",
+    "dxgkrnl.sys!DxgkInitialize",
+    "dxgkrnl.sys!DxgkInitializeDisplayOnlyDriver",
     "wdfldr.sys!WdfVersionBind",
     "wdfldr.sys!WdfVersionUnbind",
     "ndis.sys!NdisMMapIoSpace",

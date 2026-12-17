@@ -7,8 +7,8 @@
 //! `WdfVersionBind(DriverObject, RegistryPath, BindInfo, &ComponentGlobals)`
 //! (from `wdfldr.sys`), where `WDF_BIND_INFO` is:
 //! `Size@0`, `Component@8`, `Version{Major,Minor,Build}@16`,
-//! `FuncCount@28`, `FuncTable@40` (pointer to the function array),
-//! `Module@48`. The host fills `FuncTable` with a 512-entry table indexed
+//! `FuncCount@28`, `FuncTable@32` (pointer to the function array),
+//! `Module@40`. The host fills `FuncTable` with a 512-entry table indexed
 //! by the canonical KMDF 1.15+ `wdffuncenum.h` indexes (append-only across
 //! versions), implemented functions at their real slots and stubs
 //! (STATUS_NOT_IMPLEMENTED) elsewhere. Table entries are MS→SysV thunks
@@ -32,6 +32,9 @@ pub struct KmdfDevice {
     pub name: String,
     pub evt_prepare_hardware: u64,
     pub evt_release_hardware: u64,
+    pub evt_file_create: u64,
+    pub evt_file_close: u64,
+    pub evt_file_cleanup: u64,
 }
 
 /// One KMDF I/O queue.
@@ -55,6 +58,19 @@ pub struct KmdfState {
     pub queues: Vec<Box<KmdfQueue>>,
     /// (init token addr, prepare, release) staged by SetPnpPowerEventCallbacks.
     pub pending_pnp: Vec<(u64, u64, u64)>,
+    /// (init token addr, create, close, cleanup) staged by SetFileObjectConfig.
+    pub pending_file_config: Vec<(u64, u64, u64, u64)>,
+    /// Live file objects: (fileobject token, device handle).
+    pub files: Vec<(u64, u64)>,
+    /// Allocated typed contexts: (object handle, type-info ptr, context ptr, cleanup fn).
+    pub contexts: Vec<(u64, u64, u64, u64)>,
+    /// Queue whose EvtIoDeviceControl is currently running (WdfRequestGetIoQueue).
+    pub current_queue: u64,
+    /// KMDF timers by handle (handle == their NT KTIMER address):
+    /// (handle, EvtTimerFunc, period_ms from WDF_TIMER_CONFIG).
+    pub timers: Vec<(u64, u64, u32)>,
+    /// KMDF DPCs by handle (handle == synthetic KDPC address): EvtDpcFunc.
+    pub dpcs: Vec<(u64, u64)>,
     table_page: *mut u8,
 }
 
@@ -81,6 +97,23 @@ const IDX_WDF_REQUEST_RETRIEVE_OUTPUT_BUFFER: usize = 270;
 const IDX_WDF_DEVICE_INIT_SET_PNP_POWER_CALLBACKS: usize = 55;
 const IDX_WDF_CM_RESOURCE_LIST_GET_COUNT: usize = 304;
 const IDX_WDF_CM_RESOURCE_LIST_GET_DESCRIPTOR: usize = 305;
+const IDX_WDF_DEVICE_INIT_ASSIGN_NAME: usize = 67;
+const IDX_WDF_IO_QUEUE_GET_DEVICE: usize = 157;
+const IDX_WDF_OBJECT_GET_TYPED_CONTEXT: usize = 202;
+const IDX_WDF_OBJECT_ALLOCATE_CONTEXT: usize = 203;
+const IDX_WDF_REQUEST_GET_IO_QUEUE: usize = 282;
+const IDX_WDF_SPINLOCK_CREATE: usize = 315;
+const IDX_WDF_SPINLOCK_ACQUIRE: usize = 316;
+const IDX_WDF_SPINLOCK_RELEASE: usize = 317;
+const IDX_WDF_TIMER_CREATE: usize = 318;
+const IDX_WDF_TIMER_START: usize = 319;
+const IDX_WDF_TIMER_STOP: usize = 320;
+const IDX_WDF_DPC_CREATE: usize = 111;
+const IDX_WDF_DPC_ENQUEUE: usize = 112;
+const IDX_WDF_DPC_CANCEL: usize = 113;
+const IDX_WDF_DEVICE_INIT_SET_FILE_OBJECT_CONFIG: usize = 71;
+const IDX_WDF_FILEOBJECT_GET_FILE_NAME: usize = 137;
+const IDX_WDF_FILEOBJECT_GET_DEVICE: usize = 139;
 
 extern "C" fn kmdf_stub() -> u32 {
     nt::STATUS_NOT_IMPLEMENTED
@@ -105,7 +138,7 @@ fn build_table() -> *mut u8 {
     for slot in 0..TABLE_ENTRIES {
         fill(slot, stub, page);
     }
-    let real: [(usize, usize); 13] = [
+    let real: [(usize, usize); 30] = [
         (IDX_WDF_DRIVER_CREATE, wdf_driver_create as *const () as usize),
         (IDX_WDF_DEVICE_CREATE, wdf_device_create as *const () as usize),
         (IDX_WDF_DEVICE_CREATE_SYMBOLIC_LINK, wdf_device_create_symbolic_link as *const () as usize),
@@ -119,6 +152,23 @@ fn build_table() -> *mut u8 {
         (IDX_WDF_DEVICE_INIT_SET_PNP_POWER_CALLBACKS, wdf_device_init_set_pnp_power_callbacks as *const () as usize),
         (IDX_WDF_CM_RESOURCE_LIST_GET_COUNT, wdf_cm_resource_list_get_count as *const () as usize),
         (IDX_WDF_CM_RESOURCE_LIST_GET_DESCRIPTOR, wdf_cm_resource_list_get_descriptor as *const () as usize),
+        (IDX_WDF_DEVICE_INIT_ASSIGN_NAME, wdf_device_init_assign_name as *const () as usize),
+        (IDX_WDF_IO_QUEUE_GET_DEVICE, wdf_io_queue_get_device as *const () as usize),
+        (IDX_WDF_OBJECT_GET_TYPED_CONTEXT, wdf_object_get_typed_context_worker as *const () as usize),
+        (IDX_WDF_OBJECT_ALLOCATE_CONTEXT, wdf_object_allocate_context as *const () as usize),
+        (IDX_WDF_REQUEST_GET_IO_QUEUE, wdf_request_get_io_queue as *const () as usize),
+        (IDX_WDF_SPINLOCK_CREATE, wdf_spinlock_create as *const () as usize),
+        (IDX_WDF_SPINLOCK_ACQUIRE, wdf_spinlock_acquire as *const () as usize),
+        (IDX_WDF_SPINLOCK_RELEASE, wdf_spinlock_release as *const () as usize),
+        (IDX_WDF_TIMER_CREATE, wdf_timer_create as *const () as usize),
+        (IDX_WDF_TIMER_START, wdf_timer_start as *const () as usize),
+        (IDX_WDF_TIMER_STOP, wdf_timer_stop as *const () as usize),
+        (IDX_WDF_DPC_CREATE, wdf_dpc_create as *const () as usize),
+        (IDX_WDF_DPC_ENQUEUE, wdf_dpc_enqueue as *const () as usize),
+        (IDX_WDF_DPC_CANCEL, wdf_dpc_cancel as *const () as usize),
+        (IDX_WDF_DEVICE_INIT_SET_FILE_OBJECT_CONFIG, wdf_device_init_set_file_object_config as *const () as usize),
+        (IDX_WDF_FILEOBJECT_GET_FILE_NAME, wdf_file_object_get_file_name as *const () as usize),
+        (IDX_WDF_FILEOBJECT_GET_DEVICE, wdf_file_object_get_device as *const () as usize),
     ];
     for (slot, target) in real {
         fill(slot, target, page);
@@ -229,7 +279,23 @@ extern "C" fn wdf_device_create(_globals: *mut c_void, device_init_slot: *const 
             .find(|(tok, _, _)| *tok == device_init_slot as u64)
             .map(|(_, p, r)| (*p, *r))
             .unwrap_or((0, 0));
-        h.kmdf.devices.push(KmdfDevice { handle, nt_device: obj, name, evt_prepare_hardware: prep, evt_release_hardware: rel });
+        let (fcreate, fclose, fcleanup) = h
+            .kmdf
+            .pending_file_config
+            .iter()
+            .find(|(tok, _, _, _)| *tok == device_init_slot as u64)
+            .map(|(_, c, cl, cu)| (*c, *cl, *cu))
+            .unwrap_or((0, 0, 0));
+        h.kmdf.devices.push(KmdfDevice {
+            handle,
+            nt_device: obj,
+            name,
+            evt_prepare_hardware: prep,
+            evt_release_hardware: rel,
+            evt_file_create: fcreate,
+            evt_file_close: fclose,
+            evt_file_cleanup: fcleanup,
+        });
         // SAFETY: guest out pointer per contract.
         unsafe { *out = handle };
         nt::STATUS_SUCCESS
@@ -352,8 +418,309 @@ extern "C" fn wdf_request_get_parameters(_globals: *mut c_void, request: u64, pa
     });
 }
 
+extern "C" fn wdf_device_init_assign_name(_globals: *mut c_void, device_init_slot: *const *const u8, device_name: *const UnicodeString) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if device_init_slot.is_null() || device_name.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: guest init struct per subset layout (name slot at +8, the
+        // same indirection WdfDeviceCreate reads).
+        let init = unsafe { ptr::read_unaligned(device_init_slot) };
+        if init.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: init is a live guest struct; +8 is the device-name slot.
+        unsafe { ptr::write_unaligned(init.add(8) as *mut *const UnicodeString, device_name) };
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn wdf_io_queue_get_device(_globals: *mut c_void, queue: u64) -> u64 {
+    nt::with_host(|h| h.kmdf.queues.iter().find(|q| q.handle == queue).map(|q| q.device).unwrap_or(0)).unwrap_or(0)
+}
+
+extern "C" fn wdf_request_get_io_queue(_globals: *mut c_void, _request: u64) -> u64 {
+    nt::with_host(|h| h.kmdf.current_queue).unwrap_or(0)
+}
+
+/// `WDF_OBJECT_ATTRIBUTES` (x64): EvtCleanupCallback@8, ContextSizeOverride@40,
+/// ContextTypeInfo@48. `WDF_OBJECT_CONTEXT_TYPE_INFO`: ContextSize@16.
+extern "C" fn wdf_object_allocate_context(_globals: *mut c_void, handle: u64, attrs: *const u8, out_context: *mut *mut u8) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if attrs.is_null() || out_context.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: guest attributes per the real layout.
+        let (cleanup, override_size, type_info) = unsafe {
+            (
+                ptr::read_unaligned(attrs.add(8) as *const u64),
+                ptr::read_unaligned(attrs.add(40) as *const u64),
+                ptr::read_unaligned(attrs.add(48) as *const u64),
+            )
+        };
+        let mut size = override_size as usize;
+        if size == 0 && type_info != 0 {
+            // SAFETY: guest type-info struct; ContextSize at +16.
+            size = unsafe { ptr::read_unaligned((type_info as *const u8).add(16) as *const u64) } as usize;
+        }
+        if size == 0 {
+            size = 64;
+        }
+        let ctx = h.loader_alloc(size.max(1));
+        if ctx.is_null() {
+            return nt::STATUS_NO_MEMORY;
+        }
+        // SAFETY: fresh loader memory of `size` bytes.
+        unsafe { ptr::write_bytes(ctx, 0, size.max(1)) };
+        h.kmdf.contexts.push((handle, type_info, ctx as u64, cleanup));
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_context = ctx };
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn wdf_object_get_typed_context_worker(_globals: *mut c_void, handle: u64, type_info: *const c_void) -> *mut u8 {
+    nt::with_host(|h| {
+        h.kmdf
+            .contexts
+            .iter()
+            .find(|(o, t, ..)| *o == handle && *t == type_info as u64)
+            .map(|c| c.2 as *mut u8)
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn wdf_spinlock_create(_globals: *mut c_void, _attrs: *mut c_void, out_lock: *mut u64) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if out_lock.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        let lock = h.loader_alloc(16);
+        if lock.is_null() {
+            return nt::STATUS_NO_MEMORY;
+        }
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_lock = lock as u64 };
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+extern "C" fn wdf_spinlock_acquire(_globals: *mut c_void, _lock: u64) {
+    // Single-threaded host: the lock is advisory only.
+}
+
+extern "C" fn wdf_spinlock_release(_globals: *mut c_void, _lock: u64) {}
+
+/// Address marker placed in the NT DPC queue for KMDF timer expiries:
+/// `NtHost::run_dpcs` intercepts it and calls this directly (SysV), which
+/// then calls the guest `EvtTimerFunc(timer)` with the proper current-host
+/// context. Never invoked as guest code.
+pub(crate) extern "C" fn kmdf_timer_dpc_entry(timer_handle: u64) {
+    let func = nt::with_host(|h| h.kmdf.timers.iter().find(|(t, ..)| *t == timer_handle).map(|t| t.1).unwrap_or(0));
+    if let Some(func) = func.filter(|&f| f != 0) {
+        // The caller (run_dpcs) already installed this host as current.
+        load::call_guest2(func, timer_handle, 0);
+    }
+}
+
+pub(crate) fn kmdf_timer_marker() -> u64 {
+    kmdf_timer_dpc_entry as *const () as u64
+}
+
+/// `WDF_TIMER_CONFIG` (x64): EvtTimerFunc@8, Period@16 (ms, 0 = one-shot).
+extern "C" fn wdf_timer_create(_globals: *mut c_void, config: *const u8, _attrs: *mut c_void, out_timer: *mut u64) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if config.is_null() || out_timer.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: guest timer config per the real layout.
+        let (func, period) = unsafe {
+            (
+                ptr::read_unaligned(config.add(8) as *const u64),
+                ptr::read_unaligned(config.add(16) as *const u32),
+            )
+        };
+        if func == 0 {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        let ktimer = h.loader_alloc(64);
+        let kdpc = h.loader_alloc(64);
+        if ktimer.is_null() || kdpc.is_null() {
+            return nt::STATUS_NO_MEMORY;
+        }
+        // The KMDF timer rides an NT KTIMER + KDPC pair; expiry enqueues
+        // the DPC, whose registered routine is the marker above.
+        h.sync.push(nt::SyncRec {
+            ptr: ktimer as u64,
+            kind: nt::SyncKind::Timer { due_100ns: 0, period_ms: period, dpc: kdpc as u64, active: false, signaled: false },
+        });
+        h.dpc_funcs.push((kdpc as u64, kmdf_timer_marker(), ktimer as u64));
+        h.kmdf.timers.push((ktimer as u64, func, period));
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_timer = ktimer as u64 };
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+/// `WdfTimerStart(globals, timer, due_time_100ns_relative) -> BOOLEAN`.
+extern "C" fn wdf_timer_start(_globals: *mut c_void, timer: u64, due_time: i64) -> u8 {
+    nt::with_host(|h| {
+        let due = h.host_time_100ns.saturating_add(due_time.max(0));
+        for rec in h.sync.iter_mut() {
+            if rec.ptr == timer {
+                if let nt::SyncKind::Timer { due_100ns, active, signaled, .. } = &mut rec.kind {
+                    let was = *active as u8;
+                    *due_100ns = due;
+                    *active = true;
+                    *signaled = false;
+                    return was;
+                }
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+/// `WdfTimerStop(globals, timer, wait) -> BOOLEAN` (was running).
+extern "C" fn wdf_timer_stop(_globals: *mut c_void, timer: u64, _wait: u8) -> u8 {
+    nt::with_host(|h| {
+        for rec in h.sync.iter_mut() {
+            if rec.ptr == timer {
+                if let nt::SyncKind::Timer { active, signaled, .. } = &mut rec.kind {
+                    let was = *active as u8;
+                    *active = false;
+                    *signaled = false;
+                    return was;
+                }
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+/// `WDF_DPC_CONFIG` (x64): EvtDpcFunc@8.
+extern "C" fn wdf_dpc_create(_globals: *mut c_void, config: *const u8, _attrs: *mut c_void, out_dpc: *mut u64) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if config.is_null() || out_dpc.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: guest DPC config per the real layout.
+        let func = unsafe { ptr::read_unaligned(config.add(8) as *const u64) };
+        if func == 0 {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        let kdpc = h.loader_alloc(64);
+        if kdpc.is_null() {
+            return nt::STATUS_NO_MEMORY;
+        }
+        h.dpc_funcs.push((kdpc as u64, func, 0));
+        h.kmdf.dpcs.push((kdpc as u64, func));
+        // SAFETY: guest out pointer per contract.
+        unsafe { *out_dpc = kdpc as u64 };
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+/// `WdfDpcEnqueue(globals, dpc) -> BOOLEAN`.
+extern "C" fn wdf_dpc_enqueue(_globals: *mut c_void, dpc: u64) -> u8 {
+    nt::with_host(|h| {
+        let before = h.dpc_queue.len();
+        h.queue_dpc(dpc, 0, 0);
+        (h.dpc_queue.len() > before) as u8
+    })
+    .unwrap_or(0)
+}
+
+/// `WdfDpcCancel(globals, dpc) -> BOOLEAN`.
+extern "C" fn wdf_dpc_cancel(_globals: *mut c_void, dpc: u64) -> u8 {
+    nt::with_host(|h| {
+        let before = h.dpc_queue.len();
+        h.dpc_queue.retain(|(p, ..)| *p != dpc);
+        (h.dpc_queue.len() != before) as u8
+    })
+    .unwrap_or(0)
+}
+
+/// `WDF_FILEOBJECT_CONFIG` (x64): EvtDeviceFileCreate@8, EvtFileClose@16,
+/// EvtFileCleanup@24. Staged against the device-init token (same pattern as
+/// SetPnpPowerEventCallbacks) and attached by WdfDeviceCreate.
+extern "C" fn wdf_device_init_set_file_object_config(_globals: *mut c_void, device_init: *const u8, config: *const u8, _attrs: *mut c_void) -> u32 {
+    let Some(r) = nt::with_host(|h| {
+        if device_init.is_null() || config.is_null() {
+            return nt::STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: guest file-object config per the real layout.
+        let (create, close, cleanup) = unsafe {
+            (
+                ptr::read_unaligned(config.add(8) as *const u64),
+                ptr::read_unaligned(config.add(16) as *const u64),
+                ptr::read_unaligned(config.add(24) as *const u64),
+            )
+        };
+        h.kmdf.pending_file_config.push((device_init as u64, create, close, cleanup));
+        nt::STATUS_SUCCESS
+    }) else {
+        return nt::STATUS_NOT_IMPLEMENTED;
+    };
+    r
+}
+
+/// Subset guest FILE_OBJECT: FileName (PUNICODE_STRING)@0, device handle@8.
+extern "C" fn wdf_file_object_get_file_name(_globals: *mut c_void, file_object: *mut u8) -> *mut c_void {
+    if file_object.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: subset file object per layout above.
+    unsafe { ptr::read_unaligned(file_object as *const *mut c_void) }
+}
+
+extern "C" fn wdf_file_object_get_device(_globals: *mut c_void, file_object: *mut u8) -> u64 {
+    if file_object.is_null() {
+        return 0;
+    }
+    // SAFETY: subset file object per layout above.
+    unsafe { ptr::read_unaligned(file_object.add(8) as *const u64) }
+}
+
 extern "C" fn wdf_object_delete(_globals: *mut c_void, handle: u64) {
     let _ = nt::with_host(|h| {
+        // Typed contexts die with their object: EvtCleanupCallback(object),
+        // then free the context block.
+        let mut mine: Vec<(u64, u64, u64, u64)> = Vec::new();
+        h.kmdf.contexts.retain(|c| {
+            if c.0 == handle {
+                mine.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        for (_, _, ctx, cleanup) in mine {
+            if cleanup != 0 {
+                let prev = nt::set_current(h);
+                load::call_guest2(cleanup, handle, 0);
+                nt::set_current(prev);
+            }
+            h.loader_dealloc(ctx as *mut u8);
+        }
         if let Some(i) = h.kmdf.queues.iter().position(|q| q.handle == handle) {
             h.kmdf.queues.remove(i);
             h.log.push("KMDF: queue deleted".to_string());
@@ -429,9 +796,11 @@ impl NtHost {
             let rec = self.irp_rec_pub(irp)?;
             (rec.input_len as u64, rec.output_len as u64)
         };
+        self.kmdf.current_queue = queue_handle;
         let prev = nt::set_current(self);
         let status = load::call_guest(cb, &[queue_handle, irp as u64, output_len, input_len, code as u64]);
         nt::set_current(prev);
+        self.kmdf.current_queue = 0;
         Some(status)
     }
 
@@ -492,6 +861,88 @@ impl NtHost {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Deliver an EvtDeviceFileCreate: allocate the subset FILE_OBJECT
+    /// ({file name US @0, device handle @8}), build an MJ_CREATE IRP as
+    /// the request, and call the guest callback when one is registered.
+    /// Returns the file-object token.
+    pub fn kmdf_create_file(&mut self, device_name: &str, file_name_us: *const UnicodeString) -> Result<u64, u32> {
+        let Some(dev) = self.kmdf.devices.iter().find(|d| d.name == device_name).cloned() else {
+            return Err(nt::STATUS_OBJECT_NAME_NOT_FOUND);
+        };
+        let fileobj = self.loader_alloc(64);
+        if fileobj.is_null() {
+            return Err(nt::STATUS_NO_MEMORY);
+        }
+        // SAFETY: fresh loader memory for the subset FILE_OBJECT.
+        unsafe {
+            ptr::write_bytes(fileobj, 0, 64);
+            ptr::write_unaligned(fileobj as *mut *const UnicodeString, file_name_us);
+            ptr::write_unaligned(fileobj.add(8) as *mut u64, dev.handle);
+        }
+        self.kmdf.files.push((fileobj as u64, dev.handle));
+        if dev.evt_file_create != 0 {
+            let irp = self.new_irp(0, 0);
+            let prev = nt::set_current(self);
+            load::call_guest(dev.evt_file_create, &[dev.handle, irp as u64, fileobj as u64]);
+            nt::set_current(prev);
+            let status = self.irp_status(irp, 0);
+            self.free_irp(irp);
+            if status != 0 {
+                self.kmdf.files.retain(|(f, _)| *f != fileobj as u64);
+                self.loader_dealloc(fileobj);
+                return Err(status);
+            }
+        }
+        Ok(fileobj as u64)
+    }
+
+    /// Deliver EvtFileCleanup then EvtFileClose (in that order, like the
+    /// framework), run typed-context cleanups for the file object, and
+    /// free it.
+    pub fn kmdf_close_file(&mut self, file_object: u64) -> Result<(), u32> {
+        let Some(&(_, dev_handle)) = self.kmdf.files.iter().find(|(f, _)| *f == file_object) else {
+            return Err(nt::STATUS_INVALID_HANDLE);
+        };
+        let (cleanup_cb, close_cb) = self
+            .kmdf
+            .devices
+            .iter()
+            .find(|d| d.handle == dev_handle)
+            .map(|d| (d.evt_file_cleanup, d.evt_file_close))
+            .unwrap_or((0, 0));
+        if cleanup_cb != 0 {
+            let prev = nt::set_current(self);
+            load::call_guest2(cleanup_cb, file_object, 0);
+            nt::set_current(prev);
+        }
+        if close_cb != 0 {
+            let prev = nt::set_current(self);
+            load::call_guest2(close_cb, file_object, 0);
+            nt::set_current(prev);
+        }
+        // Context cleanups for this file object (same path as WdfObjectDelete).
+        let mut mine: Vec<(u64, u64, u64, u64)> = Vec::new();
+        self.kmdf.contexts.retain(|c| {
+            if c.0 == file_object {
+                mine.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        for (_, _, ctx, cleanup) in mine {
+            if cleanup != 0 {
+                let prev = nt::set_current(self);
+                load::call_guest2(cleanup, file_object, 0);
+                nt::set_current(prev);
+            }
+            self.loader_dealloc(ctx as *mut u8);
+        }
+        self.kmdf.files.retain(|(f, _)| *f != file_object);
+        self.loader_dealloc(file_object as *mut u8);
         Ok(())
     }
 }

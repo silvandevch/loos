@@ -1,0 +1,139 @@
+/*
+ * Real MinGW-built full WDDM miniport fixture (registration + lifecycle
+ * slice) for loos-syshost tests. Regenerate with
+ * tools/build_driver_fixtures.sh.
+ *
+ * DriverEntry fills DRIVER_INITIALIZATION_DATA (dispmprt.h head: Version,
+ * AddDevice@8 ... QueryAdapterInfo@136) and calls DxgkInitialize.
+ * StartDevice stamps the BAR magic; child queries behave as in
+ * dxgkfull.c; StopDevice stamps a second marker. Render/DDI surface
+ * beyond lifecycle is intentionally absent (host reports stubs).
+ */
+#include <stddef.h>
+typedef void *PVOID;
+typedef long NTSTATUS;
+typedef unsigned int ULONG;
+typedef unsigned long long ULONG_PTR;
+typedef unsigned short USHORT;
+typedef struct _UNICODE_STRING { USHORT Length; USHORT MaximumLength; const unsigned short *Buffer; } UNICODE_STRING, *PUNICODE_STRING;
+typedef struct _DRIVER_OBJECT *PDRIVER_OBJECT;
+#define NTAPI __attribute__((ms_abi))
+
+__declspec(dllimport) NTSTATUS NTAPI DxgkInitialize(PDRIVER_OBJECT, PUNICODE_STRING, PVOID);
+__declspec(dllimport) PVOID NTAPI MmMapIoSpace(ULONG_PTR, ULONG_PTR, ULONG);
+
+typedef struct _DRIVER_INIT_HEAD {
+  ULONG Version; ULONG _pad0;
+  PVOID DxgkDdiAddDevice;              /* 8 */
+  PVOID DxgkDdiStartDevice;            /* 16 */
+  PVOID DxgkDdiStopDevice;             /* 24 */
+  PVOID DxgkDdiRemoveDevice;           /* 32 */
+  PVOID DxgkDdiDispatchIoRequest;      /* 40 */
+  PVOID DxgkDdiInterruptRoutine;       /* 48 */
+  PVOID DxgkDdiDpcRoutine;             /* 56 */
+  PVOID DxgkDdiQueryChildRelations;    /* 64 */
+  PVOID DxgkDdiQueryChildStatus;       /* 72 */
+  PVOID DxgkDdiQueryDeviceDescriptor;  /* 80 */
+  PVOID DxgkDdiSetPowerState;          /* 88 */
+  PVOID DxgkDdiNotifyAcpiEvent;        /* 96 */
+  PVOID DxgkDdiResetDevice;            /* 104 */
+  PVOID DxgkDdiUnload;                 /* 112 */
+  PVOID DxgkDdiQueryInterface;         /* 120 */
+  PVOID DxgkDdiControlEtwLogging;      /* 128 */
+  PVOID DxgkDdiQueryAdapterInfo;       /* 136 */
+  PVOID DxgkDdiCreateDevice;           /* 144 */
+  PVOID DxgkDdiCreateAllocation;       /* 152 */
+  PVOID DxgkDdiDestroyAllocation;      /* 160 */
+  PVOID _mid[33];                      /* 168..424: DescribeAllocation..Render */
+  PVOID DxgkDdiPresent;                /* 432 */
+  PVOID _tail[8];
+} DRIVER_INIT_HEAD;
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiQueryAdapterInfo) == 136, "full init head layout");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiCreateAllocation) == 152, "CreateAllocation offset");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiDestroyAllocation) == 160, "DestroyAllocation offset");
+_Static_assert(offsetof(DRIVER_INIT_HEAD, DxgkDdiPresent) == 432, "Present offset");
+
+static volatile unsigned char *g_fb;
+static int g_adapter_ctx;
+
+static NTSTATUS NTAPI MyAddDevice(PVOID pdo, PVOID *ctx) {
+  (void)pdo;
+  *ctx = &g_adapter_ctx;
+  return 0;
+}
+static NTSTATUS NTAPI MyStartDevice(PVOID ctx, PVOID start_info, PVOID iface, ULONG *num_sources, ULONG *num_children) {
+  (void)ctx; (void)start_info; (void)iface;
+  *num_sources = 1;
+  *num_children = 1;
+  g_fb = (volatile unsigned char *)MmMapIoSpace(0xF8000000UL, 0x400000UL, 0);
+  if (g_fb) *(unsigned int *)g_fb = 0x4C4F4F53u; /* "LOOS" */
+  return 0;
+}
+static NTSTATUS NTAPI MyStopDevice(PVOID ctx) {
+  (void)ctx;
+  if (g_fb) *(unsigned int *)(g_fb + 4) = 0x5151;
+  return 0;
+}
+static NTSTATUS NTAPI MyRemoveDevice(PVOID ctx) { (void)ctx; return 0; }
+static NTSTATUS NTAPI MyQueryChildRelations(PVOID ctx, void *buf, ULONG size) {
+  (void)ctx;
+  if (size >= 28) {
+    unsigned int *d = (unsigned int *)buf;
+    d[0] = 1; /* TypeVideoOutput */
+    d[6] = 0; /* ChildUid */
+  }
+  return 0;
+}
+static NTSTATUS NTAPI MyQueryChildStatus(PVOID ctx, void *status, unsigned char nondestructive) {
+  (void)ctx; (void)nondestructive;
+  ((unsigned char *)status)[8] = 1; /* Connected */
+  return 0;
+}
+
+/* DXGKARG_QUERYADAPTERINFO: Type@0, OutputData@24, OutputDataSize@32. */
+static NTSTATUS NTAPI MyQueryAdapterInfo(PVOID ctx, void *arg) {
+  unsigned int *a = (unsigned int *)arg;
+  (void)ctx;
+  if (g_fb) *(unsigned int *)(g_fb + 20) = a[0];
+  if (a[0] == 1 && a[6] != 0) { /* DXGKQAITYPE_DRIVERCAPS */
+    unsigned int *out = (unsigned int *)(ULONG_PTR)*(unsigned long long *)((unsigned char *)arg + 24);
+    out[0] = 0xD15EA5E5u;
+    out[1] = 0x1234;
+  }
+  return 0;
+}
+/* DXGKARG_CREATEALLOCATION: NumAllocations@12, pAllocationInfo@16;
+   DXGK_ALLOCATION_INFO stride 88, hAllocation out at +0x38. */
+static NTSTATUS NTAPI MyCreateAllocation(PVOID ctx, void *arg) {
+  unsigned char *a = (unsigned char *)arg;
+  unsigned int num = *(unsigned int *)(a + 12);
+  unsigned char *infos = *(unsigned char **)(a + 16);
+  unsigned int i;
+  (void)ctx;
+  for (i = 0; i < num; i++)
+    *(unsigned long long *)(infos + i * 88 + 0x38) = 0xA110C000ULL + i;
+  if (g_fb) *(unsigned int *)(g_fb + 24) = num;
+  return 0;
+}
+/* DXGKARG_DESTROYALLOCATION: NumAllocations@0. */
+static NTSTATUS NTAPI MyDestroyAllocation(PVOID ctx, void *arg) {
+  unsigned int num = *(unsigned int *)arg;
+  (void)ctx;
+  if (g_fb) *(unsigned int *)(g_fb + 28) = num;
+  return 0;
+}
+
+NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
+  DRIVER_INIT_HEAD init = {0};
+  init.Version = 0x11007;
+  init.DxgkDdiAddDevice = (PVOID)MyAddDevice;
+  init.DxgkDdiStartDevice = (PVOID)MyStartDevice;
+  init.DxgkDdiStopDevice = (PVOID)MyStopDevice;
+  init.DxgkDdiRemoveDevice = (PVOID)MyRemoveDevice;
+  init.DxgkDdiQueryChildRelations = (PVOID)MyQueryChildRelations;
+  init.DxgkDdiQueryChildStatus = (PVOID)MyQueryChildStatus;
+  init.DxgkDdiQueryAdapterInfo = (PVOID)MyQueryAdapterInfo;
+  init.DxgkDdiCreateAllocation = (PVOID)MyCreateAllocation;
+  init.DxgkDdiDestroyAllocation = (PVOID)MyDestroyAllocation;
+  return DxgkInitialize(drv, reg, &init);
+}

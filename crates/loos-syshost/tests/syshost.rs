@@ -151,6 +151,93 @@ fn dxgk_miniport_presents_into_scanout() {
 }
 
 #[test]
+fn dxgk_kmddod_fixture_registers_starts_presents() {
+    // Real KMDDOD registration (dispmprt.h layouts): DxgkInitializeDisplayOnlyDriver
+    // with KMDDOD_INITIALIZATION_DATA, lifecycle via DxgkDdiAddDevice/StartDevice,
+    // child queries, and PresentDisplayOnly with the real DXGKARG layout.
+    let file = include_bytes!("fixtures/dxgkfull.sys");
+    let img = parse(file).unwrap();
+    let a = assess(&img, KNOWN);
+    assert_eq!(a.kind, SysKind::DxgkMiniport, "{}", a.plain);
+    assert_eq!(a.level, loos_syshost::pe::Level::Runnable, "{}", a.plain);
+
+    let mut host = NtHost::new();
+    assert!(!host.mmio_pre_map(0xF800_0000, 0x40_0000).is_null());
+    let (_loaded, status) = load_and_start(&mut host, file).expect("load");
+    assert_eq!(status, 0, "DxgkInitializeDisplayOnlyDriver failed; log: {:?}", host.log);
+    assert_eq!(host.dxgk.model, loos_syshost::dxgk::DxgkModel::Dod);
+
+    host.dxgk_start_adapter_full("\\Device\\LoosDxgk").expect("add/start");
+    assert_eq!(host.dxgk.num_sources, 1);
+    assert_eq!(host.dxgk.children, [(0, 1)], "one TypeVideoOutput child, uid 0");
+    assert!(host.dxgk.child_connected, "QueryChildStatus reported Connected");
+    let mut bar = [0u8; 4];
+    assert!(host.mmio_read(0xF800_0000, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0x4C4F_4F53, "StartDevice stamped the BAR magic");
+
+    // Present a 2-row frame (pitch 32, bpp 4) dirty-recting only (1,0)-(3,2).
+    let src: Vec<u8> = (0..64).map(|i| 0xA0u8.wrapping_add(i as u8)).collect();
+    host.dxgk_present_display_only(&src, 4, 32, &[(1, 0, 3, 2)]).expect("present");
+    assert_eq!(host.dxgk.presents, 1);
+    let mut px = [0u8; 4];
+    assert!(host.mmio_read(0xF800_0004, &mut px), "pixel (1,0) written");
+    assert_eq!(&px, &src[4..8]);
+    assert!(host.mmio_read(0xF800_0024, &mut px), "pixel (1,1) written");
+    assert_eq!(&px, &src[36..40]);
+    assert!(host.mmio_read(0xF800_0010, &mut px), "pixel (4,0) outside rect");
+    assert_eq!(px, [0, 0, 0, 0], "outside the dirty rect stays untouched");
+
+    host.dxgk_stop_adapter().expect("stop/remove");
+    assert!(host.mmio_read(0xF800_0004, &mut px));
+    assert_eq!(u32::from_le_bytes(px), 0x5151, "StopDevice stamped BAR[1]");
+}
+
+#[test]
+fn dxgk_full_model_fixture_registers_and_starts() {
+    // Full WDDM registration path (DxgkInitialize + DRIVER_INITIALIZATION_DATA):
+    // same head callbacks, no PresentDisplayOnly slot.
+    let file = include_bytes!("fixtures/dxgkmin.sys");
+    let img = parse(file).unwrap();
+    let a = assess(&img, KNOWN);
+    assert_eq!(a.kind, SysKind::DxgkMiniport, "{}", a.plain);
+    assert_eq!(a.level, loos_syshost::pe::Level::Runnable, "{}", a.plain);
+
+    let mut host = NtHost::new();
+    assert!(!host.mmio_pre_map(0xF800_0000, 0x40_0000).is_null());
+    let (_loaded, status) = load_and_start(&mut host, file).expect("load");
+    assert_eq!(status, 0, "DxgkInitialize failed; log: {:?}", host.log);
+    assert_eq!(host.dxgk.model, loos_syshost::dxgk::DxgkModel::Full);
+    assert_eq!(host.dxgk.full.map(|f| f.present_display_only), Some(0));
+
+    host.dxgk_start_adapter_full("\\Device\\LoosDxgk").expect("add/start");
+    assert_eq!(host.dxgk.children, [(0, 1)]);
+    assert!(host.dxgk.child_connected);
+    let mut bar = [0u8; 4];
+    assert!(host.mmio_read(0xF800_0000, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 0x4C4F_4F53);
+
+    // QueryAdapterInfo plumbing: guest fills the output buffer + stamps the type.
+    host.dxgk_query_adapter_info(1, 64).expect("query DriverCaps");
+    assert_eq!(&host.dxgk.last_query_output[0..4], &0xD15E_A5E5u32.to_le_bytes(), "guest magic in output");
+    assert_eq!(&host.dxgk.last_query_output[4..8], &0x1234u32.to_le_bytes());
+    assert!(host.mmio_read(0xF800_0014, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 1, "guest saw query type 1");
+
+    // Allocation bookkeeping: handles come back at DXGK_ALLOCATION_INFO+0x38.
+    let handles = host.dxgk_create_allocation(2).expect("create allocations");
+    assert_eq!(handles, [0xA110_C000, 0xA110_C001]);
+    assert_eq!(host.dxgk.allocations, handles);
+    assert!(host.mmio_read(0xF800_0018, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 2, "guest created 2 allocations");
+    host.dxgk_destroy_allocations().expect("destroy allocations");
+    assert!(host.dxgk.allocations.is_empty());
+    assert!(host.mmio_read(0xF800_001C, &mut bar));
+    assert_eq!(u32::from_le_bytes(bar), 2, "guest destroyed 2 allocations");
+
+    host.dxgk_stop_adapter().expect("stop/remove");
+}
+
+#[test]
 fn loos_signature_verifies_and_tamper_fails() {
     let signed = include_bytes!("fixtures/wdm_signed.sys");
     let img = parse(signed).unwrap();
@@ -190,9 +277,18 @@ fn wdm_real_fixture_pnp_flow() {
     assert!(host.device_names().contains(&"\\Device\\LoosWdm"), "devices: {:?}", host.device_names());
     // START_DEVICE with a memory BAR + interrupt resource list: the guest
     // maps the BAR (MmMapIoSpace) and connects its ISR from the list.
+    // The guest also reads its PollMs config DWORD from the registry.
+    host.reg_set_dword("\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\LoosWdm", "PollMs", 1234);
     assert_eq!(host.pnp_start_device_with_resources("\\Device\\LoosWdm", 0xF800_0000, 0x1000, 11, 11), 0);
     assert!(host.mmio_write(0xF800_0000, &0x4C4F_4F53u32.to_le_bytes()), "guest mapped the BAR");
     assert_eq!(host.trigger_interrupt(11), 1, "guest ISR ran");
+    // Registry round-trip in START: PollMs read into BAR[3], Started read back into BAR[4].
+    let mut regv = [0u8; 4];
+    assert!(host.mmio_read(0xF800_000C, &mut regv));
+    assert_eq!(u32::from_le_bytes(regv), 1234, "guest read PollMs=1234 from the registry");
+    assert!(host.mmio_read(0xF800_0010, &mut regv));
+    assert_eq!(u32::from_le_bytes(regv), 1, "guest wrote Started=1 and read it back");
+    assert_eq!(host.reg_get_value("\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\LoosWdm", "Started"), Some((4, 1u32.to_le_bytes().to_vec())));
 
     let mut out = [0u8; 4];
     let (st, n) = host.device_control("\\DosDevices\\LoosWdm", 0x222004, &[], &mut out);
@@ -202,6 +298,23 @@ fn wdm_real_fixture_pnp_flow() {
     assert_eq!(st, 0);
     assert_eq!(n, 2);
     assert_eq!(&out[..2], b"BC");
+
+    // Timer + DPC + event chain: START armed a periodic 50 ms timer whose
+    // DPC stamps BAR[2] and signals the event. Before any expiry the wait
+    // reports STATUS_TIMEOUT (the host never blocks) and the counter is 0.
+    let mut out8 = [0u8; 8];
+    let rd = |host: &mut NtHost, out8: &mut [u8; 8]| {
+        let (st, n) = host.device_control("\\DosDevices\\LoosWdm", 0x222008, &[], out8);
+        assert_eq!((st, n), (0, 8), "log: {:?}", host.log);
+        (u32::from_le_bytes(out8[0..4].try_into().unwrap()), u32::from_le_bytes(out8[4..8].try_into().unwrap()))
+    };
+    assert_eq!(rd(&mut host, &mut out8), (0x102, 0), "STATUS_TIMEOUT, DPC never ran");
+    host.advance_time_ms(60);
+    assert_eq!(host.run_dpcs(), 1, "one expiry queued one DPC");
+    assert_eq!(rd(&mut host, &mut out8), (0, 1), "event signaled, BAR counter stamped");
+    host.advance_time_ms(50);
+    assert_eq!(host.run_dpcs(), 1, "periodic timer fires again");
+    assert_eq!(rd(&mut host, &mut out8), (0, 2), "notification event stays signaled, counter grows");
 
     // REMOVE_DEVICE lifecycle: the guest disconnects its interrupt,
     // detaches from the PDO, and deletes its FDO.
@@ -253,7 +366,9 @@ fn kmdf_real_fixture_binds_prepares_and_answers_ioctl() {
     assert_eq!(status, 0, "DriverEntry/bind failed; log: {:?}", host.log);
     assert!(host.kmdf.bound);
 
-    let name_utf16: Vec<u16> = "\\Device\\LoosKmdf".encode_utf16().chain(std::iter::once(0)).collect();
+    // Deliberately wrong placeholder name: the compiled driver assigns
+    // \\Device\\LoosKmdf itself (WdfDeviceInitAssignName) in DeviceAdd.
+    let name_utf16: Vec<u16> = "\\Device\\WrongName".encode_utf16().chain(std::iter::once(0)).collect();
     let name_us = UnicodeString { len: ((name_utf16.len() - 1) * 2) as u16, max_len: (name_utf16.len() * 2) as u16, buffer: name_utf16.as_ptr() as *mut u16 };
     assert!(!host.mmio_pre_map(0xF800_0000, 0x1000).is_null());
     assert!(host.mmio_write(0xF800_0000, &0x4C4F_4F53u32.to_le_bytes()));
@@ -261,7 +376,8 @@ fn kmdf_real_fixture_binds_prepares_and_answers_ioctl() {
     let mut marker = [0u8; 4];
     assert!(host.mmio_read(0xF800_0004, &mut marker));
     assert_eq!(u32::from_le_bytes(marker), 0x1234, "PrepareHardware (compiled) stamped the BAR");
-    assert!(host.device_names().contains(&"\\Device\\LoosKmdf"), "devices: {:?}", host.device_names());
+    assert!(host.device_names().contains(&"\\Device\\LoosKmdf"), "AssignName won: {:?}", host.device_names());
+    assert!(!host.device_names().contains(&"\\Device\\WrongName"), "placeholder must not survive: {:?}", host.device_names());
     assert_eq!(host.kmdf.queues.len(), 1);
 
     let mut out = [0u8; 4];
@@ -269,6 +385,38 @@ fn kmdf_real_fixture_binds_prepares_and_answers_ioctl() {
     assert_eq!(st, 0, "log: {:?}", host.log);
     assert_eq!(n, 2);
     assert_eq!(&out[..2], b"BC", "compiled EvtIoDeviceControl incremented the buffer");
+
+    // KMDF DPC queued from EvtIoDeviceControl: runs on host.run_dpcs().
+    let bar32 = |host: &NtHost, dword: u64| {
+        let mut v = [0u8; 4];
+        assert!(host.mmio_read(0xF800_0000 + dword * 4, &mut v), "BAR dword {dword}");
+        u32::from_le_bytes(v)
+    };
+    assert_eq!(bar32(&host, 4), 0, "DPC has not run yet");
+    let (st, _) = host.device_control("\\DosDevices\\LoosKmdf", 0x222004, &[], &mut out);
+    assert_eq!(st, 0, "log: {:?}", host.log);
+    assert_eq!(host.run_dpcs(), 1, "queued KMDF DPC executed");
+    assert_eq!(bar32(&host, 4), 1, "DPC stamped BAR[4]");
+
+    // KMDF periodic timer (Period=50 ms) rides the NT clock/DPC machinery.
+    assert_eq!(bar32(&host, 3), 0, "timer has not fired yet");
+    host.advance_time_ms(60);
+    assert_eq!(host.run_dpcs(), 1, "one timer expiry -> one EvtTimerFunc");
+    assert_eq!(bar32(&host, 3), 1, "EvtTimerFunc stamped BAR[3]");
+    host.advance_time_ms(50);
+    assert_eq!(host.run_dpcs(), 1);
+    assert_eq!(bar32(&host, 3), 2, "periodic timer fired again");
+
+    // File-object lifecycle: CREATE allocates the typed context via
+    // EvtDeviceFileCreate; CLOSE runs Cleanup (context still readable)
+    // then Close.
+    let fname_utf16: Vec<u16> = "\\DosDevices\\LoosKmdf".encode_utf16().chain(std::iter::once(0)).collect();
+    let fname_us = UnicodeString { len: ((fname_utf16.len() - 1) * 2) as u16, max_len: (fname_utf16.len() * 2) as u16, buffer: fname_utf16.as_ptr() as *mut u16 };
+    let fo = host.kmdf_create_file("\\Device\\LoosKmdf", &fname_us).expect("create file");
+    assert_ne!(fo, 0);
+    host.kmdf_close_file(fo).expect("close file");
+    assert_eq!(bar32(&host, 5), 1, "EvtFileCleanup saw opens==1 from the typed context");
+    assert_eq!(bar32(&host, 6), 1, "EvtFileClose ran once");
 }
 
 #[test]
