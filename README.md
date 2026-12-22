@@ -83,7 +83,7 @@ See [`docs/INSTALL.md`](docs/INSTALL.md) for installer/recovery/OTA details and
 
 | Parameter | Effect |
 |---|---|
-| `installer` | Interactive install wizard (the ISO default) |
+| `installer` | Interactive install wizard with Try / Install choices (the ISO default) |
 | `loos.sys=<boot module>` | Load a Windows `.sys` driver image in-kernel at boot (signature-checked) |
 | `loos.ko=<boot module>` | Load a Linux `.ko` module in-kernel at boot (signature-checked) |
 | `loos.lin=<path>` | Run a Linux program/app bundle via the Lin layer at boot |

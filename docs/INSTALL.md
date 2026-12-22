@@ -45,8 +45,9 @@ VMware Workstation (Pro/Player) on Windows 11:
    Device Manager → Secure Boot Configuration). `BOOTX64.EFI` is unsigned. No TPM/encryption is needed.
 3. Memory ≥ 2 GB, 2+ CPUs, disk **≥ 4 GB** (installer minimum is 2 GiB) as **NVMe** or **SATA**. Do not use SCSI/LSI (no driver).
    Leave the keyboard/mouse on the default (PS/2); there is no USB HID or xHCI driver yet.
-4. CD/DVD → *Use ISO image file* → `loos.iso`, *Connect at power on*. Power on; the wizard starts. Pick the disk, create an
-   account, install.
+4. CD/DVD → *Use ISO image file* → `loos.iso`, *Connect at power on*. Power on; the wizard starts and offers
+   **Install LoOS** or **Try LoOS without installing**. *Try* opens the live desktop with an **Install LoOS** icon;
+   clicking that icon opens the same installer wizard on the disk step. Pick the disk, create an account, install.
 5. When it finishes, power off, then set the CD/DVD to *Use physical drive* or untick *Connected* (otherwise the firmware boots the
    ISO again), and power on: sign in with your account.
 

@@ -25,6 +25,8 @@ pub const K_FILES: u8 = 1;
 pub const K_HOME: u8 = 2;
 pub const K_DIR: u8 = 3;
 pub const K_FILE: u8 = 4;
+/// Fixed "Install LoOS" icon shown when the live media still has an installer backend.
+pub const K_INSTALL: u8 = 5;
 
 pub const HOME: &[u8] = b"/home/user";
 pub const DEFAULT_FOLDER: &str = "/home/user/Desktop";
@@ -50,6 +52,8 @@ pub struct Icon {
 /// All-zero is valid (no icons, hidden), as the desktop requires.
 pub struct DeskIcons {
     pub show: bool,
+    /// The live media is running from RAM and can still install to a disk.
+    pub live_install: bool,
     /// 0 small, 1 medium, 2 large.
     pub size: i32,
     pub n: i32,
@@ -102,12 +106,13 @@ impl Icon {
         cstr(&self.path)
     }
     pub fn fixed(&self) -> bool {
-        self.kind == K_FILES || self.kind == K_HOME
+        self.kind == K_FILES || self.kind == K_HOME || self.kind == K_INSTALL
     }
     fn key(&self) -> &[u8] {
         match self.kind {
             K_FILES => b":files",
             K_HOME => b":home",
+            K_INSTALL => b":install",
             _ => self.name(),
         }
     }
@@ -232,6 +237,9 @@ pub fn refresh(d: &mut DeskIcons, be: &ShellBackend, c: &Compositor) -> bool {
     let folder = if folder.is_empty() { alloc::string::String::from(DEFAULT_FOLDER) } else { folder };
     put(&mut d.folder, folder.trim_end_matches('/').as_bytes());
     let mut list: Vec<(u8, Vec<u8>, Vec<u8>)> = alloc::vec![(K_FILES, b"Files".to_vec(), b"/".to_vec()), (K_HOME, b"Home".to_vec(), HOME.to_vec())];
+    if d.live_install {
+        list.push((K_INSTALL, b"Install LoOS".to_vec(), b":install".to_vec()));
+    }
     let mut ent = alloc::vec![FsEntry::EMPTY; MAX_ICONS];
     let got = be.fs_list(z(cstr(&d.folder)).as_ptr() as *const c_char, ent.as_mut_ptr() as *mut core::ffi::c_void, MAX_ICONS as i32).max(0) as usize;
     let ent = &mut ent[..got.min(MAX_ICONS)];
@@ -352,7 +360,9 @@ pub fn press(d: &mut DeskIcons, c: &mut Compositor, x: i32, y: i32, now_ms: u32,
     set_marked(d, c, m);
     d.sel = i;
     d.gest = G_PRESS;
-    if double {
+    // The live-media "Install LoOS" icon is an action, not a file: one click starts the wizard.
+    let install_action = !ctrl && d.items[i as usize].kind == K_INSTALL;
+    if double || install_action {
         d.gest = G_NONE;
         return Some(d.items[i as usize]);
     }
@@ -752,6 +762,27 @@ fn draw_page(fb: *mut Fb, clip: Rect, r: Rect, name: &[u8], ink: u32) {
     }
 }
 
+fn draw_install(fb: *mut Fb, clip: Rect, r: Rect, accent: u32) {
+    let radius = (r.w / 4).max(3);
+    unsafe {
+        ffi::fb_fill_round(fb, clip, r, radius, accent);
+        ffi::fb_fill_round(fb, clip, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (radius - 1).max(0), crate::draw::mix(accent, 0xFF00_0000, 30));
+        ffi::fb_fill_round(fb, clip, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h * 2 / 3), (radius - 1).max(0), accent);
+    }
+    let cx = r.x + r.w / 2;
+    let u = (r.w / 12).max(2);
+    let top = r.y + r.h / 5;
+    let shaft_h = r.h * 2 / 5;
+    unsafe {
+        ffi::fb_fill_round(fb, clip, Rect::new(cx - u / 2, top, u, shaft_h), 1, 0xFFFF_FFFF);
+        for k in 0..3 {
+            let w = u * 4 - k * (u * 4 / 3);
+            ffi::fb_fill_round(fb, clip, Rect::new(cx - w / 2, top + shaft_h + k * u / 2, w, u / 2 + 1), 1, 0xFFFF_FFFF);
+        }
+        ffi::fb_fill_round(fb, clip, Rect::new(r.x + r.w / 4, r.y + r.h * 3 / 4, r.w / 2, u), 1, 0xD0FF_FFFF);
+    }
+}
+
 /// Draws the grid (the compositor's backdrop layer: over the wallpaper, under the windows).
 pub fn draw(d: &DeskIcons, c: &Compositor, fb: *mut Fb, clip: Rect) {
     if !d.show {
@@ -783,6 +814,7 @@ pub fn draw(d: &DeskIcons, c: &Compositor, fb: *mut Fb, clip: Rect) {
         match it.kind {
             K_DIR | K_HOME => draw_folder(fb, clip, ic, th.warning),
             K_FILE => draw_page(fb, clip, ic, it.name(), th.accent),
+            K_INSTALL => draw_install(fb, clip, ic, th.accent),
             _ => crate::taskbar::draw_app_tile(fb, clip, ic, it.name(), c.tile_radius(isz)),
         }
         let y = ic.y + isz + 6;

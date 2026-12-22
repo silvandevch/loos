@@ -215,6 +215,13 @@ fn refresh_disks(in_: &mut ShellInstaller) {
     }
 }
 
+/// Opens the wizard straight on the disk step: the live desktop already offered "Try", so the
+/// desktop installer icon goes directly to choosing a target disk.
+pub fn start_at_disks(in_: &mut ShellInstaller) {
+    refresh_disks(in_);
+    in_.page = IP_DISK;
+}
+
 fn account_ok(in_: &ShellInstaller) -> bool {
     in_.display[0] != 0 && valid_username(&in_.user) && valid_hostname(&in_.host) && password_problem(&in_.pw, &in_.pw2).is_none()
 }
