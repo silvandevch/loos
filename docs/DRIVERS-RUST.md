@@ -21,6 +21,13 @@ DMA memory is `kalloc`'d (identity-mapped, so bus address = pointer). Reproduce 
 
 Stack clock: call `Stack::poll(now)` (or `loos_net_ping(.., now)`) before queuing traffic; a stale clock expired the first ARP-pending packet.
 
+Rust hardware-abstraction helpers in the host-tested crates: `loos-khal` carries
+local-APIC/x2APIC, IOAPIC redirection-entry, HPET capability/tick and GDT/IDT/TSS
+encodings; `loos-drivers` carries PCI configuration/BAR/capability management and
+validated ACPI table/MADT parsing behind safe traits (`PciConfig`, `AcpiMemory`).
+Tests cover them with in-memory configuration spaces and firmware-table fixtures;
+they do not by themselves claim physical-hardware compatibility.
+
 ## Windows process runtime (`loos-winrt`)
 x64 PE images only, loaded at their preferred base; imports bind to `mov r10,rcx; mov eax,N; syscall; ret` stubs. Implemented:
 ExitProcess/TerminateProcess, GetStdHandle, WriteFile/WriteConsoleA, GetCommandLineA, GetCurrentProcessId, ProcessIdToSessionId,

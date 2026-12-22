@@ -248,15 +248,30 @@ impl<P: PortIo> Ps2<P> {
     }
 
     fn mouse_cmd(&mut self, b: u8) -> Result<(), DriverError> {
-        self.wait_write()?;
-        self.io.outb(CMD, 0xd4);
-        self.wait_write()?;
-        self.io.outb(DATA, b);
-        if self.wait_read()? == 0xfa {
-            Ok(())
-        } else {
-            Err(DriverError::Protocol)
+        // Retry on 0xFE (resend). Output bytes on the shared i8042 data port
+        // can interleave keyboard traffic, so skip stray bytes until the
+        // mouse's ACK arrives (bounded, so a dead port cannot spin forever).
+        for _ in 0..3 {
+            self.wait_write()?;
+            self.io.outb(CMD, 0xd4);
+            self.wait_write()?;
+            self.io.outb(DATA, b);
+            let mut resend = false;
+            for _ in 0..8 {
+                match self.wait_read()? {
+                    0xfa => return Ok(()),
+                    0xfe => {
+                        resend = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !resend {
+                break;
+            }
         }
+        Err(DriverError::Protocol)
     }
 
     fn mouse_set_rate(&mut self, r: u8) -> Result<(), DriverError> {
@@ -273,7 +288,10 @@ impl<P: PortIo> Ps2<P> {
         self.wait_write()?;
         self.io.outb(CMD, 0x20);
         let cfg = self.wait_read()?;
-        let cfg = (cfg & !0x20) | 0x03;
+        // Aux clock on (bit5 clear), keyboard clock on (bit4 clear), both IRQs
+        // enabled (bits0/1), translation to scan-code set 1 (bit6 set) so the
+        // decoder sees the layout it implements regardless of firmware state.
+        let cfg = (cfg & !(0x20 | 0x10)) | 0x03 | 0x40;
         self.wait_write()?;
         self.io.outb(CMD, 0x60);
         self.wait_write()?;
@@ -324,6 +342,7 @@ impl<P: PortIo> Ps2<P> {
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    use alloc::vec::Vec;
 
     #[test]
     fn keyboard_letters_shift_caps() {
@@ -412,10 +431,20 @@ mod tests {
         rates: alloc::vec::Vec<u8>,
         expect: Option<u8>, // pending data-port target: 0xd4 aux write, 0x60 config
         aux_pending_param: bool,
+        stray_before_ack: Option<u8>,
+        resend_once: bool,
     }
     impl Mock {
         fn new(wheel: bool) -> Self {
-            Mock { out: VecDeque::new(), wheel_mouse: wheel, rates: alloc::vec![], expect: None, aux_pending_param: false }
+            Mock {
+                out: VecDeque::new(),
+                wheel_mouse: wheel,
+                rates: alloc::vec![],
+                expect: None,
+                aux_pending_param: false,
+                stray_before_ack: None,
+                resend_once: false,
+            }
         }
     }
     impl PortIo for Mock {
@@ -445,6 +474,14 @@ mod tests {
             } else if port == DATA {
                 match self.expect.take() {
                     Some(0xd4) => {
+                        if let Some(stray) = self.stray_before_ack.take() {
+                            self.out.push_back((stray, false));
+                        }
+                        if self.resend_once {
+                            self.resend_once = false;
+                            self.out.push_back((0xfe, true));
+                            return;
+                        }
                         if self.aux_pending_param {
                             self.aux_pending_param = false;
                             self.rates.push(v);
@@ -513,5 +550,94 @@ mod tests {
         let mut p = Ps2::new(Mock::new(false));
         p.init().unwrap();
         assert!(p.has_mouse() && !p.has_wheel());
+    }
+
+    #[test]
+    fn mouse_command_skips_stray_bytes_and_retries_resend() {
+        #[derive(Default)]
+        struct Flaky {
+            acks: usize,
+            bytes: VecDeque<u8>,
+            expect_cmd: Option<u8>,
+            sent: Vec<u8>,
+        }
+        impl PortIo for Flaky {
+            fn inb(&mut self, port: u16) -> u8 {
+                match port {
+                    CMD => {
+                        let mut s = 0;
+                        if !self.bytes.is_empty() {
+                            s |= 1;
+                        }
+                        s
+                    }
+                    DATA => self.bytes.pop_front().unwrap_or(0),
+                    _ => 0,
+                }
+            }
+            fn outb(&mut self, port: u16, v: u8) {
+                if port == CMD {
+                    if v == 0xd4 || v == 0x60 {
+                        self.expect_cmd = Some(v);
+                    } else if v == 0x20 {
+                        self.bytes.push_back(0x45);
+                    }
+                } else if port == DATA && self.expect_cmd.take() == Some(0xd4) {
+                    self.sent.push(v);
+                    // First command: keyboard byte, then resend request.
+                    if self.acks == 0 {
+                        self.bytes.extend([0x1e, 0xfe]);
+                    } else if self.acks == 1 {
+                        self.bytes.extend([0x1e, 0xfa]);
+                    } else {
+                        self.bytes.push_back(0xfa);
+                    }
+                    self.acks += 1;
+                }
+            }
+        }
+        let mut p = Ps2::new(Flaky::default());
+        // The first command is 0xf6 (defaults): needs a resend retry.
+        p.mouse_cmd(0xf6).unwrap();
+        assert_eq!(p.io().sent, [0xf6, 0xf6]);
+        // A second command succeeds after skipping one stray keyboard byte.
+        p.mouse_cmd(0xf4).unwrap();
+    }
+
+    #[test]
+    fn init_config_enables_translation_and_clocks() {
+        struct Cfg {
+            written: Option<u8>,
+            bytes: VecDeque<u8>,
+            expect: Option<u8>,
+        }
+        impl PortIo for Cfg {
+            fn inb(&mut self, port: u16) -> u8 {
+                match port {
+                    CMD => u8::from(!self.bytes.is_empty()),
+                    DATA => self.bytes.pop_front().unwrap_or(0),
+                    _ => 0,
+                }
+            }
+            fn outb(&mut self, port: u16, v: u8) {
+                if port == CMD {
+                    if v == 0x20 {
+                        self.bytes.push_back(0x10 | 0x20); // clocks disabled by firmware
+                    } else {
+                        self.expect = Some(v);
+                    }
+                } else if self.expect.take() == Some(0x60) {
+                    self.written = Some(v);
+                }
+            }
+        }
+        let mut p = Ps2::new(Cfg { written: None, bytes: VecDeque::new(), expect: None });
+        // A missing mouse (no ACK) is not an error; init still configures the controller.
+        p.init().unwrap();
+        let cfg = p.io().written.unwrap();
+        assert_eq!(cfg & 0x30, 0, "both clocks enabled");
+        assert_eq!(cfg & 0x03, 3, "both IRQs enabled");
+        assert_ne!(cfg & 0x40, 0, "set-1 translation on");
+        assert!(!p.has_mouse());
     }
 }

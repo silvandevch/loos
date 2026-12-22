@@ -33,6 +33,7 @@ const T_DATA: u32 = 3;
 const T_STATUS: u32 = 4;
 const T_LINK: u32 = 6;
 const T_ENABLE_SLOT: u32 = 9;
+const T_DISABLE_SLOT: u32 = 10;
 const T_ADDRESS: u32 = 11;
 const T_CONFIGURE: u32 = 12;
 const E_TRANSFER: u8 = 32;
@@ -149,11 +150,17 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         let hcs1 = m.read32(HCSPARAMS1);
         let hcs2 = m.read32(HCSPARAMS2);
         let hcc = m.read32(HCCPARAMS1);
+        let max_slots = hcs1 & 0xff;
+        let max_ports = (hcs1 >> 24) as usize;
+        if caplen < 0x20 || caplen > 0xff || max_slots == 0 || max_slots > 255 || max_ports == 0 {
+            return Err(DriverError::Protocol);
+        }
         let op = caplen;
         let db = m.read32(DBOFF) as usize & !3;
         let rt = m.read32(RTSOFF) as usize & !0x1f;
-        let max_slots = hcs1 & 0xff;
-        let max_ports = (hcs1 >> 24) as usize;
+        if db == 0 || rt == 0 {
+            return Err(DriverError::Protocol);
+        }
         let c = m.read32(op + USBCMD);
         m.write32(op + USBCMD, c & !CMD_RUN);
         wait(|| m.read32(op + USBSTS) & STS_HALTED != 0)?;
@@ -167,11 +174,19 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         const CMD_RING: usize = 0x1000;
         const EV_RING: usize = 0x1800;
         const ERST: usize = 0x1c00;
-        let nscratch = (((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5)) as usize;
-        let mut bump = 0x4000;
+        // HCSPARAMS2: bits 31:27 = Max Scratchpad Buffers Hi (5 bits),
+        // bits 25:21 = Max Scratchpad Buffers Lo (5 bits). The two halves
+        // combine as (hi << 5) | lo; swapping them over-counts scratchpads
+        // by 32x on real controllers.
+        let nscratch = ((((hcs2 >> 27) & 0x1f) << 5) | ((hcs2 >> 21) & 0x1f)) as usize;
+        let mut bump = 0x4000usize;
         if nscratch > 0 {
             if nscratch > 64 {
                 return Err(DriverError::Invalid);
+            }
+            let end = bump.checked_add(nscratch * 0x1000).ok_or(DriverError::Invalid)?;
+            if end > dma.len() {
+                return Err(DriverError::Busy);
             }
             for i in 0..nscratch {
                 let page = bump;
@@ -319,6 +334,17 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
     fn setup_device(&mut self, port: usize, speed: u32) -> Result<DeviceInfo, DriverError> {
         self.stage = 2;
         let slot = (self.command(0, 0, T_ENABLE_SLOT << 10)?.control >> 24) as u8;
+        let r = self.setup_slot(slot, port, speed);
+        if r.is_err() {
+            // Do not leak an addressed slot or its device entry when a
+            // descriptor/endpoint setup step fails.
+            self.devs.retain(|d| d.slot != slot);
+            let _ = self.command(0, 0, (T_DISABLE_SLOT << 10) | (u32::from(slot) << 24));
+        }
+        r
+    }
+
+    fn setup_slot(&mut self, slot: u8, port: usize, speed: u32) -> Result<DeviceInfo, DriverError> {
         let out_ctx = self.alloc(self.csz * 32, 64)?;
         let in_ctx = self.alloc(self.csz * 33, 64)?;
         let ep0 = self.new_ring()?;
@@ -451,8 +477,15 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         if !matches!(e.code(), 1 | 13) {
             return Err(DriverError::Protocol);
         }
-        let mut out = alloc::vec![0u8; if dir_in { len } else { 0 }];
-        self.dma.read(buf, &mut out);
+        if !dir_in || len == 0 {
+            return Ok(Vec::new());
+        }
+        let residual = (e.status & 0xff_ffff) as usize;
+        let got = len.saturating_sub(residual).min(len);
+        let mut out = alloc::vec![0u8; got];
+        if got > 0 {
+            self.dma.read(buf, &mut out);
+        }
         Ok(out)
     }
 
@@ -506,17 +539,33 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         }
         let mut keep = VecDeque::new();
         while let Some(e) = self.pending.pop_front() {
-            let hid = if e.kind == E_TRANSFER { self.devs.iter().position(|d| d.slot == e.slot() && matches!(d.kind, Kind::Keyboard | Kind::Mouse)) } else { None };
+            let hid = if e.kind == E_TRANSFER {
+                self.devs.iter().position(|d| {
+                    matches!(d.kind, Kind::Keyboard | Kind::Mouse)
+                        && d.slot == e.slot()
+                        && d.eps.first().is_some_and(|ep| ep.dci == e.dci())
+                })
+            } else {
+                None
+            };
             let Some(di) = hid else {
                 keep.push_back(e);
                 continue;
             };
             if matches!(e.code(), 1 | 13) {
+                let residual = (e.status & 0xff_ffff) as usize;
+                let n = 8usize.saturating_sub(residual).min(8);
                 let mut r = [0u8; 8];
-                self.dma.read(self.hid_buf(di), &mut r);
+                if n > 0 {
+                    self.dma.read(self.hid_buf(di), &mut r[..n]);
+                }
                 match self.devs[di].kind {
-                    Kind::Keyboard => out.extend(self.devs[di].kbd.decode(&r)),
-                    _ => out.extend(decode_mouse(&r)),
+                    Kind::Keyboard => out.extend(self.devs[di].kbd.decode(&r[..n])),
+                    _ => {
+                        if let Some(ev) = decode_mouse(&r[..n]) {
+                            out.push(ev);
+                        }
+                    }
                 }
             }
             self.arm_hid(di);
@@ -527,24 +576,40 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
 
     // ------------------------------------------------------------------ mass storage
     fn msc_cmd(&mut self, di: usize, cb: &[u8], dir_in: bool, data_len: usize, data_out: Option<&[u8]>) -> Result<Vec<u8>, DriverError> {
+        if cb.is_empty() || cb.len() > 16 || data_len > 0x8000 {
+            return Err(DriverError::Invalid);
+        }
         let (indci, outdci, buf) = (self.devs[di].in_dci, self.devs[di].out_dci, self.devs[di].buf);
         let tag = self.devs[di].tag;
         self.devs[di].tag = tag.wrapping_add(1);
         let (cbw_off, data_off, csw_off) = (buf + 0x1000, buf + 0x2000, buf + 0x1100);
         self.dma.write(cbw_off, &cbw(tag, data_len as u32, dir_in, cb));
-        self.bulk(di, outdci, cbw_off, 31)?;
+        if self.bulk(di, outdci, cbw_off, 31)? != 31 {
+            return Err(DriverError::Protocol);
+        }
         let mut got = Vec::new();
         if data_len > 0 {
             if dir_in {
-                self.bulk(di, indci, data_off, data_len)?;
+                let n = self.bulk(di, indci, data_off, data_len)?;
+                if n != data_len {
+                    return Err(DriverError::Protocol);
+                }
                 got = alloc::vec![0u8; data_len];
                 self.dma.read(data_off, &mut got);
-            } else if let Some(d) = data_out {
+            } else {
+                let d = data_out.ok_or(DriverError::Protocol)?;
+                if d.len() != data_len {
+                    return Err(DriverError::Invalid);
+                }
                 self.dma.write(data_off, d);
-                self.bulk(di, outdci, data_off, data_len)?;
+                if self.bulk(di, outdci, data_off, data_len)? != data_len {
+                    return Err(DriverError::Protocol);
+                }
             }
         }
-        self.bulk(di, indci, csw_off, 13)?;
+        if self.bulk(di, indci, csw_off, 13)? != 13 {
+            return Err(DriverError::Protocol);
+        }
         let mut c = [0u8; 13];
         self.dma.read(csw_off, &mut c);
         match csw(&c, tag) {
@@ -555,6 +620,9 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
 
     fn msc_init(&mut self, di: usize) -> Result<(), DriverError> {
         let cap = self.msc_cmd(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, 8, None)?;
+        if cap.len() < 8 {
+            return Err(DriverError::Protocol);
+        }
         let last = u32::from_be_bytes(cap[0..4].try_into().unwrap());
         let bs = u32::from_be_bytes(cap[4..8].try_into().unwrap());
         if bs == 0 || bs > 4096 {
@@ -588,15 +656,20 @@ impl<M: Mmio, D: DmaArena> BlockDev for UsbDisk<'_, M, D> {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
         let bs = self.sector_size();
         let total = check_chunk(buf.len(), bs)?;
-        if lba + total as u64 > self.sectors() {
-            return Err(DriverError::Invalid);
-        }
-        let per = 0x8000 / bs as usize;
+        check_range(lba, total as u64, self.sectors())?;
+        let per = (0x8000 / bs as usize).max(1);
         let mut done = 0;
         while done < total {
             let n = (total - done).min(per);
-            let cb = rw10(false, (lba + done as u64) as u32, n as u16);
+            let cur = lba + done as u64;
+            if cur > u64::from(u32::MAX) {
+                return Err(DriverError::Invalid);
+            }
+            let cb = rw10(false, cur as u32, n as u16);
             let d = self.ctl.msc_cmd(self.di, &cb, true, n * bs as usize, None)?;
+            if d.len() != n * bs as usize {
+                return Err(DriverError::Protocol);
+            }
             buf[done * bs as usize..(done + n) * bs as usize].copy_from_slice(&d);
             done += n;
         }
@@ -605,17 +678,23 @@ impl<M: Mmio, D: DmaArena> BlockDev for UsbDisk<'_, M, D> {
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), DriverError> {
         let bs = self.sector_size();
         let total = check_chunk(data.len(), bs)?;
-        if lba + total as u64 > self.sectors() {
-            return Err(DriverError::Invalid);
-        }
-        let per = 0x8000 / bs as usize;
+        check_range(lba, total as u64, self.sectors())?;
+        let per = (0x8000 / bs as usize).max(1);
         let mut done = 0;
         while done < total {
             let n = (total - done).min(per);
-            let cb = rw10(true, (lba + done as u64) as u32, n as u16);
+            let cur = lba + done as u64;
+            if cur > u64::from(u32::MAX) {
+                return Err(DriverError::Invalid);
+            }
+            let cb = rw10(true, cur as u32, n as u16);
             self.ctl.msc_cmd(self.di, &cb, false, n * bs as usize, Some(&data[done * bs as usize..(done + n) * bs as usize]))?;
             done += n;
         }
         Ok(())
+    }
+    fn flush(&mut self) -> Result<(), DriverError> {
+        let cb = sync_cache10();
+        self.ctl.msc_cmd(self.di, &cb, false, 0, None).map(|_| ())
     }
 }

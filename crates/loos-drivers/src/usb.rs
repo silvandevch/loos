@@ -240,15 +240,18 @@ pub fn decode_mouse(r: &[u8]) -> Option<InputEvent> {
     Some(InputEvent::Mouse(MouseEvent { dx: i32::from(r[1] as i8), dy: i32::from(r[2] as i8), wheel: r.get(3).map_or(0, |&w| i32::from(w as i8)), buttons: r[0] & 0x1f }))
 }
 
-/// Bulk-only transport command block wrapper (31 bytes).
+/// Bulk-only transport command block wrapper (31 bytes). The CDB is limited
+/// to the 16 bytes the wrapper can hold; longer slices are truncated here
+/// rather than indexing out of bounds.
 pub fn cbw(tag: u32, data_len: u32, dir_in: bool, cb: &[u8]) -> [u8; 31] {
     let mut w = [0u8; 31];
     w[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
     w[4..8].copy_from_slice(&tag.to_le_bytes());
     w[8..12].copy_from_slice(&data_len.to_le_bytes());
     w[12] = if dir_in { 0x80 } else { 0 };
-    w[14] = cb.len() as u8;
-    w[15..15 + cb.len()].copy_from_slice(cb);
+    let n = cb.len().min(16);
+    w[14] = n as u8;
+    w[15..15 + n].copy_from_slice(&cb[..n]);
     w
 }
 
@@ -263,5 +266,12 @@ pub fn rw10(write: bool, lba: u32, blocks: u16) -> [u8; 10] {
     c[0] = if write { 0x2a } else { 0x28 };
     c[2..6].copy_from_slice(&lba.to_be_bytes());
     c[7..9].copy_from_slice(&blocks.to_be_bytes());
+    c
+}
+
+/// SCSI SYNCHRONIZE CACHE(10) for the whole namespace.
+pub fn sync_cache10() -> [u8; 10] {
+    let mut c = [0u8; 10];
+    c[0] = 0x35;
     c
 }

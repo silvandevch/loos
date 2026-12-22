@@ -176,6 +176,8 @@ is `#![forbid(unsafe_code)]` and unit-tested against device models (`cargo test 
 
 | Module | Covers |
 |---|---|
+| `pci` | config-space scan (multifunction), 32/64-bit and I/O BAR sizing, command/status handling, capability walk (PCIe/MSI/MSI-X), CF8/CFC and ECAM-ready backends |
+| `acpi` | validated RSDP/RSDT/XSDT discovery and MADT parsing (LAPIC/x2APIC processors, IOAPIC, interrupt-source overrides, LAPIC address override) |
 | `ps2` | i8042 init, set-1 keyboard decoder (E0/E1, shift/caps/ctrl/super, F-keys), mouse 3-byte + IntelliMouse wheel/5-button negotiation |
 | `input` | shared `KeyEvent` / `MouseEvent` / `InputEvent` (USB HID will emit the same) |
 | `display` | basic display driver: BGRX/RGBX/BGR24/RGB565 scanout, fill, `present` from a `0x00RRGGBB` backbuffer, software cursor with save-under |
@@ -250,8 +252,9 @@ inherit the same contracts):
 The OS binds to class interfaces — `DisplayDevice`, `AudioDevice`, and the existing
 `hw::Nic` — never to a chip, so swapping generic → vendor changes no call site.
 Shipped vendor-class drivers in the same catalog: virtio-gpu, QEMU Bochs VGA, Intel
-HDA, Intel e1000/e1000e, virtio-net, PS/2, USB xHCI, NVMe, AHCI, virtio-blk
-(`compat::builtin_catalog()`).
+HDA, Intel e1000/e1000e, virtio-net, PS/2, USB xHCI, NVMe, AHCI
+(`compat::builtin_catalog()`). There is no virtio-blk implementation yet, so no
+catalog entry claims one.
 
 ### Downloading the real drivers
 

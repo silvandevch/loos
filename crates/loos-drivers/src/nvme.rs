@@ -56,7 +56,20 @@ impl<M: Mmio, D: DmaArena> Nvme<M, D> {
         if dma.phys(0) & 0xfff != 0 || dma.len() < ARENA_BYTES {
             return Err(DriverError::Invalid);
         }
-        let stride = 4usize << (m.read32(CAP + 4) & 0xf);
+        let cap_lo = m.read32(CAP);
+        let cap_hi = m.read32(CAP + 4);
+        let mqes = (cap_lo & 0xffff) as usize;
+        if mqes + 1 < QD {
+            return Err(DriverError::Protocol);
+        }
+        let dstrd = cap_hi & 0xf;
+        if dstrd > 4 {
+            return Err(DriverError::Protocol);
+        }
+        if dma.phys(DATA) & 0xfff != 0 || dma.phys(PRP_LIST) & 0xfff != 0 {
+            return Err(DriverError::Invalid);
+        }
+        let stride = 4usize << dstrd;
         let db = |q: usize, cq: bool| DB + (2 * q + usize::from(cq)) * stride;
         if m.read32(CC) & 1 != 0 {
             m.write32(CC, 0);
@@ -142,46 +155,73 @@ impl<M: Mmio, D: DmaArena> Nvme<M, D> {
         Self::submit(&mut self.m, &mut self.dma, &mut self.admin, &e)
     }
 
-    fn io(&mut self, write: bool, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
+    fn submit_io(&mut self, write: bool, lba: u64, n: u32, bytes: usize) -> Result<(), DriverError> {
+        let p0 = self.dma.phys(DATA);
+        // NVMe PRP entries are 4 KiB page addresses; ask the arena per page
+        // rather than assuming the whole arena is physically contiguous.
+        let pages = bytes.div_ceil(4096);
+        let mut page_phys = [0u64; 32];
+        for (i, slot) in page_phys.iter_mut().take(pages).enumerate() {
+            *slot = self.dma.phys(DATA + i * 4096);
+            if *slot & 0xfff != 0 {
+                return Err(DriverError::Invalid);
+            }
+        }
+        let prp2 = match pages {
+            0 => 0,
+            1 => 0,
+            2 => page_phys[1],
+            _ => {
+                for i in 1..pages {
+                    self.dma.w64(PRP_LIST + (i - 1) * 8, page_phys[i]);
+                }
+                self.dma.phys(PRP_LIST)
+            }
+        };
+        let e = self.sqe(if write { 1 } else { 2 }, 1, p0, prp2, [lba as u32, (lba >> 32) as u32, n - 1, 0, 0, 0]);
+        Self::submit(&mut self.m, &mut self.dma, &mut self.io, &e).map(|_| ())
+    }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
         let ss = self.sector as usize;
         let total = check_chunk(buf.len(), self.sector)?;
-        if lba.checked_add(total as u64).map_or(true, |e| e > self.sectors) {
-            return Err(DriverError::Invalid);
-        }
+        check_range(lba, total as u64, self.sectors)?;
         let per = DATA_LEN / ss;
         let (mut done, mut cur) = (0usize, lba);
         while done < total {
             let n = (total - done).min(per);
             let bytes = n * ss;
             let slice = &mut buf[done * ss..done * ss + bytes];
-            if write {
-                self.dma.write(DATA, slice);
-            }
-            let p0 = self.dma.phys(DATA);
-            let pages = bytes.div_ceil(4096);
-            let prp2 = match pages {
-                1 => 0,
-                2 => p0 + 4096,
-                _ => {
-                    for i in 1..pages {
-                        self.dma.w64(PRP_LIST + (i - 1) * 8, p0 + 4096 * i as u64);
-                    }
-                    self.dma.phys(PRP_LIST)
-                }
-            };
-            let e = self.sqe(if write { 1 } else { 2 }, 1, p0, prp2, [cur as u32, (cur >> 32) as u32, n as u32 - 1, 0, 0, 0]);
-            Self::submit(&mut self.m, &mut self.dma, &mut self.io, &e)?;
-            if !write {
-                self.dma.read(DATA, slice);
-            }
+            self.submit_io(false, cur, n as u32, bytes)?;
+            self.dma.read(DATA, slice);
             done += n;
             cur += n as u64;
         }
-        if write {
-            let e = self.sqe(0, 1, 0, 0, [0; 6]); // Flush: data must be on the medium when write() returns
-            Self::submit(&mut self.m, &mut self.dma, &mut self.io, &e)?;
-        }
         Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), DriverError> {
+        let ss = self.sector as usize;
+        let total = check_chunk(data.len(), self.sector)?;
+        check_range(lba, total as u64, self.sectors)?;
+        let per = DATA_LEN / ss;
+        let (mut done, mut cur) = (0usize, lba);
+        while done < total {
+            let n = (total - done).min(per);
+            let bytes = n * ss;
+            let slice = &data[done * ss..done * ss + bytes];
+            self.dma.write(DATA, slice);
+            self.submit_io(true, cur, n as u32, bytes)?;
+            done += n;
+            cur += n as u64;
+        }
+        // Flush: data must be on the medium when write() returns.
+        self.flush_sectors()
+    }
+
+    fn flush_sectors(&mut self) -> Result<(), DriverError> {
+        let e = self.sqe(0, 1, 0, 0, [0; 6]);
+        Self::submit(&mut self.m, &mut self.dma, &mut self.io, &e).map(|_| ())
     }
 }
 
@@ -193,10 +233,12 @@ impl<M: Mmio, D: DmaArena> BlockDev for Nvme<M, D> {
         self.sectors
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
-        self.io(false, lba, buf)
+        self.read_sectors(lba, buf)
     }
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), DriverError> {
-        let mut t = data.to_vec();
-        self.io(true, lba, &mut t)
+        self.write_sectors(lba, data)
+    }
+    fn flush(&mut self) -> Result<(), DriverError> {
+        self.flush_sectors()
     }
 }

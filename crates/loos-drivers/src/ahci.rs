@@ -33,6 +33,9 @@ const ATA_IDENTIFY: u8 = 0xec;
 const ATA_READ48: u8 = 0x25;
 const ATA_WRITE48: u8 = 0x35;
 const ATA_FLUSH48: u8 = 0xea;
+/// PRDT entries per command: the 64 KiB bounce window is 16 4 KiB pages, and
+/// non-contiguous pages are described separately instead of assuming PA contiguity.
+const MAX_PRDT: usize = 16;
 
 /// Arena bytes used per port: command structures (4 KiB) + 64 KiB bounce buffer.
 pub const PORT_REGION: usize = 0x1_1000;
@@ -125,15 +128,10 @@ impl<M: Mmio, D: DmaArena> Ahci<M, D> {
         let m = &mut self.m;
         wait(|| m.read32(pb + P_TFD) & (TFD_BSY | TFD_DRQ) == 0)?;
         let ctba = self.dma.phys(region + 0x500);
-        // Command header (slot 0): CFL=5 dwords, W, one PRDT entry.
-        let hdr: u32 = 5 | if write { 1 << 6 } else { 0 } | (u32::from(bytes > 0) << 16);
-        let mut h = [0u8; 16];
-        h[0..4].copy_from_slice(&hdr.to_le_bytes());
-        h[8..12].copy_from_slice(&(ctba as u32).to_le_bytes());
-        h[12..16].copy_from_slice(&((ctba >> 32) as u32).to_le_bytes());
-        self.dma.write(region, &h);
-        // Command table: H2D register FIS + PRDT.
-        let mut t = [0u8; 0x90];
+        // Command table: H2D register FIS + PRDT. Split at 4 KiB DMA pages and
+        // merge only physically contiguous runs, so a DmaArena does not have to
+        // be physically contiguous across the whole bounce buffer.
+        let mut t = [0u8; 0x80 + MAX_PRDT * 16];
         t[0] = 0x27;
         t[1] = 0x80;
         t[2] = cmd;
@@ -146,13 +144,40 @@ impl<M: Mmio, D: DmaArena> Ahci<M, D> {
         t[10] = (lba >> 40) as u8;
         t[12] = count as u8;
         t[13] = (count >> 8) as u8;
-        let data = self.dma.phys(region + DATA_OFF);
-        t[0x80..0x84].copy_from_slice(&(data as u32).to_le_bytes());
-        t[0x84..0x88].copy_from_slice(&((data >> 32) as u32).to_le_bytes());
-        if bytes > 0 {
-            t[0x8c..0x90].copy_from_slice(&((bytes as u32 - 1) & 0x3f_ffff).to_le_bytes());
+        let mut entries = 0usize;
+        let mut covered = 0usize;
+        let mut prev_phys = 0u64;
+        let mut prev_len = 0usize;
+        while covered < bytes {
+            let len = (bytes - covered).min(4096);
+            let phys = self.dma.phys(region + DATA_OFF + covered);
+            if entries > 0 && prev_phys + prev_len as u64 == phys && prev_len + len <= 0x40_0000 {
+                prev_len += len;
+                let dbc = ((prev_len as u32) - 1) & 0x3f_ffff;
+                let at = 0x80 + (entries - 1) * 16 + 12;
+                t[at..at + 4].copy_from_slice(&dbc.to_le_bytes());
+            } else {
+                if entries >= MAX_PRDT {
+                    return Err(DriverError::Invalid);
+                }
+                let at = 0x80 + entries * 16;
+                t[at..at + 8].copy_from_slice(&phys.to_le_bytes());
+                let dbc = ((len as u32) - 1) & 0x3f_ffff;
+                t[at + 12..at + 16].copy_from_slice(&dbc.to_le_bytes());
+                entries += 1;
+                prev_phys = phys;
+                prev_len = len;
+            }
+            covered += len;
         }
-        self.dma.write(region + 0x500, &t);
+        // Command header (slot 0): CFL=5 dwords, W, PRDT length.
+        let hdr: u32 = 5 | if write { 1 << 6 } else { 0 } | ((entries as u32) << 16);
+        let mut h = [0u8; 16];
+        h[0..4].copy_from_slice(&hdr.to_le_bytes());
+        h[8..12].copy_from_slice(&(ctba as u32).to_le_bytes());
+        h[12..16].copy_from_slice(&((ctba >> 32) as u32).to_le_bytes());
+        self.dma.write(region, &h);
+        self.dma.write(region + 0x500, &t[..0x80 + entries * 16]);
         self.dma.barrier();
         self.m.write32(pb + P_CI, 1);
         let m = &mut self.m;
@@ -181,38 +206,55 @@ impl<M: Mmio, D: DmaArena> Ahci<M, D> {
             model.push((w(i) >> 8) as u8 as char);
             model.push(w(i) as u8 as char);
         }
+        if sectors == 0 {
+            return Err(DriverError::Protocol);
+        }
         Ok((sectors, model.trim_matches(|c: char| c == ' ' || c == '\0').into()))
     }
 
-    fn rw(&mut self, idx: usize, lba: u64, buf: &mut [u8], write: bool) -> Result<(), DriverError> {
+    fn read_sectors(&mut self, idx: usize, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
         let total = check_chunk(buf.len(), SECTOR as u32)?;
-        let (port, region, cap) = {
-            let d = &self.disks[idx];
-            (d.port, d.region, d.sectors)
-        };
-        if lba.checked_add(total as u64).map_or(true, |e| e > cap) {
-            return Err(DriverError::Invalid);
-        }
+        let d = self.disks.get(idx).ok_or(DriverError::Invalid)?;
+        let (port, region, cap) = (d.port, d.region, d.sectors);
+        check_range(lba, total as u64, cap)?;
         let per = BOUNCE / SECTOR;
         let (mut done, mut cur) = (0usize, lba);
         while done < total {
             let n = (total - done).min(per);
             let bytes = n * SECTOR;
             let slice = &mut buf[done * SECTOR..done * SECTOR + bytes];
-            if write {
-                self.dma.write(region + DATA_OFF, slice);
-            }
-            self.issue(port, region, if write { ATA_WRITE48 } else { ATA_READ48 }, cur, n as u16, write, bytes)?;
-            if !write {
-                self.dma.read(region + DATA_OFF, slice);
-            }
+            self.issue(port, region, ATA_READ48, cur, n as u16, false, bytes)?;
+            self.dma.read(region + DATA_OFF, slice);
             done += n;
             cur += n as u64;
         }
-        if write {
-            self.issue(port, region, ATA_FLUSH48, 0, 0, false, 0)?; // FLUSH CACHE EXT: data must be on the medium when write() returns
-        }
         Ok(())
+    }
+
+    fn write_sectors(&mut self, idx: usize, lba: u64, data: &[u8]) -> Result<(), DriverError> {
+        let total = check_chunk(data.len(), SECTOR as u32)?;
+        let d = self.disks.get(idx).ok_or(DriverError::Invalid)?;
+        let (port, region, cap) = (d.port, d.region, d.sectors);
+        check_range(lba, total as u64, cap)?;
+        let per = BOUNCE / SECTOR;
+        let (mut done, mut cur) = (0usize, lba);
+        while done < total {
+            let n = (total - done).min(per);
+            let bytes = n * SECTOR;
+            let slice = &data[done * SECTOR..done * SECTOR + bytes];
+            self.dma.write(region + DATA_OFF, slice);
+            self.issue(port, region, ATA_WRITE48, cur, n as u16, true, bytes)?;
+            done += n;
+            cur += n as u64;
+        }
+        // FLUSH CACHE EXT: data must be on the medium when write() returns.
+        self.flush_disk(idx)
+    }
+
+    fn flush_disk(&mut self, idx: usize) -> Result<(), DriverError> {
+        let d = self.disks.get(idx).ok_or(DriverError::Invalid)?;
+        let (port, region) = (d.port, d.region);
+        self.issue(port, region, ATA_FLUSH48, 0, 0, false, 0)
     }
 }
 
@@ -227,13 +269,15 @@ impl<M: Mmio, D: DmaArena> BlockDev for AhciDisk<'_, M, D> {
         SECTOR as u32
     }
     fn sectors(&self) -> u64 {
-        self.ctl.disks[self.idx].sectors
+        self.ctl.disks.get(self.idx).map_or(0, |d| d.sectors)
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
-        self.ctl.rw(self.idx, lba, buf, false)
+        self.ctl.read_sectors(self.idx, lba, buf)
     }
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), DriverError> {
-        let mut tmp = data.to_vec();
-        self.ctl.rw(self.idx, lba, &mut tmp, true)
+        self.ctl.write_sectors(self.idx, lba, data)
+    }
+    fn flush(&mut self) -> Result<(), DriverError> {
+        self.ctl.flush_disk(self.idx)
     }
 }

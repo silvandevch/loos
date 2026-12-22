@@ -120,6 +120,24 @@ impl DeviceClass {
         }
     }
 
+    /// The class from a USB interface class byte (`bInterfaceClass`).
+    ///
+    /// USB class codes are a separate namespace from PCI base classes: HID is
+    /// 0x03 (which would falsely look like a PCI display) and mass storage is
+    /// 0x08, not PCI's 0x01.
+    pub const fn from_usb_base(base: u8) -> Self {
+        match base {
+            0x01 => DeviceClass::Audio,
+            0x02 => DeviceClass::Network,
+            0x03 => DeviceClass::Input,
+            0x08 => DeviceClass::Storage,
+            0x09 => DeviceClass::Bus,
+            0x0e => DeviceClass::Display,
+            0x0d => DeviceClass::Other,
+            _ => DeviceClass::Other,
+        }
+    }
+
     /// Parse the manifest spelling (`display`, `audio`, `network`, …).
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
@@ -205,6 +223,7 @@ impl Capabilities {
             (Capabilities::MSI, "message interrupts"),
             (Capabilities::HOTPLUG, "hot-plug"),
             (Capabilities::POWERSAVE, "power saving"),
+            (Capabilities::RECT_PRESENT, "partial-screen present"),
         ];
         TABLE.iter().filter(|(bit, _)| self.has(*bit)).map(|(_, label)| *label).collect()
     }
@@ -365,7 +384,7 @@ impl DeviceId {
             acpi_hid: String::new(),
             acpi_cid: String::new(),
             name_hint: name_hint.to_string(),
-            class: DeviceClass::from_pci_base((class_code >> 16) as u8),
+            class: DeviceClass::from_usb_base((class_code >> 16) as u8),
         }
     }
 
@@ -827,6 +846,7 @@ fn parse_capabilities(s: &str) -> Capabilities {
             "msi" => Capabilities::MSI,
             "hotplug" => Capabilities::HOTPLUG,
             "powersave" | "power-saving" => Capabilities::POWERSAVE,
+            "rect-present" | "partial-present" => Capabilities::RECT_PRESENT,
             _ => 0,
         };
     }
@@ -910,7 +930,8 @@ fn builtin(
 ///   virtio-gpu and Bochs/QEMU VGA above it.
 /// * **Audio:** Intel HDA, with the Silent (dummy) audio as the generic.
 /// * **Network:** e1000/e1000e, virtio-net, with Loopback as the generic.
-/// * **Input:** PS/2, USB HID (xHCI), NVMe/AHCI/virtio-blk storage.
+/// * **Input / storage:** PS/2 input, USB HID (xHCI), NVMe and AHCI storage.
+///   There is no virtio-blk implementation yet, so no listing is claimed.
 ///
 /// A machine with *none* of the vendor drivers still gets a desktop, a
 /// sound device and a network stack from the generic entries — exactly
@@ -1130,20 +1151,6 @@ pub fn builtin_catalog() -> Vec<DriverInfo> {
         DMA | MSI,
         "SATA disks and SSDs in AHCI mode.",
     ));
-    v.push(builtin(
-        "virtio-blk",
-        "Red Hat virtio Block",
-        "Red Hat",
-        DeviceClass::Storage,
-        Tier::Standard,
-        BusKind::Pci,
-        0x1af4,
-        0,
-        0x01,
-        0x00,
-        DMA | MSI | HOTPLUG,
-        "Virtual disk driver for QEMU/KVM machines.",
-    ));
     v
 }
 
@@ -1354,8 +1361,33 @@ mod tests {
         let u = DeviceId::usb(0x046d, 0xc31c, 0x0301_00, "Logitech Keyboard");
         assert_eq!(u.hardware_ids()[0], "USB\\VID_046D&PID_C31C");
         assert_eq!(u.friendly_name(), "Logitech Keyboard");
+        // USB classes are not PCI class codes: HID (0x03) is Input, not Display.
+        assert_eq!(u.class, DeviceClass::Input);
+        assert_eq!(DeviceId::usb(0, 0, 0x0806_50, "").class, DeviceClass::Storage);
+        assert_eq!(DeviceId::usb(0, 0, 0x0202_00, "").class, DeviceClass::Network);
+        assert_eq!(DeviceId::usb(0, 0, 0x0101_00, "").class, DeviceClass::Audio);
+        assert_eq!(DeviceId::usb(0, 0, 0x0e01_00, "").class, DeviceClass::Display);
         let a = DeviceId::acpi("PNP0F13", "PNP0F12", DeviceClass::Input, "");
         assert_eq!(a.hardware_ids(), alloc::vec!["ACPI\\PNP0F13", "ACPI\\PNP0F12"]);
+    }
+
+    #[test]
+    fn usb_hid_device_matches_generic_input_not_display() {
+        let catalog = builtin_catalog();
+        let kbd = DeviceId::usb(0x046d, 0xc31c, 0x0301_00, "USB Keyboard");
+        let m = best_match(&kbd, &catalog).unwrap();
+        assert_eq!(m.id, "loos-generic-input");
+        assert_eq!(m.class, DeviceClass::Input);
+    }
+
+    #[test]
+    fn rect_present_capability_is_listed_and_parsed() {
+        let text = "id=x\nname=y\nclass=display\ncapabilities=rect-present,modeset\n";
+        let d = DriverInfo::parse_manifest(text).unwrap();
+        assert!(d.capabilities.has(Capabilities::RECT_PRESENT | Capabilities::MODESET));
+        let labels = d.capabilities.labels();
+        assert!(labels.contains(&"partial-screen present"));
+        assert!(labels.contains(&"can change resolution"));
     }
 
     #[test]

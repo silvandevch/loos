@@ -1,5 +1,5 @@
 #![allow(missing_docs)]
-use loos_khal::{apic::*, gdt::*, idt::*, msr};
+use loos_khal::{apic::*, gdt::*, hpet, idt::*, ioapic, msr};
 
 #[test]
 fn gdt_descriptors_match_architecture_values() {
@@ -80,4 +80,54 @@ fn ipi_encoding() {
     let sipi = icr(0x08, Delivery::Startup, Dest::Id(1), true);
     assert_eq!(sipi >> 8 & 7, 6);
     assert_eq!(msr::apic_phys(0xfee0_0900), 0xfee0_0000);
+}
+
+#[test]
+fn ioapic_redirection_encoding() {
+    assert_eq!(ioapic::redir_lo(0), 0x10);
+    assert_eq!(ioapic::redir_hi(0), 0x11);
+    assert_eq!(ioapic::redir_lo(23), 0x3e);
+    assert_eq!(ioapic::max_pin(0x0017_0011), Some(0x16));
+    assert_eq!(ioapic::max_pin(0x0000_0011), None);
+    let e = ioapic::RedirEntry {
+        vector: 0x21,
+        delivery: ioapic::DeliveryMode::Fixed,
+        logical_destination: false,
+        polarity: ioapic::Polarity::Low,
+        trigger: ioapic::Trigger::Level,
+        masked: true,
+        destination: 2,
+    };
+    let raw = e.encode();
+    assert_eq!(raw & 0xff, 0x21);
+    assert_eq!(raw & (1 << 13), 1 << 13, "active low");
+    assert_eq!(raw & (1 << 15), 1 << 15, "level");
+    assert_eq!(raw & (1 << 16), 1 << 16, "masked");
+    assert_eq!(ioapic::lo_dword(raw), raw as u32);
+    assert_eq!(ioapic::hi_dword(raw), 2 << 24);
+    assert_eq!(ioapic::RedirEntry::decode(raw), Some(e));
+    // Reserved delivery mode 3/6 cannot be decoded.
+    assert_eq!(ioapic::RedirEntry::decode(3 << 8), None);
+    assert_eq!(ioapic::DeliveryMode::from_bits(7), Some(ioapic::DeliveryMode::ExtInt));
+}
+
+#[test]
+fn hpet_capabilities_and_tick_maths() {
+    // 10 ns period (100 MHz), 3 timers, 64-bit counter, legacy capable.
+    let raw = (10_000_000u64 << 32) | (2 << 8) | (1 << 13) | (1 << 15);
+    let caps = hpet::Capabilities::from_raw(raw).unwrap();
+    assert_eq!(caps.period_fs, 10_000_000);
+    assert_eq!(caps.timers, 3);
+    assert!(caps.counter_64bit && caps.legacy_capable);
+    assert_eq!(caps.ticks_for_ns(1000), 100);
+    assert_eq!(caps.ticks_to_ns(100), 1000);
+    assert_eq!(caps.timer_offset(0), Some(0x100));
+    assert_eq!(caps.timer_offset(2), Some(0x140));
+    assert_eq!(caps.timer_offset(3), None);
+    assert_eq!(hpet::Capabilities::from_raw(0), None, "zero period invalid");
+    let cfg = hpet::timer_configuration(hpet::timer_config::SIZE_64BIT, true, true, false);
+    assert_ne!(cfg & hpet::timer_config::SIZE_64BIT, 0);
+    assert_ne!(cfg & hpet::timer_config::INTERRUPT_ENABLE, 0);
+    assert_ne!(cfg & hpet::timer_config::PERIODIC, 0);
+    assert_eq!(cfg & hpet::timer_config::SET_VALUE, 0);
 }

@@ -57,6 +57,8 @@ struct S {
     ev_cycle: u32,
     next_slot: u8,
     log: Vec<String>,
+    hcs2: u32,
+    bad_cfg: bool,
 }
 
 type Shared = Rc<RefCell<S>>;
@@ -126,6 +128,10 @@ impl S {
                     self.slots[slot as usize] = Some(DevS { f, rings, pending_in: vec![], msc: MscS::Cmd, tag: 0, cb: vec![], in_data: vec![], write_lba: 0 });
                     self.log.push(format!("address slot {slot} port {port}"));
                 }
+                10 => {
+                    self.slots[slot as usize] = None;
+                    self.log.push(format!("disable slot {slot}"));
+                }
                 12 => {
                     let add = self.mem.r32(param + 4);
                     for dci in 2..32u8 {
@@ -147,6 +153,9 @@ impl S {
     }
 
     fn descriptor(&self, f: Fn_, typ: u8) -> Vec<u8> {
+        if self.bad_cfg && typ == 2 {
+            return vec![9, 2, 0, 0, 0, 0, 0, 0, 0];
+        }
         match (typ, f) {
             (1, f) => {
                 let mut d = vec![18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, if f == Fn_::Kbd { 1 } else { 2 }, 0, 0, 1, 0, 0, 0, 1];
@@ -207,7 +216,9 @@ impl S {
                     match (setup[0], setup[1]) {
                         (0x80, 6) => {
                             let d = self.descriptor(f, setup[3]);
-                            self.mem.wr(data_trb.unwrap(), &d[..d.len().min(want)]);
+                            if let Some(trb) = data_trb {
+                                self.mem.wr(trb, &d[..d.len().min(want)]);
+                            }
                             self.log.push(format!("get_descriptor {}", setup[3]));
                         }
                         (0x00, 9) => self.log.push("set_config".into()),
@@ -291,10 +302,14 @@ impl S {
 
     /// Completes the oldest queued interrupt-IN TRB with `report`.
     fn inject(&mut self, report: [u8; 8]) {
+        self.inject_event(1, 0, report);
+    }
+
+    fn inject_event(&mut self, code: u32, residual: u32, report: [u8; 8]) {
         let slot = self.slots.iter().position(|d| d.as_ref().is_some_and(|d| d.f == Fn_::Kbd)).unwrap() as u8;
         let buf = self.slots[slot as usize].as_mut().unwrap().pending_in.remove(0);
         self.mem.wr(buf, &report);
-        self.xfer_event(buf, slot, 3, 1, 0);
+        self.xfer_event(buf, slot, 3, code, residual);
     }
 }
 
@@ -306,7 +321,8 @@ impl Mmio for Model {
         match off {
             0x00 => 0x0100_0000 | CAPLEN as u32,
             0x04 => 8 | (2 << 24),
-            0x08 | 0x10 => 0,
+            0x08 => s.hcs2,
+            0x10 => 0,
             0x14 => DB as u32,
             0x18 => RT as u32,
             o if o == CAPLEN + 4 => u32::from(!s.run), // USBSTS: HCH
@@ -374,6 +390,8 @@ fn build(disk_sectors: usize) -> (Xhci<Model, Mem>, Shared) {
         ev_cycle: 1,
         next_slot: 0,
         log: vec![],
+        hcs2: 0,
+        bad_cfg: false,
     }));
     let x = Xhci::new(Model(s.clone()), mem).unwrap();
     (x, s)
@@ -464,6 +482,69 @@ fn keyboard_reports_flow_through_event_ring() {
 #[test]
 fn bad_arena_rejected() {
     let mem = Mem::new(0x3000_0100, ARENA_BYTES);
-    let s = Rc::new(RefCell::new(S { mem: mem.clone(), disk: Rc::new(RefCell::new(vec![])), regs: HashMap::new(), run: false, ports: [0; 2], slots: vec![], cmd: RingS::default(), ev_idx: 0, ev_cycle: 1, next_slot: 0, log: vec![] }));
+    let s = Rc::new(RefCell::new(S { mem: mem.clone(), disk: Rc::new(RefCell::new(vec![])), regs: HashMap::new(), run: false, ports: [0; 2], slots: vec![], cmd: RingS::default(), ev_idx: 0, ev_cycle: 1, next_slot: 0, log: vec![], hcs2: 0, bad_cfg: false }));
     assert!(Xhci::new(Model(s), mem).is_err());
+}
+
+#[test]
+fn scratchpad_array_beyond_arena_is_rejected() {
+    let mem = Mem::new(0x3000_0000, ARENA_BYTES);
+    let disk = Rc::new(RefCell::new(vec![]));
+    // HCSPARAMS2 hi=1, lo=29 -> 32 + 29 = 61 pages -> 0x4000 + 61 * 0x1000 > ARENA_BYTES.
+    let s = Rc::new(RefCell::new(S { mem: mem.clone(), disk, regs: HashMap::new(), run: false, ports: [0; 2], slots: vec![], cmd: RingS::default(), ev_idx: 0, ev_cycle: 1, next_slot: 0, log: vec![], hcs2: (1 << 27) | (29 << 21), bad_cfg: false }));
+    assert_eq!(Xhci::new(Model(s), mem).err(), Some(loos_drivers::DriverError::Busy));
+}
+
+#[test]
+fn scratchpad_count_combines_hi_and_lo_fields() {
+    // Hi=0, lo=1 must mean one scratchpad page, not 32 (the old swapped formula).
+    let mem = Mem::new(0x3000_0000, ARENA_BYTES);
+    let disk = Rc::new(RefCell::new(pattern(512, 1)));
+    let s = Rc::new(RefCell::new(S { mem: mem.clone(), disk, regs: HashMap::new(), run: false, ports: [1 | (3 << 10), 1], slots: vec![], cmd: RingS::default(), ev_idx: 0, ev_cycle: 1, next_slot: 0, log: vec![], hcs2: 1 << 21, bad_cfg: false }));
+    let x = Xhci::new(Model(s), mem);
+    assert!(x.is_ok(), "one scratchpad fits in the arena: {:?}", x.err());
+}
+
+#[test]
+fn failed_device_setup_disables_the_slot() {
+    let mem = Mem::new(0x3000_0000, ARENA_BYTES);
+    let disk = Rc::new(RefCell::new(vec![]));
+    let s = Rc::new(RefCell::new(S { mem: mem.clone(), disk, regs: HashMap::new(), run: false, ports: [1 | (3 << 10), 0], slots: vec![], cmd: RingS::default(), ev_idx: 0, ev_cycle: 1, next_slot: 0, log: vec![], hcs2: 0, bad_cfg: true }));
+    let mut x = Xhci::new(Model(s.clone()), mem).unwrap();
+    assert!(x.enumerate().unwrap().is_empty());
+    assert!(s.borrow().log.iter().any(|l| l == "disable slot 1"), "slot was not leaked: {:?}", s.borrow().log);
+    assert!(s.borrow().slots.get(1).is_some_and(|s| s.is_none()));
+}
+
+#[test]
+fn hid_transfer_errors_are_dropped_and_endpoint_rearmed() {
+    let (mut x, s) = build(64);
+    x.enumerate().unwrap();
+    // USB transaction error (code 4): must not decode a stale report.
+    s.borrow_mut().inject_event(4, 8, [0, 0, 0x28, 0, 0, 0, 0, 0]);
+    assert!(x.poll_input().is_empty());
+    assert_eq!(s.borrow().slots.iter().find_map(|d| d.as_ref().map(|d| d.pending_in.len())), Some(1), "interrupt endpoint re-armed");
+    // The next valid report still arrives.
+    s.borrow_mut().inject([0, 0, 0x28, 0, 0, 0, 0, 0]);
+    let ev = x.poll_input();
+    assert!(matches!(ev[..], [InputEvent::Key(e)] if e.key == '\n' as u32 && e.down));
+}
+
+#[test]
+fn usb_disk_flush_sends_synchronize_cache() {
+    let (mut x, _s) = build(2048);
+    x.enumerate().unwrap();
+    let mut disk = x.storage(0).unwrap();
+    disk.flush().unwrap();
+    assert!(disk.flush().is_ok());
+    assert_eq!(disk.read(u64::MAX, &mut vec![0u8; 512]), Err(loos_drivers::DriverError::Invalid));
+}
+
+#[test]
+fn overlong_cdb_is_capped_not_panicking() {
+    let cdb = [0xaa; 20];
+    let w = cbw(1, 0, false, &cdb);
+    assert_eq!(w[14], 16);
+    assert_eq!(&w[15..31], &[0xaa; 16]);
+    assert_eq!(sync_cache10()[0], 0x35);
 }

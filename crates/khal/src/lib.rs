@@ -8,7 +8,9 @@
 pub mod apic;
 pub mod cpu;
 pub mod gdt;
+pub mod hpet;
 pub mod idt;
+pub mod ioapic;
 pub mod msr;
 #[cfg(target_arch = "x86_64")]
 pub mod switch;

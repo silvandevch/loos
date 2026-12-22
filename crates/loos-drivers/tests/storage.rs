@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use loos_drivers::ahci::{Ahci, PORT_REGION};
-use loos_drivers::hw::Mmio;
+use loos_drivers::hw::{DmaArena, Mmio};
 use loos_drivers::nvme::{Nvme, ARENA_BYTES};
 use loos_drivers::storage::BlockDev;
 use loos_drivers::DriverError;
@@ -21,6 +21,7 @@ struct AhciModel {
 
 thread_local! {
     static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAX_PRDTL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl AhciModel {
@@ -37,18 +38,27 @@ impl AhciModel {
         let hdr = self.mem.rd(clb, 16);
         let flags = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         assert_eq!(flags & 0x1f, 5, "CFL");
+        let prdtl = (flags >> 16) as usize;
+        MAX_PRDTL.with(|m| m.set(m.get().max(prdtl)));
         let ctba = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let t = self.mem.rd(ctba, 0x90);
+        let t = self.mem.rd(ctba, 0x80 + prdtl * 16);
         assert_eq!((t[0], t[1]), (0x27, 0x80), "H2D FIS with C bit");
         let lba = t[4] as u64 | (t[5] as u64) << 8 | (t[6] as u64) << 16 | (t[8] as u64) << 24 | (t[9] as u64) << 32 | (t[10] as u64) << 40;
         let count = u16::from(t[12]) | u16::from(t[13]) << 8;
-        let dba = u64::from_le_bytes(t[0x80..0x88].try_into().unwrap());
-        let dbc = (u32::from_le_bytes(t[0x8c..0x90].try_into().unwrap()) & 0x3f_ffff) as usize + 1;
+        let mut chunks = Vec::new();
+        let mut total = 0usize;
+        for i in 0..prdtl {
+            let e = &t[0x80 + i * 16..0x80 + (i + 1) * 16];
+            let addr = u64::from_le_bytes(e[..8].try_into().unwrap());
+            let len = (u32::from_le_bytes(e[12..16].try_into().unwrap()) & 0x3f_ffff) as usize + 1;
+            chunks.push((addr, len));
+            total += len;
+        }
         let mut tfd = 0x50;
         if t[2] == 0xea {
-            assert_eq!(flags >> 16, 0, "flush has no PRDT");
+            assert_eq!(prdtl, 0, "flush has no PRDT");
         } else {
-            assert_eq!(flags >> 16, 1, "one PRDT entry");
+            assert!(prdtl >= 1 && prdtl <= 16, "PRDT entries {prdtl}");
         }
         match t[2] {
             0xea => FLUSHES.with(|f| f.set(f.get() + 1)),
@@ -63,21 +73,29 @@ impl AhciModel {
                     id[(27 + i) * 2] = c[1];
                     id[(27 + i) * 2 + 1] = c[0];
                 }
-                assert_eq!(dbc, 512);
-                self.mem.wr(dba, &id);
+                assert_eq!(total, 512);
+                let (addr, _) = chunks[0];
+                self.mem.wr(addr, &id);
             }
             op @ (0x25 | 0x35) => {
-                assert_eq!(dbc, count as usize * 512, "PRDT byte count matches sector count");
-                let n = dbc;
+                assert_eq!(total, count as usize * 512, "PRDT byte count matches sector count");
                 let mut d = self.disk.borrow_mut();
                 if (lba as usize + count as usize) * 512 > d.len() {
                     tfd |= 1;
                 } else if op == 0x25 {
-                    self.mem.wr(dba, &d[lba as usize * 512..lba as usize * 512 + n]);
+                    let mut off = lba as usize * 512;
+                    for (addr, len) in &chunks {
+                        self.mem.wr(*addr, &d[off..off + *len]);
+                        off += *len;
+                    }
                 } else {
                     assert!(flags & (1 << 6) != 0, "write bit set for WRITE DMA EXT");
-                    let src = self.mem.rd(dba, n);
-                    d[lba as usize * 512..lba as usize * 512 + n].copy_from_slice(&src);
+                    let mut off = lba as usize * 512;
+                    for (addr, len) in &chunks {
+                        let src = self.mem.rd(*addr, *len);
+                        d[off..off + *len].copy_from_slice(&src);
+                        off += *len;
+                    }
                 }
             }
             c => panic!("unexpected ATA command {c:#x}"),
@@ -144,6 +162,76 @@ fn ahci_identify_read_write() {
     let mut back = vec![0u8; w.len()];
     dev.read(1000, &mut back).unwrap();
     assert_eq!(back, w);
+    dev.flush().unwrap();
+    assert_eq!(FLUSHES.with(|f| f.get()), 2, "explicit BlockDev::flush");
+    assert_eq!(dev.read(u64::MAX, &mut [0u8; 512]), Err(DriverError::Invalid), "LBA overflow rejected");
+}
+
+/// DMA arena whose 4 KiB pages are not physically contiguous: logical page
+/// `p` lives at physical offset `p * 8192`. A driver that assumes PA
+/// contiguity across a page boundary writes to the wrong device memory.
+#[derive(Clone)]
+struct Scatter {
+    mem: Mem,
+    len: usize,
+}
+
+impl Scatter {
+    fn new(base: u64, len: usize) -> (Mem, Scatter) {
+        let pages = len.div_ceil(4096);
+        let mem = Mem::new(base, pages * 8192);
+        (mem.clone(), Scatter { mem, len })
+    }
+    fn backing(off: usize) -> usize {
+        (off / 4096) * 8192 + off % 4096
+    }
+}
+
+impl DmaArena for Scatter {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn phys(&self, off: usize) -> u64 {
+        self.mem.base + Self::backing(off) as u64
+    }
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let o = off + done;
+            let n = (buf.len() - done).min(4096 - o % 4096);
+            let src = Self::backing(o);
+            let d = self.mem.data.borrow();
+            buf[done..done + n].copy_from_slice(&d[src..src + n]);
+            done += n;
+        }
+    }
+    fn write(&mut self, off: usize, data: &[u8]) {
+        let mut done = 0;
+        while done < data.len() {
+            let o = off + done;
+            let n = (data.len() - done).min(4096 - o % 4096);
+            let dst = Self::backing(o);
+            let mut d = self.mem.data.borrow_mut();
+            d[dst..dst + n].copy_from_slice(&data[done..done + n]);
+            done += n;
+        }
+    }
+}
+
+#[test]
+fn ahci_splits_scattered_dma_pages_into_multiple_prdt_entries() {
+    MAX_PRDTL.with(|m| m.set(0));
+    let (mem, dma) = Scatter::new(0x1000_0000, PORT_REGION);
+    let disk_img = disk(4096);
+    let mut a = Ahci::new(AhciModel::new(mem, disk_img.clone(), true), dma).unwrap();
+    let mut dev = a.disk(0).unwrap();
+    let want = pattern(512 * 64, 0x31);
+    dev.write(64, &want).unwrap();
+    let mut got = vec![0u8; want.len()];
+    dev.read(64, &mut got).unwrap();
+    assert_eq!(got, want);
+    assert_eq!(&disk_img.borrow()[64 * 512..128 * 512], &want[..]);
+    assert!(MAX_PRDTL.with(|m| m.get()) > 1, "expect >1 PRDT entry across non-contiguous pages");
 }
 
 #[test]
@@ -170,6 +258,8 @@ struct NvmeModel {
     regs: HashMap<usize, u32>,
     queues: HashMap<u16, Q>,
     ios: usize,
+    cap_lo: u32,
+    cap_hi: u32,
 }
 #[derive(Default, Clone, Copy)]
 struct Q {
@@ -182,7 +272,7 @@ struct Q {
 
 impl NvmeModel {
     fn new(mem: Mem, disk: Disk) -> Self {
-        NvmeModel { mem, disk, regs: HashMap::new(), queues: HashMap::new(), ios: 0 }
+        NvmeModel { mem, disk, regs: HashMap::new(), queues: HashMap::new(), ios: 0, cap_lo: 0x00ff, cap_hi: 0 }
     }
     fn post(&mut self, qid: u16, cid: u16, status: u32) {
         let q = self.queues.get_mut(&qid).unwrap();
@@ -278,8 +368,8 @@ impl NvmeModel {
 impl Mmio for NvmeModel {
     fn read32(&mut self, off: usize) -> u32 {
         match off {
-            0x00 => 0x00ff, // CAP low: MQES
-            0x04 => 0,      // CAP high: DSTRD 0
+            0x00 => self.cap_lo, // CAP low: MQES
+            0x04 => self.cap_hi, // CAP high: DSTRD
             0x1c => u32::from(*self.regs.get(&0x14).unwrap_or(&0) & 1),
             _ => *self.regs.get(&off).unwrap_or(&0),
         }
@@ -345,4 +435,31 @@ fn nvme_errors() {
     }
     let small = Mem::new(0x2000_0000, 0x1000);
     assert!(Nvme::new(NvmeModel::new(small.clone(), disk(8)), small).is_err());
+    // A controller whose queue depth cannot hold QD=16 is rejected cleanly.
+    let mem = Mem::new(0x2000_0000, ARENA_BYTES);
+    let mut model = NvmeModel::new(mem.clone(), disk(64));
+    model.cap_lo = 7; // MQES = 7 -> 8 entries, less than QD
+    assert_eq!(Nvme::new(model, mem).err(), Some(DriverError::Protocol));
+    // Reserved doorbell stride (> 4) is rejected instead of indexing far past the BAR.
+    let mem = Mem::new(0x2000_0000, ARENA_BYTES);
+    let mut model = NvmeModel::new(mem.clone(), disk(64));
+    model.cap_hi = 15;
+    assert_eq!(Nvme::new(model, mem).err(), Some(DriverError::Protocol));
+}
+
+#[test]
+fn nvme_uses_scattered_prp_page_addresses() {
+    let (mem, dma) = Scatter::new(0x2000_0000, ARENA_BYTES);
+    let disk_img = disk(8192);
+    let mut n = Nvme::new(NvmeModel::new(mem, disk_img.clone()), dma).unwrap();
+    // 128 KiB is 32 scattered pages: exercises both direct PRP2 and the PRP list.
+    let mut want = pattern(512 * 256, 0x5c);
+    n.write(128, &want).unwrap();
+    assert_eq!(&disk_img.borrow()[128 * 512..(128 + 256) * 512], &want[..]);
+    let mut got = vec![0u8; want.len()];
+    n.read(128, &mut got).unwrap();
+    assert_eq!(got, want);
+    // Explicit flush is accepted too.
+    n.flush().unwrap();
+    want.clear();
 }

@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod acpi;
 pub mod ahci;
 pub mod catalog;
 pub mod compat;
@@ -20,6 +21,7 @@ pub mod hda;
 pub mod hw;
 pub mod input;
 pub mod nvme;
+pub mod pci;
 pub mod ps2;
 pub mod storage;
 pub mod usb;

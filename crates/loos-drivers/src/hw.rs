@@ -8,6 +8,14 @@ pub trait PortIo {
     fn outb(&mut self, port: u16, val: u8);
 }
 
+/// Dword port I/O for devices with 32-bit-only registers (PCI config mechanism #1).
+pub trait PortIo32 {
+    /// Read a 32-bit dword from `port`.
+    fn inl(&mut self, port: u16) -> u32;
+    /// Write a 32-bit dword to `port`.
+    fn outl(&mut self, port: u16, val: u32);
+}
+
 /// Memory-mapped 32-bit register window.
 ///
 /// Widths are separate methods because some devices (virtio common config) have side effects on

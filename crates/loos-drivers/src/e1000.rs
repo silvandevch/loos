@@ -195,7 +195,9 @@ impl<M: Mmio, D: DmaArena> Nic for E1000<M, D> {
             return None;
         }
         let len = u16::from_le_bytes([d[8], d[9]]) as usize;
-        let malformed = d[12] & RX_EOP == 0 || d[13] != 0 || len > BUF;
+        // A runt shorter than an Ethernet header is malformed, not a valid
+        // zero/partial frame handed to the network stack.
+        let malformed = d[12] & RX_EOP == 0 || d[13] != 0 || len > BUF || len < 14;
         if !malformed && len > buf.len() {
             // Peek semantics (see `Nic::recv`): leave the descriptor in
             // place for a retry with a bigger buffer.
@@ -367,7 +369,9 @@ pub(crate) mod tests {
         assert_eq!(n.regs.regs[&RDT], 0);
         inject(&arena, 1, &[1; 64], RX_DD | RX_EOP, 0x01); // CRC error
         assert_eq!(n.recv(&mut buf), None);
-        for k in 2..RING + 3 {
+        inject(&arena, 2, &[1; 8], RX_DD | RX_EOP, 0); // runt
+        assert_eq!(n.recv(&mut buf), None);
+        for k in 3..RING + 4 {
             inject(&arena, k % RING, &[k as u8; 80], RX_DD | RX_EOP, 0);
             assert_eq!(n.recv(&mut buf), Some(80));
             assert_eq!(buf[0], k as u8);
