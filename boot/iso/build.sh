@@ -11,9 +11,9 @@ while [ $# -gt 0 ]; do case $1 in --cmdline) cmdline=$2; shift 2;; *) echo "bad 
 for t in xorriso mformat mcopy mmd; do command -v $t >/dev/null || { echo "missing $t (dnf/apt install xorriso mtools)" >&2; exit 1; }; done
 mkdir -p "$out"
 # Compatibility-layer file systems carried on the media (and copied to the installed system): Windows, Linux and macOS apps.
-mods=$("$root/boot/compat-modules.sh" "$out")
+mods=$(bash "$root/boot/compat-modules.sh" "$out")
 winrt=$(sed -n 's/^winroot=//p' <<<"$mods"); linrt=$(sed -n 's/^initrd=//p' <<<"$mods")
-"$root/boot/uefi/build.sh" "$out" --module winroot="$winrt" --module initrd="$linrt" --cmdline "$cmdline" >/dev/null
+bash "$root/boot/uefi/build.sh" "$out" --module winroot="$winrt" --module initrd="$linrt" --cmdline "$cmdline" >/dev/null
 stage=$out/iso-root; rm -rf "$stage"; mkdir -p "$stage/EFI/BOOT" "$stage/LOOS"
 # El Torito EFI system image: a bare FAT volume with the same layout as the ESP the firmware would see on a disk.
 efiimg=$stage/efiboot.img

@@ -7,7 +7,7 @@ out=${LOOS_BOOT_OUT:-/tmp/opencode/loos-boot}
 if [ $# -gt 0 ] && [[ $1 != --* ]]; then out=$1; shift; fi
 mkdir -p "$out"
 cc=${CC:-clang}
-"$root/boot/build-kernel.sh" "$out" >/dev/null
+bash "$root/boot/build-kernel.sh" "$out" >/dev/null
 $cc --target=i386-none-elf -c "$here/mbr.S" -o "$out/mbr.o"
 ld -m elf_i386 -Ttext 0x7c00 -e _start --oformat binary -o "$out/mbr.bin" "$out/mbr.o"
 $cc --target=x86_64-unknown-none -c "$here/stage2.S" -o "$out/stage2.o"

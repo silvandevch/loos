@@ -7,7 +7,7 @@ out=${1:-$root/out/boot}; accel=${QEMU_ACCEL:-}
 fw=${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}
 [ -r "$fw" ] || { echo "OVMF not found: skipping"; exit 77; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/loos-iso.XXXXXX"); trap 'rm -rf "$work"' EXIT
-iso=$("$here/build.sh" "$out" --cmdline "installer installer.auto=0 installer.user=tester installer.pass=correct-horse9 login.test=tester:correct-horse9 loos.test") || exit 1
+iso=$(bash "$here/build.sh" "$out" --cmdline "installer installer.auto=0 installer.user=tester installer.pass=correct-horse9 login.test=tester:correct-horse9 loos.test") || exit 1
 truncate -s 4G "$work/disk.img"
 nvme="-drive file=$work/disk.img,if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=loos0"
 log=$work/a.log

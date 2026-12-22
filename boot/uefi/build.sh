@@ -9,7 +9,7 @@ mkdir -p "$out"
 modules=(); cmdline=""
 while [ $# -gt 0 ]; do case $1 in --module) modules+=("$2"); shift 2;; --cmdline) cmdline=$2; shift 2;; *) echo "bad arg $1" >&2; exit 2;; esac; done
 cc=${CC:-clang}
-"$root/boot/build-kernel.sh" "$out" >/dev/null
+bash "$root/boot/build-kernel.sh" "$out" >/dev/null
 
 find_lld() {
     [ -n "${LLD:-}" ] && { echo "$LLD"; return; }

@@ -36,7 +36,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 # one, and it costs a few hundred KB next to the GUI runtimes.
 items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env" "/usr/bin/mkdir")
 printf 'LoOS says hello from the initrd\n' > "$work/motd"; items+=("$work/motd=/etc/motd")
-if "$root/tests/prism/build.sh" "$work/prism" >"$out/prism-build.log" 2>&1; then
+if bash "$root/tests/prism/build.sh" "$work/prism" >"$out/prism-build.log" 2>&1; then
     for a in x86_64 arm64; do
         for p in hello objc cf; do items+=("$work/prism/${p}_$a=/bin/mac_${p}_$a"); done
         items+=("$work/prism/Found_$a.app=/Applications/Found_$a.app")
@@ -50,7 +50,7 @@ for src in apps/loos-notepad/notepad.exe apps/loos-cmd/cmd.exe apps/calc/LoCalc.
     [ -e "$root/$src" ] && items+=("$root/$src=/home/Windows Programs/$(basename "$src")")
 done
 if [ "${LOOS_WINE:-0}" = 1 ]; then
-    while IFS= read -r w; do items+=("$w"); done < <("$root/tools/wine-runtime.sh" "$root/out/wine")
+    while IFS= read -r w; do items+=("$w"); done < <(bash "$root/tools/wine-runtime.sh" "$root/out/wine")
 fi
 # LoFox (Firefox/Gecko with LoOS defaults, ports/lofox) is pre-installed in the
 # Programs volume, so ./loos qemu boots with a real browser in Start and in
@@ -86,6 +86,6 @@ if [ "${LOOS_LOFOX:-1}" != 0 ]; then
         touch "$out/lofox-present"
     fi
 fi
-"$root/tools/lin-rootfs.sh" "$linrt" "${items[@]}" >/dev/null
+bash "$root/tools/lin-rootfs.sh" "$linrt" "${items[@]}" >/dev/null
 echo "winroot=$winrt"
 echo "initrd=$linrt"

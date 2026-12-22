@@ -13,14 +13,14 @@ cmdline="console=ttyS0 ${args[*]:-}"
 # Windows, Linux and macOS compatibility file systems (boot menu entries + apps). LOOS_COMPAT=0 boots without them.
 modargs=()
 if [ "${LOOS_COMPAT:-1}" != 0 ]; then
-    while IFS= read -r m; do modargs+=(--module "$m"); done < <("$here/compat-modules.sh" "$out")
+    while IFS= read -r m; do modargs+=(--module "$m"); done < <(bash "$here/compat-modules.sh" "$out")
 fi
 case $mode in
-    bios) img=$("$here/bios/build.sh" "$out" "${modargs[@]}" --cmdline "$cmdline"); fw=() ;;
-    uefi) img=$("$here/uefi/build.sh" "$out" "${modargs[@]}" --cmdline "$cmdline"); fw=(-bios "${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}") ;;
+    bios) img=$(bash "$here/bios/build.sh" "$out" "${modargs[@]}" --cmdline "$cmdline"); fw=() ;;
+    uefi) img=$(bash "$here/uefi/build.sh" "$out" "${modargs[@]}" --cmdline "$cmdline"); fw=(-bios "${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}") ;;
     *) echo "usage: $0 [bios|uefi] [cmdline words]" >&2; exit 2 ;;
 esac
-accel=$("$here/../scripts/qemu-accel.sh" args)   # KVM when available (LOOS_KVM=off to force TCG)
+accel=$(bash "$here/../scripts/qemu-accel.sh" args)   # KVM when available (LOOS_KVM=off to force TCG)
 # A QEMU window by default (gtk); QEMU_DISPLAY=sdl or none for others.
 case "${QEMU_DISPLAY:-gtk}" in
     gtk) display=(-display gtk,zoom-to-fit=on,grab-on-hover=on) ;;
