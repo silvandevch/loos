@@ -21,11 +21,14 @@ DMA memory is `kalloc`'d (identity-mapped, so bus address = pointer). Reproduce 
 
 Stack clock: call `Stack::poll(now)` (or `loos_net_ping(.., now)`) before queuing traffic; a stale clock expired the first ARP-pending packet.
 
-The Settings → Devices & drivers "fix" backend now loads verified `.ko`/`.sys`
-payloads into the running kernel through the multi-image registry in
-`crates/kffi/src/kdrivers.rs` (`loos-kmod`/`loos-syshost` hosts, BAR/IRQ binding,
-NDIS/DXGK/KMDF/PnP/PCI probe lifecycle, and rollback unload). Host tests exercise
-the same manager load/unload contract against real guest driver fixtures.
+The Settings → Devices & drivers "fix" backend fetches and verifies the
+mirror's signed `catalog.signed` index when present, then loads verified
+`.ko`/`.sys`/native-ELF payloads into the running kernel through the multi-image
+registry in `crates/kffi/src/kdrivers.rs` (`loos-kmod`/`loos-syshost` hosts,
+BAR/IRQ binding, NDIS/DXGK/KMDF/PnP/PCI probe lifecycle, native
+`init_module(NativeDevice*)` ABI, and rollback unload with recyclable executable
+memory). Host tests exercise the same manager load/unload contract against real
+guest driver fixtures.
 
 Rust hardware-abstraction helpers in the host-tested crates: `loos-khal` carries
 local-APIC/x2APIC, IOAPIC redirection-entry, HPET capability/tick and GDT/IDT/TSS

@@ -178,6 +178,7 @@ is `#![forbid(unsafe_code)]` and unit-tested against device models (`cargo test 
 |---|---|
 | `pci` | config-space scan (multifunction), 32/64-bit and I/O BAR sizing, command/status handling, capability walk (PCIe/MSI/MSI-X), CF8/CFC and ECAM-ready backends |
 | `acpi` | validated RSDP/RSDT/XSDT discovery and MADT parsing (LAPIC/x2APIC processors, IOAPIC, interrupt-source overrides, LAPIC address override) |
+| `loos-kmod` | Linux `.ko` host plus native LoOS ELF driver loader (`load_native`, `NativeDevice` ABI); kernel loader pool recycles executable image memory on unload |
 | `ps2` | i8042 init, set-1 keyboard decoder (E0/E1, shift/caps/ctrl/super, F-keys), mouse 3-byte + IntelliMouse wheel/5-button negotiation |
 | `input` | shared `KeyEvent` / `MouseEvent` / `InputEvent` (USB HID will emit the same) |
 | `display` | basic display driver: BGRX/RGBX/BGR24/RGB565 scanout, fill, `present` from a `0x00RRGGBB` backbuffer, software cursor with save-under |
@@ -274,8 +275,12 @@ without the dialogs):
    never blocks the others. `rollback_with_loader()` unloads the active driver
    and returns the device to its previous driver in one call. The older
    `fix_all()`/`rollback()` helpers use `NoopLoader` for metadata-only previews
-   and tests; `DriverKind::DownloadedNative` and `.loosdrv` native payloads have
-   no in-kernel loader and are refused rather than claimed as loaded.
+   and tests. `DriverKind::DownloadedNative` loads self-contained LoOS ELF
+   drivers (ELF64 relocatable, no unresolved imports, `init_module(NativeDevice*)`
+   and optional `cleanup_module()`) through the same in-kernel loader registry.
+   The Settings backend also fetches and verifies the mirror's signed
+   `catalog.signed` index when available; failed verification leaves the
+   built-in catalog untouched.
 3. **Catalog** — `compat::vendor_catalog(mirror)` lists the downloadable vendor
    drivers users ask for first: AMD `amdgpu`, NVIDIA `nouveau`/NVK (the open
    Linux-KMS path above, firmware included), Realtek `r8169`, Intel `iwlwifi`.
@@ -303,8 +308,10 @@ native HTTPS fetch). The user pressing the button is the consent; the generic
 driver underneath stays until the new one passes its probe, as above.
 
 Honest limits: vendor payloads are served by the configured mirror (no payloads are
-vendored in this repo); a signed catalog index (the pkgd `Release` equivalent for
-drivers) is the next trust step beyond per-package SHA-256.
+vendored in this repo). The kernel backend verifies a mirror-published signed
+catalog index when present (`catalog.signed`) and validates each downloaded
+package's manifest size/SHA-256; a missing catalog still falls back to the
+built-in catalog listings.
 
 ## Windows `.sys` support (`loos-syshost`, implemented slice)
 

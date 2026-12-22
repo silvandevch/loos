@@ -34,9 +34,26 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> i32;
 }
 
+#[cfg(target_os = "none")]
+struct ExecPool(core::cell::UnsafeCell<Vec<(usize, usize)>>);
+// SAFETY: only touched from the BSP driver-loading path.
+#[cfg(target_os = "none")]
+unsafe impl Sync for ExecPool {}
+#[cfg(target_os = "none")]
+static EXEC_POOL: ExecPool = ExecPool(core::cell::UnsafeCell::new(Vec::new()));
+
+#[cfg(target_os = "none")]
+fn exec_pool() -> &'static mut Vec<(usize, usize)> {
+    // SAFETY: see the Sync impl above.
+    unsafe { &mut *EXEC_POOL.0.get() }
+}
+
 /// Allocate executable memory for guest code (host: anonymous mmap;
-/// kernel: the stage-0 bump allocator + `vm_protect` RWX).
+/// kernel: a recyclable pool backed by `kalloc` + `vm_protect`).
 pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
+    if len == 0 {
+        return ptr::null_mut();
+    }
     #[cfg(not(target_os = "none"))]
     {
         map_page(len)
@@ -47,11 +64,27 @@ pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
             fn kalloc(size: u64, align: u64) -> *mut u8;
             fn vm_protect(va: u64, len: u64, writable: i32, executable: i32) -> i32;
         }
+        let need = (len + 0xfff) & !0xfff;
+        let pool = exec_pool();
+        if let Some(pos) = pool.iter().position(|(_, cap)| *cap >= need) {
+            let (base, cap) = pool.remove(pos);
+            if cap > need {
+                pool.push((base + need, cap - need));
+            }
+            let p = base as *mut u8;
+            // SAFETY: recycled block is ours; restore RWX before clearing it
+            // because the previous image may have tightened its sections.
+            unsafe {
+                vm_protect(base as u64, need as u64, 1, 1);
+                ptr::write_bytes(p, 0, need);
+            }
+            return p;
+        }
         // SAFETY: kalloc is the kernel bump allocator; vm_protect sets the
         // leaf PTE flags for the range (see vm.c).
-        let p = unsafe { kalloc(len as u64, 4096) };
+        let p = unsafe { kalloc(need as u64, 4096) };
         if !p.is_null() {
-            unsafe { vm_protect(p as u64, len as u64, 1, 1) };
+            unsafe { vm_protect(p as u64, need as u64, 1, 1) };
         }
         p
     }
@@ -62,16 +95,23 @@ pub fn free_exec_mem_public(p: *mut u8, len: usize) {
     free_exec_mem(p, len);
 }
 
-/// Free executable memory from `alloc_exec_mem` (kernel: leaked, the
-/// stage-0 allocator has no free).
+/// Free executable memory from `alloc_exec_mem` (host: munmap; kernel:
+/// return to the loader pool for reuse by the next load/call).
 pub(crate) fn free_exec_mem(p: *mut u8, len: usize) {
+    if p.is_null() || len == 0 {
+        return;
+    }
     #[cfg(not(target_os = "none"))]
     {
         unmap(p, len);
     }
     #[cfg(target_os = "none")]
     {
-        let _ = (p, len);
+        let need = (len + 0xfff) & !0xfff;
+        let pool = exec_pool();
+        if !pool.iter().any(|(base, _)| *base == p as usize) {
+            pool.push((p as usize, need));
+        }
     }
 }
 

@@ -28,7 +28,7 @@ pub mod testdata;
 
 pub use elf::{assess, parse, KoAssessment, KoImage, KoKind, ModaliasBus};
 pub use host::LinuxHost;
-pub use load::{load_and_init, load_ko, LoadedKo};
+pub use load::{load_and_init, load_ko, NativeDevice, LoadedKo};
 
 use alloc::format;
 use alloc::string::{String, ToString};

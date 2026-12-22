@@ -11,7 +11,9 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use loos_drivers::{BusKind, Device};
 use loos_kmod::host::LinuxHost;
-use loos_kmod::load::{call_cleanup, load_and_init};
+use loos_kmod::load::{
+    call_cleanup, call_native_cleanup, call_native_init, load_and_init, load_native, NativeDevice,
+};
 use loos_kmod::LoadedKo;
 use loos_syshost::load::load_and_start;
 use loos_syshost::nt::{NtHost, UnicodeString};
@@ -81,6 +83,17 @@ struct SysSlot(UnsafeCell<Vec<SysEntry>>);
 unsafe impl Sync for SysSlot {}
 static SYS: SysSlot = SysSlot(UnsafeCell::new(Vec::new()));
 
+struct NativeEntry {
+    id: String,
+    key: String,
+    loaded: LoadedKo,
+}
+
+struct NativeSlot(UnsafeCell<Vec<NativeEntry>>);
+// SAFETY: only touched from the BSP main loop / driver installation path.
+unsafe impl Sync for NativeSlot {}
+static NATIVE: NativeSlot = NativeSlot(UnsafeCell::new(Vec::new()));
+
 fn ko_entries() -> &'static mut Vec<KoEntry> {
     // SAFETY: see the Sync impls above.
     unsafe { &mut *KO.0.get() }
@@ -89,6 +102,11 @@ fn ko_entries() -> &'static mut Vec<KoEntry> {
 fn sys_entries() -> &'static mut Vec<SysEntry> {
     // SAFETY: see the Sync impls above.
     unsafe { &mut *SYS.0.get() }
+}
+
+fn native_entries() -> &'static mut Vec<NativeEntry> {
+    // SAFETY: see the Sync impls above.
+    unsafe { &mut *NATIVE.0.get() }
 }
 
 /// Load a `.ko` image into its own Linux host. Returns the raw
@@ -167,6 +185,73 @@ pub(crate) fn unload_ko(key: &str, id: &str) -> bool {
 /// Number of `.ko` images currently loaded.
 pub(crate) fn ko_count() -> usize {
     ko_entries().len()
+}
+
+/// Load a native LoOS ELF driver (self-contained `init_module(NativeDevice*)`
+/// / `cleanup_module()`, no host imports). Returns the init status.
+pub(crate) fn load_native_module(
+    id: &str,
+    key: &str,
+    bytes: &[u8],
+    device: Option<&Device>,
+    pci: Option<PciRuntime>,
+) -> Result<i32, String> {
+    if bytes.is_empty() {
+        return Err("empty native driver".to_string());
+    }
+    if !loos_kmod::load::loos_signature_ok(bytes) {
+        return Err("driver carries an invalid LoOS signature".to_string());
+    }
+    let loaded = load_native(bytes)?;
+    let _ = unload_native(key, id);
+    let mut dev = NativeDevice {
+        vendor: 0,
+        device: 0,
+        subsystem_vendor: 0,
+        subsystem: 0,
+        class_code: 0,
+        irq: 0,
+        bar0_phys: 0,
+        bar0_size: 0,
+        bar0_ptr: ptr::null_mut(),
+    };
+    if let Some(d) = device {
+        dev.class_code = d.id.class_code;
+        if d.id.bus == BusKind::Pci {
+            let p = pci.unwrap_or_else(|| PciRuntime::fake(d));
+            dev.vendor = p.vendor;
+            dev.device = p.device;
+            dev.subsystem_vendor = p.subsystem_vendor;
+            dev.subsystem = p.subsystem;
+            dev.class_code = p.class_code;
+            dev.irq = p.irq;
+            dev.bar0_phys = p.bar_phys;
+            dev.bar0_size = p.bar_size;
+            dev.bar0_ptr = p.bar_ptr;
+        }
+    }
+    let status = call_native_init(&loaded, &dev);
+    if status != 0 {
+        let _ = call_native_cleanup(&loaded);
+        return Ok(status);
+    }
+    native_entries().push(NativeEntry { id: id.to_string(), key: key.to_string(), loaded });
+    Ok(0)
+}
+
+/// Unload a native LoOS driver (calls its optional `cleanup_module`).
+pub(crate) fn unload_native(key: &str, id: &str) -> bool {
+    let entries = native_entries();
+    let Some(pos) = entries.iter().position(|e| e.key == key && e.id == id) else { return false };
+    let entry = entries.remove(pos);
+    let _ = call_native_cleanup(&entry.loaded);
+    true
+}
+
+/// Number of native LoOS ELF drivers currently loaded.
+#[allow(dead_code)]
+pub(crate) fn native_count() -> usize {
+    native_entries().len()
 }
 
 /// Echo-IOCTL self-test against any loaded `.ko` that registered `loos_test`.

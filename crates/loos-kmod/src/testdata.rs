@@ -591,3 +591,23 @@ pub fn pci_net_driver_crc(good_crc: bool) -> Vec<u8> {
 
     b.build(0x100)
 }
+
+/// Self-contained native LoOS ELF driver: `init_module(const NativeDevice *)`
+/// writes a marker through `bar0_ptr` (offset 32) and returns 0, rejects a
+/// null BAR with `-ENODEV`, and has a no-argument `cleanup_module`.
+pub fn native_driver() -> Vec<u8> {
+    let mut b = KoBuilder::new();
+    b.asm.label("init_module");
+    b.asm.e(&[0x48, 0x8B, 0x47, 0x20]); // mov rax,[rdi+32] (bar0_ptr)
+    b.asm.e(&[0x48, 0x85, 0xC0]); // test rax,rax
+    b.asm.e(&[0x74, 0x09]); // jz fail
+    b.asm.e(&[0xC7, 0x00, 0x78, 0x56, 0x34, 0x12]); // mov dword [rax],0x12345678
+    b.asm.e(&[0x31, 0xC0]); // xor eax,eax
+    b.asm.e(&[0xC3]); // ret
+    b.asm.label("fail");
+    b.asm.e(&[0xB8, 0xED, 0xFF, 0xFF, 0xFF]); // mov eax,-19
+    b.asm.e(&[0xC3]); // ret
+    b.asm.label("cleanup_module");
+    b.asm.e(&[0x31, 0xC0, 0xC3]); // xor eax,eax; ret
+    b.build(0)
+}

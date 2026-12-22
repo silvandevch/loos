@@ -1274,6 +1274,26 @@ extern "C" fn k_pci_enable_device(_dev: *mut u8) -> i32 {
 }
 
 extern "C" fn k_pci_disable_device(_dev: *mut u8) {}
+extern "C" fn k_pci_request_regions(_dev: *mut u8, _name: *const u8) -> i32 {
+    0
+}
+extern "C" fn k_pci_release_regions(_dev: *mut u8) {}
+extern "C" fn k_pci_request_selected_regions(_dev: *mut u8, _bars: i32, _name: *const u8) -> i32 {
+    0
+}
+extern "C" fn k_pci_release_selected_regions(_dev: *mut u8, _bars: i32) {}
+extern "C" fn k_pci_set_master(_dev: *mut u8) {}
+extern "C" fn k_pci_clear_master(_dev: *mut u8) {}
+extern "C" fn k_pci_resource_flags(dev: *mut u8, bar: u32) -> u64 {
+    with_host(|h| if bar == 0 && pci_dev_index(h, dev).is_some() { 0x200 } else { 0 }).unwrap_or(0)
+}
+extern "C" fn k_netif_noop() {}
+extern "C" fn k_msleep(ms: u64) {
+    let _ = with_host(|h| h.advance_jiffies(ms));
+}
+extern "C" fn k_usleep_range(min_us: u64, _max_us: u64) {
+    let _ = with_host(|h| h.advance_jiffies(min_us.div_ceil(1000)));
+}
 
 fn pci_dev_index(h: &LinuxHost, dev: *mut u8) -> Option<usize> {
     h.pci_devices.iter().position(|d| d.dev_ptr == dev as u64)
@@ -2171,6 +2191,17 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
         "pci_iounmap" => k_pci_iounmap as *const () as usize,
         "pci_resource_start" => k_pci_resource_start as *const () as usize,
         "pci_resource_len" => k_pci_resource_len as *const () as usize,
+        "pci_resource_flags" => k_pci_resource_flags as *const () as usize,
+        "pci_request_regions" => k_pci_request_regions as *const () as usize,
+        "pci_release_regions" => k_pci_release_regions as *const () as usize,
+        "pci_request_selected_regions" => k_pci_request_selected_regions as *const () as usize,
+        "pci_release_selected_regions" => k_pci_release_selected_regions as *const () as usize,
+        "pci_set_master" => k_pci_set_master as *const () as usize,
+        "pci_clear_master" => k_pci_clear_master as *const () as usize,
+        "netif_carrier_on" | "netif_carrier_off" | "netif_start_queue" | "netif_stop_queue"
+        | "netif_wake_queue" => k_netif_noop as *const () as usize,
+        "msleep" | "mdelay" => k_msleep as *const () as usize,
+        "usleep_range" | "udelay" => k_usleep_range as *const () as usize,
         "pci_alloc_irq_vectors" => k_pci_alloc_irq_vectors as *const () as usize,
         "pci_free_irq_vectors" => k_pci_free_irq_vectors as *const () as usize,
         "pci_irq_vector" => k_pci_irq_vector as *const () as usize,
@@ -2241,7 +2272,7 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
 
 /// Every kernel symbol the host implements (for `elf::assess`).
 pub const KNOWN_SYMBOLS: &[&str] = &[
-    "printk", "__kmalloc", "kmalloc", "kzalloc", "kcalloc", "kfree", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp", "copy_to_user", "copy_from_user", "misc_register", "misc_deregister", "register_chrdev", "unregister_chrdev", "alloc_chrdev_region", "unregister_chrdev_region", "cdev_init", "cdev_add", "cdev_del", "__class_create", "class_create", "device_create", "device_destroy", "__pci_register_driver", "pci_register_driver", "pci_unregister_driver", "alloc_etherdev_mqs", "alloc_etherdev", "register_netdev", "unregister_netdev", "free_netdev", "__alloc_skb", "dev_alloc_skb", "alloc_skb", "skb_put", "skb_pull", "kfree_skb", "netif_rx", "__netif_rx", "ioremap", "iounmap", "pci_enable_device", "pci_disable_device", "pci_iomap", "pci_iounmap", "pci_resource_start", "pci_resource_len", "pci_alloc_irq_vectors", "pci_free_irq_vectors", "pci_irq_vector", "pci_enable_msi", "pci_disable_msi", "dma_alloc_coherent", "dma_free_coherent", "request_irq", "free_irq", "__queue_work", "queue_work", "queue_work_on", "cancel_work_sync", "flush_work", "mod_timer", "add_timer", "del_timer", "complete", "complete_all", "wait_for_completion_timeout", "wait_for_completion", "mutex_lock", "mutex_unlock", "mutex_trylock", "mutex_lock_interruptible", "jiffies", "input_allocate_device", "devm_input_allocate_device", "input_free_device", "input_register_device", "input_unregister_device", "input_set_capability", "input_event", "input_report_key", "input_report_rel", "input_report_abs", "input_report_sw", "input_sync", "__platform_driver_register", "platform_driver_register", "platform_driver_unregister", "platform_get_resource", "devm_platform_ioremap_resource", "platform_device_register", "platform_device_unregister", "__devm_kzalloc", "devm_kzalloc", "devm_kfree", "wake_up", "__wake_up", "panic", "module_layout",
+    "printk", "__kmalloc", "kmalloc", "kzalloc", "kcalloc", "kfree", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp", "copy_to_user", "copy_from_user", "misc_register", "misc_deregister", "register_chrdev", "unregister_chrdev", "alloc_chrdev_region", "unregister_chrdev_region", "cdev_init", "cdev_add", "cdev_del", "__class_create", "class_create", "device_create", "device_destroy", "__pci_register_driver", "pci_register_driver", "pci_unregister_driver", "alloc_etherdev_mqs", "alloc_etherdev", "register_netdev", "unregister_netdev", "free_netdev", "__alloc_skb", "dev_alloc_skb", "alloc_skb", "skb_put", "skb_pull", "kfree_skb", "netif_rx", "__netif_rx", "ioremap", "iounmap", "pci_enable_device", "pci_disable_device", "pci_iomap", "pci_iounmap", "pci_resource_start", "pci_resource_len", "pci_resource_flags", "pci_request_regions", "pci_release_regions", "pci_request_selected_regions", "pci_release_selected_regions", "pci_set_master", "pci_clear_master", "pci_alloc_irq_vectors", "pci_free_irq_vectors", "pci_irq_vector", "pci_enable_msi", "pci_disable_msi", "dma_alloc_coherent", "dma_free_coherent", "request_irq", "free_irq", "netif_carrier_on", "netif_carrier_off", "netif_start_queue", "netif_stop_queue", "netif_wake_queue", "msleep", "mdelay", "usleep_range", "udelay", "__queue_work", "queue_work", "queue_work_on", "cancel_work_sync", "flush_work", "mod_timer", "add_timer", "del_timer", "complete", "complete_all", "wait_for_completion_timeout", "wait_for_completion", "mutex_lock", "mutex_unlock", "mutex_trylock", "mutex_lock_interruptible", "jiffies", "input_allocate_device", "devm_input_allocate_device", "input_free_device", "input_register_device", "input_unregister_device", "input_set_capability", "input_event", "input_report_key", "input_report_rel", "input_report_abs", "input_report_sw", "input_sync", "__platform_driver_register", "platform_driver_register", "platform_driver_unregister", "platform_get_resource", "devm_platform_ioremap_resource", "platform_device_register", "platform_device_unregister", "__devm_kzalloc", "devm_kzalloc", "devm_kfree", "wake_up", "__wake_up", "panic", "module_layout",
     "param_ops_int", "param_ops_uint", "param_ops_long", "param_ops_ulong", "param_ops_short", "param_ops_ushort", "param_ops_byte", "param_ops_bool", "param_ops_charp",
     "param_set_int", "param_set_uint", "param_set_long", "param_set_ulong", "param_set_short", "param_set_ushort", "param_set_byte", "param_set_bool", "param_set_charp",
 ];
@@ -2330,6 +2361,22 @@ pub fn kernel_crcs() -> BTreeMap<String, u32> {
         ("devm_platform_ioremap_resource", 0xA001_004E),
         ("platform_device_register", 0xA001_004F),
         ("platform_device_unregister", 0xA001_0050),
+        ("pci_resource_flags", 0xA001_0051),
+        ("pci_request_regions", 0xA001_0052),
+        ("pci_release_regions", 0xA001_0053),
+        ("pci_request_selected_regions", 0xA001_0054),
+        ("pci_release_selected_regions", 0xA001_0055),
+        ("pci_set_master", 0xA001_0056),
+        ("pci_clear_master", 0xA001_0057),
+        ("netif_carrier_on", 0xA001_0058),
+        ("netif_carrier_off", 0xA001_0059),
+        ("netif_start_queue", 0xA001_005A),
+        ("netif_stop_queue", 0xA001_005B),
+        ("netif_wake_queue", 0xA001_005C),
+        ("msleep", 0xA001_005D),
+        ("mdelay", 0xA001_005E),
+        ("usleep_range", 0xA001_005F),
+        ("udelay", 0xA001_0060),
     ];
     TABLE.iter().map(|(n, c)| ((*n).to_string(), *c)).collect()
 }

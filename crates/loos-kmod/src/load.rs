@@ -25,8 +25,26 @@ const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
 
-/// Allocate executable memory for a module image (host: mmap; kernel: kalloc + RWX protect).
+#[cfg(target_os = "none")]
+struct ExecPool(core::cell::UnsafeCell<Vec<(usize, usize)>>);
+// SAFETY: only touched from the BSP driver-loading path.
+#[cfg(target_os = "none")]
+unsafe impl Sync for ExecPool {}
+#[cfg(target_os = "none")]
+static EXEC_POOL: ExecPool = ExecPool(core::cell::UnsafeCell::new(Vec::new()));
+
+#[cfg(target_os = "none")]
+fn exec_pool() -> &'static mut Vec<(usize, usize)> {
+    // SAFETY: see the Sync impl above.
+    unsafe { &mut *EXEC_POOL.0.get() }
+}
+
+/// Allocate executable memory for a module image (host: mmap; kernel: a
+/// recyclable pool backed by `kalloc` + `vm_protect`).
 pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
+    if len == 0 {
+        return ptr::null_mut();
+    }
     #[cfg(not(target_os = "none"))]
     {
         // SAFETY: anonymous private RWX mapping below 4 GiB (MAP_32BIT) so
@@ -45,27 +63,50 @@ pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
             fn kalloc(size: u64, align: u64) -> *mut u8;
             fn vm_protect(va: u64, len: u64, writable: i32, executable: i32) -> i32;
         }
+        let need = (len + 0xfff) & !0xfff;
+        let pool = exec_pool();
+        if let Some(pos) = pool.iter().position(|(_, cap)| *cap >= need) {
+            let (base, cap) = pool.remove(pos);
+            if cap > need {
+                pool.push((base + need, cap - need));
+            }
+            let p = base as *mut u8;
+            // SAFETY: recycled block is ours; restore RWX before clearing it
+            // because the previous image may have tightened its sections.
+            unsafe {
+                vm_protect(base as u64, need as u64, 1, 1);
+                ptr::write_bytes(p, 0, need);
+            }
+            return p;
+        }
         // SAFETY: kernel bump allocator + page-flag adjustment.
-        let p = unsafe { kalloc(len as u64, 4096) };
+        let p = unsafe { kalloc(need as u64, 4096) };
         if !p.is_null() {
-            unsafe { vm_protect(p as u64, len as u64, 1, 1) };
+            unsafe { vm_protect(p as u64, need as u64, 1, 1) };
         }
         p
     }
 }
 
-/// Free executable memory (kernel: leaked — the stage-0 allocator has no free).
+/// Free executable memory. On the host this unmaps; in the kernel the block
+/// goes back to the loader pool for reuse by later driver loads/calls (the
+/// stage-0 bump allocator itself still owns the pages).
 pub(crate) fn free_exec_mem(p: *mut u8, len: usize) {
+    if p.is_null() || len == 0 {
+        return;
+    }
     #[cfg(not(target_os = "none"))]
     {
-        if !p.is_null() {
-            // SAFETY: p came from alloc_exec_mem with this length.
-            unsafe { munmap(p as *mut c_void, len) };
-        }
+        // SAFETY: p came from alloc_exec_mem with this length.
+        unsafe { munmap(p as *mut c_void, len) };
     }
     #[cfg(target_os = "none")]
     {
-        let _ = (p, len);
+        let need = (len + 0xfff) & !0xfff;
+        let pool = exec_pool();
+        if !pool.iter().any(|(base, _)| *base == p as usize) {
+            pool.push((p as usize, need));
+        }
     }
 }
 
@@ -313,6 +354,63 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
     })
 }
 
+/// Hardware description passed to a native LoOS ELF driver's `init_module`.
+/// Native drivers are self-contained ELF64 relocatable objects with
+/// `init_module(const NativeDevice *) -> i32` and an optional
+/// `cleanup_module() -> i32`, and no unresolved imports.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeDevice {
+    /// PCI vendor ID.
+    pub vendor: u16,
+    /// PCI device ID.
+    pub device: u16,
+    /// PCI subsystem vendor ID.
+    pub subsystem_vendor: u16,
+    /// PCI subsystem ID.
+    pub subsystem: u16,
+    /// Packed PCI class code.
+    pub class_code: u32,
+    /// Legacy interrupt line.
+    pub irq: u32,
+    /// BAR0 physical base.
+    pub bar0_phys: u64,
+    /// BAR0 size in bytes.
+    pub bar0_size: u64,
+    /// Identity-mapped BAR0 pointer (null if not mapped).
+    pub bar0_ptr: *mut u8,
+}
+
+/// Load a self-contained native LoOS ELF driver. Unlike a Linux `.ko`, a
+/// native driver may not import host symbols; it gets its hardware resources
+/// in [`NativeDevice`] through `init_module` and MMIO through the mapped BAR.
+pub fn load_native(file: &[u8]) -> Result<LoadedKo, String> {
+    let img = elf::parse(file).map_err(|e| e.to_string())?;
+    if let Some(name) = img.undefined().into_iter().next() {
+        return Err(format!("native LoOS driver has unresolved import '{name}'"));
+    }
+    if img.find_symbol("init_module").is_none() {
+        return Err("native LoOS driver has no init_module entry".to_string());
+    }
+    load_ko(file)
+}
+
+/// Call a native LoOS driver's `init_module(const NativeDevice *) -> i32`.
+pub fn call_native_init(loaded: &LoadedKo, dev: &NativeDevice) -> i32 {
+    if loaded.init_addr == 0 {
+        return -38;
+    }
+    type InitFn = extern "C" fn(*const NativeDevice) -> i32;
+    // SAFETY: entry is in the executable image loaded by `load_native`.
+    let f: InitFn = unsafe { core::mem::transmute(loaded.init_addr as usize) };
+    f(dev as *const NativeDevice)
+}
+
+/// Call a native LoOS driver's optional no-argument `cleanup_module`.
+pub fn call_native_cleanup(loaded: &LoadedKo) -> i32 {
+    call_entry(loaded.cleanup_addr)
+}
+
 /// Call a guest `int (*)(void)` entry (SysV direct — Linux ABI matches).
 fn call_entry(addr: u64) -> i32 {
     if addr == 0 {
@@ -424,6 +522,7 @@ pub fn apply_module_params(host: &mut LinuxHost, loaded: &LoadedKo, params: &[(S
 
 /// Load, apply module parameters, and initialize a module against `host`.
 /// Returns the image and the `init_module` status (0 = success).
+/// See [`load_native`] for the LoOS-native driver ABI.
 pub fn load_and_init_params(host: &mut LinuxHost, file: &[u8], params: &[(String, String)]) -> Result<(LoadedKo, i32), String> {
     // Host is current during relocation too: per-host symbols (jiffies)
     // resolve against this host's state.

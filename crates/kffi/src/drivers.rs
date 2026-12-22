@@ -22,6 +22,7 @@ use loos_drivers::Device;
 
 struct State {
     mgr: Manager,
+    mirror: alloc::string::String,
     devices: alloc::vec::Vec<Device>,
     pci_addrs: alloc::vec::Vec<Option<PciAddress>>,
     reports: alloc::vec::Vec<DeviceReport>,
@@ -73,11 +74,13 @@ pub unsafe extern "C" fn loos_drivers_begin(mirror: *const u8) -> i32 {
         let c = unsafe { core::ffi::CStr::from_ptr(mirror as *const core::ffi::c_char) };
         c.to_str().unwrap_or("https://drivers.loos.os")
     };
-    let mgr = Manager::with_builtins(mirror);
+    let mirror = alloc::string::String::from(mirror);
+    let mgr = Manager::with_builtins(&mirror);
     // SAFETY: see the Sync impl.
     unsafe {
         *SLOT.0.get() = Some(State {
             mgr,
+            mirror,
             devices: alloc::vec::Vec::new(),
             pci_addrs: alloc::vec::Vec::new(),
             reports: alloc::vec::Vec::new(),
@@ -278,6 +281,13 @@ impl DriverLoader for KernelLoader {
                 }
                 Ok(())
             }
+            loos_drivers::DriverKind::DownloadedNative => {
+                let status = crate::kdrivers::load_native_module(&info.id, &key, bytes, Some(dev), runtime).map_err(MgrError::Load)?;
+                if status != 0 {
+                    return Err(MgrError::Load(alloc::format!("native init_module returned {status}")));
+                }
+                Ok(())
+            }
             other => Err(MgrError::Load(alloc::format!(
                 "driver kind {} has no in-kernel loader",
                 other.label()
@@ -287,7 +297,10 @@ impl DriverLoader for KernelLoader {
 
     fn unload(&mut self, dev: &Device, id: &str) -> Result<(), MgrError> {
         let key = manager::device_key(dev);
-        if crate::kdrivers::unload_ko(&key, id) || crate::kdrivers::unload_sys(&key, id) {
+        if crate::kdrivers::unload_ko(&key, id)
+            || crate::kdrivers::unload_sys(&key, id)
+            || crate::kdrivers::unload_native(&key, id)
+        {
             Ok(())
         } else {
             Err(MgrError::NotFound(alloc::format!("{id} is not loaded for {}", dev.friendly_name())))
@@ -372,6 +385,14 @@ unsafe extern "C" fn drivers_fix(_user: *mut c_void) -> i32 {
         }
     }
     let mut transport = NetTransport;
+    // Prefer the mirror's signed catalog index when it publishes one: it
+    // carries per-package size/SHA-256 (and signature metadata) that replace
+    // the built-in listings. Verification failures simply leave the built-in
+    // catalog in place instead of trusting unverified bytes.
+    let catalog_url = alloc::format!("{}/catalog.signed", st.mirror.trim_end_matches('/'));
+    if let Ok(catalog) = transport.fetch(&catalog_url) {
+        let _ = st.mgr.add_signed_catalog(&catalog);
+    }
     let policy = Policy { allow_unverified: true, ..Policy::default() };
     // KernelLoader::load only succeeds after the loaded driver really
     // bound/started on the device; the class probe remains a final gate.

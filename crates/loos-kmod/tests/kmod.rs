@@ -3,11 +3,11 @@
 //! through the real SysV path, kernel APIs served by the real host.
 
 use loos_drivers::manager::{sha256_hex, DriverLoader, Error as MgrError, Manager, Policy, Transport};
-use loos_drivers::{builtin_catalog, Device, DeviceId, DriverKind};
+use loos_drivers::{builtin_catalog, Device, DeviceId, DriverInfo, DriverKind};
 use loos_kmod::elf::{assess, parse, KoKind, KoLevel};
 use loos_kmod::host::{kernel_crcs, KNOWN_SYMBOLS};
-use loos_kmod::load::{call_cleanup, load_and_init, load_and_init_params, module_params};
-use loos_kmod::testdata::{misc_driver, pci_net_driver, pci_net_driver_crc};
+use loos_kmod::load::{call_cleanup, call_native_cleanup, call_native_init, load_and_init, load_and_init_params, load_native, module_params, NativeDevice};
+use loos_kmod::testdata::{misc_driver, native_driver, pci_net_driver, pci_net_driver_crc};
 use loos_kmod::{linux_driver_info, LinuxHost};
 
 #[test]
@@ -473,4 +473,101 @@ fn manager_download_loads_ko_into_the_kernel_host() {
     assert!(mgr.rollback_with_loader(&dev, &mut loader));
     assert_eq!(loader.unloads, 1);
     assert!(loader.host.is_none(), "rollback unloaded the driver");
+}
+
+#[test]
+fn native_elf_driver_receives_device_and_cleans_up() {
+    let file = native_driver();
+    let loaded = load_native(&file).expect("self-contained native ELF loads");
+    let mut bar = vec![0u8; 0x1000];
+    let dev = NativeDevice {
+        vendor: 0x8086,
+        device: 0x100e,
+        subsystem_vendor: 0x8086,
+        subsystem: 0x1234,
+        class_code: 0x0200_00,
+        irq: 11,
+        bar0_phys: 0xFEB0_0000,
+        bar0_size: 0x1000,
+        bar0_ptr: bar.as_mut_ptr(),
+    };
+    assert_eq!(call_native_init(&loaded, &dev), 0);
+    assert_eq!(u32::from_le_bytes(bar[..4].try_into().unwrap()), 0x1234_5678, "native driver wrote BAR[0]");
+    assert_eq!(call_native_cleanup(&loaded), 0, "cleanup_module ran");
+    let mut missing_bar = dev;
+    missing_bar.bar0_ptr = core::ptr::null_mut();
+    assert_eq!(call_native_init(&loaded, &missing_bar), -19, "null BAR rejected");
+
+    // A Linux `.ko` with unresolved host imports is not a valid native image.
+    let err = match load_native(&misc_driver()) {
+        Ok(_) => panic!("Linux module must not load as native"),
+        Err(e) => e,
+    };
+    assert!(err.contains("unresolved import"), "{err}");
+}
+
+#[test]
+fn manager_download_loads_native_elf_driver() {
+    struct Mirror(Vec<u8>);
+    impl Transport for Mirror {
+        fn fetch(&mut self, _url: &str) -> Result<Vec<u8>, MgrError> {
+            Ok(self.0.clone())
+        }
+    }
+    #[derive(Default)]
+    struct NativeLoader {
+        loaded: Option<loos_kmod::LoadedKo>,
+        bar: Vec<u8>,
+        unloads: usize,
+    }
+    impl DriverLoader for NativeLoader {
+        fn load(&mut self, dev: &Device, _info: &DriverInfo, bytes: &[u8]) -> Result<(), MgrError> {
+            let loaded = load_native(bytes).map_err(MgrError::Load)?;
+            self.bar = vec![0u8; 0x1000];
+            let nd = NativeDevice {
+                vendor: dev.id.vendor,
+                device: dev.id.device,
+                subsystem_vendor: dev.id.subsystem_vendor,
+                subsystem: dev.id.subsystem,
+                class_code: dev.id.class_code,
+                irq: 11,
+                bar0_phys: 0xFEB0_0000,
+                bar0_size: 0x1000,
+                bar0_ptr: self.bar.as_mut_ptr(),
+            };
+            if call_native_init(&loaded, &nd) != 0 {
+                return Err(MgrError::Load("native init failed".into()));
+            }
+            self.loaded = Some(loaded);
+            Ok(())
+        }
+        fn unload(&mut self, _dev: &Device, _id: &str) -> Result<(), MgrError> {
+            if let Some(loaded) = self.loaded.take() {
+                let _ = call_native_cleanup(&loaded);
+            }
+            self.unloads += 1;
+            Ok(())
+        }
+    }
+
+    let file = native_driver();
+    let manifest = format!(
+        "id=native-test\nname=Native Test Driver\nclass=network\nkind=native\ntier=vendor\nbus=pci\nvendor-id=0x8086\ndevice-id=0x100e\nurl=https://drivers.example.test/native-test.elf\nsize={}\nsha256={}\n",
+        file.len(),
+        sha256_hex(&file)
+    );
+    let info = DriverInfo::parse_manifest(&manifest).unwrap();
+    assert_eq!(info.kind, DriverKind::DownloadedNative);
+    let dev = Device::at(DeviceId::pci(0x8086, 0x100e, 0, 0, 0x0200_00, 0), "PCI 00:03.0");
+    let mut mgr = Manager::new(builtin_catalog().into_iter().filter(|d| d.id != "intel-e1000").collect());
+    mgr.add_catalog(info);
+    let mut mirror = Mirror(file);
+    let mut loader = NativeLoader::default();
+    let mut probe = |_: &DriverInfo| true;
+    let fix = mgr.fix_all_with_loader(&[dev.clone()], &mut mirror, &Policy::default(), &mut loader, &mut probe);
+    assert_eq!(fix.installed, vec!["native-test"]);
+    assert_eq!(u32::from_le_bytes(loader.bar[..4].try_into().unwrap()), 0x1234_5678, "native driver ran with BAR");
+    assert!(mgr.rollback_with_loader(&dev, &mut loader));
+    assert_eq!(loader.unloads, 1);
+    assert!(loader.loaded.is_none());
 }
