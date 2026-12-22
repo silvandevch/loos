@@ -508,6 +508,7 @@ void kmain(const struct loos_bootinfo *bi)
                 if (saved) video_fade(&vid, saved, 500);
                 else video_present(&vid, 0, 0, vid.w, vid.h);
                 serial_puts("LoOS kernel: desktop up\n");
+                kfree(saved);                                  /* the last fade is over: a full screen of RAM back */
                 shellhost_loop(&vid);
             }
         }

@@ -54,6 +54,9 @@ pub struct Screen {
     /// Cursor row.
     pub cy: usize,
     wrap_pending: bool,
+    /// Scroll region (DECSTBM), both rows inclusive.
+    top: usize,
+    bottom: usize,
     pen: Cell,
     saved: (usize, usize),
     /// Cursor visible (DECTCEM).
@@ -75,6 +78,8 @@ impl Screen {
             cx: 0,
             cy: 0,
             wrap_pending: false,
+            top: 0,
+            bottom: rows - 1,
             pen: BLANK,
             saved: (0, 0),
             cursor_visible: true,
@@ -95,24 +100,27 @@ impl Screen {
     }
 
     fn scroll_up(&mut self, n: usize) {
+        let c = self.cols;
         for _ in 0..n.min(self.rows) {
-            if self.scrollback.len() >= 1000 {
-                self.scrollback.remove(0);
+            // Only lines leaving the top of the screen are history.
+            if self.top == 0 {
+                if self.scrollback.len() >= 1000 {
+                    self.scrollback.remove(0);
+                }
+                self.scrollback.push(self.cells[..c].to_vec());
             }
-            self.scrollback.push(self.cells[..self.cols].to_vec());
-            self.cells.copy_within(self.cols.., 0);
-            let l = self.cells.len();
+            self.cells.copy_within((self.top + 1) * c..(self.bottom + 1) * c, self.top * c);
             let b = self.blank();
-            self.cells[l - self.cols..].fill(b);
+            self.cells[self.bottom * c..(self.bottom + 1) * c].fill(b);
         }
     }
 
     fn scroll_down(&mut self, n: usize) {
+        let c = self.cols;
         for _ in 0..n.min(self.rows) {
-            let l = self.cells.len();
-            self.cells.copy_within(..l - self.cols, self.cols);
+            self.cells.copy_within(self.top * c..self.bottom * c, (self.top + 1) * c);
             let b = self.blank();
-            self.cells[..self.cols].fill(b);
+            self.cells[self.top * c..(self.top + 1) * c].fill(b);
         }
     }
 
@@ -121,9 +129,9 @@ impl Screen {
     }
 
     fn linefeed(&mut self) {
-        if self.cy + 1 == self.rows {
+        if self.cy == self.bottom {
             self.scroll_up(1);
-        } else {
+        } else if self.cy + 1 < self.rows {
             self.cy += 1;
         }
     }
@@ -174,10 +182,10 @@ impl Screen {
                 }
                 b'D' => self.linefeed(),
                 b'M' => {
-                    if self.cy == 0 {
+                    if self.cy == self.top {
                         self.scroll_down(1)
                     } else {
-                        self.cy -= 1
+                        self.cy = self.cy.saturating_sub(1)
                     }
                 }
                 b'E' => {
@@ -258,16 +266,42 @@ impl Screen {
                 }
             }
             'L' | 'M' => {
-                // insert/delete lines within cy..rows
-                let k = n(0, 1).min(self.rows - self.cy);
-                let (c, y, rows) = (self.cols, self.cy, self.rows);
+                // Insert/delete lines between the cursor and the bottom of the scroll region.
+                if self.cy < self.top || self.cy > self.bottom {
+                    return;
+                }
+                let k = n(0, 1).min(self.bottom + 1 - self.cy);
+                let (c, y, end) = (self.cols, self.cy, self.bottom + 1);
                 let b = self.blank();
                 if fin == 'L' {
-                    self.cells.copy_within(y * c..(rows - k) * c, (y + k) * c);
+                    self.cells.copy_within(y * c..(end - k) * c, (y + k) * c);
                     self.cells[y * c..(y + k) * c].fill(b);
                 } else {
-                    self.cells.copy_within((y + k) * c..rows * c, y * c);
-                    self.cells[(rows - k) * c..].fill(b);
+                    self.cells.copy_within((y + k) * c..end * c, y * c);
+                    self.cells[(end - k) * c..end * c].fill(b);
+                }
+            }
+            '@' | 'P' | 'X' => {
+                // Insert, delete and erase characters on the cursor's line.
+                let (start, end) = (self.cy * self.cols + self.cx, (self.cy + 1) * self.cols);
+                let k = n(0, 1).min(end - start);
+                let b = self.blank();
+                match fin {
+                    '@' => {
+                        self.cells.copy_within(start..end - k, start + k);
+                        self.cells[start..start + k].fill(b);
+                    }
+                    'P' => {
+                        self.cells.copy_within(start + k..end, start);
+                        self.cells[end - k..end].fill(b);
+                    }
+                    _ => self.cells[start..start + k].fill(b),
+                }
+            }
+            'r' => {
+                let (top, bottom) = (n(0, 1) - 1, n(1, self.rows).min(self.rows) - 1);
+                if top < bottom {
+                    (self.top, self.bottom, self.cx, self.cy) = (top, bottom, 0, 0);
                 }
             }
             'S' => self.scroll_up(n(0, 1)),

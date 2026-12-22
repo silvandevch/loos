@@ -396,6 +396,10 @@ impl Desktop {
             return;
         };
         let mut cmd = openwith::command(op, &inner);
+        // A terminal program's output stays on screen until a key is pressed.
+        if inner.ends_with(".tty.sh") {
+            cmd.insert(0, "LOOS_CONSOLE=1".into());
+        }
         cmd.extend(arg);
         self.launch = Some(openwith::request_text(&cmd).into_bytes());
         self.running = Some(Box::new(prog.clone()));
@@ -949,6 +953,52 @@ impl Desktop {
         }
         add(inv, b"Restart", b"power:restart", b"reboot power", ITEM_SETTING);
         add(inv, b"Shut down", b"power:off", b"power off turn off halt", ITEM_SETTING);
+    }
+
+    /// Rebuilds Start's inventory: the built-ins, the apps the Store installed, and what Windows
+    /// installers put in Wine's Start menu.
+    pub fn reload_apps(&mut self) {
+        crate::inventory::init(&mut self.inv);
+        crate::inventory::defaults(&mut self.inv);
+        self.seed_palette();
+        let prefix = nul(&self.compat_prefix);
+        if !prefix.is_empty() {
+            let prefix = alloc::string::String::from_utf8_lossy(prefix).into_owned();
+            let mut buf = alloc::vec![0u8; 64 << 10];
+            let list = alloc::ffi::CString::new(alloc::format!("{prefix}/{}", crate::pkgd::APPS_LIST)).unwrap_or_default();
+            // SAFETY: buf is writable for its length; the path is NUL-terminated.
+            let n = unsafe { crate::backend::be_fs_read(&self.be, list.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                crate::inventory::parse(&mut self.inv, &buf[..n as usize]);
+            }
+            for menu in ["home/.wine/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs", "home/.wine/drive_c/users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"] {
+                self.add_shortcuts(&alloc::format!("{prefix}/{menu}"), 2);
+            }
+        }
+        self.refresh_pins();
+    }
+
+    /// Lists the `.lnk` shortcuts under `dir` in Start; opening one runs it through Wine.
+    fn add_shortcuts(&mut self, dir: &str, depth: u32) {
+        let Ok(path) = alloc::ffi::CString::new(dir) else { return };
+        let mut ents = alloc::vec![crate::backend::FsEntry::EMPTY; 64];
+        // SAFETY: ents holds 64 entries; the path is NUL-terminated.
+        let n = unsafe { crate::backend::be_fs_list(&self.be, path.as_ptr(), ents.as_mut_ptr().cast(), ents.len() as i32) };
+        for e in &ents[..n.clamp(0, 64) as usize] {
+            let name = alloc::string::String::from_utf8_lossy(nul(&e.name)).into_owned();
+            let full = alloc::format!("{dir}/{name}");
+            if e.is_dir {
+                if depth > 0 {
+                    self.add_shortcuts(&full, depth - 1);
+                }
+                continue;
+            }
+            let Some(title) = name.strip_suffix(".lnk").filter(|t| !t.to_ascii_lowercase().contains("uninstall")) else { continue };
+            // A target too long for Start cannot be launched from there.
+            if full.len() < 128 {
+                crate::inventory::add(&mut self.inv, title.as_bytes(), full.as_bytes(), b"windows installed", crate::inventory::ITEM_APP);
+            }
+        }
     }
 
     /// Opens (or focuses) one of the built-in apps.
@@ -2109,6 +2159,9 @@ impl Desktop {
                 self.aw[i].pump();
             }
         }
+        if !self.app[A_STORE].is_null() && unsafe { crate::apps::store::take_apps_changed(self.app[A_STORE]) } {
+            self.reload_apps();
+        }
         // A built-in opened from the Store ("Open").
         if self.aw[A_STORE].is_open() && !self.app[A_STORE].is_null() {
             let mut t = [0u8; 192];
@@ -2354,6 +2407,7 @@ pub unsafe extern "C" fn desktop_launch_finished(d: *mut Desktop, status: i32) {
     crate::filemgr::set_status(&mut d.files, msg);
     crate::filemgr::refresh(&mut d.files);
     d.running = None;
+    d.reload_apps(); // an installer may just have added its shortcuts
     d.render_all();
 }
 

@@ -4,6 +4,7 @@
 //! [`LinFs`](crate::fs::LinFs) path before resolution; with no mappings the translation is the
 //! identity, so every existing program behaves exactly as before.
 
+use crate::fs::{DirEnt, LinFs, Stat};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -67,6 +68,49 @@ impl MountNs {
             }
         }
         p
+    }
+}
+
+/// A file system as a namespace sees it: every path is translated on the way in, so symlinks and
+/// program interpreters resolve inside the namespace too.
+pub(crate) struct NsFs<'a> {
+    pub fs: &'a mut dyn LinFs,
+    pub ns: &'a MountNs,
+}
+
+impl LinFs for NsFs<'_> {
+    fn lstat(&mut self, p: &str) -> Result<Stat, i64> {
+        self.fs.lstat(&self.ns.translate(p))
+    }
+    fn read(&mut self, p: &str, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        self.fs.read(&self.ns.translate(p), off, buf)
+    }
+    fn write(&mut self, p: &str, off: u64, data: &[u8]) -> Result<usize, i64> {
+        self.fs.write(&self.ns.translate(p), off, data)
+    }
+    fn create(&mut self, p: &str, mode: u32) -> Result<(), i64> {
+        self.fs.create(&self.ns.translate(p), mode)
+    }
+    fn truncate(&mut self, p: &str, len: u64) -> Result<(), i64> {
+        self.fs.truncate(&self.ns.translate(p), len)
+    }
+    fn mkdir(&mut self, p: &str, mode: u32) -> Result<(), i64> {
+        self.fs.mkdir(&self.ns.translate(p), mode)
+    }
+    fn remove(&mut self, p: &str, dir: bool) -> Result<(), i64> {
+        self.fs.remove(&self.ns.translate(p), dir)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        self.fs.rename(&self.ns.translate(from), &self.ns.translate(to))
+    }
+    fn readlink(&mut self, p: &str) -> Result<String, i64> {
+        self.fs.readlink(&self.ns.translate(p))
+    }
+    fn symlink(&mut self, target: &str, p: &str) -> Result<(), i64> {
+        self.fs.symlink(target, &self.ns.translate(p))
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<DirEnt>, i64> {
+        self.fs.list(&self.ns.translate(p))
     }
 }
 

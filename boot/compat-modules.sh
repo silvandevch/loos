@@ -34,8 +34,19 @@ cc=(clang --target=x86_64-linux-gnu -static -nostdlib -O2 -ffreestanding -fno-st
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 # A shell in the compat root: the Store's Winget/Flathub installer scripts and user scripts need
 # one, and it costs a few hundred KB next to the GUI runtimes.
-items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env" "/usr/bin/mkdir")
+"${cc[@]}" "$root/tools/loos-bind.c" -o "$out/loos-bind"
+items=("$out/lbox=/bin/lbox" "$out/gui=/bin/gui" "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/env" "/usr/bin/mkdir" "/usr/bin/readlink"
+       "$out/loos-bind=/usr/bin/loos-bind")
+# Terminal descriptions for programs run in the Store's terminal (TERM=linux).
+for t in /usr/share/terminfo/l/linux /usr/share/terminfo/x/xterm; do [ -e "$t" ] && items+=("$t"); done
 printf 'LoOS says hello from the initrd\n' > "$work/motd"; items+=("$work/motd=/etc/motd")
+# The libraries the Store's apt installs expect the Linux layer to supply (loos-pkgd BASE_PACKAGES, plus
+# the glibc parts beside libc itself).
+for l in libm.so.6 libmvec.so.1 libdl.so.2 libpthread.so.0 librt.so.1 libutil.so.1 libresolv.so.2 libnss_files.so.2 libnss_dns.so.2 \
+         libgcc_s.so.1 libstdc++.so.6 libz.so.1 libssl.so.3 libcrypto.so.3 libcrypt.so.1 libselinux.so.1 libpcre2-8.so.0 \
+         libacl.so.1 libattr.so.1 libcap.so.2 libcom_err.so.2 libkeyutils.so.1 liblz4.so.1 libzstd.so.1; do
+    [ -e "/usr/lib64/$l" ] && items+=("/usr/lib64/$l")
+done
 if bash "$root/tests/prism/build.sh" "$work/prism" >"$out/prism-build.log" 2>&1; then
     for a in x86_64 arm64; do
         for p in hello objc cf; do items+=("$work/prism/${p}_$a=/bin/mac_${p}_$a"); done

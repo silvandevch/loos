@@ -46,6 +46,8 @@ pub struct SnapInstallReport {
     pub files: usize,
     /// Default app command (path components).
     pub command: Option<Vec<String>>,
+    /// The base snap it runs on.
+    pub base: Option<String>,
 }
 
 /// Parses the `channel-map` response, choosing `stable` for `arch`.
@@ -104,8 +106,9 @@ pub fn install(name: &str, t: &mut dyn Transport, sink: &mut dyn Sink) -> Result
     let version = snap.version().unwrap_or(&info.version).to_string();
     let snap_name = snap.name().unwrap_or(&info.name).to_string();
     let command = snap.default_command();
+    let base = snap.base().map(String::from);
     let files = snap.extract(sink)?;
-    Ok(SnapInstallReport { name: snap_name, version, revision: info.revision, bytes: info.size as usize, files, command })
+    Ok(SnapInstallReport { name: snap_name, version, revision: info.revision, bytes: info.size as usize, files, command, base })
 }
 
 fn hex_lower(d: &[u8]) -> String {

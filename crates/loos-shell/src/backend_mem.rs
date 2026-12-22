@@ -142,6 +142,7 @@ impl MemBackend {
                 fp!(cfg_get), fp!(cfg_set), fp!(fs_set_exec), fp!(audio_get), fp!(audio_set), fp!(power_get),
                 fp!(media_get), fp!(media_cmd), fp!(sound),
                 core::ptr::null_mut(), core::ptr::null_mut(), // drivers query/fix: only the kernel backend has a scan
+                fp!(fs_symlink),
             ],
         }
     }
@@ -807,6 +808,12 @@ unsafe extern "C" fn power_get(u: *mut c_void, out: *mut PowerState) -> bool {
         }
         _ => false,
     }
+}
+/// Links exist only on mounted file systems that have them; the built-in one does not.
+unsafe extern "C" fn fs_symlink(u: *mut c_void, target: *const c_char, path: *const c_char) -> bool {
+    let m = unsafe { m(u) };
+    let p = norm(unsafe { c_bytes(path) });
+    m.route(&p).is_some_and(|(be, inner)| be.fs_symlink(target, inner.as_ptr() as *const c_char))
 }
 unsafe extern "C" fn fs_set_exec(u: *mut c_void, path: *const c_char, on: bool) -> bool {
     let m = unsafe { m(u) };

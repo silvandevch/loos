@@ -94,20 +94,30 @@ pub unsafe extern "C" fn loos_ap_main(cpu: u32) -> ! {
         }
     }
     loop {
-        // Tasks may leave IF cleared (e.g. the slice-timer arm drain ends in
-        // cli); the idle AP must stay interruptible for IPI handlers.
+        // Look at the queue with interrupts off: a wake-up IPI sent after the
+        // check stays pending and ends the `hlt` below instead of being lost.
         #[cfg(target_os = "none")]
-        // SAFETY: enabling interrupts with the shared IDT loaded and only
-        // lock-free stub handlers (timer/ipi/tlb) reachable at this point.
+        // SAFETY: masking interrupts around the queue check.
         unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
+            core::arch::asm!("cli");
         }
         let task = QUEUES[cpu].lock().pop();
         if let Some(t) = task {
+            // Tasks run interruptible (TLB shootdown IPIs).
+            #[cfg(target_os = "none")]
+            // SAFETY: shared IDT loaded, only lock-free stub handlers reachable.
+            unsafe {
+                core::arch::asm!("sti");
+            }
             (t.func)(t.arg);
         } else {
-            // Idle. The queue is lock-protected; `pause` keeps the core cool enough for bring-up.
-            // The next slice replaces this with IPI + hlt once the Linux worker owns the AP.
+            // Idle until `spawn` (or a shootdown) sends an IPI.
+            #[cfg(target_os = "none")]
+            // SAFETY: as above; `sti`'s one-instruction shadow covers the `hlt`.
+            unsafe {
+                core::arch::asm!("sti", "hlt");
+            }
+            #[cfg(not(target_os = "none"))]
             core::hint::spin_loop();
         }
     }

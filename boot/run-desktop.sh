@@ -56,8 +56,12 @@ if [ -e "$out/lofox-present" ]; then
     echo "LoOS: LoFox (Firefox/Gecko, LoOS defaults) is pre-installed — Start menu, or Files > Programs > usr/bin/lofox." >&2
 fi
 echo "LoOS: $mode boot. Super opens Start, F8 at boot opens the startup menu, Ctrl+Alt+G frees the mouse." >&2
+# Installed apps survive restarts on their own disk (made once; delete it to start clean).
+apps=$out/apps.img
+[ -e "$apps" ] || { truncate -s "${LOOS_APPS_DISK:-16G}" "$apps"; printf LOOSAPPS | dd of="$apps" conv=notrunc status=none; }
+apps_args=(-device ich9-ahci,id=ahci0 -drive "file=$apps,format=raw,if=none,id=apps" -device ide-hd,drive=apps,bus=ahci0.0)
 qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem -vga std -display gtk -serial stdio \
-    -drive "file=$img,format=raw,if=ide" "${web_args[@]}" "${audio_args[@]}" "${fw[@]}"
+    -drive "file=$img,format=raw,if=ide" "${web_args[@]}" "${apps_args[@]}" "${audio_args[@]}" "${fw[@]}"
 rc=$?
 cleanup
 exit $rc

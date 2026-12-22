@@ -24,6 +24,7 @@ const RIRBLBASE: usize = 0x50;
 const RIRBWP: usize = 0x58;
 const RINTCNT: usize = 0x5a;
 const RIRBCTL: usize = 0x5c;
+const RIRBSTS: usize = 0x5d;
 const RIRBSIZE: usize = 0x5e;
 // stream descriptor registers (relative)
 const SD_CTL: usize = 0x00;
@@ -213,7 +214,8 @@ impl Mixer {
 }
 
 fn spin(mut f: impl FnMut() -> bool) -> Result<(), DriverError> {
-    for _ in 0..20_000_000u32 {
+    // Bounded by register reads; each is a VM exit (~10 us) under virtualisation, so keep a dead device to seconds.
+    for _ in 0..1_000_000u32 {
         if f() {
             return Ok(());
         }
@@ -292,7 +294,9 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
         m.write16(RIRBWP, 0x8000);
         m.write16(RINTCNT, 1);
         m.write8(CORBCTL, 2);
-        m.write8(RIRBCTL, 2);
+        // DMA run + response status. No interrupt reaches the CPU (INTCTL stays 0), but the status bit must latch:
+        // after RINTCNT responses QEMU fetches no more verbs until that bit is acknowledged.
+        m.write8(RIRBCTL, 3);
         self.corb_wp = 0;
         self.rirb_rp = 0;
         Ok(())
@@ -309,6 +313,7 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
         let m = &mut self.m;
         spin(|| m.read16(RIRBWP) & 0xff == want)?;
         self.rirb_rp = want;
+        self.m.write8(RIRBSTS, 5); // acknowledge (write 1 to clear): lets the next verb run
         let mut r = [0u8; 4];
         self.dma.read(RIRB + want as usize * 8, &mut r);
         Ok(u32::from_le_bytes(r))

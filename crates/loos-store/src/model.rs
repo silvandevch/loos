@@ -9,9 +9,6 @@ use alloc::vec::Vec;
 pub const QUERY_MAX: usize = 64;
 /// Maximum filtered results (the catalog itself is capped by the 64-bit install mask).
 pub const MAX_RESULTS: usize = 96;
-/// How long an install takes, in milliseconds.
-pub const INSTALL_MS: i32 = 1500;
-
 /// The three views in the left rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -84,10 +81,6 @@ pub struct Store {
     pub selected: usize,
     /// Card-grid scroll offset in pixels.
     pub scroll: i32,
-    /// Catalog index being installed.
-    pub installing: Option<usize>,
-    /// Install progress, 0-100.
-    pub progress: i32,
     /// One bit per catalog index: 1 = in the local library.
     pub installed: u64,
 }
@@ -111,8 +104,6 @@ impl Store {
             nresults: 0,
             selected: 0,
             scroll: 0,
-            installing: None,
-            progress: 0,
             installed: 0,
         };
         s.install_preinstalled();
@@ -288,125 +279,13 @@ impl Store {
         self.nresults
     }
 
-    /// Starts installing the selected app. Returns false when there is nothing to install.
-    pub fn begin_install(&mut self) -> bool {
-        let Some(&idx) = self.results.get(self.selected) else { return false };
-        if self.is_installed(idx) || self.installing.is_some() {
-            return false;
+    /// Records whether catalog index `idx` is on this machine; built-ins always are.
+    pub fn set_installed(&mut self, idx: usize, on: bool) {
+        if idx < 64 && !self.is_preinstalled(idx) {
+            self.installed = if on { self.installed | 1u64 << idx } else { self.installed & !(1u64 << idx) };
+            self.refresh();
         }
-        self.installing = Some(idx);
-        self.progress = 0;
-        true
     }
-
-    /// Advances an install by `dt_ms`; returns the finished catalog index once complete.
-    pub fn tick(&mut self, dt_ms: i32) -> Option<usize> {
-        let idx = self.installing?;
-        self.progress = (self.progress + (dt_ms.max(0) * 100 / INSTALL_MS).max(1)).min(100);
-        if self.progress >= 100 {
-            self.finish_install(idx);
-            return Some(idx);
-        }
-        None
-    }
-
-    /// Completes an install immediately (tests and a skipped animation).
-    pub fn finish_install(&mut self, idx: usize) {
-        if idx < 64 {
-            self.installed |= 1u64 << idx;
-        }
-        self.installing = None;
-        self.progress = 0;
-    }
-
-    /// Removes the selected app from the local library. Built-ins stay.
-    pub fn remove_selected(&mut self) -> bool {
-        let Some(&idx) = self.results.get(self.selected) else { return false };
-        if self.is_preinstalled(idx) || !self.is_installed(idx) {
-            return false;
-        }
-        self.installed &= !(1u64 << idx);
-        self.refresh();
-        true
-    }
-
-    /// Removes a catalog index from the local library.
-    pub fn remove(&mut self, idx: usize) -> bool {
-        if self.is_preinstalled(idx) || !self.is_installed(idx) {
-            return false;
-        }
-        self.installed &= !(1u64 << idx);
-        self.refresh();
-        true
-    }
-
-    /// Serializes the library as one id per line.
-    pub fn encode(&self, out: &mut [u8]) -> usize {
-        let head = b"# LoOS Store library. Local app ids, one per line.\n";
-        let mut n = head.len().min(out.len());
-        if n == out.len() {
-            return n;
-        }
-        out[..n].copy_from_slice(&head[..n]);
-        for (i, a) in CATALOG.iter().enumerate() {
-            if !self.is_installed(i) {
-                continue;
-            }
-            if n + a.id.len() + 1 >= out.len() {
-                break;
-            }
-            out[n..n + a.id.len()].copy_from_slice(a.id.as_bytes());
-            n += a.id.len();
-            out[n] = b'\n';
-            n += 1;
-        }
-        n
-    }
-
-    /// Loads a library written by [`Store::encode`]. Unknown ids are ignored.
-    pub fn load(&mut self, text: &[u8]) {
-        for line in text.split(|&b| b == b'\n') {
-            let line = trim(line);
-            if line.is_empty() || line[0] == b'#' {
-                continue;
-            }
-            if let Ok(id) = core::str::from_utf8(line) {
-                if let Some(pos) = CATALOG.iter().position(|a| a.id == id) {
-                    if pos < 64 {
-                        self.installed |= 1u64 << pos;
-                    }
-                }
-            }
-        }
-        self.install_preinstalled();
-        self.refresh();
-    }
-
-    /// True when the selected app can be opened by the shell.
-    pub fn selected_launch_target(&self) -> Option<&'static str> {
-        self.selected_app().and_then(|a| a.launch)
-    }
-}
-
-fn source_rank(s: Source) -> u8 {
-    match s {
-        Source::Loos => 0,
-        Source::Windows => 1,
-        Source::Linux => 2,
-        Source::MacOs => 3,
-    }
-}
-
-fn trim(s: &[u8]) -> &[u8] {
-    let mut a = 0;
-    let mut b = s.len();
-    while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\r') {
-        a += 1;
-    }
-    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
-        b -= 1;
-    }
-    &s[a..b]
 }
 
 fn ascii_lower(c: u8) -> u8 {
@@ -427,7 +306,16 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w.iter().zip(needle).all(|(&a, &b)| ascii_lower(a) == ascii_lower(b)))
 }
 
-fn matches(a: &CatalogApp, query: &[u8]) -> bool {
+fn source_rank(s: Source) -> u8 {
+    match s {
+        Source::Loos => 0,
+        Source::Windows => 1,
+        Source::Linux => 2,
+        Source::MacOs => 3,
+    }
+}
+
+pub fn matches(a: &CatalogApp, query: &[u8]) -> bool {
     let fields = [
         a.name.as_bytes(),
         a.publisher.as_bytes(),
@@ -467,12 +355,12 @@ mod tests {
     #[test]
     fn filters_narrow_the_shelf() {
         let mut s = Store::new();
-        s.set_source(Some(Source::MacOs));
+        s.set_source(Some(Source::Windows));
         assert!(s.visible_count() >= 5);
-        assert!(s.results().all(|a| a.source == Source::MacOs));
+        assert!(s.results().all(|a| a.source == Source::Windows));
 
         s.set_category(Some(Category::Media));
-        assert!(s.results().all(|a| a.source == Source::MacOs && a.category == Category::Media));
+        assert!(s.results().all(|a| a.source == Source::Windows && a.category == Category::Media));
 
         s.set_source(None);
         s.set_category(None);
@@ -480,7 +368,7 @@ mod tests {
         assert_eq!(s.visible_count(), 1);
         assert_eq!(s.results().next().unwrap().name, "Blender");
 
-        s.set_query(b"prism");
+        s.set_query(b"wine");
         assert!(s.visible_count() >= 5, "runtime is searchable");
         s.set_query(b"nonsense zzz");
         assert_eq!(s.visible_count(), 0);
@@ -488,42 +376,13 @@ mod tests {
     }
 
     #[test]
-    fn install_is_transactional_and_persistent() {
-        let mut s = Store::new();
-        s.set_query(b"firefox");
-        // Firefox appears from Windows and Linux; pick the first result whatever its source.
-        assert!(s.visible_count() >= 2);
-        let idx = s.result_index(s.selected).unwrap();
-        assert!(!s.is_installed(idx));
-        assert!(s.begin_install());
-        assert!(!s.begin_install(), "one install at a time");
-        let mut done = None;
-        for _ in 0..40 {
-            done = s.tick(100);
-            if done.is_some() {
-                break;
-            }
-        }
-        assert_eq!(done, Some(idx));
-        assert!(s.is_installed(idx));
-
-        let mut buf = [0u8; 2048];
-        let n = s.encode(&mut buf);
-        let text = &buf[..n];
-        let mut t = Store::new();
-        assert!(!t.is_installed(idx));
-        t.load(text);
-        assert!(t.is_installed(idx));
-        assert!(t.is_installed(0), "built-ins always survive a load");
-    }
-
-    #[test]
     fn builtins_cannot_be_removed() {
         let mut s = Store::new();
         s.set_source(Some(Source::Loos));
         assert!(s.selected_app().is_some());
-        assert!(!s.remove_selected());
-        assert!(s.is_installed(s.result_index(0).unwrap()));
+        let idx = s.result_index(0).unwrap();
+        s.set_installed(idx, false);
+        assert!(s.is_installed(idx));
     }
 
     #[test]

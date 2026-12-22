@@ -85,6 +85,17 @@ int blk_count(void);
 struct blkdev *blk_get(int i);
 struct blkdev *blk_add(void);                                              /* for drivers */
 int ahci_probe(void);
+
+/* persist.c: installed apps on their own partition (or a whole disk that starts with the magic). Two slots,
+ * written alternately, so a torn write leaves the previous snapshot. */
+extern const uint8_t PERSIST_GPT_TYPE[16];
+#define PERSIST_MBR_TYPE 0xda
+int persist_format(struct blkdev *d, uint64_t first, uint64_t sectors);
+uint64_t persist_size(void);                   /* bytes in the newest snapshot; 0 none */
+int persist_load(uint8_t *out, uint64_t len);  /* 0 / -1 */
+int persist_begin(uint64_t len);               /* 0 go, -1 no apps partition, -2 too small */
+int persist_push(const uint8_t *data, uint64_t len);
+int persist_commit(void);
 int nvme_probe(void);
 
 /* ata.c: legacy IDE (PIO) disks */
@@ -125,6 +136,7 @@ struct kin { int type; uint32_t key, ch, mods; int down; int dx, dy; uint32_t bu
 void ps2_init(void);
 int ps2_poll(struct kin *out);                /* one event; 0 when the controller is idle */
 int ps2_has_mouse(void);
+uint32_t ps2_last_input_ms(void);          /* time_ms() of the last byte read from the controller */
 struct kraw { int type; uint32_t key; int down; int dx, dy; uint32_t buttons; };
 int ps2_poll_raw(struct kraw *out);           /* Linux layer: evdev keycodes, raw mouse packets */
 
@@ -201,6 +213,7 @@ uint64_t vm_virt_to_phys(const struct loos_bootinfo *bi, const void *p);
 
 /* user.c + usermode.S + crates/kffi/src/lin.rs: ring 3 and the Linux subsystem */
 void user_init(void);
+void cpu_idle_us(uint32_t us);             /* sleep the boot CPU until the APIC timer or an interrupt */
 void user_init_ap(uint32_t cpu);
 int user_timer_ok(void);
 int user_timer_ok_cpu(uint32_t cpu);

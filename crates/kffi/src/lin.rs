@@ -542,6 +542,7 @@ struct Lin {
     ap_last: Pid,
     /// Set when a thread on an AP ended the main process.
     main_status: Option<i32>,
+    term: Option<crate::term::Term>,
     /// AP workers are running for this session.
     ap_enabled: bool,
     /// Diagnostics: AP frames handed out and traps serviced.
@@ -565,6 +566,10 @@ impl Lin {
         }
         if !out.is_empty() {
             console_log(&out);
+            if let Some(t) = self.term.as_mut() {
+                t.write(&out);
+                self.dirty = true;
+            }
         }
     }
 
@@ -1005,6 +1010,11 @@ impl Lin {
         }
     }
 
+    /// The terminal has the screen until the program opens a window of its own.
+    fn term_shown(&self) -> bool {
+        self.term.is_some() && self.wayland_windows.is_empty()
+    }
+
     fn key(&mut self, code: u32, down: bool) {
         if code == 88 {
             if down {
@@ -1027,6 +1037,17 @@ impl Lin {
         }
         if code == 58 && down {
             self.caps = !self.caps;
+        }
+        if self.term_shown() {
+            if down {
+                let mut bytes = Vec::new();
+                crate::term::key_bytes(code, self.mods & 1 != 0, self.mods & 4 != 0, self.caps, &mut bytes);
+                if !bytes.is_empty() {
+                    self.sys.tty_input(&bytes);
+                    self.flush_console(); // the echo
+                }
+            }
+            return;
         }
         if let Some(d) = self.shell() {
             d.key_evdev(code, down);
@@ -1231,6 +1252,20 @@ impl Lin {
         if self.back.is_null() || self.shell.is_null() || (!force && now.saturating_sub(self.last_present_us) < 16_000) {
             return;
         }
+        if self.term_shown() {
+            if self.dirty {
+                // SAFETY: the kernel owns a writable `w * h` backbuffer for the whole run.
+                let frame = unsafe { core::slice::from_raw_parts_mut(self.back, (self.screen.0 * self.screen.1) as usize) };
+                if let Some(t) = self.term.as_ref() {
+                    t.draw(frame, self.screen.0, self.screen.1);
+                }
+                // SAFETY: plain kernel call; gui_vid was set before the session.
+                unsafe { gui_present() };
+                self.dirty = false;
+                self.last_present_us = now;
+            }
+            return;
+        }
         if now.saturating_sub(self.clock_us) >= 1_000_000 {
             self.clock_us = now;
             // SAFETY: plain C accessor (CMOS clock as Unix seconds).
@@ -1365,7 +1400,7 @@ impl Lin {
                 if self.ap_enabled && self.ap_tids.iter().any(Option::is_some) {
                     continue; // APs are running user threads; keep servicing their traps
                 }
-                if (self.sys.net_attached() && self.sys.io_waiters()) || (self.input && !self.wayland_windows.is_empty()) {
+                if (self.sys.net_attached() && self.sys.io_waiters()) || (self.input && (self.term.is_some() || !self.wayland_windows.is_empty())) {
                     continue; // waiting for the network or the user: keep polling in real time
                 }
                 match self.sys.next_deadline() {
@@ -1690,6 +1725,7 @@ pub(crate) fn rootfs(tar: &'static [u8]) -> MemFs {
             fs.add_dir(d);
         }
     }
+    fs.mark_base();
     say("lin: rootfs ");
     dec(files as u64);
     say(" entries\n");
@@ -1806,7 +1842,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
         let wa = d.comp.work_area;
         lin_set_work_area(&mut sys, wa.w, wa.h);
     }
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, term: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
     // The Task Manager (running on this same BSP through the desktop) reads live counters from here.
     crate::sys::publish_sys(&mut lin.sys as *mut _);
     if lin.input {
@@ -1825,7 +1861,29 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
             }
         }
     }
+    // A terminal program from the desktop: show what it prints, and hold it after it exits.
+    let console = env.iter().any(|e| e == "LOOS_CONSOLE=1") && lin.input && !lin.shell.is_null();
+    if console {
+        let term = crate::term::Term::new(screen_w, screen_h);
+        lin.sys.tty_size = term.size();
+        lin.sys.stdin_eof = false;
+        lin.term = Some(term);
+        lin.show_console = false;
+    }
     let st = lin.run(pid);
+    if lin.term_shown() {
+        if let Some(t) = lin.term.as_mut() {
+            t.write(b"\n[finished - press Enter to return to the desktop]");
+        }
+        lin.dirty = true;
+        lin.show_inner(true);
+        let mut ev = KRaw::default();
+        // SAFETY: monotonic clock and polled port I/O into a local struct.
+        let until = unsafe { time_us() } + 120_000_000;
+        while unsafe { time_us() } < until && !(unsafe { ps2_poll_raw(&mut ev) } != 0 && ev.ty != 2 && ev.down != 0 && ev.key == 28) {
+            core::hint::spin_loop();
+        }
+    }
     // The program is gone: so are its windows.
     let wins: Vec<i32> = lin.wayland_windows.values().map(|(w, _)| *w).collect();
     if let Some(d) = lin.shell() {

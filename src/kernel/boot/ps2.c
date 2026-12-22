@@ -25,6 +25,7 @@ static int mouse_cmd(uint8_t b)
 static int have_mouse;
 static uint8_t pkt[3]; static int pkt_n;
 static int ext;                                              /* saw 0xE0 */
+static uint32_t last_input_ms;
 
 void ps2_init(void)
 {
@@ -74,6 +75,7 @@ int ps2_poll(struct kin *out)
     static int shift, ctrl, alt, super;
     for (int guard = 0; guard < 64 && (inb(PS2_CMD) & 1); guard++) {
         uint8_t st = inb(PS2_CMD), b = inb(PS2_DATA);
+        last_input_ms = time_ms();
         if (st & 0x20) {                                     /* mouse byte */
             if (pkt_n == 0 && !(b & 8)) continue;            /* out of sync */
             pkt[pkt_n++] = b;
@@ -135,6 +137,7 @@ int ps2_poll(struct kin *out)
 }
 
 int ps2_has_mouse(void) { return have_mouse; }
+uint32_t ps2_last_input_ms(void) { return last_input_ms; }
 
 /* Raw events for the Linux layer: keys as Linux evdev codes (set 1 make codes, E0 keys mapped), modifiers
  * included; mouse packets as relative motion plus the left/right/middle button bits. */
