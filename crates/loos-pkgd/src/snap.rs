@@ -52,6 +52,18 @@ impl Snap {
         line_value(&self.meta, "version")
     }
 
+    /// The base snap whose libraries this one is built against (`None`: it needs none).
+    pub fn base(&self) -> Option<&str> {
+        if matches!(line_value(&self.meta, "type"), Some("base" | "os")) {
+            return None;
+        }
+        match line_value(&self.meta, "base") {
+            Some("bare") => None,
+            Some(b) => Some(b),
+            None => Some("core"),
+        }
+    }
+
     /// Apps declared in `snap.yaml` (name + command path).
     pub fn apps(&self) -> Vec<SnapApp> {
         let mut out = Vec::new();

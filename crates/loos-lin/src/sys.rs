@@ -566,6 +566,12 @@ pub struct LinSystem<F: LinFs> {
     /// When set, reads from the console return EOF instead of blocking (batch runs).
     pub stdin_eof: bool,
     console_in: VecDeque<u8>,
+    /// The console's `termios`, the line being typed in canonical mode, a pending Ctrl-D, and the
+    /// window size (rows, columns) the terminal on screen has.
+    termios: [u8; 36],
+    tty_line: Vec<u8>,
+    tty_eof: bool,
+    pub tty_size: (u16, u16),
     bridge: Option<Box<dyn Bridge>>,
     rng: u64,
     wakeq: Vec<Pid>,
@@ -666,6 +672,10 @@ impl<F: LinFs> LinSystem<F> {
             poll_sweep_ns: 0,
             stdin_eof: false,
             console_in: VecDeque::new(),
+            termios: cooked_termios(),
+            tty_line: Vec::new(),
+            tty_eof: false,
+            tty_size: (24, 80),
             bridge: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             wakeq: Vec::new(),
@@ -1184,6 +1194,59 @@ impl<F: LinFs> LinSystem<F> {
         let w: Vec<Pid> = self.threads.values().filter(|t| matches!(t.state, TState::Blocked { wait: Wait::Stdin, .. })).map(|t| t.tid).collect();
         self.wakeq.extend(w);
         self.drain();
+    }
+    /// Bytes typed at the console: the line discipline (echo, line editing, Ctrl-C, Ctrl-D) as the
+    /// program's `termios` asks for it.
+    pub fn tty_input(&mut self, data: &[u8]) {
+        let flag = |t: &[u8; 36], at: usize| u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]);
+        let (iflag, lflag) = (flag(&self.termios, 0), flag(&self.termios, 12));
+        let (icrnl, isig, icanon, echo) = (iflag & 0x100 != 0, lflag & 1 != 0, lflag & 2 != 0, lflag & 8 != 0);
+        let mut ready = Vec::new();
+        for &b in data {
+            let b = if b == b'\r' && icrnl { b'\n' } else { b };
+            if isig && b == 3 {
+                self.tty_line.clear();
+                if echo {
+                    self.console_out.extend_from_slice(b"^C\n");
+                }
+                let pids: Vec<Pid> = self.procs.keys().copied().collect();
+                for pid in pids {
+                    self.send_signal(pid, None, 2);
+                }
+                continue;
+            }
+            if !icanon {
+                ready.push(b);
+                if echo {
+                    self.console_out.push(b);
+                }
+                continue;
+            }
+            match b {
+                0x7f | 0x08 => {
+                    if self.tty_line.pop().is_some() && echo {
+                        self.console_out.extend_from_slice(b"\x08 \x08");
+                    }
+                }
+                4 => {
+                    // Ctrl-D: hand over what is typed; on an empty line that reads as end of file.
+                    self.tty_eof = self.tty_line.is_empty();
+                    ready.append(&mut self.tty_line);
+                }
+                _ => {
+                    self.tty_line.push(b);
+                    if echo {
+                        self.console_out.push(b);
+                    }
+                    if b == b'\n' {
+                        ready.append(&mut self.tty_line);
+                    }
+                }
+            }
+        }
+        if !ready.is_empty() || self.tty_eof {
+            self.console_feed(&ready);
+        }
     }
     /// Take and clear console output.
     pub fn console_take(&mut self) -> Vec<u8> {
@@ -1911,15 +1974,15 @@ impl<F: LinFs> LinSystem<F> {
             }
         };
         let normalized = normalize(&base, path);
-        let mapped = {
-            let ns = p.mnt_ns.borrow();
-            if ns.is_empty() { None } else { Some(ns.translate(&normalized)) }
-        };
-        if let Some(mapped) = mapped {
+        let ns = p.mnt_ns.borrow().clone();
+        if !ns.is_empty() {
+            let mapped = ns.translate(&normalized);
             if mapped.starts_with("/proc/") || mapped == "/proc" || mapped.starts_with("/dev/") || mapped.starts_with("/sys/") {
                 return Ok(mapped);
             }
-            return resolve(&mut self.fs, "/", &mapped, follow);
+            // Links inside a bound tree point inside the namespace, so resolve there and translate last.
+            let seen = resolve(&mut crate::mountns::NsFs { fs: &mut self.fs, ns: &ns }, "/", &normalized, follow)?;
+            return Ok(ns.translate(&seen));
         }
         if path.starts_with("/proc/self/") || path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") {
             return Ok(normalized);
@@ -2333,7 +2396,7 @@ impl<F: LinFs> LinSystem<F> {
                 FKind::Tty => {
                     drop(fb);
                     if self.console_in.is_empty() {
-                        if self.stdin_eof {
+                        if core::mem::take(&mut self.tty_eof) || self.stdin_eof {
                             return Ok(Sys::Ret(0));
                         }
                         if flags & 0o4000 != 0 {
@@ -3285,17 +3348,25 @@ impl<F: LinFs> LinSystem<F> {
                 match a[1] {
                     0x5401 if tty => {
                         // TCGETS: sane cooked defaults
-                        let mut t = [0u8; 36];
-                        t[0..4].copy_from_slice(&0x500u32.to_le_bytes());
-                        t[4..8].copy_from_slice(&5u32.to_le_bytes());
-                        t[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
-                        t[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes());
-                        p.mem.write(a[2], &t)?;
+                        p.mem.write(a[2], &self.termios)?;
                         ok(0)
                     }
-                    0x5402..=0x5404 if tty => ok(0),
+                    0x5402..=0x5404 if tty => {
+                        // TCSETS, TCSETSW, TCSETSF
+                        let mut t = [0u8; 36];
+                        p.mem.read(a[2], &mut t)?;
+                        self.termios = t;
+                        // Leaving canonical mode releases a half-typed line.
+                        if t[12] & 2 == 0 {
+                            let line = core::mem::take(&mut self.tty_line);
+                            self.console_in.extend(line);
+                        }
+                        ok(0)
+                    }
                     0x5413 if tty => {
-                        p.mem.write(a[2], &[24, 0, 80, 0, 0, 0, 0, 0])?;
+                        let (r, c) = self.tty_size;
+                        let (r, c) = (r.to_le_bytes(), c.to_le_bytes());
+                        p.mem.write(a[2], &[r[0], r[1], c[0], c[1], 0, 0, 0, 0])?;
                         ok(0)
                     }
                     0x541B => {
@@ -5016,7 +5087,8 @@ impl<F: LinFs> LinSystem<F> {
             if source.is_empty() {
                 return err(EINVAL);
             }
-            let src = self.path_for(p, AT_FDCWD, &source, false)?;
+            // mount(2) follows a symlink named as the source.
+            let src = self.path_for(p, AT_FDCWD, &source, true)?;
             let st = self.fs.lstat(&src)?;
             if flags & MS_REC == 0 && st.kind == Kind::Symlink {
                 return err(EINVAL);
@@ -5347,7 +5419,9 @@ impl<F: LinFs> LinSystem<F> {
         }
         let mut mem = UserMem::new();
         let seed = self.rand_u64();
-        let l = loader::load(&mut self.fs, &mut mem, &abs, &argv, &envp, seed)?;
+        // The program's interpreter is looked up where the program sees it.
+        let ns = p.mnt_ns.borrow().clone();
+        let l = loader::load(&mut crate::mountns::NsFs { fs: &mut self.fs, ns: &ns }, &mut mem, &abs, &argv, &envp, seed)?;
         let regs = Regs { rip: l.entry, rsp: l.sp, rflags: 0x202, ..Regs::default() };
         self.exec_commit(p, tid, mem, regs, l.exe, l.argv)?;
         Ok(Sys::Exec)
@@ -5424,3 +5498,15 @@ fn rlimit(res: u32) -> (u64, u64) {
 
 include!("syscalls_generated.rs");
 
+
+/// The terminal settings a shell starts with.
+fn cooked_termios() -> [u8; 36] {
+    let mut t = [0u8; 36];
+    t[0..4].copy_from_slice(&0x500u32.to_le_bytes()); // ICRNL | IXON
+    t[4..8].copy_from_slice(&5u32.to_le_bytes()); // OPOST | ONLCR
+    t[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
+    t[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // ISIG | ICANON | ECHO..
+    // c_cc: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN
+    t[17..24].copy_from_slice(&[3, 28, 127, 21, 4, 0, 1]);
+    t
+}

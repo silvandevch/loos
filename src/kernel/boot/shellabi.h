@@ -90,6 +90,7 @@ void desktop_run_target(shell_desktop *d, const char *target);        /* a Start
 int64_t desktop_take_launch(shell_desktop *d, char *out, size_t cap);   /* command, one entry per line; 0 = none */
 void desktop_launch_finished(shell_desktop *d, int status);
 void desktop_open_path(shell_desktop *d, const char *path);            /* as a double-click in Files */
+void loos_compat_save(void);                     /* installed apps to their partition, when changed */
 const shell_backend *loos_compat_init(const uint8_t *initrd, size_t len); /* null without a runtime */
 int  loos_compat_run(const char *cmd, uint32_t *back, int32_t w, int32_t h); /* full screen until it exits; wait status */
 #endif

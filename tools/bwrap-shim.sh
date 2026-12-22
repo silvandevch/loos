@@ -171,6 +171,23 @@ for k in "${!envs[@]}"; do
     export "$k=${envs[$k]}"
 done
 
+# A real runtime brings its own C library, which only works with its own loader: bind the runtime over
+# /usr and the app at /app for this process (loos-bind), where the app expects them.
+ld=ld-linux-x86-64.so.2
+if command -v loos-bind >/dev/null 2>&1 && [ -n "$rt" ] && { [ -e "$rt/lib/x86_64-linux-gnu/$ld" ] || [ -e "$rt/lib64/$ld" ]; }; then
+    bind=("$rt:/usr")
+    for d in bin lib lib64; do [ -d "$rt/$d" ] && bind+=("$rt/$d:/$d"); done
+    [ -n "$app" ] && bind+=("$app:/app")
+    exe=${cmd[0]:?bwrap-shim: empty command}
+    if [[ $exe != /* ]]; then
+        if [ -x "$app/bin/$exe" ]; then exe=/app/bin/$exe; else exe=/usr/bin/$exe; fi
+    fi
+    [ -n "${envs[PATH]+x}" ] || export PATH=/app/bin:/usr/bin
+    export LD_LIBRARY_PATH="/app/lib${envs[LD_LIBRARY_PATH]:+:${envs[LD_LIBRARY_PATH]}}"
+    cd "${chdir:-/}" 2>/dev/null || cd /
+    exec loos-bind "${bind[@]}" -- "$exe" "${cmd[@]:1}"
+fi
+
 if [ -n "${envs[PATH]+x}" ]; then
     export PATH="$(rewrite_path "${envs[PATH]}")"
 elif [ -n "$app" ]; then

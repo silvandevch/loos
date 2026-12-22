@@ -90,6 +90,8 @@ impl RemoteApp {
 }
 
 const SNAP_SEARCH: &str = "https://api.snapcraft.io/v2/snaps/find?q=";
+const SNAP_FEATURED: &str = "https://api.snapcraft.io/v2/snaps/find?category=featured";
+const FLATHUB_POPULAR: &str = "https://flathub.org/api/v2/collection/popular?page=1&per_page=";
 const SNAP_FIELDS: &str = "&fields=title,summary,publisher,version,media,categories,description";
 const SNAP_HEADERS: [(&str, &str); 2] = [("Snap-Device-Series", "16"), ("Accept", "application/json")];
 const FLATHUB_IDS: &str = "https://flathub.org/api/v2/appstream";
@@ -116,6 +118,40 @@ pub fn snap_search(t: &mut dyn Transport, query: &str, limit: usize) -> Result<V
     let data = t.get_headers(&url, 8 << 20, &SNAP_HEADERS)?;
     let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
     Ok(parse_snap(text, limit))
+}
+
+/// The Snap Store's own featured list.
+pub fn snap_featured(t: &mut dyn Transport, limit: usize) -> Result<Vec<RemoteApp>, Error> {
+    let url = format!("{SNAP_FEATURED}{SNAP_FIELDS}");
+    let data = t.get_headers(&url, 8 << 20, &SNAP_HEADERS)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    Ok(parse_snap(text, limit))
+}
+
+/// Flathub's most installed apps.
+pub fn flathub_popular(t: &mut dyn Transport, limit: usize) -> Result<Vec<RemoteApp>, Error> {
+    let url = format!("{FLATHUB_POPULAR}{limit}");
+    let data = t.get(&url, 4 << 20)?;
+    let text = core::str::from_utf8(&data).map_err(|_| Error::Parse)?;
+    let v = json::parse(text).ok_or(Error::Parse)?;
+    let hits = v.get("hits").and_then(Value::as_arr).ok_or(Error::Parse)?;
+    Ok(hits
+        .iter()
+        .filter_map(|h| {
+            let field = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let id = field("app_id");
+            if id.is_empty() {
+                return None;
+            }
+            let mut app = RemoteApp::new(Origin::Flathub, &id);
+            app.name = field("name");
+            app.summary = field("summary");
+            app.description = field("description");
+            app.publisher = field("developer_name");
+            Some(app)
+        })
+        .take(limit)
+        .collect())
 }
 
 /// Parse a Snap Store `find` response.

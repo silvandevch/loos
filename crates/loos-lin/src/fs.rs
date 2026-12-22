@@ -212,6 +212,8 @@ struct Ent {
     node: Node,
     mode: u32,
     ino: u64,
+    /// Differs from the boot image, so a snapshot has to carry it.
+    changed: bool,
     /// Modification time (Unix seconds): from the archive, then whenever the entry changes. Programs key
     /// caches on it (Wine's font cache): a constant time made every process rebuild them.
     mtime: i64,
@@ -225,6 +227,7 @@ pub struct MemFs {
     ents: BTreeMap<String, Ent>,
     next_ino: u64,
     now: i64,
+    generation: u64,
 }
 
 impl Default for MemFs {
@@ -237,8 +240,8 @@ impl MemFs {
     /// New fs containing `/`.
     pub fn new() -> Self {
         let mut ents = BTreeMap::new();
-        ents.insert("/".to_string(), Ent { node: Node::Dir, mode: 0o755, ino: 1, mtime: EPOCH_DEFAULT });
-        Self { ents, next_ino: 2, now: EPOCH_DEFAULT }
+        ents.insert("/".to_string(), Ent { node: Node::Dir, mode: 0o755, ino: 1, changed: false, mtime: EPOCH_DEFAULT });
+        Self { ents, next_ino: 2, now: EPOCH_DEFAULT, generation: 0 }
     }
     fn parent(p: &str) -> String {
         match p.rfind('/') {
@@ -262,7 +265,76 @@ impl MemFs {
         let ino = self.next_ino;
         self.next_ino += 1;
         let mtime = self.now;
-        self.ents.insert(p.to_string(), Ent { node, mode, ino, mtime });
+        self.ents.insert(p.to_string(), Ent { node, mode, ino, changed: true, mtime });
+        self.touch(p);
+    }
+    fn touch(&mut self, p: &str) {
+        if !volatile(p) {
+            self.generation += 1;
+        }
+    }
+    /// Takes the current contents as the boot image: snapshots carry only what changes from here on.
+    pub fn mark_base(&mut self) {
+        self.ents.values_mut().for_each(|e| e.changed = false);
+    }
+    /// Counts changes worth saving (scratch directories do not count).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn changed(&self) -> impl Iterator<Item = (&String, &Ent)> {
+        self.ents.iter().filter(|(p, e)| e.changed && !volatile(p))
+    }
+    /// Length of what [`Self::export`] writes.
+    pub fn export_len(&self) -> u64 {
+        self.changed().map(|(p, e)| (REC_HEAD + p.len() + e.node.data().len()) as u64).sum()
+    }
+    /// Writes every changed entry as a record stream; stops and returns false when `out` does.
+    pub fn export(&self, out: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        self.changed().all(|(p, e)| {
+            let data = e.node.data();
+            let kind = match e.node {
+                Node::File(_) => 1u8,
+                Node::Dir => 2,
+                Node::Link(_) => 3,
+            };
+            let mut h = [0u8; REC_HEAD];
+            h[0] = kind;
+            h[1..5].copy_from_slice(&e.mode.to_le_bytes());
+            h[5..13].copy_from_slice(&e.mtime.to_le_bytes());
+            h[13..17].copy_from_slice(&(p.len() as u32).to_le_bytes());
+            h[17..25].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            out(&h) && out(p.as_bytes()) && out(data)
+        })
+    }
+    /// Applies an [`Self::export`] stream over the current contents, borrowing file data from it.
+    /// Returns the number of entries, or `None` at the first malformed record.
+    pub fn import(&mut self, mut data: &'static [u8]) -> Option<usize> {
+        let mut n = 0;
+        while !data.is_empty() {
+            let h = data.get(..REC_HEAD)?;
+            let mode = u32::from_le_bytes(h[1..5].try_into().ok()?);
+            let mtime = i64::from_le_bytes(h[5..13].try_into().ok()?);
+            let plen = u32::from_le_bytes(h[13..17].try_into().ok()?) as usize;
+            let dlen = usize::try_from(u64::from_le_bytes(h[17..25].try_into().ok()?)).ok()?;
+            let path = core::str::from_utf8(data.get(REC_HEAD..REC_HEAD.checked_add(plen)?)?).ok()?;
+            let body = data.get(REC_HEAD + plen..(REC_HEAD + plen).checked_add(dlen)?)?;
+            let node = match h[0] {
+                1 => Node::File(Cow::Borrowed(body)),
+                2 => Node::Dir,
+                3 => Node::Link(String::from_utf8(body.to_vec()).ok()?),
+                _ => return None,
+            };
+            if !path.starts_with('/') {
+                return None;
+            }
+            self.add(path, node, mode);
+            if let Some(e) = self.ents.get_mut(path) {
+                e.mtime = mtime;
+            }
+            data = &data[REC_HEAD + plen + dlen..];
+            n += 1;
+        }
+        Some(n)
     }
     /// Add (or replace) a file, creating parent directories.
     pub fn add_file(&mut self, path: &str, data: &[u8], mode: u32) {
@@ -355,6 +427,24 @@ impl MemFs {
     }
 }
 
+/// Kind, mode, mtime, path length, data length.
+const REC_HEAD: usize = 25;
+
+/// Trees that only make sense while the machine is up.
+fn volatile(p: &str) -> bool {
+    ["/tmp", "/run", "/proc", "/dev", "/var/tmp", "/var/cache"].iter().any(|d| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+}
+
+impl Node {
+    fn data(&self) -> &[u8] {
+        match self {
+            Node::File(d) => d,
+            Node::Link(t) => t.as_bytes(),
+            Node::Dir => &[],
+        }
+    }
+}
+
 /// uid and gid of the desktop user every Linux program runs as (`user` in /etc/passwd).
 pub const USER_ID: u32 = 1000;
 
@@ -362,6 +452,8 @@ impl LinFs for MemFs {
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let e = self.ents.get_mut(path).ok_or(ENOENT)?;
         e.mode = mode & 0o7777;
+        e.changed = true;
+        self.touch(path);
         Ok(())
     }
     fn lstat(&mut self, path: &str) -> Result<Stat, i64> {
@@ -394,6 +486,10 @@ impl LinFs for MemFs {
         let now = self.now;
         let e = self.ents.get_mut(path).ok_or(ENOENT)?;
         e.mtime = now;
+        e.changed = true;
+        if !volatile(path) {
+            self.generation += 1;
+        }
         match &mut e.node {
             Node::File(d) => {
                 let end = (off as usize).checked_add(data.len()).filter(|&e| e <= 1 << 30).ok_or(EINVAL)?;
@@ -424,6 +520,10 @@ impl LinFs for MemFs {
         let now = self.now;
         let e = self.ents.get_mut(path).ok_or(ENOENT)?;
         e.mtime = now;
+        e.changed = true;
+        if !volatile(path) {
+            self.generation += 1;
+        }
         match &mut e.node {
             Node::File(d) => {
                 d.to_mut().resize(len.min(1 << 30) as usize, 0);
@@ -461,6 +561,7 @@ impl LinFs for MemFs {
             return Err(EPERM);
         }
         self.ents.remove(path);
+        self.touch(path);
         Ok(())
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), i64> {
@@ -476,8 +577,11 @@ impl LinFs for MemFs {
             return Err(ENOENT);
         }
         for k in moved {
-            let e = self.ents.remove(&k).unwrap();
-            self.ents.insert(format!("{to}{}", &k[from.len()..]), e);
+            let mut e = self.ents.remove(&k).unwrap();
+            e.changed = true;
+            let new = format!("{to}{}", &k[from.len()..]);
+            self.touch(&new);
+            self.ents.insert(new, e);
         }
         Ok(())
     }
@@ -529,5 +633,43 @@ impl LinFs for MemFs {
                 },
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_restores_what_changed_and_nothing_else() {
+        let base = |fs: &mut MemFs| {
+            fs.add_file("/usr/bin/sh", b"shell", 0o755);
+            fs.add_file("/etc/motd", b"hi", 0o644);
+            fs.add_dir("/tmp");
+            fs.mark_base();
+        };
+        let mut a = MemFs::new();
+        base(&mut a);
+        let g = a.generation();
+        a.add_file("/tmp/scratch", b"x", 0o644);
+        assert_eq!(a.generation(), g, "scratch files are not worth a save");
+        a.add_file("/usr/bin/app", b"app", 0o755);
+        a.add_symlink("/usr/bin/alias", "app");
+        a.write("/etc/motd", 0, b"yo").unwrap();
+        assert!(a.generation() > g);
+        let mut out = Vec::new();
+        assert!(a.export(&mut |b| {
+            out.extend_from_slice(b);
+            true
+        }));
+        assert_eq!(out.len() as u64, a.export_len());
+        let mut b = MemFs::new();
+        base(&mut b);
+        assert_eq!(b.import(Vec::leak(out)), Some(3));
+        assert_eq!(b.file("/usr/bin/app"), Some(&b"app"[..]));
+        assert_eq!(b.file("/etc/motd"), Some(&b"yo"[..]));
+        assert_eq!(b.readlink("/usr/bin/alias").unwrap(), "app");
+        assert_eq!(b.lstat("/usr/bin/app").unwrap().mode & 0o777, 0o755);
+        assert_eq!(MemFs::new().import(b"\x01short"), None);
     }
 }

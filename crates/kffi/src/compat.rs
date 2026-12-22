@@ -128,6 +128,13 @@ unsafe extern "C" fn fs_write(_: *mut c_void, p: *const c_char, data: *const c_c
     }
     fs.truncate(&p, 0).is_ok() && fs.write(&p, 0, d).is_ok()
 }
+unsafe extern "C" fn fs_symlink(_: *mut c_void, target: *const c_char, p: *const c_char) -> bool {
+    let (Some(fs), Some(t), Some(p)) = (fs(), unsafe { path(target) }, unsafe { path(p) }) else { return false };
+    if fs.lstat(&p).is_ok_and(|st| st.kind != Kind::Dir) {
+        let _ = fs.remove(&p, false);
+    }
+    fs.symlink(&t, &p).is_ok()
+}
 unsafe extern "C" fn fs_set_exec(_: *mut c_void, p: *const c_char, on: bool) -> bool {
     let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return false };
     let Ok(abs) = loos_lin::fs::resolve(fs, "/", &p, true) else { return false };
@@ -138,6 +145,63 @@ unsafe extern "C" fn fs_set_exec(_: *mut c_void, p: *const c_char, on: bool) -> 
     // like `chmod +x`: everyone who may read it may run it
     let mode = if on { st.mode | (st.mode & 0o444) >> 2 } else { st.mode & !0o111 };
     fs.chmod(&abs, mode).is_ok()
+}
+
+extern "C" {
+    fn persist_size() -> u64;
+    fn persist_load(out: *mut u8, len: u64) -> i32;
+    fn persist_begin(len: u64) -> i32;
+    fn persist_push(data: *const u8, len: u64) -> i32;
+    fn persist_commit() -> i32;
+}
+/// The file system generation the disk holds.
+static mut SAVED: u64 = 0;
+
+/// Puts what was installed before the last restart back over the boot image.
+fn restore(fs: &mut MemFs) {
+    // SAFETY: plain C accessor.
+    let len = unsafe { persist_size() };
+    if len == 0 {
+        return;
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len as usize).is_err() {
+        say("persist: not enough memory to restore installed apps\n");
+        return;
+    }
+    buf.resize(len as usize, 0u8);
+    // SAFETY: buf is writable for `len` bytes.
+    if unsafe { persist_load(buf.as_mut_ptr(), len) } != 0 || fs.import(Vec::leak(buf)).is_none() {
+        say("persist: the saved apps could not be read\n");
+    } else {
+        say("persist: installed apps restored\n");
+    }
+}
+
+/// Writes installed apps and their data to the apps partition when they changed. Cheap otherwise.
+#[no_mangle]
+pub extern "C" fn loos_compat_save() {
+    let Some(fs) = fs() else { return };
+    // SAFETY: single-threaded kernel; see `fs()`.
+    if fs.generation() == unsafe { SAVED } {
+        return;
+    }
+    // Without an apps partition nothing is kept; either way this generation is dealt with.
+    // SAFETY: as above.
+    unsafe { SAVED = fs.generation() };
+    // SAFETY: plain C calls; persist_push copies before returning.
+    unsafe {
+        match persist_begin(fs.export_len()) {
+            0 => {}
+            -2 => return say("persist: the apps partition is too small; changes are NOT saved\n"),
+            _ => return,
+        }
+        if fs.export(&mut |b| persist_push(b.as_ptr(), b.len() as u64) == 0) && persist_commit() == 0 {
+            say("persist: installed apps saved\n");
+        } else {
+            say("persist: writing the apps partition failed\n");
+        }
+    }
 }
 
 /// Build the compat file system from the boot module (once) and return the desktop backend for it, or null
@@ -152,7 +216,10 @@ pub unsafe extern "C" fn loos_compat_init(initrd: *const u8, len: usize) -> *con
     // SAFETY: single-threaded init; see `fs()`.
     unsafe {
         if (*core::ptr::addr_of!(FS)).is_none() {
-            FS = Some(rootfs(tar));
+            let mut fs = rootfs(tar);
+            restore(&mut fs);
+            SAVED = fs.generation();
+            FS = Some(fs);
         }
         let b = &mut *core::ptr::addr_of_mut!(BACKEND);
         use loos_shell::backend::*;
@@ -170,6 +237,7 @@ pub unsafe extern "C" fn loos_compat_init(initrd: *const u8, len: usize) -> *con
         b.funcs[F_FS_READ] = fp!(fs_read);
         b.funcs[F_FS_WRITE] = fp!(fs_write);
         b.funcs[F_FS_SET_EXEC] = fp!(fs_set_exec);
+        b.funcs[F_FS_SYMLINK] = fp!(fs_symlink);
         b as *const ShellBackend
     }
 }

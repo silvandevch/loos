@@ -13,8 +13,14 @@ use loos_pkgd::catalog::{self, Origin};
 use loos_pkgd::{parse_sources, Error, Service, Source, Transport};
 use loos_pkgstate::ownership::Db;
 
-const DB_DIR: &str = "/var/lib/loos-pkg";
-const DB_FILE: &str = "/var/lib/loos-pkg/owned.tsv";
+/// Both live on the volume the files are installed to, so the records and the files cannot disagree.
+const DB_DIR: &str = "var/lib/loos-pkg";
+const DB_FILE: &str = "var/lib/loos-pkg/owned.tsv";
+/// One launcher script per installed app, and `apps.tsv` listing them for Start (inventory format).
+pub const APPS_DIR: &str = "var/lib/loos-apps";
+pub const APPS_LIST: &str = "var/lib/loos-apps/apps.tsv";
+/// Largest single download (Ubuntu's `libwine` alone is 105 MB).
+const MAX_DOWNLOAD: usize = 192 << 20;
 
 extern "C" {
     fn loos_web_last_error(out: *mut c_char, cap: usize) -> usize;
@@ -45,6 +51,20 @@ fn web_error() -> String {
     }
 }
 
+const BWRAP_SHIM: &[u8] = include_bytes!("../../../tools/bwrap-shim.sh");
+/// The smallest system bus Flatpak accepts.
+const SYSTEM_BUS: &[u8] = b"<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"
+ \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context=\"default\">
+    <allow user=\"*\"/><allow own=\"*\"/><allow send_destination=\"*\"/><allow receive_sender=\"*\"/>
+  </policy>
+</busconfig>
+";
+
 /// Raw HTTPS transport over the native web client, with a caller-selected body limit.
 pub struct WebTransport;
 
@@ -54,7 +74,7 @@ impl Transport for WebTransport {
     }
 
     fn get_headers(&mut self, url: &str, max: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
-        let cap = max.saturating_add(1 << 20).clamp(1 << 16, 64 << 20);
+        let cap = max.saturating_add(1 << 20).clamp(1 << 16, MAX_DOWNLOAD);
         let mut out = alloc::vec![0u8; cap];
         let mut out_len = 0usize;
         let mut final_url = [0u8; 512];
@@ -111,6 +131,18 @@ impl FsSink {
         }
     }
 
+    /// Shared libraries are reached through links; a volume without them reports each as skipped.
+    fn link(&mut self, path: &str, target: &str) {
+        self.ensure_parent(path);
+        let (p, t) = (cs(&self.full(path)), cs(target));
+        // SAFETY: both strings are NUL-terminated; the backend is live for this sink.
+        if unsafe { (*self.be).fs_symlink(t.as_ptr(), p.as_ptr()) } {
+            self.paths.push((path.trim_start_matches('/').to_string(), false));
+        } else {
+            self.skipped_symlinks += 1;
+        }
+    }
+
     fn ensure_parent(&self, rel: &str) {
         let Some((dir, _)) = rel.rsplit_once('/') else { return };
         let mut acc = self.root.clone();
@@ -157,8 +189,8 @@ impl loos_fs::squashfs::Sink for FsSink {
         Ok(())
     }
 
-    fn symlink(&mut self, _path: &str, _target: &str) -> loos_fs::Result<()> {
-        self.skipped_symlinks += 1;
+    fn symlink(&mut self, path: &str, target: &str) -> loos_fs::Result<()> {
+        self.link(path, target);
         Ok(())
     }
 }
@@ -192,10 +224,8 @@ impl loos_dpkg::archive::Sink for FsSink {
         Ok(())
     }
 
-    fn symlink(&mut self, _path: &str, _target: &str) -> Result<(), ()> {
-        // shell_backend has no symlink call yet. The file payload still installs; links are
-        // reported as skipped instead of being faked as regular files.
-        self.skipped_symlinks += 1;
+    fn symlink(&mut self, path: &str, target: &str) -> Result<(), ()> {
+        self.link(path, target);
         Ok(())
     }
 }
@@ -209,10 +239,8 @@ pub struct Pkgd {
     root: String,
     /// File ownership database.
     db: Db,
-    /// The binary the last install made runnable.
-    launch: Option<String>,
-    /// (snap name, launch path) for the non-sandboxed Snap path.
-    snap_launch: Option<(String, String)>,
+    /// A Windows installer the last install staged, waiting to be run once.
+    setup: Option<String>,
     /// Parsed Winget source index, fetched once from Microsoft's cache.
     winget: Option<loos_pkgd::wingetidx::Index>,
 }
@@ -234,12 +262,16 @@ impl Pkgd {
         let mut ent = FsEntry::EMPTY;
         // SAFETY: ent is writable; path is NUL-terminated.
         let root = if unsafe { (*be).fs_stat(cs("/programs").as_ptr(), &mut ent) } && ent.is_dir { "/programs".to_string() } else { String::new() };
-        let mut raw = alloc::vec![0u8; 4 << 20];
-        // SAFETY: raw is writable for its length; path is NUL-terminated.
-        let n = unsafe { be_fs_read(be, cs(DB_FILE).as_ptr(), raw.as_mut_ptr().cast(), raw.len()) };
-        let db = if n > 0 { Db::from_text(core::str::from_utf8(&raw[..n as usize]).unwrap_or("")).unwrap_or_default() } else { Db::default() };
         let status = if service.sources.iter().any(|s| s.enabled) { "Ubuntu mirror configured" } else { "No package source configured" }.to_string();
-        Self { be, service, status, root, db, launch: None, snap_launch: None, winget: None }
+        let mut d = Self { be, service, status, root, db: Db::default(), setup: None, winget: None };
+        d.load_db();
+        d
+    }
+
+    fn load_db(&mut self) {
+        if let Some(raw) = self.read_rel(DB_FILE, 4 << 20) {
+            self.db = core::str::from_utf8(&raw).ok().and_then(|t| Db::from_text(t).ok()).unwrap_or_default();
+        }
     }
 
     /// Refreshes the signed Release and Packages indexes.
@@ -273,6 +305,7 @@ impl Pkgd {
         // SAFETY: e is writable; path is NUL-terminated.
         if unsafe { (*self.be).fs_stat(cs("/programs").as_ptr(), &mut e) } && e.is_dir {
             self.root = "/programs".to_string();
+            self.load_db();
         }
     }
 
@@ -280,6 +313,20 @@ impl Pkgd {
     /// and finds a runnable binary.
     pub fn install(&mut self, name: &str, now: i64) -> Result<String, String> {
         self.ensure_root();
+        let mut paths = Vec::new();
+        let status = self.install_packages(name, now, &mut paths)?;
+        if !self.register_deb(name, &paths) {
+            return Ok(alloc::format!("{status}. It has no program to start (a library or data package)"));
+        }
+        Ok(alloc::format!("{status}. Added to Start"))
+    }
+
+    /// Downloads and unpacks `name` and its missing dependencies; `paths` receives `name`'s own files.
+    fn install_packages(&mut self, name: &str, now: i64, paths: &mut Vec<String>) -> Result<String, String> {
+        self.ensure_root();
+        if self.db.version(name).is_some() {
+            return Ok(alloc::format!("{name} is already installed"));
+        }
         if !self.service.ready() {
             self.refresh(now)?;
         }
@@ -296,7 +343,6 @@ impl Pkgd {
         };
         let mut t = WebTransport;
         let (mut installed, mut files, mut bytes, mut version, mut skipped) = (0usize, 0usize, 0usize, String::new(), 0usize);
-        let mut conflicts = 0usize;
         for pkg in plan {
             if loos_pkgd::service::BASE_PACKAGES.contains(&pkg.as_str()) || self.db.version(&pkg).is_some() {
                 continue;
@@ -310,26 +356,19 @@ impl Pkgd {
                 }
             };
             let owned: Vec<(&str, bool)> = sink.paths.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+            // Persist after each package so a later failure never loses earlier ownership.
             if self.db.install(&pkg, &r.version, &owned).is_ok() {
-                // Persist after each package so a later failure never loses earlier ownership.
                 self.save_db();
-            } else {
-                conflicts += 1;
             }
             if pkg == name {
                 version = r.version.clone();
-                self.launch = self.candidate_launch(name).or_else(|| sink.execs.first().map(|e| self.full(e)));
+                paths.extend(sink.paths.iter().filter(|(_, shared)| !shared).map(|(p, _)| p.clone()));
             }
             installed += 1;
             files += r.files;
             bytes += r.bytes;
             skipped += sink.skipped_symlinks;
         }
-        if installed == 0 {
-            self.status = alloc::format!("{} is already installed", name);
-            return Ok(self.status.clone());
-        }
-        self.save_db();
         self.status = alloc::format!(
             "{} {} from {}: {} packages, {} files, {} KB{}",
             name,
@@ -338,10 +377,82 @@ impl Pkgd {
             installed,
             files,
             (bytes + 1023) / 1024,
-            if skipped > 0 { alloc::format!(", {} symlinks skipped", skipped) } else { String::new() }
+            if skipped > 0 { alloc::format!(", {} links skipped", skipped) } else { String::new() }
         );
-        let _ = conflicts;
         Ok(self.status.clone())
+    }
+
+    /// Writes the launcher and Start entry for an apt package: from its `.desktop` file when it ships
+    /// one, else its program of the same name (a terminal program). False when there is nothing to run.
+    fn register_deb(&mut self, name: &str, paths: &[String]) -> bool {
+        const ENV: [&str; 2] = ["LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib", "XDG_DATA_DIRS=/usr/local/share:/usr/share"];
+        for p in paths.iter().filter(|p| p.starts_with("usr/share/applications/") && p.ends_with(".desktop")) {
+            let Some(text) = self.read_rel(p, 64 << 10) else { continue };
+            if let Some(e) = DesktopEntry::parse(&String::from_utf8_lossy(&text)) {
+                return self.register(name, &e.name, &ENV, &e.argv, e.terminal);
+            }
+        }
+        let bins = [alloc::format!("usr/bin/{name}"), alloc::format!("usr/games/{name}"), alloc::format!("bin/{name}")];
+        let bin = bins.iter().find(|b| self.rel_exists(b)).or_else(|| paths.iter().find(|p| p.starts_with("usr/bin/") || p.starts_with("usr/games/")));
+        match bin.cloned() {
+            Some(b) => self.register(name, name, &ENV, &[alloc::format!("/{b}")], true),
+            None => false,
+        }
+    }
+
+    /// A terminal program keeps the console on screen until a key is pressed (`.tty.sh`).
+    fn script_rel(key: &str, terminal: bool) -> String {
+        let slug: String = key.chars().take(56).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') { c } else { '-' }).collect();
+        alloc::format!("{APPS_DIR}/{slug}{}.sh", if terminal { ".tty" } else { "" })
+    }
+
+    fn script_of(&self, key: &str) -> Option<String> {
+        [false, true].iter().map(|&t| Self::script_rel(key, t)).find(|r| self.rel_exists(r))
+    }
+
+    /// The path `rel` has inside the compatibility session, whose root is the Programs volume.
+    fn inner(rel: &str) -> String {
+        alloc::format!("/{}", rel.trim_start_matches('/'))
+    }
+
+    /// Writes `key`'s launcher script and lists it in Start.
+    fn register(&mut self, key: &str, title: &str, env: &[&str], argv: &[String], terminal: bool) -> bool {
+        let quote = |a: &str| alloc::format!("'{}'", a.replace('\'', "'\\''"));
+        let mut text = String::from("#!/bin/sh\n");
+        for e in env {
+            if let Some((k, v)) = e.split_once('=') {
+                text.push_str(&alloc::format!("export {k}={}\n", quote(v)));
+            }
+        }
+        text.push_str("exec");
+        for a in argv {
+            text.push(' ');
+            text.push_str(&quote(a));
+        }
+        text.push_str(" \"$@\"\n");
+        self.unregister(key);
+        let rel = Self::script_rel(key, terminal);
+        if !self.write_rel(&rel, text.as_bytes(), true) {
+            return false;
+        }
+        let clean: String = title.chars().filter(|c| !matches!(c, '|' | '\n' | '\r')).take(40).collect();
+        let mut list = self.apps_list();
+        list.push_str(&alloc::format!("app|{clean}|{}|installed {key}\n", self.root_path(&rel)));
+        self.write_rel(APPS_LIST, list.as_bytes(), false)
+    }
+
+    fn apps_list(&self) -> String {
+        self.read_rel(APPS_LIST, 64 << 10).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
+
+    /// Drops `key`'s launcher and Start entry.
+    fn unregister(&mut self, key: &str) {
+        let Some(rel) = self.script_of(key) else { return };
+        let path = self.root_path(&rel);
+        // SAFETY: path is NUL-terminated.
+        unsafe { be_fs_remove(self.be, cs(&path).as_ptr()) };
+        let list: String = self.apps_list().lines().filter(|l| l.split('|').nth(2) != Some(path.as_str())).map(|l| alloc::format!("{l}\n")).collect();
+        self.write_rel(APPS_LIST, list.as_bytes(), false);
     }
 
     /// Queries one live catalogue. Ubuntu reads the loaded index; Snap and Flathub fetch over
@@ -360,13 +471,17 @@ impl Pkgd {
             }).collect(),
             Origin::Snap => {
                 let mut t = WebTransport;
-                catalog::snap_search(&mut t, query, limit).unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
+                if query.is_empty() { catalog::snap_featured(&mut t, limit) } else { catalog::snap_search(&mut t, query, limit) }.unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
             }
             Origin::Flathub => {
                 let mut t = WebTransport;
-                catalog::flathub_search(&mut t, query, limit).unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
+                if query.is_empty() { catalog::flathub_popular(&mut t, limit) } else { catalog::flathub_search(&mut t, query, limit) }.unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
             }
             Origin::Winget => {
+                // The Winget index carries no popularity, so there is nothing to list unasked.
+                if query.is_empty() {
+                    return Vec::new();
+                }
                 if self.winget.is_none() {
                     let mut t = WebTransport;
                     self.winget = catalog::winget_index(&mut t).ok();
@@ -431,7 +546,7 @@ impl Pkgd {
 
     /// Installs a Winget package: fetch the manifest, download the selected installer, verify its
     /// SHA-256, then extract (zip/msix) or stage it with a runnable script. Returns the status line.
-    pub fn install_winget(&mut self, id: &str, _now: i64) -> Result<String, String> {
+    pub fn install_winget(&mut self, id: &str, now: i64) -> Result<String, String> {
         self.ensure_root();
         if self.winget.is_none() {
             let mut t = WebTransport;
@@ -446,8 +561,8 @@ impl Pkgd {
         let mut t = WebTransport;
         let list = catalog::winget_installers(&mut t, &app).map_err(|e| alloc::format!("Winget manifest: {}", explain(&e)))?;
         let inst = catalog::choose_winget_installer(&list).cloned().ok_or_else(|| "the manifest has no x64 installer".to_string())?;
-        let data = t.get(&inst.url, 64 << 20).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
-        self.stage_winget(id, &inst, &data)
+        let data = t.get(&inst.url, MAX_DOWNLOAD - (1 << 20)).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
+        self.stage_winget(id, &inst, &data, now)
     }
 
     /// Unpacks a zip/MSIX/APPX payload under `base` (a Programs-relative directory) and returns the
@@ -459,6 +574,10 @@ impl Pkgd {
         let mut manifest: Option<Vec<u8>> = None;
         let mut nested: Option<(u8, String, Vec<u8>)> = None;
         for e in z.entries() {
+            // Entry names come from the package: none may leave its folder.
+            if e.name.starts_with('/') || e.name.contains('\\') || e.name.split('/').any(|c| c == "..") {
+                continue;
+            }
             if e.name.ends_with('/') {
                 self.mkdirs(&alloc::format!("{base}/{}", e.name.trim_end_matches('/')));
                 continue;
@@ -510,7 +629,7 @@ impl Pkgd {
 
     /// Verifies, extracts or stages already-downloaded Winget installer bytes. Separated from the
     /// network path so the checks and the generated launchers are testable offline.
-    fn stage_winget(&mut self, id: &str, inst: &catalog::WingetInstaller, data: &[u8]) -> Result<String, String> {
+    fn stage_winget(&mut self, id: &str, inst: &catalog::WingetInstaller, data: &[u8], now: i64) -> Result<String, String> {
         if !loos_pkgstate::sha256::verify(data, &inst.sha256) {
             return Err(alloc::format!("SHA-256 mismatch for {}; nothing was installed", inst.url));
         }
@@ -522,48 +641,55 @@ impl Pkgd {
         if !self.write_rel(&staged, data, false) {
             return Err("the Programs volume rejected the installer".into());
         }
-        // A zip/MSIX is a portable package: extract it, then launch its main executable through Wine.
-        let mut extracted = false;
+        // A zip/MSIX is a portable package: extract it and start its program through Wine. Anything
+        // else is an installer that Wine has to run first.
         let lower_url = inst.url.to_ascii_lowercase();
-        let archive = matches!(inst.kind.as_str(), "zip" | "msix" | "appx")
-            || lower_url.ends_with(".zip")
-            || lower_url.ends_with(".msix")
-            || lower_url.ends_with(".appx")
-            || data.starts_with(b"PK\x03\x04");
-        if archive && loos_msix::zip::Archive::open(data).is_ok() {
-            let exe = self.unpack_app(data, &alloc::format!("{dir}/app"), 1);
-            if let Some(exe) = exe {
-                let exe_path = self.root_path(&exe);
-                let run = alloc::format!("{dir}/run.sh");
-                let text = alloc::format!(
-                    "#!/bin/sh\n# LoOS: {} through Wine, the Windows compatibility layer.\nexport WINEPREFIX=/home/.wine\nexport WINEDLLOVERRIDES=mscoree,mshtml=\nexport WINEDEBUG=-all\nfor w in /usr/bin/wine64 /usr/bin/wine; do\n  [ -x \"$w\" ] && exec \"$w\" \"{exe_path}\" \"$@\"\ndone\necho \"Wine is not available; the program is at {exe_path}\"\nexit 1\n",
-                    id
-                );
-                let _ = self.write_rel(&run, text.as_bytes(), true);
-                let _ = self.write_rel(&alloc::format!("{dir}/.launch"), run.as_bytes(), false);
-            }
-            extracted = true;
+        let msi = matches!(inst.kind.as_str(), "msi" | "wix") || lower_url.ends_with(".msi");
+        let archive = !msi
+            && (matches!(inst.kind.as_str(), "zip" | "msix" | "appx")
+                || lower_url.ends_with(".zip")
+                || lower_url.ends_with(".msix")
+                || lower_url.ends_with(".appx"));
+        let portable = if archive { self.unpack_app(data, &alloc::format!("{dir}/app"), 1) } else { None };
+        if archive && portable.is_none() {
+            return Err(alloc::format!("{file} was verified but holds no Windows program LoOS can start"));
         }
-        let script = alloc::format!("{dir}/install.sh");
-        let wine = if inst.kind == "msi" || inst.kind == "wix" { "msiexec" } else { "wine" };
-        let silent = inst.silent.clone().unwrap_or_else(|| if inst.kind == "msi" || inst.kind == "wix" { "/qn".into() } else { "/S".into() });
-        let call = if wine == "msiexec" { alloc::format!("msiexec /i \"$I\" {silent}") } else { alloc::format!("wine \"$I\" {silent}") };
-        let staged_path = self.root_path(&staged);
-        let text = alloc::format!(
-            "#!/bin/sh\n# LoOS: verified Winget installer for {id}\nI=\"{staged_path}\"\nif command -v {wine} >/dev/null 2>&1; then\n  exec {call}\nfi\nif [ -x /usr/bin/{wine} ]; then\n  exec /usr/bin/{call}\nfi\necho \"Wine is not installed; the verified installer is at $I\"\n"
-        );
-        let _ = self.write_rel(&script, text.as_bytes(), true);
-        let marker = if extracted { ".installed" } else { ".staged" };
-        let _ = self.write_rel(&alloc::format!("{dir}/{marker}"), b"ok\n", false);
+        let extracted = portable.is_some();
+        let target = Self::inner(portable.as_deref().unwrap_or(&staged));
+        let wine = self.ensure_wine(now)?;
+        let mut cmd = crate::openwith::command(crate::openwith::Opener::Windows, &target);
+        let at = cmd.iter().position(|a| !a.contains('=')).unwrap_or(0);
+        cmd[at] = wine;
+        let argv = cmd.split_off(at);
+        let mut env: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        env.push("LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib");
+        let name = id.split_once('.').map_or(id, |(_, n)| n);
+        let title = if extracted { name.to_string() } else { alloc::format!("{name} (setup)") };
+        if !self.register(id, &title, &env, &argv, false) {
+            return Err("the Programs volume rejected the launcher".into());
+        }
+        if !extracted {
+            self.setup = self.launch(id);
+        }
         self.status = alloc::format!(
             "winget {} {}: {} ({}), SHA-256 verified{}",
             id,
             inst.arch,
             file,
             if data.len() >= 1 << 20 { alloc::format!("{} MB", data.len() >> 20) } else { alloc::format!("{} KB", (data.len() + 1023) / 1024) },
-            if extracted { ", extracted; Open runs it through Wine" } else { ", installer staged for Wine" }
+            if extracted { ", extracted. Added to Start" } else { ". Its installer runs next; the app then appears in Start" }
         );
         Ok(self.status.clone())
+    }
+
+    /// Wine, from the compatibility payload when it ships one, else installed from Ubuntu.
+    fn ensure_wine(&mut self, now: i64) -> Result<String, String> {
+        const AT: [&str; 2] = ["usr/bin/wine64", "usr/lib/wine/wine64"];
+        if let Some(p) = AT.iter().find(|p| self.rel_exists(p)) {
+            return Ok(Self::inner(p));
+        }
+        self.install_packages("wine64", now, &mut Vec::new()).map_err(|e| alloc::format!("Windows apps need Wine, and installing it from Ubuntu failed: {e}"))?;
+        AT.iter().find(|p| self.rel_exists(p)).map(|p| Self::inner(p)).ok_or_else(|| "Wine installed, but its wine64 program is missing".into())
     }
 
     /// Installs a Flathub app: download its `flatpakref`, install the Flatpak CLI closure from the
@@ -578,6 +704,9 @@ impl Pkgd {
     /// `install_flathub` with an injected transport, so the generated launcher is testable offline.
     fn install_flathub_with(&mut self, t: &mut dyn Transport, id: &str, now: i64) -> Result<String, String> {
         self.ensure_root();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+            return Err("that is not a Flatpak application id".into());
+        }
         let url = alloc::format!("https://dl.flathub.org/repo/appstream/{id}.flatpakref");
         let data = t.get(&url, 64 << 10).map_err(|e| alloc::format!("Flathub ref: {}", explain(&e)))?;
         let dir = "flatpak";
@@ -588,27 +717,31 @@ impl Pkgd {
         }
         let mut installed_cli = false;
         if !self.rel_exists("usr/bin/flatpak") {
-            self.install("flatpak", now)
+            self.install_packages("flatpak", now, &mut Vec::new())
                 .map_err(|e| alloc::format!("Flatpak CLI is required and its Ubuntu closure failed: {e}"))?;
             installed_cli = true;
             if !self.rel_exists("usr/bin/flatpak") {
                 return Err("flatpak installed, but /programs/usr/bin/flatpak is missing".into());
             }
         }
-        let fp = self.root_path("usr/bin/flatpak");
-        let r = self.root.clone();
-        let libs = alloc::format!("{r}/usr/lib/x86_64-linux-gnu:{r}/usr/lib:{r}/usr/libexec");
-        let ref_path = self.root_path(&ref_rel);
-        let script = alloc::format!("{dir}/{id}.sh");
-        let text = alloc::format!(
-            "#!/bin/sh\nset -e\nexport HOME=/home/user\nexport PATH=/usr/bin:/bin:{r}/usr/bin\nexport LD_LIBRARY_PATH={libs}\nexport XDG_DATA_HOME=/home/user/.local/share\nFP=\"{fp}\"\n[ -x \"$FP\" ] || {{ echo \"flatpak missing\"; exit 1; }}\n\"$FP\" remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n\"$FP\" install --user --noninteractive \"{ref_path}\"\nexec \"$FP\" run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}\n"
+        let ref_path = Self::inner(&ref_rel);
+        // Ubuntu's bubblewrap needs namespaces LoOS does not have; the shim runs the app unsandboxed.
+        if !self.write_rel("usr/bin/bwrap", BWRAP_SHIM, true) || !self.write_rel("flatpak/system.conf", SYSTEM_BUS, false) {
+            return Err("the Programs volume rejected the Flatpak support files".into());
+        }
+        // Flatpak wants a system bus. The first start installs the ref (a large download done by
+        // Flatpak itself), then every start runs it.
+        let cmd = alloc::format!(
+            "set -e; mkdir -p /run/dbus; /usr/bin/dbus-daemon --config-file=/flatpak/system.conf --fork --nopidfile; F=/usr/bin/flatpak; $F remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; $F info --user {id} >/dev/null 2>&1 || $F install --user --noninteractive '{ref_path}'; exec $F run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}"
         );
-        if !self.write_rel(&script, text.as_bytes(), true) {
+        let env = ["HOME=/home", "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/libexec", "XDG_DATA_HOME=/home/.local/share", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"];
+        let name = id.rsplit('.').next().unwrap_or(id);
+        if !self.register(id, name, &env, &["/bin/sh".into(), "-c".into(), cmd], true) {
             return Err("the Programs volume rejected the Flathub launcher".into());
         }
         self.status = alloc::format!(
-            "Flathub {id}: {}ref saved; Open installs the ref through Flatpak, then runs it (non-sandboxed bwrap shim).",
-            if installed_cli { "Flatpak CLI installed from Ubuntu, " } else { "" }
+            "Flathub {id}: {}ref saved. Added to Start; the first start downloads it through Flatpak (unsandboxed)",
+            if installed_cli { "Flatpak installed from Ubuntu, " } else { "" }
         );
         Ok(self.status.clone())
     }
@@ -617,26 +750,71 @@ impl Pkgd {
     /// SquashFS under `/programs/snap/<name>` and remembers the default app command.
     pub fn install_snap(&mut self, name: &str, _now: i64) -> Result<String, String> {
         self.ensure_root();
-        let root = format!("{}/snap/{}", self.root, name);
-        let mut sink = FsSink::new(self.be as *const c_void, &root);
+        let (r, skipped) = self.fetch_snap(name)?;
+        // A snap is built against its base snap's libraries: fetch that too, once.
+        if let Some(base) = &r.base {
+            if !self.rel_exists(&alloc::format!("snap/{base}/meta/snap.yaml")) {
+                self.fetch_snap(base).map_err(|e| alloc::format!("{name} needs the {base} runtime: {e}"))?;
+            }
+        }
+        let mut added = "it has no app command to start";
+        if let Some(c) = &r.command {
+            let inner = Self::inner(&alloc::format!("snap/{name}"));
+            let cmd = c.join("/");
+            let mut argv = Vec::new();
+            if let Some(base) = &r.base {
+                argv.push("/usr/bin/loos-bind".to_string());
+                for d in ["usr", "bin", "lib", "lib64"] {
+                    let from = alloc::format!("snap/{base}/{d}");
+                    if self.rel_exists(&from) {
+                        argv.push(alloc::format!("{}:/{d}", Self::inner(&from)));
+                    }
+                }
+                argv.push("--".into());
+            }
+            argv.push(alloc::format!("{inner}/{}", cmd.trim_start_matches('/').trim_start_matches("$SNAP/")));
+            let data = alloc::format!("/home/snap/{name}");
+            self.mkdirs(data.trim_start_matches('/'));
+            let env = [
+                alloc::format!("SNAP={inner}"),
+                alloc::format!("SNAP_NAME={name}"),
+                "SNAP_ARCH=amd64".into(),
+                alloc::format!("SNAP_USER_DATA={data}"),
+                alloc::format!("SNAP_USER_COMMON={data}"),
+                alloc::format!("SNAP_DATA={data}"),
+                alloc::format!("SNAP_COMMON={data}"),
+                alloc::format!("LD_LIBRARY_PATH={inner}/lib:{inner}/lib/x86_64-linux-gnu:{inner}/usr/lib:{inner}/usr/lib/x86_64-linux-gnu"),
+                alloc::format!("PATH={inner}/bin:{inner}/usr/bin:/usr/bin:/bin"),
+            ];
+            let env: Vec<&str> = env.iter().map(String::as_str).collect();
+            if self.register(&alloc::format!("snap:{name}"), name, &env, &argv, true) {
+                added = "Added to Start";
+            }
+        }
+        self.status = format!(
+            "snap {} {} (rev {}) - {} files, {} KB. {added}{}",
+            r.name,
+            r.version,
+            r.revision,
+            r.files,
+            (r.bytes + 1023) / 1024,
+            if skipped > 0 { format!(" ({skipped} links skipped)") } else { String::new() }
+        );
+        Ok(self.status.clone())
+    }
+
+    /// Downloads, verifies (SHA3-384) and extracts one snap into `snap/<name>`.
+    fn fetch_snap(&mut self, name: &str) -> Result<(loos_pkgd::snapstore::SnapInstallReport, usize), String> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("that is not a snap name".into());
+        }
+        let rel = alloc::format!("snap/{name}");
+        self.mkdirs(&rel);
+        let dir = self.root_path(&rel);
+        let mut sink = FsSink::new(self.be as *const c_void, &dir);
         let mut t = WebTransport;
         match loos_pkgd::snapstore::install(name, &mut t, &mut sink) {
-            Ok(r) => {
-                self.launch = r.command.map(|c| format!("{}/{}", root, c.join("/")));
-                if let Some(p) = &self.launch {
-                    self.snap_launch = Some((r.name.clone(), p.clone()));
-                }
-                self.status = format!(
-                    "snap {} {} (rev {}) - {} files, {} KB{}",
-                    r.name,
-                    r.version,
-                    r.revision,
-                    r.files,
-                    (r.bytes + 1023) / 1024,
-                    if sink.skipped_symlinks > 0 { format!(", {} symlinks skipped", sink.skipped_symlinks) } else { String::new() }
-                );
-                Ok(self.status.clone())
-            }
+            Ok(r) => Ok((r, sink.skipped_symlinks)),
             Err(e) => {
                 self.status = format!("Snap install failed: {}", explain(&e));
                 Err(self.status.clone())
@@ -644,44 +822,25 @@ impl Pkgd {
         }
     }
 
-    /// Removes an installed apt package's owned files and record.
+    /// Removes an installed app: its Start entry, launcher and files.
     pub fn remove(&mut self, name: &str) -> Result<String, String> {
         self.ensure_root();
-        if let Some(n) = name.strip_prefix("snap:") {
-            let p = cs(&format!("{}/snap/{}", self.root, n));
+        self.unregister(name);
+        if let Some(dir) = name.strip_prefix("snap:").map(|n| format!("snap/{n}")).or_else(|| self.rel_exists(&format!("winget/{name}")).then(|| format!("winget/{name}"))) {
             // SAFETY: path is NUL-terminated.
-            unsafe { be_fs_remove(self.be, p.as_ptr()) };
-            if self.snap_launch.as_ref().is_some_and(|(k, _)| k == n) {
-                self.snap_launch = None;
+            unsafe { be_fs_remove(self.be, cs(&self.root_path(&dir)).as_ptr()) };
+        }
+        if self.db.version(name).is_some() {
+            let plan = self.db.plan_remove(name).map_err(|e| alloc::format!("remove {name}: {e:?}"))?;
+            for f in &plan.delete {
+                // SAFETY: path is NUL-terminated.
+                unsafe { be_fs_remove(self.be, cs(&self.full(f)).as_ptr()) };
             }
-            self.status = format!("snap {} removed", n);
-            return Ok(self.status.clone());
+            let _ = self.db.remove(name);
+            self.save_db();
         }
-        let plan = self.db.plan_remove(name).map_err(|e| alloc::format!("remove {name}: {e:?}"))?;
-        for f in &plan.delete {
-            let p = cs(&self.full(f));
-            // SAFETY: path is NUL-terminated.
-            unsafe { be_fs_remove(self.be, p.as_ptr()) };
-        }
-        let _ = self.db.remove(name);
-        self.save_db();
-        if self.launch.as_deref().is_some_and(|p| p.ends_with(name)) {
-            self.launch = None;
-        }
-        self.status = alloc::format!("{} removed from {}", name, self.label());
+        self.status = alloc::format!("{name} removed");
         Ok(self.status.clone())
-    }
-
-    fn candidate_launch(&self, name: &str) -> Option<String> {
-        for rel in [format!("usr/bin/{name}"), format!("bin/{name}"), format!("usr/games/{name}"), format!("usr/local/bin/{name}")] {
-            let p = self.full(&rel);
-            let mut e = FsEntry::EMPTY;
-            // SAFETY: e is writable; path is NUL-terminated.
-            if unsafe { (*self.be).fs_stat(cs(&p).as_ptr(), &mut e) } && !e.is_dir && e.attrs & FSA_EXEC != 0 {
-                return Some(p);
-            }
-        }
-        None
     }
 
     fn full(&self, rel: &str) -> String {
@@ -693,14 +852,8 @@ impl Pkgd {
     }
 
     fn save_db(&self) {
-        // SAFETY: paths are NUL-terminated; existing directories are fine.
-        unsafe {
-            be_fs_mkdir(self.be, cs("/var/lib").as_ptr());
-            be_fs_mkdir(self.be, cs(DB_DIR).as_ptr());
-        }
-        let text = self.db.to_text();
-        // SAFETY: path is NUL-terminated; text is valid for its length.
-        unsafe { be_fs_write(self.be, cs(DB_FILE).as_ptr(), text.as_ptr().cast(), text.len()) };
+        self.mkdirs(DB_DIR);
+        self.write_rel(DB_FILE, self.db.to_text().as_bytes(), false);
     }
 
     /// Current status line for the Store.
@@ -738,62 +891,35 @@ impl Pkgd {
         self.db.packages().count()
     }
 
-    /// True when apt owns a package record, a Snap is extracted, or a Winget package is staged.
+    /// True when apt owns a package record or the app has a launcher.
     pub fn is_installed(&self, name: &str) -> bool {
-        if self.db.version(name).is_some() {
-            return true;
-        }
-        let snap = name.strip_prefix("snap:").unwrap_or(name);
-        if self.rel_exists(&alloc::format!("snap/{snap}/meta/snap.yaml")) {
-            return true;
-        }
-        self.rel_exists(&alloc::format!("winget/{name}/.staged"))
-            || self.rel_exists(&alloc::format!("winget/{name}/.installed"))
-            || self.rel_exists(&alloc::format!("flatpak/{name}.sh"))
+        self.db.version(name).is_some() || self.script_of(name).is_some()
     }
 
-    /// The installed binary to launch for `name`, as a `/programs/...` path.
+    /// The installer the last install needs run, once.
+    pub fn take_setup(&mut self) -> Option<String> {
+        self.setup.take()
+    }
+
+    /// The apps installed from a source, from the Start list.
+    pub fn installed_apps(&self) -> impl Iterator<Item = RemoteHit> + '_ {
+        self.apps_list().lines().filter_map(|l| {
+            let mut f = l.split('|');
+            let (_, name, _, kw) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let key = kw.strip_prefix("installed ")?;
+            let (origin, id) = match key.strip_prefix("snap:") {
+                Some(n) => (Origin::Snap, n),
+                None if self.db.version(key).is_some() => (Origin::Ubuntu, key),
+                None if self.rel_exists(&alloc::format!("winget/{key}")) => (Origin::Winget, key),
+                None => (Origin::Flathub, key),
+            };
+            Some(RemoteHit { origin, id: id.into(), name: name.into(), publisher: String::new(), version: self.db.version(key).unwrap_or("").into(), summary: "Installed".into(), description: String::new(), category: String::new() })
+        }).collect::<Vec<_>>().into_iter()
+    }
+
+    /// The launcher of an installed app, as a `/programs/...` path.
     pub fn launch(&self, name: &str) -> Option<String> {
-        if let Some(n) = name.strip_prefix("snap:") {
-            if let Some(p) = self.snap_launch.as_ref().filter(|(k, _)| k == n).map(|(_, p)| p.clone()) {
-                return Some(p);
-            }
-            // After a restart the transient map is empty; recover the default command from the
-            // extracted snap.yaml instead of losing the Open button.
-            let meta = format!("{}/snap/{}/meta/snap.yaml", self.root, n);
-            let mut buf = alloc::vec![0u8; 64 * 1024];
-            // SAFETY: buf is writable for its length; path is NUL-terminated.
-            let got = unsafe { be_fs_read(self.be, cs(&meta).as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            if got > 0 {
-                let text = core::str::from_utf8(&buf[..got as usize]).unwrap_or("");
-                for line in text.lines() {
-                    if let Some(v) = line.trim().strip_prefix("command:") {
-                        let cmd = v.trim().split_whitespace().next().unwrap_or("");
-                        if !cmd.is_empty() {
-                            return Some(format!("{}/snap/{}/{}", self.root, n, cmd.trim_start_matches('/')));
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        // Winget: a portable package records its executable; an installer is staged as a script.
-        if let Some(p) = self.read_rel(&alloc::format!("winget/{name}/.launch"), 4096) {
-            let rel = core::str::from_utf8(&p).unwrap_or("").trim();
-            if !rel.is_empty() {
-                return Some(self.root_path(rel));
-            }
-        }
-        if self.rel_exists(&alloc::format!("winget/{name}/install.sh")) {
-            return Some(self.root_path(&alloc::format!("winget/{name}/install.sh")));
-        }
-        if self.rel_exists(&alloc::format!("flatpak/{name}.sh")) {
-            return Some(self.root_path(&alloc::format!("flatpak/{name}.sh")));
-        }
-        if self.db.version(name).is_none() {
-            return None;
-        }
-        self.candidate_launch(name)
+        self.script_of(name).map(|r| self.root_path(&r))
     }
 
     /// A short list of indexed packages matching `q` (name or description).
@@ -818,6 +944,35 @@ impl Pkgd {
             }
         }
         out
+    }
+}
+
+/// The parts of a freedesktop `.desktop` file Start needs.
+struct DesktopEntry {
+    name: String,
+    argv: Vec<String>,
+    terminal: bool,
+}
+
+impl DesktopEntry {
+    fn parse(text: &str) -> Option<Self> {
+        let (mut name, mut argv, mut terminal, mut main) = (String::new(), Vec::new(), false, false);
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                main = line == "[Desktop Entry]";
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=').filter(|_| main) else { continue };
+            match k.trim_end() {
+                "Name" => name = v.trim().into(),
+                // Field codes (%U, %f) name files to open; Start passes none.
+                "Exec" => argv = v.split_whitespace().filter(|a| !a.starts_with('%')).map(|a| a.trim_matches('"').to_string()).collect(),
+                "Terminal" => terminal = v.trim() == "true",
+                "NoDisplay" | "Hidden" if v.trim() == "true" => return None,
+                _ => {}
+            }
+        }
+        (!name.is_empty() && !argv.is_empty()).then_some(Self { name, argv, terminal })
     }
 }
 
@@ -1014,8 +1169,8 @@ mod tests {
 
     fn winget_mem() -> MemBackend {
         let mut m = MemBackend::new();
-        for (path, dir) in [("/programs", true), ("/programs/winget", true)] {
-            m.add_node(path, dir, 0, 1, 0);
+        for (path, dir) in [("/programs", true), ("/programs/winget", true), ("/programs/usr", true), ("/programs/usr/bin", true), ("/programs/usr/bin/wine64", false)] {
+            m.add_node(path, dir, 0, 1, if dir { 0 } else { FSA_EXEC });
         }
         m
     }
@@ -1037,17 +1192,21 @@ mod tests {
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        let msg = d.stage_winget("Vendor.Tool", &inst, &zip).unwrap();
+        let msg = d.stage_winget("Vendor.Tool", &inst, &zip, 0).unwrap();
         assert!(msg.contains("SHA-256 verified") && msg.contains("extracted"), "{msg}");
         assert!(d.is_installed("Vendor.Tool"));
-        assert_eq!(d.launch("Vendor.Tool").as_deref(), Some("/programs/winget/Vendor.Tool/run.sh"));
-        let mut out = alloc::vec![0u8; 4096];
-        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs("/programs/winget/Vendor.Tool/run.sh").as_ptr(), out.as_mut_ptr().cast(), out.len()) };
-        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
-        // The uninstaller is skipped and the real program is the target.
-        assert!(text.contains("/programs/winget/Vendor.Tool/app/Tool.exe"), "{text}");
-        assert!(!text.contains("Uninstall"), "{text}");
-        assert!(text.contains("WINEPREFIX=/home/.wine"), "{text}");
+        assert_eq!(d.launch("Vendor.Tool").as_deref(), Some("/programs/var/lib/loos-apps/Vendor.Tool.sh"));
+        assert_eq!(d.take_setup(), None, "a portable app has no installer to run");
+        let text = String::from_utf8(d.read_rel("var/lib/loos-apps/Vendor.Tool.sh", 4096).unwrap()).unwrap();
+        // The uninstaller is skipped; paths are the ones the compatibility session sees.
+        assert!(text.contains("'/usr/bin/wine64' 'start' '/wait' '/unix' '/winget/Vendor.Tool/app/Tool.exe'"), "{text}");
+        assert!(!text.contains("Uninstall") && !text.contains("/programs"), "{text}");
+        assert!(text.contains("export WINEPREFIX='/home/.wine'"), "{text}");
+        let apps: Vec<_> = d.installed_apps().collect();
+        assert_eq!((apps.len(), apps[0].id.as_str(), apps[0].origin), (1, "Vendor.Tool", Origin::Winget));
+        assert_eq!(d.apps_list(), "app|Tool|/programs/var/lib/loos-apps/Vendor.Tool.sh|installed Vendor.Tool\n");
+        d.remove("Vendor.Tool").unwrap();
+        assert!(!d.is_installed("Vendor.Tool") && d.apps_list().is_empty());
     }
 
     #[test]
@@ -1066,11 +1225,8 @@ mod tests {
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        d.stage_winget("Vendor.App", &inst, &bundle).unwrap();
-        let launch = d.launch("Vendor.App").expect("launcher");
-        let mut out = alloc::vec![0u8; 4096];
-        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs(&launch).as_ptr(), out.as_mut_ptr().cast(), out.len()) };
-        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
+        d.stage_winget("Vendor.App", &inst, &bundle, 0).unwrap();
+        let text = String::from_utf8(d.read_rel("var/lib/loos-apps/Vendor.App.sh", 4096).unwrap()).unwrap();
         // The declared entry point wins over the shortest .exe in the package.
         assert!(text.contains("/app/App_x64/Main.exe"), "{text}");
     }
@@ -1088,7 +1244,7 @@ mod tests {
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        let err = d.stage_winget("Vendor.Tool", &inst, &zip).unwrap_err();
+        let err = d.stage_winget("Vendor.Tool", &inst, &zip, 0).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         assert!(!d.is_installed("Vendor.Tool"));
         assert_eq!(d.launch("Vendor.Tool"), None);
@@ -1104,16 +1260,12 @@ mod tests {
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
         let mut t = RefOnly(Vec::new());
         let msg = d.install_flathub_with(&mut t, "org.test.App", 0).unwrap();
-        assert!(msg.contains("non-sandboxed"), "{msg}");
+        assert!(msg.contains("unsandboxed"), "{msg}");
         assert_eq!(t.0, ["https://dl.flathub.org/repo/appstream/org.test.App.flatpakref".to_string()]);
-        let launch = d.launch("org.test.App").expect("launcher");
-        assert_eq!(launch, "/programs/flatpak/org.test.App.sh");
-        let mut out = alloc::vec![0u8; 2048];
-        let n = unsafe { be_fs_read(&be as *const ShellBackend, cs("/programs/flatpak/org.test.App.sh").as_ptr(), out.as_mut_ptr().cast(), out.len()) };
-        let text = core::str::from_utf8(&out[..n as usize]).unwrap();
-        assert!(text.contains("/programs/usr/bin/flatpak"), "{text}");
-        assert!(text.contains("/programs/flatpak/org.test.App.flatpakref"), "{text}");
-        assert!(text.contains("LD_LIBRARY_PATH=/programs/usr/lib/x86_64-linux-gnu"), "{text}");
+        assert_eq!(d.launch("org.test.App").as_deref(), Some("/programs/var/lib/loos-apps/org.test.App.tty.sh"));
+        let text = String::from_utf8(d.read_rel("var/lib/loos-apps/org.test.App.tty.sh", 4096).unwrap()).unwrap();
+        assert!(text.contains("/flatpak/org.test.App.flatpakref") && !text.contains("/programs"), "{text}");
+        assert!(text.contains("export LD_LIBRARY_PATH='/usr/lib/x86_64-linux-gnu:"), "{text}");
         assert!(text.contains("run --user") && text.contains("org.test.App"), "{text}");
         assert!(d.is_installed("org.test.App"));
     }
@@ -1132,7 +1284,11 @@ mod tests {
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
         d.db.install("hello", "2.10", &[("usr/bin/hello", false)]).unwrap();
         assert_eq!(d.root, "/programs");
-        assert_eq!(d.launch("hello").as_deref(), Some("/programs/usr/bin/hello"));
+        assert_eq!(d.launch("hello"), None, "no Start entry until registered");
+        assert!(d.register_deb("hello", &["usr/bin/hello".into()]));
+        assert_eq!(d.launch("hello").as_deref(), Some("/programs/var/lib/loos-apps/hello.tty.sh"));
+        let e = DesktopEntry::parse("[Desktop Entry]\nName=Foot\nExec=foot %U\n[Desktop Action x]\nName=Other\n").unwrap();
+        assert_eq!((e.name.as_str(), e.argv.as_slice(), e.terminal), ("Foot", &["foot".to_string()][..], false));
         let mut sink = FsSink::new(p as *const c_void, "/programs");
         sink.file("usr/share/doc/hello/README", 0o644, b"hi").unwrap();
         assert_eq!(sink.paths, [("usr/share/doc/hello/README".to_string(), false)]);

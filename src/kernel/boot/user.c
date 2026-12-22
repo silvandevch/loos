@@ -87,6 +87,18 @@ static void timer_init(void)
     if (!timer_per_ms) { serial_puts("user: APIC timer does not count, no preemption\n"); return; }
 }
 
+/* Halt the boot CPU for at most `us` microseconds. The APIC one-shot (or any IPI) ends the wait; the kernel otherwise
+ * keeps interrupts off, so they are only open around the hlt. Without a usable timer this stays a busy pause. */
+void cpu_idle_us(uint32_t us)
+{
+    static int ready;
+    if (!ready) { user_init(); ready = 1; }                     /* IDT stubs need the GS block and the masked 8259s */
+    if (!timers[0] || !timer_per_ms) { __asm__ volatile("pause"); return; }
+    user_timer_arm(us);
+    __asm__ volatile("sti; hlt; cli" ::: "memory");             /* sti's shadow: a tick that is already due still wakes hlt */
+    user_timer_stop();
+}
+
 int user_timer_ok(void) { return timers[0] != 0; }
 int user_timer_ok_cpu(uint32_t cpu) { return cpu < SMP_MAX_CPUS && timers[cpu] != 0; }
 

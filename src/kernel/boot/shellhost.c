@@ -57,6 +57,10 @@ static void host_frame(struct video *v, uint32_t *last_clock, int *h, int *m)
     }
 }
 
+/* Input, sound and the NIC are polled, so sleep in short steps between frames: about 1 ms while the user is typing or
+ * moving the mouse (the controller hands over one byte at a time), 8 ms otherwise (the sound ring runs 85 ms ahead). */
+static void host_idle(void) { cpu_idle_us(time_ms() - ps2_last_input_ms() < 200 ? 1000 : 8000); }
+
 static void report(const struct video *v, const char *what)
 {
     uint64_t drawn = 0;
@@ -164,6 +168,7 @@ static void run_launch(struct video *v)
     serial_puts("compat: program ended, status "); serial_dec((uint64_t)(uint32_t)st); serial_puts("\n");
     ps2_init();                                              /* the session drove the i8042 itself */
     desktop_launch_finished(DESK, st);
+    loos_compat_save();
     { uint64_t t0 = time_us(); video_present(v, 0, 0, v->w, v->h); loos_gpu_add_us(time_us() - t0); }
 }
 
@@ -181,6 +186,7 @@ static void power(int what)
 {
     if (!what) return;
     save_settings();
+    loos_compat_save();
     if (what == 1) {
         serial_puts("power: restarting\n");
         for (int i = 0; i < 100000 && (inb(0x64) & 2); i++) { }
@@ -214,9 +220,9 @@ void shellhost_loop(struct video *v)
         uint64_t t0 = time_us();   /* everything but the idle pause below is kernel (PID 1) CPU */
         host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms());
         power(desktop_take_power(DESK));
-        if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); }   /* at most one write a second */
+        if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); loos_compat_save(); }   /* at most one write a second */
         loos_kernel_cpu_add_us(time_us() - t0);
-        __asm__ volatile("pause");
+        host_idle();
     }
 }
 
@@ -232,7 +238,7 @@ int shellhost_installer(struct video *v, int scale_pct, int test_mode)
     ps2_init();
     uint32_t last_clock = 0; int h = 0, m = 0, s = 0;
     rtc_time(&h, &m, &s);
-    while (!desktop_installer_wants_live(DESK)) { host_frame(v, &last_clock, &h, &m); loos_net_poll(time_ms()); __asm__ volatile("pause"); }
+    while (!desktop_installer_wants_live(DESK)) { host_frame(v, &last_clock, &h, &m); loos_net_poll(time_ms()); host_idle(); }
     return 1;
 }
 
@@ -250,7 +256,7 @@ int shellhost_login(struct video *v, int scale_pct, const char *accounts_text, c
     ps2_init();
     uint32_t last_clock = 0; int h = 0, m = 0, s = 0;
     rtc_time(&h, &m, &s);
-    while (!desktop_login_done(DESK, user, cap)) { host_frame(v, &last_clock, &h, &m); __asm__ volatile("pause"); }
+    while (!desktop_login_done(DESK, user, cap)) { host_frame(v, &last_clock, &h, &m); host_idle(); }
     return 0;
 }
 

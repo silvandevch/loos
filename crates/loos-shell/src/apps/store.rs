@@ -4,8 +4,9 @@
 //! makes the selected app the hero. The catalog, filters and install transaction live in
 //! `loos-store`; this module owns pixels, pointer handling and the local library file.
 //!
-//! No part of this app opens a socket. The library is a text file under the user's config
-//! directory, and installation is a local library transaction until `pkgd` is connected.
+//! Nothing is listed or installed here without a real source behind it: every Install goes through
+//! [`crate::pkgd`], which downloads, verifies, installs and adds the app to Start. The featured
+//! shelf is the only compiled-in list; the source views and Discover search read the live indexes.
 #![allow(clippy::missing_safety_doc, missing_docs)]
 
 use super::{cs, term::Host, BeHost, MOD_CTRL};
@@ -23,8 +24,6 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
 use loos_store::{CatalogApp, Category, Source, Store, View, CATALOG};
 
-const LIB_DIR: &str = "/home/user/.config/loos-store";
-const LIB_FILE: &str = "/home/user/.config/loos-store/library.tsv";
 const SEARCH_PLACEHOLDER: &str = "Search apps, publishers, categories";
 
 const RAIL: i32 = 208;
@@ -39,8 +38,6 @@ pub struct StoreUi {
     be: BeHost,
     /// Catalog, filters and install transaction.
     pub model: Store,
-    /// Last frame timestamp, for install progress.
-    last_ms: u32,
     /// Toast message.
     status: String,
     /// When the toast expires.
@@ -53,48 +50,34 @@ pub struct StoreUi {
     /// Sidebar and card-grid scroll offsets.
     rail_scroll: i32,
     grid_scroll: i32,
-    /// Package daemon, created on the first mirror operation.
-    pkg: Option<Box<Pkgd>>,
-    /// Catalog index waiting for a real apt install, and the earliest frame to start it.
-    pkg_job: Option<usize>,
-    pkg_job_at: u32,
+    /// Package daemon.
+    pkg: Box<Pkgd>,
     /// A standalone refresh was requested from the Updates page.
     pkg_refresh: bool,
     pkg_refresh_at: u32,
-    /// Dynamic Ubuntu package search and its install job.
+    /// Rows of the live views: search results, a source's own listing, or the installed apps.
     hits: Vec<RemoteHit>,
     /// Source for the active live view.
     live_source: Origin,
-    /// A remote search waiting to run (source, query).
-    remote_job: Option<(Origin, String)>,
+    /// A remote listing waiting to run (query).
+    remote_job: Option<String>,
     remote_job_at: u32,
-    /// A Snap install waiting to run, by snap name.
-    snap_name_job: Option<String>,
-    snap_name_job_at: u32,
-    /// A Winget install waiting to run, by package id.
-    winget_job: Option<String>,
-    winget_job_at: u32,
-    /// A Flathub ref/install waiting to run, by app id.
-    flathub_job: Option<String>,
-    flathub_job_at: u32,
-    apt_query: String,
+    /// The install waiting to run (source, id), and the earliest frame to start it.
+    job: Option<(Origin, String)>,
+    job_at: u32,
+    /// Set when apps were installed or removed, so the desktop rebuilds Start.
+    apps_changed: bool,
     apt_sel: usize,
     apt_scroll: i32,
-    apt_job: Option<String>,
-    apt_job_at: u32,
-    /// Catalog index waiting for a Snap Store install.
-    snap_job: Option<usize>,
-    snap_job_at: u32,
 }
 
 /// A created Store. `be` is the desktop backend (files + config).
 #[no_mangle]
 pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
-    let host = BeHost(be);
+    // The daemon reads /etc/apt/sources.list and the ownership DB; it never fetches until asked.
     let mut s = StoreUi {
         be: BeHost(be),
         model: Store::new(),
-        last_ms: 0,
         status: String::new(),
         status_until: 0,
         launch: [0; 48],
@@ -102,44 +85,27 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         last_click_ms: 0,
         rail_scroll: 0,
         grid_scroll: 0,
-        pkg: None,
-        pkg_job: None,
-        pkg_job_at: 0,
+        pkg: Box::new(Pkgd::new(be)),
         pkg_refresh: false,
         pkg_refresh_at: 0,
         hits: Vec::new(),
         live_source: Origin::Ubuntu,
         remote_job: None,
         remote_job_at: 0,
-        snap_name_job: None,
-        snap_name_job_at: 0,
-        winget_job: None,
-        winget_job_at: 0,
-        flathub_job: None,
-        flathub_job_at: 0,
-        apt_query: String::new(),
+        job: None,
+        job_at: 0,
+        apps_changed: false,
         apt_sel: 0,
         apt_scroll: 0,
-        apt_job: None,
-        apt_job_at: 0,
-        snap_job: None,
-        snap_job_at: 0,
     };
-    match host.read(LIB_FILE) {
-        Some(d) => s.model.load(&d),
-        None => {
-            let _ = host.mkdir(LIB_DIR);
-        }
-    }
-    // The daemon reads /etc/apt/sources.list and the ownership DB; it never fetches until asked.
-    s.pkg = Some(Box::new(Pkgd::new(be)));
+    s.sync_library();
     Box::into_raw(Box::new(s))
 }
 
-/// True while an install animation is running (the desktop keeps the window redrawing).
+/// True while work is queued (the desktop keeps the window redrawing).
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_busy(app: *const c_void) -> bool {
-    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.model.installing.is_some() || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.remote_job.is_some() || s.snap_name_job.is_some() || s.winget_job.is_some() || s.flathub_job.is_some() || s.pkg_refresh)
+    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.job.is_some() || s.remote_job.is_some() || s.pkg_refresh)
 }
 
 /// Copies a pending built-in launch target and clears it. Returns false when nothing is pending.
@@ -158,6 +124,11 @@ pub unsafe extern "C" fn loos_store_take_launch(app: *mut c_void, out: *mut c_ch
     true
 }
 
+/// True once after apps were installed or removed.
+pub(crate) unsafe fn take_apps_changed(app: *mut c_void) -> bool {
+    unsafe { (app as *mut StoreUi).as_mut() }.is_some_and(|s| core::mem::take(&mut s.apps_changed))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_frame(app: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
     // SAFETY: app is a StoreUi from loos_store_new; u is live for this frame.
@@ -166,11 +137,19 @@ pub unsafe extern "C" fn loos_store_frame(app: *mut c_void, u: *mut UiCtx, w: i3
 }
 
 impl StoreUi {
-    fn save(&mut self) {
-        let mut buf = [0u8; 4096];
-        let n = self.model.encode(&mut buf);
-        let _ = self.be.mkdir(LIB_DIR);
-        let _ = self.be.write(LIB_FILE, &buf[..n]);
+    /// Marks the shelf cards whose app is on this machine.
+    fn sync_library(&mut self) {
+        for (i, a) in CATALOG.iter().enumerate() {
+            if !a.preinstalled {
+                self.model.set_installed(i, self.pkg.is_installed(a.package));
+            }
+        }
+    }
+
+    fn set_launch(&mut self, target: &str) {
+        self.launch.fill(0);
+        let n = target.len().min(self.launch.len() - 1);
+        self.launch[..n].copy_from_slice(&target.as_bytes()[..n]);
     }
 
     fn toast(&mut self, msg: String, now: u32) {
@@ -178,40 +157,153 @@ impl StoreUi {
         self.status_until = now.wrapping_add(TOAST_MS);
     }
 
-    /// Re-runs the live catalogue search for the active view.
-    fn refresh_live(&mut self, now: u32) {
-        let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
-        let view = self.model.view;
-        if !view.is_live() || q.len() < 2 {
-            self.hits.clear();
-            self.apt_query.clear();
-            self.remote_job = None;
-            self.apt_sel = 0;
-            self.apt_scroll = 0;
-            return;
-        }
-        self.live_source = match view {
-            View::Snap => Origin::Snap,
-            View::Flathub => Origin::Flathub,
-            View::Winget => Origin::Winget,
-            _ => Origin::Ubuntu,
-        };
-        self.apt_query = q.clone();
-        if self.live_source == Origin::Ubuntu {
-            self.remote_job = None;
-            self.hits = self.pkg.as_mut().map(|p| p.search_remote(Origin::Ubuntu, &q, 200)).unwrap_or_default();
-            self.apt_sel = self.apt_sel.min(self.hits.len().saturating_sub(1));
-            self.apt_scroll = 0;
-        } else {
-            // Network sources run one step later, after the frame paints "Contacting...".
-            self.hits.clear();
-            self.apt_sel = 0;
-            self.apt_scroll = 0;
-            self.toast(alloc::format!("Contacting {}...", self.live_source.label()), now);
-            self.remote_job = Some((self.live_source, q));
-            self.remote_job_at = now.wrapping_add(250);
+    /// True when the grid shows rows from a source (or the installed list) instead of the shelf.
+    fn is_live(&self) -> bool {
+        match self.model.view {
+            View::Discover => self.model.query_bytes().len() >= 2,
+            View::Installed => true,
+            v => v.is_live(),
         }
     }
+
+    /// Refills the live rows for the active view and query.
+    fn refresh_live(&mut self, now: u32) {
+        let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
+        self.hits.clear();
+        self.remote_job = None;
+        self.apt_sel = 0;
+        self.apt_scroll = 0;
+        let q = if q.len() < 2 { String::new() } else { q };
+        let delay = match self.model.view {
+            View::Discover => {
+                if q.is_empty() {
+                    return;
+                }
+                // Shelf matches are there at once; the sources answer a moment later.
+                self.hits = CATALOG.iter().filter(|a| loos_store::model::matches(a, q.as_bytes())).map(shelf_hit).collect();
+                700
+            }
+            View::Installed => {
+                let q = q.to_ascii_lowercase();
+                self.hits = CATALOG.iter().filter(|a| a.preinstalled).map(shelf_hit).chain(self.pkg.installed_apps()).filter(|h| h.name.to_ascii_lowercase().contains(&q)).collect();
+                return;
+            }
+            View::Ubuntu => {
+                self.live_source = Origin::Ubuntu;
+                self.hits = self.pkg.search_remote(Origin::Ubuntu, &q, 200);
+                return;
+            }
+            View::Snap => {
+                self.live_source = Origin::Snap;
+                250
+            }
+            View::Flathub => {
+                self.live_source = Origin::Flathub;
+                250
+            }
+            View::Winget => {
+                self.live_source = Origin::Winget;
+                if q.is_empty() {
+                    return;
+                }
+                700
+            }
+            View::Updates => return,
+        };
+        // Network sources run one step later, after the frame paints "Contacting...".
+        let what = if self.model.view == View::Discover { "every source" } else { self.live_source.label() };
+        self.toast(format!("Contacting {what}..."), now);
+        self.remote_job = Some(q);
+        self.remote_job_at = now.wrapping_add(delay);
+    }
+
+    /// Runs the queued listing: the view's source, or all of them for a Discover search.
+    fn run_listing(&mut self, q: &str, now: u32) {
+        if self.model.view == View::Discover {
+            // Ubuntu joins once its index is loaded; fetching it unasked is a 20 MB download.
+            for origin in [Origin::Winget, Origin::Snap, Origin::Flathub, Origin::Ubuntu] {
+                let found = self.pkg.search_remote(origin, q, 24);
+                self.hits.extend(found);
+            }
+        } else {
+            self.hits = self.pkg.search_remote(self.live_source, q, 120);
+        }
+        if self.hits.is_empty() {
+            self.toast(format!("No results{}", if q.is_empty() { String::new() } else { format!(" for \"{q}\"") }), now);
+        }
+    }
+
+    /// Downloads, verifies and installs; the launcher and Start entry are pkgd's job.
+    fn run_job(&mut self, origin: Origin, id: &str, now: u32) {
+        let at = now_unix();
+        let done = match origin {
+            Origin::Ubuntu => self.pkg.install(id, at),
+            Origin::Snap => self.pkg.install_snap(id, at),
+            Origin::Winget => self.pkg.install_winget(id, at),
+            Origin::Flathub => self.pkg.install_flathub(id, at),
+            Origin::Loos => return,
+        };
+        match done {
+            Ok(msg) => {
+                self.toast(msg, now);
+                // A Windows installer has to run before there is an app: start it now.
+                if let Some(setup) = self.pkg.take_setup() {
+                    self.set_launch(&setup);
+                }
+            }
+            Err(msg) => self.toast(msg, now),
+        }
+        // A failed install can still have left dependencies behind.
+        self.apps_changed = true;
+        self.sync_library();
+        if self.model.view == View::Installed {
+            self.refresh_live(now);
+        }
+    }
+
+    fn remove_app(&mut self, key: &str, now: u32) {
+        match self.pkg.remove(key) {
+            Ok(msg) => self.toast(msg, now),
+            Err(msg) => self.toast(msg, now),
+        }
+        self.apps_changed = true;
+        self.sync_library();
+        if self.model.view == View::Installed {
+            self.refresh_live(now);
+        }
+    }
+}
+
+/// A shelf entry as a live row: which source delivers it, under what id.
+fn shelf_hit(a: &CatalogApp) -> RemoteHit {
+    let (origin, id) = shelf_source(a);
+    RemoteHit {
+        origin,
+        id: id.into(),
+        name: a.name.into(),
+        publisher: a.publisher.into(),
+        version: if a.preinstalled { a.version.into() } else { String::new() },
+        summary: a.summary.into(),
+        description: a.description.into(),
+        category: a.category.label().into(),
+    }
+}
+
+fn shelf_source(a: &CatalogApp) -> (Origin, &'static str) {
+    if a.preinstalled {
+        (Origin::Loos, a.launch.unwrap_or(a.package))
+    } else if let Some(n) = a.package.strip_prefix("snap:") {
+        (Origin::Snap, n)
+    } else if a.source == Source::Windows {
+        (Origin::Winget, a.package)
+    } else {
+        (Origin::Ubuntu, a.package)
+    }
+}
+
+/// The package daemon's name for an app (snaps are prefixed: their names collide with apt's).
+fn key_of(origin: Origin, id: &str) -> String {
+    if origin == Origin::Snap { format!("snap:{id}") } else { id.into() }
 }
 
 // ------------------------------------------------------------------ small drawing helpers
@@ -358,126 +450,25 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
     let t = tm(ui);
     let now = ui.now_ms;
 
-    let dt = if s.last_ms == 0 { 0 } else { now.wrapping_sub(s.last_ms).min(250) as i32 };
-    s.last_ms = now;
-    if let Some(done) = s.model.tick(dt) {
-        s.save();
-        if let Some(a) = CATALOG.get(done) {
-            s.toast(format!("{} added to your library", a.name), now);
-        }
-    }
-
     // Mirror work runs one step per frame, after the previous frame has painted "Contacting...".
     // The native transport is blocking, so the UI waits once per refresh/download rather than
     // sprinkling sockets through the frame code.
     if s.pkg_refresh && now >= s.pkg_refresh_at {
         s.pkg_refresh = false;
-        let be = s.be.0;
-        let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-        match pkg.refresh(now_unix()) {
+        match s.pkg.refresh(now_unix()) {
             Ok(msg) => s.toast(msg, now),
             Err(msg) => s.toast(msg, now),
         }
         s.refresh_live(now);
     }
-    if let Some(idx) = s.pkg_job {
-        if now >= s.pkg_job_at {
-            s.pkg_job = None;
-            let a = &CATALOG[idx];
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install(a.package, now_unix()) {
-                Ok(msg) => {
-                    s.model.finish_install(idx);
-                    s.save();
-                    s.toast(msg, now);
-                }
-                Err(msg) => s.toast(msg, now),
-            }
+    if now >= s.remote_job_at {
+        if let Some(q) = s.remote_job.take() {
+            s.run_listing(&q, now);
         }
     }
-    if let Some(idx) = s.snap_job {
-        if now >= s.snap_job_at {
-            s.snap_job = None;
-            let a = &CATALOG[idx];
-            let name = a.package.strip_prefix("snap:").unwrap_or(a.package).to_string();
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install_snap(&name, now_unix()) {
-                Ok(msg) => {
-                    s.model.finish_install(idx);
-                    s.save();
-                    s.toast(msg, now);
-                }
-                Err(msg) => s.toast(msg, now),
-            }
-        }
-    }
-    if let Some(name) = s.apt_job.clone() {
-        if now >= s.apt_job_at {
-            s.apt_job = None;
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install(&name, now_unix()) {
-                Ok(msg) => s.toast(msg, now),
-                Err(msg) => s.toast(msg, now),
-            }
-            s.refresh_live(now);
-        }
-    }
-    if let Some((origin, q)) = s.remote_job.clone() {
-        if now >= s.remote_job_at {
-            s.remote_job = None;
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            s.hits = pkg.search_remote(origin, &q, 120);
-            s.apt_sel = 0;
-            s.apt_scroll = 0;
-            if s.hits.is_empty() {
-                s.toast(format!("No {} results for \"{}\"", origin.label(), q), now);
-            }
-        }
-    }
-    if let Some(name) = s.snap_name_job.clone() {
-        if now >= s.snap_name_job_at {
-            s.snap_name_job = None;
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install_snap(&name, now_unix()) {
-                Ok(msg) => {
-                    s.toast(msg, now);
-                    s.refresh_live(now);
-                }
-                Err(msg) => s.toast(msg, now),
-            }
-        }
-    }
-    if let Some(id) = s.winget_job.clone() {
-        if now >= s.winget_job_at {
-            s.winget_job = None;
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install_winget(&id, now_unix()) {
-                Ok(msg) => {
-                    s.toast(msg, now);
-                    s.refresh_live(now);
-                }
-                Err(msg) => s.toast(msg, now),
-            }
-        }
-    }
-    if let Some(id) = s.flathub_job.clone() {
-        if now >= s.flathub_job_at {
-            s.flathub_job = None;
-            let be = s.be.0;
-            let pkg = s.pkg.get_or_insert_with(|| Box::new(Pkgd::new(be)));
-            match pkg.install_flathub(&id, now_unix()) {
-                Ok(msg) => {
-                    s.toast(msg, now);
-                    s.refresh_live(now);
-                }
-                Err(msg) => s.toast(msg, now),
-            }
+    if now >= s.job_at {
+        if let Some((origin, id)) = s.job.take() {
+            s.run_job(origin, &id, now);
         }
     }
 
@@ -495,7 +486,7 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
     let grid_view = Rect::new(grid_x, head_h, grid_w, (h - head_h - PAD).max(40));
     let detail = if details_w > 0 { Some(Rect::new(w - PAD - details_w, 0, details_w, h)) } else { None };
 
-    let placeholder = if s.model.view.is_live() {
+    let placeholder = if s.model.view.is_live() || s.model.view == View::Installed {
         alloc::format!("Search {}", s.model.view.title())
     } else {
         SEARCH_PLACEHOLDER.to_string()
@@ -512,13 +503,14 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
 
     sidebar(s, ui, rail, h, now);
     header(s, ui, t, grid_x, grid_w, head_h, search, tf, &placeholder, now);
-    if s.model.view.is_live() {
+    let live = s.is_live();
+    if live {
         apt_grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
     } else {
         grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
     }
     if let Some(d) = detail {
-        if s.model.view.is_live() {
+        if live {
             apt_details(s, ui, t, d);
         } else {
             details(s, ui, t, d);
@@ -577,8 +569,8 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
         txt(ui, r.x + 40, r.y + 10, label, ink, 13, sel);
         let count = match v {
             View::Discover => CATALOG.len(),
-            View::Installed => s.model.installed_count(),
-            View::Ubuntu => s.pkg.as_ref().map_or(0, |p| p.packages()),
+            View::Installed => s.model.installed_count().max(CATALOG.iter().filter(|a| a.preinstalled).count() + s.pkg.installed_apps().count()),
+            View::Ubuntu => s.pkg.packages(),
             View::Snap | View::Flathub | View::Winget => {
                 if s.model.view == v { s.hits.len() } else { 0 }
             }
@@ -599,7 +591,7 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
     y += 4;
     txt(ui, 22, y, "Sources", t.text_dim, 11, false);
     y += 18;
-    let mut rows: [(Option<Source>, &str); 5] = [(None, "All apps"), (Some(Source::Loos), "LoOS"), (Some(Source::Windows), "Windows"), (Some(Source::Linux), "Linux"), (Some(Source::MacOs), "macOS")];
+    let mut rows: [(Option<Source>, &str); 4] = [(None, "All apps"), (Some(Source::Loos), "LoOS"), (Some(Source::Windows), "Windows"), (Some(Source::Linux), "Linux")];
     for (src, label) in rows.iter_mut() {
         let r = Rect::new(12, y, rail - 24, 24);
         let sel = s.model.source == *src;
@@ -673,23 +665,26 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
     let sub = if s.model.view == View::Updates && q_empty {
         "Everything is checked locally. Nothing is downloaded without your say-so.".to_string()
     } else if s.model.view == View::Ubuntu {
-        let n = s.pkg.as_ref().map_or(0, |p| p.packages());
+        let n = s.pkg.packages();
         if n == 0 {
             "Refresh the package index from Updates, then search by name or description.".to_string()
         } else {
-            format!("{} signed packages. {} installed by pkgd. Search by name or description.", n, s.pkg.as_ref().map_or(0, |p| p.installed_count()))
+            format!("{} signed packages. {} installed by pkgd. Search by name or description.", n, s.pkg.installed_count())
         }
+    } else if s.model.view == View::Installed {
+        "Installed apps are also in Start.".to_string()
     } else if s.model.view.is_live() {
-        if q_empty {
-            format!("Live {} search. Type a name to query the {} catalogue.", s.model.view.title(), s.live_source.label())
-        } else {
-            format!("{} results from {}. Nothing is installed until you ask.", s.hits.len(), s.live_source.label())
+        match (q_empty, s.model.view) {
+            (true, View::Snap) => "Featured by the Snap Store. Type to search all of it.".to_string(),
+            (true, View::Flathub) => "Popular on Flathub. Type to search all of it.".to_string(),
+            (true, _) => "Type a name to search the Winget catalogue.".to_string(),
+            _ => format!("{} results from {}. Nothing is installed until you ask.", s.hits.len(), s.live_source.label()),
         }
     } else if !q_empty {
         let qs = core::str::from_utf8(s.model.query_bytes()).unwrap_or("").to_string();
-        format!("{} matches for \"{}\". Local catalog only.", s.model.visible_count(), ellipsize(&qs, 120, 12, false))
+        format!("{} results for \"{}\" from every source.", s.hits.len(), ellipsize(&qs, 120, 12, false))
     } else {
-        format!("{} apps in the catalog. {} on this device. No account, no telemetry.", CATALOG.len(), s.model.installed_count())
+        "Featured apps. Search looks through Winget, Snap, Flathub and Ubuntu.".to_string()
     };
     txt(ui, x, 62, &ellipsize(&sub, w - 4, 12, false), t.text_dim, 12, false);
 
@@ -697,7 +692,10 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
     let before = s.model.query;
     if ui::textfield_left(ui, search, &mut s.model.query, &mut s.model.qcaret, placeholder.as_bytes(), 34) {
         // Enter in the search box acts on the selection, like the grid.
-        action(s, ui, t, now);
+        match s.hits.get(s.apt_sel).cloned().filter(|_| s.is_live()) {
+            Some(h) => live_action(s, &h, now),
+            None => action(s, ui, t, now),
+        }
     }
     if before != s.model.query {
         s.model.selected = 0;
@@ -729,6 +727,7 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
             s.model.scroll = 0;
             s.grid_scroll = 0;
             s.model.refresh();
+            s.refresh_live(now);
             ui.focus = tf;
             ui.consumed_click = true;
         }
@@ -842,19 +841,11 @@ fn grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, card_w
         txt(ui, text_x, r.y + 58, &ellipsize(a.summary, text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
         let sw = source_badge(ui, text_x, r.y + 82, a);
         let idx = s.model.result_index(pos).unwrap_or(0);
-        let state = if s.model.installing == Some(idx) {
-            Some("Installing")
-        } else if s.model.is_installed(idx) {
-            Some("Installed")
-        } else {
-            None
-        };
-        if let Some(label) = state {
-            let c = if label == "Installed" { t.success } else { t.accent };
-            let lw = tw(label, 10, false);
+        if s.model.is_installed(idx) {
+            let lw = tw("Installed", 10, false);
             let x = r.x + r.w - 14 - lw;
-            dot(ui, x - 8, r.y + 92, 3, c);
-            txt(ui, x, r.y + 86, label, c, 10, false);
+            dot(ui, x - 8, r.y + 92, 3, t.success);
+            txt(ui, x, r.y + 86, "Installed", t.success, 10, false);
         } else {
             txt(ui, text_x + sw + 8, r.y + 84, a.runtime.label(), t.text_dim, 10, false);
         }
@@ -885,7 +876,7 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
     fill(ui, Rect::new(cx - 20, cy - 20, 40, 40), mix(t.surface_hi, t.accent, 28), 20);
     dot(ui, cx, cy, 3, t.accent);
     let title = if s.model.view == View::Updates {
-        if s.pkg.as_ref().is_some_and(|p| p.ready()) {
+        if s.pkg.ready() {
             "No updates to show"
         } else {
             "No package index yet"
@@ -901,7 +892,7 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
     };
     let title_w = tw(title, 20, true);
     txt(ui, cx - title_w / 2, cy + 52, title, t.text, 20, true);
-    let body = if s.model.view == View::Updates && s.pkg.as_ref().is_some_and(|p| p.ready()) {
+    let body = if s.model.view == View::Updates && s.pkg.ready() {
         "The local library matches the loaded index. Refresh on the right for newer metadata."
     } else if s.model.view == View::Updates {
         "Refresh the Ubuntu package index on the right to compare versions."
@@ -949,11 +940,11 @@ fn details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         let title = "Package index";
         let w = tw(title, 20, true);
         txt(ui, cx - w / 2, 248, title, t.text, 20, true);
-        let status = s.pkg.as_ref().map_or_else(|| "Ubuntu main is not indexed yet.".to_string(), |p| p.status().to_string());
+        let status = s.pkg.status().to_string();
         let sw = tw(&status, 11, false);
         txt(ui, cx - sw.min(panel.w - 24) / 2, 280, &ellipsize(&status, panel.w - 32, 11, false), t.text_dim, 11, false);
-        if let Some(p) = &s.pkg {
-            let sub = format!("{} packages · {}", p.packages(), p.label());
+        {
+            let sub = format!("{} packages · {}", s.pkg.packages(), s.pkg.label());
             let bw = tw(&sub, 10, false);
             txt(ui, cx - bw / 2, 302, &sub, mix(t.text_dim, t.text, 50), 10, false);
         }
@@ -986,7 +977,6 @@ fn details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     };
     let idx = s.model.result_index(s.model.selected).unwrap_or(0);
     let installed = s.model.is_installed(idx);
-    let installing = s.model.installing == Some(idx);
     let accent = a.accent;
     // On tall windows, a low-contrast monogram fills the space below the facts instead of
     // leaving a dead panel; the action card still owns the bottom.
@@ -1069,82 +1059,53 @@ fn details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     fill(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), mix(t.surface_hi, t.surface, 45), 14);
     stroke(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), 14, 1, mix(t.border, accent, 26));
     let r = Rect::new(panel.x + 28, action_y + 14, panel.w - 56, 42);
-    let busy = s.pkg_job == Some(idx) || (s.pkg_refresh && a.source == Source::Linux);
-    let pkg_launch = if a.source == Source::Linux { s.pkg.as_ref().and_then(|p| p.launch(a.package)) } else { None };
-    let unavailable = a.source == Source::Linux && s.pkg.as_ref().is_some_and(|p| p.ready() && !p.has_package(a.package));
-    if installing {
-        draw_progress(ui, r, s.model.progress, accent, t);
-    } else if busy {
+    let (origin, id) = shelf_source(a);
+    let key = key_of(origin, id);
+    let busy = s.job.as_ref().is_some_and(|(o, i)| (*o, i.as_str()) == (origin, id)) || (s.pkg_refresh && origin == Origin::Ubuntu);
+    let unavailable = origin == Origin::Ubuntu && s.pkg.ready() && !s.pkg.has_package(id);
+    if busy {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, "Contacting the mirror...", t.text, 12, true);
+        txt(ui, r.x + 30, r.y + 12, "Downloading and verifying...", t.text, 12, true);
     } else if unavailable && !installed {
         fill(ui, r, mix(t.surface_hi, t.surface, 60), 8);
         stroke(ui, r, 8, 1, t.border);
-        txt(ui, r.x + 14, r.y + 8, "Not in Ubuntu main", t.text_dim, 12, true);
-        txt(ui, r.x + 14, r.y + 24, "add universe to /etc/apt/sources.list", t.text_dim, 9, false);
+        txt(ui, r.x + 14, r.y + 8, "Not in the Ubuntu index", t.text_dim, 12, true);
+        txt(ui, r.x + 14, r.y + 24, "check /etc/apt/sources.list", t.text_dim, 9, false);
     } else if installed {
-        let open_target = a.launch.map(|s| s.to_string()).or(pkg_launch);
-        if let Some(target) = open_target {
-            if ui::button(ui, r, b"Open") {
-                let n = target.len().min(s.launch.len() - 1);
-                s.launch[..n].copy_from_slice(&target.as_bytes()[..n]);
-                s.launch[n] = 0;
-            }
-        } else {
-            fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
-            stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
-            dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
-            txt(ui, r.x + 30, r.y + 12, "In your library", t.text, 13, true);
-            if !a.preinstalled && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
-                let apt_ok = if a.source == Source::Linux {
-                    s.pkg.as_mut().is_none_or(|p| p.remove(a.package).is_ok())
-                } else {
-                    true
-                };
-                if apt_ok && s.model.remove(idx) {
-                    let n = a.name;
-                    s.save();
-                    s.toast(format!("{} removed from your library", n), ui.now_ms);
+        match a.launch.map(String::from).or_else(|| s.pkg.launch(&key)) {
+            Some(target) => {
+                if ui::button(ui, r, b"Open") {
+                    s.set_launch(&target);
                 }
             }
+            None => {
+                fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
+                stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
+                dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
+                txt(ui, r.x + 30, r.y + 12, "Installed", t.text, 13, true);
+            }
         }
-    } else {
-        let label: &[u8] = if a.source == Source::Linux { b"Install from Ubuntu" } else { b"Install" };
-        if ui::button_accent(ui, r, label) {
-            start_install(s, idx, ui.now_ms);
+        if !a.preinstalled && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
+            s.remove_app(&key, ui.now_ms);
         }
+    } else if ui::button_accent(ui, r, b"Install") {
+        start_install(s, idx, ui.now_ms);
     }
     // The execution path, in plain words.
-    let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
-    ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, a.runtime.detail().as_bytes(), t.text_dim);
-    ui::clip_pop(ui, saved);
+    if !installed || a.preinstalled {
+        let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
+        ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, a.runtime.detail().as_bytes(), t.text_dim);
+        ui::clip_pop(ui, saved);
+    }
     dot(ui, panel.x + 32, action_y + 118, 3, t.success);
-    let footer = if a.source == Source::Linux {
-        match &s.pkg {
-            Some(p) if p.ready() && p.signed() => format!("{} · InRelease signature verified", p.label()),
-            Some(p) if p.ready() => format!("{} · SHA-256 only", p.label()),
-            _ => "Ubuntu signed mirror".to_string(),
-        }
-    } else {
-        "Stays on this device.".to_string()
+    let footer = match origin {
+        Origin::Loos => "Stays on this device.".to_string(),
+        Origin::Ubuntu if s.pkg.ready() && s.pkg.signed() => format!("{} · InRelease signature verified", s.pkg.label()),
+        _ => format!("From {}", origin.label()),
     };
     txt(ui, panel.x + 42, action_y + 112, &ellipsize(&footer, panel.w - 68, 10, false), mix(t.text_dim, t.text, 40), 10, false);
-}
-
-fn draw_progress(ui: &mut UiCtx, r: Rect, pct: i32, accent: u32, t: Theme) {
-    fill(ui, r, mix(t.surface, t.desktop, 40), 8);
-    let p = pct.clamp(0, 100);
-    let fw = (r.w * p / 100).max(8);
-    fill(ui, Rect::new(r.x, r.y, fw, r.h), mix(accent, t.surface, 30), 8);
-    if fw > 18 {
-        // A brighter lip at the moving edge.
-        fill(ui, Rect::new(r.x + fw - 10, r.y + 3, 6, r.h - 6), mix(accent, 0xFFFF_FFFF, 90), 3);
-    }
-    let label = format!("Installing  {}%", p);
-    let w = tw(&label, 12, true);
-    txt(ui, r.x + (r.w - w) / 2, r.y + 12, &label, 0xFFFF_FFFF, 12, true);
 }
 
 fn action(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, now: u32) {
@@ -1165,20 +1126,28 @@ fn action(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, now: u32) {
 
 fn start_install(s: &mut StoreUi, idx: usize, now: u32) {
     let Some(a) = CATALOG.get(idx) else { return };
-    if s.model.is_installed(idx) || s.pkg_job.is_some() || s.apt_job.is_some() || s.snap_job.is_some() || s.model.installing.is_some() || s.pkg_refresh {
+    if s.model.is_installed(idx) {
         return;
     }
-    if a.package.starts_with("snap:") {
-        s.snap_job = Some(idx);
-        s.snap_job_at = now.wrapping_add(350);
-        s.toast(format!("Contacting api.snapcraft.io for {}...", a.name), now);
-    } else if a.source == Source::Linux {
-        s.pkg_job = Some(idx);
-        s.pkg_job_at = now.wrapping_add(350);
-        s.toast(format!("Contacting archive.ubuntu.com for {}...", a.name), now);
-    } else if s.model.begin_install() {
-        s.toast(format!("Installing {}...", a.name), now);
+    let (origin, id) = shelf_source(a);
+    queue(s, origin, id, a.name, now);
+}
+
+/// Queues one install; the next frames paint "Contacting..." before the blocking download starts.
+fn queue(s: &mut StoreUi, origin: Origin, id: &str, name: &str, now: u32) {
+    if s.job.is_some() || s.pkg_refresh || origin == Origin::Loos {
+        return;
     }
+    s.job = Some((origin, id.into()));
+    s.job_at = now.wrapping_add(350);
+    let host = match origin {
+        Origin::Ubuntu => "archive.ubuntu.com",
+        Origin::Snap => "api.snapcraft.io",
+        Origin::Winget => "cdn.winget.microsoft.com",
+        Origin::Flathub => "dl.flathub.org",
+        Origin::Loos => "",
+    };
+    s.toast(format!("Contacting {host} for {name}..."), now);
 }
 
 fn toast(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, now: u32) {
@@ -1296,7 +1265,7 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         txt(ui, text_x, r.y + 58, &ellipsize(hit_blurb(&hit), text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
         badge(ui, text_x, r.y + 82, hit.origin.label(), mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
         txt(ui, text_x + 58, r.y + 84, &hit.category, t.text_dim, 10, false);
-        if s.pkg.as_ref().is_some_and(|p| p.is_installed(&hit.id)) {
+        if hit.origin == Origin::Loos || s.pkg.is_installed(&key_of(hit.origin, &hit.id)) {
             let lw = tw("Installed", 10, false);
             let x = r.x + r.w - 14 - lw;
             dot(ui, x - 8, r.y + 92, 3, t.success);
@@ -1318,84 +1287,27 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
     ui::vscroll(ui, b"store-live-grid", view, content_h, &mut s.apt_scroll);
 }
 
+/// Open the app if it is here, else install it.
 fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
-    if s.apt_job.is_some() || s.snap_name_job.is_some() || s.winget_job.is_some() || s.flathub_job.is_some() || s.pkg_refresh || s.model.installing.is_some() {
+    if hit.origin == Origin::Loos {
+        s.set_launch(&hit.id);
         return;
     }
-    match hit.origin {
-        Origin::Ubuntu => {
-            if let Some(p) = s.pkg.as_ref() {
-                if p.is_installed(&hit.id) {
-                    if let Some(path) = p.launch(&hit.id) {
-                        let n = path.len().min(s.launch.len() - 1);
-                        s.launch[..n].copy_from_slice(path.as_bytes());
-                        s.launch[n] = 0;
-                    } else {
-                        s.toast(format!("{} is installed but has no runnable binary", hit.id), now);
-                    }
-                    return;
-                }
-            }
-            s.apt_job = Some(hit.id.clone());
-            s.apt_job_at = now.wrapping_add(300);
-            s.toast(format!("Contacting archive.ubuntu.com for {}...", hit.id), now);
+    let key = key_of(hit.origin, &hit.id);
+    if s.pkg.is_installed(&key) {
+        match s.pkg.launch(&key) {
+            Some(path) => s.set_launch(&path),
+            None => s.toast(format!("{} is installed and has nothing to open", hit.id), now),
         }
-        Origin::Snap => {
-            let key = alloc::format!("snap:{}", hit.id);
-            if let Some(p) = s.pkg.as_ref() {
-                if p.is_installed(&key) {
-                    if let Some(path) = p.launch(&key) {
-                        let n = path.len().min(s.launch.len() - 1);
-                        s.launch[..n].copy_from_slice(path.as_bytes());
-                        s.launch[n] = 0;
-                    }
-                    return;
-                }
-            }
-            s.snap_name_job = Some(hit.id.clone());
-            s.snap_name_job_at = now.wrapping_add(300);
-            s.toast(format!("Contacting api.snapcraft.io for {}...", hit.name), now);
-        }
-        Origin::Winget => {
-            if let Some(p) = s.pkg.as_ref() {
-                if p.is_installed(&hit.id) {
-                    if let Some(path) = p.launch(&hit.id) {
-                        let n = path.len().min(s.launch.len() - 1);
-                        s.launch[..n].copy_from_slice(path.as_bytes());
-                        s.launch[n] = 0;
-                    }
-                    return;
-                }
-            }
-            s.winget_job = Some(hit.id.clone());
-            s.winget_job_at = now.wrapping_add(300);
-            s.toast(format!("Contacting cdn.winget.microsoft.com for {}...", hit.name), now);
-        }
-        Origin::Flathub => {
-            if let Some(p) = s.pkg.as_ref() {
-                if p.is_installed(&hit.id) {
-                    if let Some(path) = p.launch(&hit.id) {
-                        let n = path.len().min(s.launch.len() - 1);
-                        s.launch[..n].copy_from_slice(path.as_bytes());
-                        s.launch[n] = 0;
-                    }
-                    return;
-                }
-            }
-            s.flathub_job = Some(hit.id.clone());
-            s.flathub_job_at = now.wrapping_add(300);
-            s.toast(format!("Contacting dl.flathub.org for {}...", hit.name), now);
-        }
-        Origin::Loos => {
-            s.toast(format!("{} is a LoOS app; use its Open action.", hit_title(hit)), now);
-        }
+        return;
     }
+    queue(s, hit.origin, &hit.id, hit_title(hit), now);
 }
 
 fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     let Some(hit) = s.hits.get(s.apt_sel).cloned() else {
         let cx = panel.x + panel.w / 2;
-        let title = format!("Search the {}", s.live_source.label());
+        let title = if s.model.view == View::Installed { "Nothing matches".to_string() } else { format!("Search {}", s.live_source.label()) };
         let w = tw(&title, 18, true);
         txt(ui, cx - w / 2, panel.h / 2 - 12, &title, t.text, 18, true);
         let body = "Type at least two characters to search the selected catalogue.";
@@ -1444,58 +1356,40 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Identifier", &hit.id);
     y += 38;
     txt(ui, panel.x + 24, y, "Catalogue", t.text_dim, 10, false);
-    let src = s.pkg.as_ref().map_or_else(|| hit.origin.label().to_string(), |p| p.status().to_string());
+    let src = s.pkg.status().to_string();
     txt(ui, panel.x + 24, y + 14, &ellipsize(&src, panel.w - 48, 11, false), mix(t.text_dim, t.text, 45), 11, false);
     ui::clip_pop(ui, saved);
 
     fill(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), mix(t.surface_hi, t.surface, 45), 14);
     stroke(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), 14, 1, mix(t.border, accent, 26));
     let r = Rect::new(panel.x + 28, action_y + 14, panel.w - 56, 42);
-    let key = if hit.origin == Origin::Snap { alloc::format!("snap:{}", hit.id) } else { hit.id.clone() };
-    let installed = s.pkg.as_ref().is_some_and(|p| p.is_installed(&key));
-    let launch = s.pkg.as_ref().and_then(|p| p.launch(&key));
-    let busy = s.apt_job.as_deref() == Some(hit.id.as_str())
-        || s.snap_name_job.as_deref() == Some(hit.id.as_str())
-        || s.winget_job.as_deref() == Some(hit.id.as_str())
-        || s.flathub_job.as_deref() == Some(hit.id.as_str())
-        || s.pkg_refresh;
-    let installable = matches!(hit.origin, Origin::Ubuntu | Origin::Snap | Origin::Flathub | Origin::Winget);
+    let key = key_of(hit.origin, &hit.id);
+    let installed = hit.origin == Origin::Loos || s.pkg.is_installed(&key);
+    let launch = if hit.origin == Origin::Loos { Some(hit.id.clone()) } else { s.pkg.launch(&key) };
+    let busy = s.job.as_ref().is_some_and(|(o, i)| *o == hit.origin && *i == hit.id) || s.pkg_refresh;
     if busy {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        let busy_text = match hit.origin {
-            Origin::Winget => "Downloading and verifying the installer...",
-            Origin::Flathub => "Fetching the ref and the Flatpak runtime...",
-            _ => "Contacting the catalogue...",
-        };
-        txt(ui, r.x + 30, r.y + 12, busy_text, t.text, 12, true);
+        txt(ui, r.x + 30, r.y + 12, "Downloading and verifying...", t.text, 12, true);
     } else if installed {
-        if let Some(path) = launch {
-            if ui::button(ui, r, b"Open") {
-                let n = path.len().min(s.launch.len() - 1);
-                s.launch[..n].copy_from_slice(path.as_bytes());
-                s.launch[n] = 0;
-            }
-        } else {
-            fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
-            stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
-            dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
-            // The files are on the Programs volume; a Winget installer still needs Wine to run and a
-            // Flathub ref is deployed by the Flatpak CLI on the first Open.
-            let state: &str = if matches!(hit.origin, Origin::Winget | Origin::Flathub) { "Staged" } else { "Installed" };
-            txt(ui, r.x + 30, r.y + 12, state, t.text, 13, true);
-            if matches!(hit.origin, Origin::Ubuntu | Origin::Snap)
-                && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove")
-            {
-                if let Some(p) = s.pkg.as_mut() {
-                    let _ = p.remove(&key);
+        match launch {
+            Some(path) => {
+                if ui::button(ui, r, b"Open") {
+                    s.set_launch(&path);
                 }
-                s.refresh_live(ui.now_ms);
-                s.toast(format!("{} removed", hit.id), ui.now_ms);
+            }
+            None => {
+                fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
+                stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
+                dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
+                txt(ui, r.x + 30, r.y + 12, "Installed", t.text, 13, true);
             }
         }
-    } else if installable {
+        if hit.origin != Origin::Loos && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
+            s.remove_app(&key, ui.now_ms);
+        }
+    } else {
         let label: &[u8] = match hit.origin {
             Origin::Snap => b"Install from Snap Store",
             Origin::Flathub => b"Install from Flathub",
@@ -1505,23 +1399,21 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         if ui::button_accent(ui, r, label) {
             live_action(s, &hit, ui.now_ms);
         }
-    } else {
-        fill(ui, r, mix(t.surface_hi, accent, 20), 8);
-        stroke(ui, r, 8, 1, mix(t.border, accent, 40));
-        txt(ui, r.x + 18, r.y + 13, "Browse-only in this build", t.text, 12, true);
     }
     let note: &[u8] = match hit.origin {
         Origin::Ubuntu => b"Downloads the signed package and every non-base dependency, verifies each .deb, and writes it to the Programs volume.",
         Origin::Snap => b"Downloads the published snap, verifies SHA3-384, and extracts SquashFS into the Programs volume.",
-        Origin::Winget => b"Fetches the Winget manifest, verifies the installer's SHA-256, then extracts or stages it for Wine.",
-        Origin::Flathub => b"Downloads the ref and installs Flatpak from Ubuntu when needed; Open installs the app and runs it unsandboxed.",
+        Origin::Winget => b"Verifies the installer's SHA-256, unpacks or runs it with Wine (installed from Ubuntu if missing).",
+        Origin::Flathub => b"Installs Flatpak from Ubuntu when needed; the first start downloads the app and runs it unsandboxed.",
         Origin::Loos => b"A native LoOS app.",
     };
-    let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
-    ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, note, t.text_dim);
-    ui::clip_pop(ui, saved);
+    if !installed {
+        let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
+        ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, note, t.text_dim);
+        ui::clip_pop(ui, saved);
+    }
     dot(ui, panel.x + 32, action_y + 118, 3, t.success);
-    let foot = s.pkg.as_ref().map_or_else(|| hit.origin.label().to_string(), |p| p.status().to_string());
+    let foot = s.pkg.status().to_string();
     txt(ui, panel.x + 42, action_y + 112, &ellipsize(&foot, panel.w - 68, 10, false), mix(t.text_dim, t.text, 40), 10, false);
 }
 
@@ -1555,27 +1447,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snap_install_requests_the_snap_store() {
-        let _g = crate::test_lock();
-        let mut m = crate::backend_mem::MemBackend::new();
-        let be = m.vtable();
-        let p = loos_store_new(&be as *const _ as *const c_void);
-        // SAFETY: p is the Store just created above.
-        let s = unsafe { &mut *p };
-        let pos = s.model.results().position(|a| a.id == "snap.hello-world").expect("hello-world is on the shelf");
-        s.model.select(pos);
-        let idx = s.model.result_index(pos).unwrap();
-        start_install(s, idx, 1000);
-        assert_eq!(s.snap_job, Some(idx));
-        assert!(s.status.contains("api.snapcraft.io"));
-        // SAFETY: p is still the live Store.
-        assert!(unsafe { loos_store_busy(p as *const c_void) });
-        s.snap_job = None;
-        // SAFETY: created by loos_store_new; no other references remain.
-        drop(unsafe { Box::from_raw(p) });
-    }
-
-    #[test]
     fn ubuntu_view_renders_live_search_rows() {
         let _g = crate::test_lock();
         let (mut d, back) = crate::desktop::tests::desk(1280, 720);
@@ -1583,7 +1454,6 @@ mod tests {
         let s = unsafe { &mut *(d.app[7] as *mut StoreUi) };
         s.model.set_view(View::Ubuntu);
         s.model.set_query(b"hello");
-        s.apt_query = "hello".into();
         s.hits = alloc::vec![
             RemoteHit { origin: Origin::Ubuntu, id: "hello".into(), name: "hello".into(), publisher: "Ubuntu".into(), version: "2.10-3build1".into(), summary: "GNU hello prints a greeting.".into(), description: "GNU hello prints a greeting.".into(), category: "devel".into() },
             RemoteHit { origin: Origin::Ubuntu, id: "hello-traditional".into(), name: "hello-traditional".into(), publisher: "Ubuntu".into(), version: "2.10-1".into(), summary: "The traditional implementation.".into(), description: "The traditional implementation.".into(), category: "devel".into() },
@@ -1627,22 +1497,20 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_install_requests_a_mirror_job() {
+    fn shelf_installs_go_to_their_real_source() {
         let _g = crate::test_lock();
         let mut m = crate::backend_mem::MemBackend::new();
         let be = m.vtable();
         let p = loos_store_new(&be as *const _ as *const c_void);
         // SAFETY: p is the Store just created above.
         let s = unsafe { &mut *p };
-        let pos = s.model.results().position(|a| a.id == "gnu.hello.linux").expect("hello is on the shelf");
-        s.model.select(pos);
-        let idx = s.model.result_index(pos).unwrap();
-        start_install(s, idx, 1000);
-        assert_eq!(s.pkg_job, Some(idx), "a Linux install waits for the mirror");
-        assert!(s.status.contains("Contacting archive.ubuntu.com"));
-        // SAFETY: p is still the live Store.
-        assert!(unsafe { loos_store_busy(p as *const c_void) });
-        s.pkg_job = None;
+        for (entry, origin, id) in [("snap.hello-world", Origin::Snap, "hello-world"), ("gnu.hello.linux", Origin::Ubuntu, "hello"), ("7zip.7zip.windows", Origin::Winget, "7zip.7zip")] {
+            let idx = CATALOG.iter().position(|a| a.id == entry).expect("on the shelf");
+            start_install(s, idx, 1000);
+            assert_eq!(s.job.take(), Some((origin, id.to_string())));
+            assert!(s.status.starts_with("Contacting "));
+            assert!(!s.model.is_installed(idx), "nothing is installed until the source delivers it");
+        }
         // SAFETY: created by loos_store_new; no other references remain.
         drop(unsafe { Box::from_raw(p) });
     }

@@ -10,6 +10,8 @@ pub mod heap;
 #[cfg(target_os = "none")]
 mod pmm;
 pub mod support;
+#[cfg(target_os = "none")]
+mod term;
 
 #[cfg(target_os = "none")]
 mod compat;

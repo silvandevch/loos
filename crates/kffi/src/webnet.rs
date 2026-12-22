@@ -482,7 +482,7 @@ pub unsafe extern "C" fn loos_net_fetch_raw(url: *const u8, out: *mut u8, cap: u
             return -1;
         }
     }
-    match get_with_limit(u, max_body.min(64 << 20), extra) {
+    match get_with_limit(u, max_body.min(192 << 20), extra) {
         Ok((body, fin)) => {
             if body.len() > cap {
                 *LAST_ERROR.get() = Some("the package response is larger than the buffer".to_string());

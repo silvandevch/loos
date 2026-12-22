@@ -17,7 +17,9 @@ pub struct ShellBackend {
     pub user: *mut c_void,
     pub funcs: [*mut c_void; F_COUNT],
 }
-pub const F_COUNT: usize = 33;
+pub const F_COUNT: usize = 34;
+/// `fs_symlink(user, target, path) -> bool`: make `path` a symbolic link to `target`.
+pub const F_FS_SYMLINK: usize = 33;
 /// `audio_get(user, *mut AudioState) -> bool`: false when there is no output device.
 pub const F_AUDIO_GET: usize = 25;
 /// `audio_set(user, volume 0..=100, muted) -> bool`.
@@ -55,6 +57,7 @@ impl DriverRow {
     /// All-zero row.
     pub const EMPTY: Self = Self { status: 0, headline: [0; 96], detail: [0; 224], action: [0; 96] };
 }
+type FsSymlink = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> bool;
 type DriversQuery = unsafe extern "C" fn(*mut c_void, *mut DriverRow, i32, *mut u8, usize) -> i32;
 type DriversFix = unsafe extern "C" fn(*mut c_void) -> i32;
 /// The volume-change chime.
@@ -361,6 +364,12 @@ impl ShellBackend {
     pub(crate) fn fs_remove(&self, path: *const c_char) -> bool {
         match self.func::<FsPath>(F_FS_REMOVE) {
             Some(f) => unsafe { f(self.user, path) },
+            None => false,
+        }
+    }
+    pub(crate) fn fs_symlink(&self, target: *const c_char, path: *const c_char) -> bool {
+        match self.func::<FsSymlink>(F_FS_SYMLINK) {
+            Some(f) => unsafe { f(self.user, target, path) },
             None => false,
         }
     }
