@@ -32,6 +32,10 @@ impl BuddyAllocator {
         }
     }
 
+    fn end(&self) -> Option<u64> {
+        self.base.checked_add(self.frames)
+    }
+
     fn bit(&self, order: usize, idx: u64) -> bool {
         self.free_bits[order][(idx / 64) as usize] >> (idx % 64) & 1 != 0
     }
@@ -56,7 +60,8 @@ impl BuddyAllocator {
 
     /// Releases `count` frames starting at absolute frame `start` into the free pool (boot-time memory map).
     pub fn add_free(&mut self, start: u64, count: u64) -> Result<(), Error> {
-        if start < self.base || start + count > self.base + self.frames {
+        let end = start.checked_add(count).ok_or(Error::BadAddress)?;
+        if start < self.base || end > self.end().ok_or(Error::BadAddress)? {
             return Err(Error::BadAddress);
         }
         let (mut rel, mut left) = (start - self.base, count);
@@ -65,7 +70,7 @@ impl BuddyAllocator {
             while o > 0 && (rel % (1 << o) != 0 || (1u64 << o) > left) {
                 o -= 1;
             }
-            if (rel..rel + (1 << o)).any(|f| self.alloc_order[f as usize] != NOT_ALLOC || self.is_free_anywhere(f)) {
+            if (rel..rel + (1 << o)).any(|f| self.is_allocated(f) || self.is_free_anywhere(f)) {
                 return Err(Error::DoubleFree);
             }
             self.free_block(rel, o);
@@ -73,6 +78,14 @@ impl BuddyAllocator {
             left -= 1 << o;
         }
         Ok(())
+    }
+
+    /// Whether `rel` lies inside a live allocation, not only at its first frame.
+    fn is_allocated(&self, rel: u64) -> bool {
+        (0..=MAX_ORDER).any(|o| {
+            let start = rel & !((1u64 << o) - 1);
+            self.alloc_order.get(start as usize).is_some_and(|&a| a != NOT_ALLOC && usize::from(a) >= o)
+        })
     }
 
     fn is_free_anywhere(&self, rel: u64) -> bool {
@@ -112,14 +125,15 @@ impl BuddyAllocator {
 
     /// Frees a block previously returned by [`Self::alloc`].
     pub fn free(&mut self, frame: u64) -> Result<(), Error> {
-        if frame < self.base || frame >= self.base + self.frames {
+        if frame < self.base || frame >= self.end().ok_or(Error::BadAddress)? {
             return Err(Error::BadAddress);
         }
         let rel = frame - self.base;
-        match self.alloc_order[rel as usize] {
+        let Some(&o) = self.alloc_order.get(rel as usize) else { return Err(Error::BadAddress) };
+        match o {
             NOT_ALLOC if self.is_free_anywhere(rel) => Err(Error::DoubleFree),
             NOT_ALLOC => Err(Error::BadAddress),
-            o => {
+            _ => {
                 self.alloc_order[rel as usize] = NOT_ALLOC;
                 self.free_block(rel, o as usize);
                 Ok(())

@@ -115,7 +115,15 @@ impl<P: PageSource> SlabHeap<P> {
         if let Some(p) = self.large.get(&addr) {
             return Some(p * PAGE_SIZE);
         }
-        self.slabs.get(&(addr & !(PAGE_SIZE - 1))).map(|s| CLASSES[s.class])
+        let base = addr & !(PAGE_SIZE - 1);
+        let slab = self.slabs.get(&base)?;
+        let size = CLASSES[slab.class];
+        let off = addr - base;
+        if off % size != 0 || off / size >= PAGE_SIZE / size {
+            return None;
+        }
+        let idx = (off / size) as u16;
+        (!slab.free.contains(&idx)).then_some(size)
     }
 
     /// Bytes handed out (rounded to class / page size).

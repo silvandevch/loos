@@ -1862,3 +1862,19 @@ fn task_manager_counters_track_io_fds_and_socket_owners() {
     assert_eq!(sys.process(cli).unwrap().io_write, 0, "network bytes are not disk writes");
     assert_eq!(sys.process(cli).unwrap().io_read, 0);
 }
+
+#[test]
+fn mprotect_refuses_to_make_read_only_shared_file_mapping_writable() {
+    use loos_lin::mem::{PAGE, PROT_READ};
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    sys.fs.add_file("/tmp/ro", b"data", 0o444);
+    let p = put(&mut sys, pid, "/tmp/ro");
+    let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, p, 0]) as u64; // O_RDONLY
+    assert!(fd >= 3);
+    let a = sc(&mut sys, pid, 9, &[0, PAGE, PROT_READ as u64, 1, fd, 0]) as u64; // MAP_SHARED
+    assert!(a > 0);
+    assert_eq!(sc(&mut sys, pid, 10, &[a, PAGE, 3]), -EACCES);
+    assert_eq!(sys.process(pid).unwrap().mem.prot_at(a), Some(PROT_READ));
+    assert_eq!(sc(&mut sys, pid, 10, &[a, PAGE, PROT_READ as u64]), 0);
+}

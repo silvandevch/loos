@@ -30,8 +30,13 @@ struct Run {
 pub struct Heap {
     small: [*mut u8; CLASSES],
     runs: *mut Run,
+    /// Pages on the run list (kept in step with `runs` for O(1) diagnostics/accounting).
+    free_pages: usize,
     grow: fn(usize, usize) -> *mut u8,
 }
+
+// SAFETY: all raw pointers refer only to memory owned by this heap, and no interior pointer is shared.
+unsafe impl Send for Heap {}
 
 fn class(size: usize) -> usize {
     size.max(16).next_power_of_two().trailing_zeros() as usize - 4
@@ -40,18 +45,40 @@ fn class(size: usize) -> usize {
 impl Heap {
     /// An empty heap drawing fresh memory from `grow`.
     pub const fn new(grow: fn(usize, usize) -> *mut u8) -> Self {
-        Self { small: [null_mut(); CLASSES], runs: null_mut(), grow }
+        Self { small: [null_mut(); CLASSES], runs: null_mut(), free_pages: 0, grow }
     }
 
-    /// Allocates `l` (null when out of memory).
+    /// Allocates `l` (null when out of memory). The returned memory is uninitialised.
     ///
     /// # Safety
-    /// Single-threaded use only; the returned memory is uninitialised.
+    /// The heap must be accessed exclusively while the returned block is live.
     pub unsafe fn alloc(&mut self, l: Layout) -> *mut u8 {
-        let size = l.size().max(l.align());
         if l.align() > PAGE {
-            return (self.grow)(l.size(), l.align()); // never freed: not used by kernel code paths
+            // Take enough whole pages to contain an aligned block, then return the unaligned head/tail.
+            let pages = l.size().max(1).div_ceil(PAGE);
+            let extra = l.align() / PAGE - 1;
+            let total = pages.checked_add(extra).unwrap_or(0);
+            if total == 0 {
+                return null_mut();
+            }
+            // SAFETY: the run is ours; the trimmed head and tail are whole pages of it.
+            return unsafe {
+                let base = self.take_pages(total);
+                if base.is_null() {
+                    return base;
+                }
+                let mis = base as usize & (l.align() - 1);
+                let lead = if mis == 0 { 0 } else { (l.align() - mis) / PAGE };
+                if lead > 0 {
+                    self.free_pages(base, lead);
+                }
+                if extra > lead {
+                    self.free_pages(base.add((lead + pages) * PAGE), extra - lead);
+                }
+                base.add(lead * PAGE)
+            };
         }
+        let size = l.size().max(l.align());
         if size <= SMALL_MAX {
             let c = class(size);
             if self.small[c].is_null() && !self.refill(c) {
@@ -72,10 +99,12 @@ impl Heap {
     /// # Safety
     /// `p` must come from `alloc(l)` on this heap and not be freed twice.
     pub unsafe fn dealloc(&mut self, p: *mut u8, l: Layout) {
-        let size = l.size().max(l.align());
         if l.align() > PAGE {
+            // SAFETY: the block is `ceil(l.size())` pages at `p`, as handed out above.
+            unsafe { self.free_pages(p, l.size().max(1).div_ceil(PAGE)) };
             return;
         }
+        let size = l.size().max(l.align());
         if size <= SMALL_MAX {
             let c = class(size);
             // SAFETY: the block is ours and at least pointer sized (classes start at 16 bytes).
@@ -106,12 +135,20 @@ impl Heap {
 
     /// First fit from the run list; grows the heap when nothing fits.
     unsafe fn take_pages(&mut self, pages: usize) -> *mut u8 {
+        if pages == 0 {
+            return null_mut();
+        }
+        let bytes = match pages.checked_mul(PAGE) {
+            Some(b) => b,
+            None => return null_mut(),
+        };
         // SAFETY: runs are valid, disjoint, owned by the heap.
         unsafe {
             let mut link: *mut *mut Run = &mut self.runs;
             while !(*link).is_null() {
                 let r = *link;
                 if (*r).pages >= pages {
+                    self.free_pages -= pages;
                     if (*r).pages == pages {
                         *link = (*r).next;
                     } else {
@@ -123,15 +160,14 @@ impl Heap {
                 }
                 link = &mut (*r).next;
             }
-            let want = (pages * PAGE).max(GROW_MIN);
+            let want = bytes.max(GROW_MIN);
             let fresh = (self.grow)(want, PAGE);
             if fresh.is_null() {
                 // Not enough for the batch: try the exact size.
-                let exact = (self.grow)(pages * PAGE, PAGE);
-                return exact;
+                return (self.grow)(bytes, PAGE);
             }
-            if want > pages * PAGE {
-                self.free_pages(fresh.add(pages * PAGE), want / PAGE - pages);
+            if want > bytes {
+                self.free_pages(fresh.add(bytes), want / PAGE - pages);
             }
             fresh
         }
@@ -139,8 +175,12 @@ impl Heap {
 
     /// Inserts a run in address order, merging with its neighbours.
     unsafe fn free_pages(&mut self, p: *mut u8, pages: usize) {
+        if pages == 0 {
+            return;
+        }
         // SAFETY: `p` is a run we handed out; list nodes are valid.
         unsafe {
+            self.free_pages += pages;
             let node = p as *mut Run;
             let mut prev: *mut Run = null_mut();
             let mut cur = self.runs;
@@ -167,15 +207,7 @@ impl Heap {
 
     /// Bytes on the large-run free list (diagnostics and tests).
     pub fn free_run_bytes(&self) -> usize {
-        let (mut n, mut r) = (0, self.runs);
-        while !r.is_null() {
-            // SAFETY: list nodes are valid.
-            unsafe {
-                n += (*r).pages * PAGE;
-                r = (*r).next;
-            }
-        }
-        n
+        self.free_pages.saturating_mul(PAGE)
     }
 }
 
@@ -244,5 +276,90 @@ mod tests {
         let p = unsafe { h.alloc(all) };
         assert!(!p.is_null());
         assert_eq!(h.free_run_bytes(), 0);
+    }
+
+    fn walk(h: &Heap) -> usize {
+        let (mut n, mut r) = (0, h.runs);
+        while !r.is_null() {
+            // SAFETY: list nodes are valid.
+            unsafe {
+                n += (*r).pages * PAGE;
+                r = (*r).next;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn over_page_alignment_is_honoured_and_reclaimed() {
+        let mut h = Heap::new(grow);
+        for &(size, align) in &[(3 * PAGE, 64 * PAGE), (PAGE + 7, 16 * PAGE), (1, 4096)] {
+            let l = Layout::from_size_align(size, align).unwrap();
+            let p = unsafe { h.alloc(l) };
+            assert!(!p.is_null());
+            assert_eq!(p as usize % align, 0);
+            let free = h.free_run_bytes();
+            unsafe { p.write_bytes(0x5a, size) };
+            unsafe { h.dealloc(p, l) };
+            assert_eq!(h.free_run_bytes(), free + size.div_ceil(PAGE) * PAGE);
+            assert_eq!(h.free_run_bytes(), walk(&h));
+        }
+    }
+
+    #[test]
+    fn exhaustion_returns_null_and_leaves_the_heap_usable() {
+        let mut h = Heap::new(grow);
+        assert!(unsafe { h.alloc(Layout::from_size_align(1 << 30, 8).unwrap()) }.is_null());
+        assert!(unsafe { h.alloc(Layout::from_size_align(1 << 30, 1 << 20).unwrap()) }.is_null());
+        let l = Layout::from_size_align(1 << 20, 8).unwrap();
+        let mut got = Vec::new();
+        loop {
+            let p = unsafe { h.alloc(l) };
+            if p.is_null() {
+                break;
+            }
+            got.push(p);
+        }
+        assert!(got.len() > 32, "the arena was handed out: {}", got.len());
+        for p in got {
+            unsafe { h.dealloc(p, l) };
+        }
+        assert!(!unsafe { h.alloc(l) }.is_null());
+        assert_eq!(h.free_run_bytes(), walk(&h));
+    }
+
+    #[test]
+    fn random_cycles_never_overlap_or_corrupt_blocks() {
+        let mut h = Heap::new(grow);
+        let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..8_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x % 5 < 3 && live.len() < 160 {
+                let size = 1 + (x >> 8) as usize % if x % 7 == 0 { 40_000 } else { 2_500 };
+                let align_exp = ((x >> 40) % if x % 11 == 0 { 15 } else { 6 }) as usize;
+                let l = Layout::from_size_align(size, 1usize << align_exp).unwrap();
+                let p = unsafe { h.alloc(l) };
+                assert!(!p.is_null(), "round {round}");
+                assert_eq!(p as usize % (1usize << align_exp), 0);
+                for &(q, m, _) in &live {
+                    assert!(p as usize + size <= q as usize || q as usize + m.size() <= p as usize, "overlap");
+                }
+                let tag = (round as u8) | 1;
+                unsafe { p.write_bytes(tag, size) };
+                live.push((p, l, tag));
+            } else if !live.is_empty() {
+                let (p, l, tag) = live.swap_remove((x >> 20) as usize % live.len());
+                assert!(unsafe { core::slice::from_raw_parts(p, l.size()) }.iter().all(|&b| b == tag), "block was corrupted");
+                unsafe { h.dealloc(p, l) };
+            }
+        }
+        for (p, l, tag) in live {
+            assert!(unsafe { core::slice::from_raw_parts(p, l.size()) }.iter().all(|&b| b == tag));
+            unsafe { h.dealloc(p, l) };
+        }
+        assert_eq!(h.free_run_bytes(), walk(&h));
     }
 }

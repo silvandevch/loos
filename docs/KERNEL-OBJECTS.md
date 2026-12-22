@@ -30,6 +30,27 @@ returns `EACCES`. Copy-on-write is installed explicitly when cloning a view;
 the child and parent then share present pages until the writer faults and gets a
 private writable copy. Overflowing page-range alignment is rejected.
 
+## Memory-management crates
+
+- **`loos-kmem`** — buddy frame allocator, page source/slab heap, VADs and working sets.
+  - Buddy ranges reject wrapping math, and `add_free` refuses any range touching a live
+    allocation (including non-first frames of a multi-frame block), not only allocation starts.
+  - VAD `max_protect` is a bitmask ceiling: RW cannot grant execute and RX cannot grant write.
+  - Slab `usable_size` only reports live, correctly aligned objects.
+  - Working-set trimming wraps its clock hand safely at the top of the address space.
+- **Kernel Rust heap (`crates/kffi/src/heap.rs`)** — size-class small blocks, page-run large blocks.
+  - Allocations aligned beyond a page carve an aligned block from a page run and return the
+    unused head/tail pages, then free the whole run normally instead of leaking it.
+  - Run accounting is O(1), and the kernel global allocator uses a ticket spinlock so
+    allocations on different CPUs cannot corrupt free lists.
+- **Linux user address-space model (`crates/loos-lin/src/mem.rs`)** — regions, mmap/brk, page faults.
+  - `mmap` reuses the highest free gap below `MMAP_TOP` instead of moving the mmap area down
+    forever; wrapping file offsets and huge lengths are rejected without side effects.
+  - Read-only shared file mappings, sealed mappings and the shared vDSO page are marked
+    `may_write = false`; `mprotect` returns `EACCES` rather than adding write permission.
+  - The page-backing model still runs only on the host/single-CPU model; SMP TLB shootdown
+    and kernel page-table ownership remain in the C/MM boot layer.
+
 ## Objects
 
 The initial object types are:

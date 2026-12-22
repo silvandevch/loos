@@ -201,6 +201,8 @@ pub struct Region {
     /// wrote): as on Linux, a page reads the file's current page until the process writes it, and the first
     /// write copies it into `data`. Pages beyond the file live only in `data`.
     pub cow: bool,
+    /// False for mappings that must never be made writable by `mprotect` (read-only/sealed shared files, vDSO).
+    pub may_write: bool,
 }
 
 impl Region {
@@ -269,7 +271,6 @@ pub struct UserMem {
     pub brk_start: u64,
     /// Current program break.
     pub brk: u64,
-    mmap_next: u64,
     stack: Option<u64>,
     total: u64,
     /// Bumped on every change of the mapping layout / protections (page-table cache key).
@@ -288,7 +289,7 @@ impl Default for UserMem {
 impl UserMem {
     /// Empty address space.
     pub fn new() -> Self {
-        Self { regions: BTreeMap::new(), brk_start: 0, brk: 0, mmap_next: MMAP_TOP, stack: None, total: 0, version: NEXT_EPOCH.fetch_add(1 << 20, Ordering::Relaxed), remap: Vec::new() }
+        Self { regions: BTreeMap::new(), brk_start: 0, brk: 0, stack: None, total: 0, version: NEXT_EPOCH.fetch_add(1 << 20, Ordering::Relaxed), remap: Vec::new() }
     }
 
     /// All regions in address order.
@@ -330,7 +331,7 @@ impl UserMem {
                 }
                 None => (r.data.split_off(cut), None),
             };
-            let nr = Region { start: addr, prot: r.prot, data: tail, name: r.name.clone(), shared, vfork: r.vfork, cow: r.cow };
+            let nr = Region { start: addr, prot: r.prot, data: tail, name: r.name.clone(), shared, vfork: r.vfork, cow: r.cow, may_write: r.may_write };
             self.regions.insert(addr, nr);
         }
     }
@@ -354,7 +355,7 @@ impl UserMem {
             }
         }
         // page tables: updated per page through `remap` (new pages are demand-zero; init pages are queued below)
-        self.regions.insert(start, Region { start, prot, data, name: name.to_string(), shared: None, vfork: false, cow: false });
+        self.regions.insert(start, Region { start, prot, data, name: name.to_string(), shared: None, vfork: false, cow: false, may_write: true });
         self.total += len;
         self.queue_resident(start, start + len);
         Ok(())
@@ -470,27 +471,29 @@ impl UserMem {
         Some((pa, if own { r.prot } else { r.prot & !PROT_WRITE }))
     }
 
-    /// A free gap of `len` bytes below the mmap pointer.
+    /// Highest free gap of `len` bytes below [`MMAP_TOP`] (top-down first fit, so freed ranges are reused).
     pub fn gap(&self, len: u64) -> Result<u64, i64> {
         if len == 0 {
             return Err(EINVAL);
         }
         let len = ceil(len);
-        let mut top = self.mmap_next;
-        loop {
-            let start = top.checked_sub(len).filter(|&s| s >= 0x1_0000).ok_or(ENOMEM)?;
-            match self.regions.values().find(|r| r.start < top && r.end() > start) {
-                Some(r) => top = r.start,
-                None => return Ok(start),
-            }
+        if len > MMAP_TOP {
+            return Err(ENOMEM);
         }
+        let mut top = MMAP_TOP;
+        for (_, r) in self.regions.range(..MMAP_TOP).rev() {
+            if r.end() <= top.saturating_sub(len) {
+                break;
+            }
+            top = r.start;
+        }
+        top.checked_sub(len).filter(|&s| s >= 0x1_0000).ok_or(ENOMEM)
     }
 
-    /// Find a free gap below the mmap pointer and map it.
+    /// Find a free gap below [`MMAP_TOP`] and map it.
     pub fn map_anywhere(&mut self, len: u64, prot: u32, init: &[u8], name: &str) -> Result<u64, i64> {
         let start = self.gap(len)?;
         self.map_fixed(start, len, prot, init, name)?;
-        self.mmap_next = start;
         Ok(start)
     }
 
@@ -512,15 +515,13 @@ impl UserMem {
         let len = ceil(len);
         let start = match start {
             Some(s) => s,
-            None => {
-                let s = self.gap(len)?;
-                self.mmap_next = s;
-                s
-            }
+            None => self.gap(len)?,
         };
         if start % PAGE != 0 || off % 4096 != 0 || len == 0 {
             return Err(EINVAL);
         }
+        let len_usize = usize::try_from(len).map_err(|_| ENOMEM)?;
+        let off_end = off.checked_add(len_usize).ok_or(EINVAL)?;
         let end = start.checked_add(len).filter(|&e| e <= USER_TOP).ok_or(ENOMEM)?;
         let freed: u64 = self.regions.values().filter(|r| r.start < end && r.end() > start).map(|r| r.end().min(end) - r.start.max(start)).sum();
         if self.total - freed + len > MEM_CAP {
@@ -530,7 +531,7 @@ impl UserMem {
         let moved = {
             let mut b = buf.borrow_mut();
             if !cow {
-                b.grow_to(off + len as usize); // a private view never changes the file's length
+                b.grow_to(off_end); // a private view never changes the file's length
             }
             b.unshare()
         };
@@ -540,7 +541,7 @@ impl UserMem {
         if moved {
             self.version += 1;
         }
-        self.regions.insert(start, Region { start, prot, data: PageBuf::default(), name: name.to_string(), shared: Some((buf, off, len as usize)), vfork: false, cow });
+        self.regions.insert(start, Region { start, prot, data: PageBuf::default(), name: name.to_string(), shared: Some((buf, off, len_usize)), vfork: false, cow, may_write: true });
         if cow {
             self.regions.get_mut(&start).unwrap().data = PageBuf::zeroed(len);
         }
@@ -567,15 +568,18 @@ impl UserMem {
         Ok(())
     }
 
-    /// `mprotect`: the whole range must be mapped.
+    /// `mprotect`: the whole range must be mapped, and write may only be added where the mapping permits it.
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> Result<(), i64> {
-        if start % PAGE != 0 {
+        if start % PAGE != 0 || prot & !7 != 0 {
             return Err(EINVAL);
         }
         let end = start.checked_add(ceil(len)).ok_or(EINVAL)?;
         let mut cur = start;
         while cur < end {
             let r = self.find(cur).ok_or(ENOMEM)?;
+            if prot & PROT_WRITE != 0 && !r.may_write {
+                return Err(EACCES);
+            }
             cur = r.end();
         }
         self.split_at(start);
@@ -586,6 +590,26 @@ impl UserMem {
         }
         self.queue_resident(start, end);
         Ok(())
+    }
+
+    /// Forbids `mprotect` from adding write to [start, start+len) (read-only/sealed shared files, vDSO).
+    pub fn forbid_write(&mut self, start: u64, len: u64) {
+        let end = start.saturating_add(ceil(len));
+        if end <= start {
+            return;
+        }
+        self.split_at(start);
+        self.split_at(end);
+        for (_, r) in self.regions.range_mut(start..end) {
+            r.may_write = false;
+            r.prot &= !PROT_WRITE;
+        }
+        self.queue_resident(start, end);
+    }
+
+    /// Whether the mapping containing `addr` may be made writable by `mprotect`.
+    pub fn may_write(&self, addr: u64) -> bool {
+        self.find(addr).is_some_and(|r| r.may_write)
     }
 
     /// Whether [addr, addr+len) is still one `MAP_SHARED` mapping of the file `name` (not replaced since).

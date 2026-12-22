@@ -52,6 +52,23 @@ fn buddy_holes_in_memory_map() {
 }
 
 #[test]
+fn buddy_rejects_free_overlaps_and_wrapping_ranges() {
+    let mut b = BuddyAllocator::new(0x100, 64);
+    b.add_free(0x100, 64).unwrap();
+    let block = b.alloc(2).unwrap();
+    // A free range that only touches a non-first frame of a live block must not be accepted.
+    assert_eq!(b.add_free(block + 1, 1), Err(Error::DoubleFree));
+    assert_eq!(b.add_free(block + 3, 4), Err(Error::DoubleFree));
+    assert_eq!(b.add_free(block, 1), Err(Error::DoubleFree));
+    assert_eq!(b.free_frames(), 60);
+    b.free(block).unwrap();
+    assert_eq!(b.free_frames(), 64);
+    // Wrapping absolute ranges are bad addresses, not panics or aliases.
+    assert_eq!(b.add_free(u64::MAX - 2, 8), Err(Error::BadAddress));
+    assert_eq!(b.add_free(0x100, u64::MAX), Err(Error::BadAddress));
+}
+
+#[test]
 fn buddy_stress_randomised() {
     let mut b = BuddyAllocator::new(0, 4096);
     b.add_free(0, 4096).unwrap();
@@ -115,6 +132,22 @@ fn slab_classes_and_reuse() {
     h.free(c).unwrap();
     assert_eq!(h.bytes_in_use(), 0);
     assert_eq!(h.pages().0.free_frames(), 256, "empty slabs return their pages");
+}
+
+#[test]
+fn slab_usable_size_requires_a_live_aligned_object() {
+    let mut h = heap();
+    let a = h.alloc(24).unwrap();
+    let b = h.alloc(40).unwrap();
+    assert_eq!(h.usable_size(a), Some(32));
+    assert_eq!(h.usable_size(a + 1), None);
+    assert_eq!(h.usable_size(b + 32), None);
+    h.free(b).unwrap();
+    assert_eq!(h.usable_size(b), None, "freed objects are not live");
+    assert_eq!(h.usable_size(a), Some(32));
+    let big = h.alloc(3 * PAGE_SIZE).unwrap();
+    assert_eq!(h.usable_size(big), Some(3 * PAGE_SIZE));
+    assert_eq!(h.usable_size(big + PAGE_SIZE), None);
 }
 
 #[test]
@@ -211,6 +244,22 @@ mod vm {
     }
 
     #[test]
+    fn max_protect_is_a_rights_ceiling_not_a_total_order() {
+        let mut a = space();
+        let rw = a.reserve(None, 8192, Protect::ReadWrite, Backing::Private, false).unwrap();
+        assert_eq!(a.commit(rw, 4096, Protect::ReadExecute), Err(Error::BadSize), "no execute right in RW ceiling");
+        a.commit(rw, 4096, Protect::ReadWrite).unwrap();
+        assert_eq!(a.protect(rw, 4096, Protect::ReadExecute), Err(Error::BadSize));
+        assert!(a.check_access(rw, 1, true, false));
+        let rx = a.reserve(None, 8192, Protect::ReadExecute, Backing::Private, false).unwrap();
+        assert_eq!(a.commit(rx, 4096, Protect::ReadWrite), Err(Error::BadSize), "no write right in RX ceiling");
+        a.commit(rx, 4096, Protect::ReadExecute).unwrap();
+        assert_eq!(a.protect(rx, 4096, Protect::ReadWrite), Err(Error::BadSize));
+        assert!(a.check_access(rx, 1, false, true));
+        assert_eq!(a.protect(rx, 4096, Protect::Read), Ok(Protect::ReadExecute), "dropping rights stays inside the ceiling");
+    }
+
+    #[test]
     fn sections_split_with_offsets_and_cross_allocation_ranges() {
         let mut a = space();
         let b = a.reserve(None, 4 * 4096, Protect::Read, Backing::Section { id: 7, offset: 0 }, false).unwrap();
@@ -247,6 +296,16 @@ mod ws {
         let dropped = w.set_limits(0, 1).unwrap();
         assert_eq!(dropped.len(), 1);
         assert!(w.remove(w_first(&w)) || true);
+    }
+
+    #[test]
+    fn highest_page_address_does_not_overflow_the_clock_hand() {
+        let mut w = WorkingSet::new(0, 2).unwrap();
+        assert!(w.fault_in(u64::MAX & !4095).is_empty());
+        assert!(w.fault_in(4096).is_empty());
+        let ev = w.trim();
+        assert_eq!(ev.len(), 2);
+        assert_eq!(w.size(), 0);
     }
 
     fn w_first(_w: &WorkingSet) -> u64 {

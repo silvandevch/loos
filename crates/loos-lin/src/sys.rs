@@ -1281,6 +1281,7 @@ impl<F: LinFs> LinSystem<F> {
     fn map_clock_page(&self, mem: &mut UserMem) -> Result<(), i64> {
         if crate::vdso::memory_image().is_some() {
             mem.map_shared_buf(Some(crate::vdso::VVAR_ADDR), PAGE, PROT_READ, self.vvar.clone(), 0, "[vvar]")?;
+            mem.forbid_write(crate::vdso::VVAR_ADDR, PAGE); // shared by every process
         }
         Ok(())
     }
@@ -2802,6 +2803,9 @@ impl<F: LinFs> LinSystem<F> {
                 if len == 0 || off % PAGE != 0 || prot & !7 != 0 {
                     return err(EINVAL);
                 }
+                if len > USER_TOP || off.checked_add(ceil(len)).is_none() {
+                    return err(ENOMEM);
+                }
                 if flags & 3 == 0 || flags & 3 == 3 {
                     return err(EINVAL);
                 }
@@ -2819,12 +2823,16 @@ impl<F: LinFs> LinSystem<F> {
                                 return err(EPERM); // F_SEAL_WRITE / F_SEAL_FUTURE_WRITE
                             }
                         }
+                        let sealed = self.seals.get(&path).is_some_and(|s| s & 0x18 != 0);
                         let at = Self::mmap_at(p, addr, len, flags)?;
                         let buf = self.cached_file(&path)?;
                         if acc != 0 {
                             self.cache_writable.insert(path.clone()); // may be written through this mapping
                         }
                         let at = p.mem.map_shared_buf(at, len, prot, buf, off as usize, &path)?;
+                        if acc == 0 || sealed {
+                            p.mem.forbid_write(at, len);
+                        }
                         p.fmaps.push((at, len, path, off));
                         return ok(at as i64);
                     }
@@ -4500,7 +4508,7 @@ impl<F: LinFs> LinSystem<F> {
         for (start, l, path, off) in maps {
             let Ok(st) = self.fs.lstat(&path) else { continue };
             let n = l.min(st.size.saturating_sub(off));
-            if n == 0 {
+            if n == 0 || !p.mem.may_write(start) {
                 continue;
             }
             if let Ok(data) = p.mem.read_vec(start, n as usize) {

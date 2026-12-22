@@ -24,6 +24,8 @@ mod win;
 
 #[cfg(target_os = "none")]
 use core::alloc::{GlobalAlloc, Layout};
+#[cfg(target_os = "none")]
+use loos_ksync::SpinLock;
 use core::cell::UnsafeCell;
 use loos_kdump::format::{Context, DumpWriter, Header, SliceSink};
 pub use loos_shell; // shell drawing core for the boot desktop
@@ -42,10 +44,7 @@ extern "C" {
 }
 
 #[cfg(target_os = "none")]
-struct KAlloc(UnsafeCell<heap::Heap>);
-// SAFETY: allocating Rust code runs on the BSP; AP workers only touch static, allocation-free state.
-#[cfg(target_os = "none")]
-unsafe impl Sync for KAlloc {}
+struct KAlloc(SpinLock<heap::Heap>);
 #[cfg(target_os = "none")]
 fn kalloc_grow(size: usize, align: usize) -> *mut u8 {
     // SAFETY: plain C bump allocation (identity-mapped RAM, above 4 GiB when there is any).
@@ -54,17 +53,17 @@ fn kalloc_grow(size: usize, align: usize) -> *mut u8 {
 #[cfg(target_os = "none")]
 unsafe impl GlobalAlloc for KAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        // SAFETY: single-threaded kernel (see `Sync` above).
-        unsafe { (*self.0.get()).alloc(l) }
+        // SAFETY: the ticket lock serialises every CPU; interrupts are off in kernel context.
+        unsafe { self.0.lock().alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         // SAFETY: as above; `p` came from `alloc(l)`.
-        unsafe { (*self.0.get()).dealloc(p, l) }
+        unsafe { self.0.lock().dealloc(p, l) }
     }
 }
 #[cfg(target_os = "none")]
 #[global_allocator]
-static A: KAlloc = KAlloc(UnsafeCell::new(heap::Heap::new(kalloc_grow)));
+static A: KAlloc = KAlloc(SpinLock::new(heap::Heap::new(kalloc_grow)));
 
 #[cfg(target_os = "none")]
 #[panic_handler]

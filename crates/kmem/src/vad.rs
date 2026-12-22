@@ -85,12 +85,14 @@ fn round_up(v: u64, a: u64) -> Option<u64> {
     v.checked_add(a - 1).map(|x| x / a * a)
 }
 
-fn rank(p: Protect) -> u8 {
+/// Read (1), write (2) and execute (4) rights of a protection.
+fn rights(p: Protect) -> u8 {
     match p {
         Protect::None => 0,
         Protect::Read => 1,
-        Protect::ReadWrite | Protect::ReadExecute => 2,
-        Protect::ReadWriteExecute => 3,
+        Protect::ReadWrite => 3,
+        Protect::ReadExecute => 5,
+        Protect::ReadWriteExecute => 7,
     }
 }
 
@@ -122,7 +124,7 @@ impl AddressSpace {
     }
 
     fn overlaps(&self, s: u64, e: u64) -> bool {
-        self.map.range(..e).next_back().map_or(false, |(_, v)| v.end > s) && self.map.range(..e).any(|(_, v)| v.end > s && v.start < e)
+        self.map.range(..e).next_back().is_some_and(|(_, v)| v.end > s)
     }
 
     fn find_gap(&self, size: u64, top_down: bool) -> Option<u64> {
@@ -214,7 +216,7 @@ impl AddressSpace {
     /// Commits pages inside a reservation with protection `prot` (no-op for pages already committed).
     pub fn commit(&mut self, addr: u64, size: u64, prot: Protect) -> Result<(), Error> {
         let (s, e, _) = self.range_in_alloc(addr, size)?;
-        if (self.wx_enforced && prot == Protect::ReadWriteExecute) || rank(prot) > rank(self.query(s).ok_or(Error::BadAddress)?.max_protect) {
+        if (self.wx_enforced && prot == Protect::ReadWriteExecute) || rights(prot) & !rights(self.query(s).ok_or(Error::BadAddress)?.max_protect) != 0 {
             return Err(Error::BadSize);
         }
         self.split_at(s);
@@ -245,7 +247,7 @@ impl AddressSpace {
     /// Changes protection of committed pages; returns the previous protection of the first page.
     pub fn protect(&mut self, addr: u64, size: u64, prot: Protect) -> Result<Protect, Error> {
         let (s, e, _) = self.range_in_alloc(addr, size)?;
-        if (self.wx_enforced && prot == Protect::ReadWriteExecute) || rank(prot) > rank(self.query(s).ok_or(Error::BadAddress)?.max_protect) {
+        if (self.wx_enforced && prot == Protect::ReadWriteExecute) || rights(prot) & !rights(self.query(s).ok_or(Error::BadAddress)?.max_protect) != 0 {
             return Err(Error::BadSize);
         }
         if self.map.range(..e).any(|(_, v)| v.end > s && v.state != State::Committed) {

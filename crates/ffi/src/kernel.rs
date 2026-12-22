@@ -263,8 +263,10 @@ pub unsafe extern "C" fn loos_ws_fault_in(w: *mut WorkingSet, page: u64, evicted
     unsafe {
         let Some(w) = w.as_mut() else { return 0 };
         let ev = w.fault_in(page);
-        for (i, p) in ev.iter().enumerate().take(cap) {
-            *evicted.add(i) = *p;
+        if !evicted.is_null() {
+            for (i, p) in ev.iter().enumerate().take(cap) {
+                *evicted.add(i) = *p;
+            }
         }
         ev.len().min(cap)
     }

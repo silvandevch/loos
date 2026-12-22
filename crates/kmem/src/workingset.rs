@@ -79,11 +79,11 @@ impl WorkingSet {
             match r {
                 Some(bit) if *bit => {
                     *bit = false;                      // second chance
-                    self.hand = p + 1;
+                    self.hand = p.wrapping_add(1);
                 }
                 Some(_) => {
                     self.pages.remove(&p);
-                    self.hand = p + 1;
+                    self.hand = p.wrapping_add(1);
                     out.push(p);
                 }
                 None => break,
