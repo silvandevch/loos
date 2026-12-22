@@ -23,7 +23,8 @@
 #define CONFIG_BYTES (CONFIG_SECTORS * 512)
 #define CHUNK 128
 #define MIN_DISK_SECTORS (2ull * 1024 * 1024 * 1024 / 512)
-#define ESP_SECTORS (300ull * 1024 * 1024 / 512)
+#define ESP_MIN_BYTES (300ull * 1024 * 1024)       /* always leave room for future boot files */
+#define ESP_SLACK_BYTES (16ull * 1024 * 1024)      /* FAT32 tables, directory clusters and cluster padding */
 #define PBKDF2_MIN_ITERS 10000u
 #define PBKDF2_MAX_ITERS 1000000u
 #define PBKDF2_TARGET_US 300000u                     /* aim for ~0.3 s per sign-in on this machine */
@@ -259,7 +260,7 @@ static struct {
     struct esp_file files[MAX_FILES]; int nfiles, file_i;
     char cfgtext[2048];
     uint8_t guid_disk[16], guid_esp[16], guid_data[16];
-    uint64_t esp_first, data_first, data_last;
+    uint64_t esp_first, esp_sectors, data_first, data_last;
     uint8_t chunk[CHUNK * 512], check[CHUNK * 512];
 } S;
 
@@ -310,6 +311,20 @@ static int add_file(const char *name, uint32_t dir_kind, const uint8_t *data, ui
     snprintf(f->name, sizeof f->name, "%s", name);
     f->dir_kind = dir_kind; f->data = data; f->size = size;
     return 0;
+}
+
+/* Size the ESP for the files this media actually carries (the compat payload can exceed 300 MiB). */
+static uint64_t esp_size_for_files(void)
+{
+    uint64_t need = ESP_SLACK_BYTES;
+    for (int i = 0; i < S.nfiles; i++) {
+        if (S.files[i].size > UINT64_MAX - need) return 0;
+        need += S.files[i].size;
+    }
+    if (need > UINT64_MAX - 0xfffffull) return 0;
+    need = (need + 0xfffffull) & ~0xfffffull;                /* 1 MiB alignment for GPT partitions */
+    if (need < ESP_MIN_BYTES) need = ESP_MIN_BYTES;
+    return need % 512 == 0 ? need : 0;
 }
 
 /* BOOT.CFG for the installed system: keep kernel= and cmdline= (without "installer"), keep ordinary modules at their new
@@ -393,10 +408,14 @@ static bool be_begin(void *u, const inst_config *cfg, char *err, size_t cap)
             memcpy(nm + k2, ".BIN", 5);
             if (add_file(nm, 2, (const uint8_t *)(uintptr_t)m->phys, m->size)) { snprintf(err, cap, "Too many boot modules."); return false; }
         }
+        uint64_t esp_bytes = esp_size_for_files();
+        if (!esp_bytes) { snprintf(err, cap, "The boot files are too large."); return false; }
+        S.esp_sectors = esp_bytes / 512;
         S.esp_first = gpt_first_usable_lba();
-        S.data_first = (S.esp_first + ESP_SECTORS + 2048 + 2047) & ~2047ull;   /* >= 1 MiB gap: crash dump area */
+        if (S.esp_first > UINT64_MAX - S.esp_sectors - 4095) { snprintf(err, cap, "The boot files are too large."); return false; }
+        S.data_first = (S.esp_first + S.esp_sectors + 2048 + 2047) & ~2047ull;   /* >= 1 MiB gap: crash dump area */
         S.data_last = gpt_last_usable_lba(S.disk_sectors);
-        if ((S.data_last - S.data_first + 1) * 512 < LOOS_BTRFS_MIN_DEVICE_BYTES) { snprintf(err, cap, "The disk is too small for LoOS."); return false; }
+        if (S.data_last <= S.data_first || (S.data_last - S.data_first + 1) * 512 < LOOS_BTRFS_MIN_DEVICE_BYTES) { snprintf(err, cap, "The disk is too small for LoOS."); return false; }
         new_uuid(S.guid_disk); new_uuid(S.guid_esp); new_uuid(S.guid_data);
     }
     S.phase = PH_ACCOUNT;
@@ -458,7 +477,7 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         struct gpt_part parts[2];
         memset(parts, 0, sizeof parts);
         memcpy(parts[0].type_guid, GPT_TYPE_ESP, 16); memcpy(parts[0].unique_guid, S.guid_esp, 16);
-        parts[0].first_lba = S.esp_first; parts[0].last_lba = S.esp_first + ESP_SECTORS - 1; strcpy(parts[0].name, "EFI System");
+        parts[0].first_lba = S.esp_first; parts[0].last_lba = S.esp_first + S.esp_sectors - 1; strcpy(parts[0].name, "EFI System");
         memcpy(parts[1].type_guid, GPT_TYPE_LINUX_DATA, 16); memcpy(parts[1].unique_guid, S.guid_data, 16);
         parts[1].first_lba = S.data_first; parts[1].last_lba = S.data_last; strcpy(parts[1].name, "LoOS data");
         if (gpt_write(S.disk_sectors, S.guid_disk, parts, 2, 0, wcb, 0)) return fail(err, ecap, "Cannot write the partition table.");
@@ -466,11 +485,13 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         return 0;
     }
     case PH_ESP_FORMAT: {
-        uint32_t entries = fat32_fat_entries(ESP_SECTORS * 512);
+        uint64_t esp_bytes = S.esp_sectors * 512;
+        uint32_t entries = fat32_fat_entries(esp_bytes);
+        if (!entries) return fail(err, ecap, "Cannot format the boot partition.");
         S.fat_table = kalloc((uint64_t)entries * 4, 4096);
         if (!S.fat_table) return fail(err, ecap, "Out of memory.");
         uint32_t vol; krandom((uint8_t *)&vol, 4);
-        if (fat32_format(&S.fat, wcb, 0, S.esp_first * 512, ESP_SECTORS * 512, vol, "LOOSESP", rtc_unix(), S.fat_table)) return fail(err, ecap, "Cannot format the boot partition.");
+        if (fat32_format(&S.fat, wcb, 0, S.esp_first * 512, esp_bytes, vol, "LOOSESP", rtc_unix(), S.fat_table)) return fail(err, ecap, "Cannot format the boot partition.");
         uint32_t efi = fat32_mkdir(&S.fat, 2, "EFI");
         S.dir_efi_boot = efi ? fat32_mkdir(&S.fat, efi, "BOOT") : 0;
         S.dir_loos = fat32_mkdir(&S.fat, 2, "LOOS");
