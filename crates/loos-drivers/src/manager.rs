@@ -42,6 +42,33 @@ pub trait Transport {
     fn fetch(&mut self, url: &str) -> Result<Vec<u8>, Error>;
 }
 
+/// Loads a verified driver payload into the running kernel.
+///
+/// The manager calls [`load`](Self::load) only after the download passed the
+/// URL/size/SHA-256 policy checks. If the caller's probe then rejects the
+/// driver, the manager calls [`unload`](Self::unload) before keeping the
+/// previous driver active.
+pub trait DriverLoader {
+    /// Load `bytes` for `dev` and make the driver active in the kernel.
+    fn load(&mut self, dev: &Device, info: &DriverInfo, bytes: &[u8]) -> Result<(), Error>;
+    /// Undo a previous [`load`](Self::load) for `dev` (best effort cleanup).
+    fn unload(&mut self, dev: &Device, id: &str) -> Result<(), Error> {
+        let _ = (dev, id);
+        Ok(())
+    }
+}
+
+/// Loader used by the metadata-only convenience methods (tests/UI previews):
+/// verifies everything and tracks the binding without touching kernel memory.
+#[derive(Debug, Default)]
+pub struct NoopLoader;
+
+impl DriverLoader for NoopLoader {
+    fn load(&mut self, _dev: &Device, _info: &DriverInfo, _bytes: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Download/install policy. Defaults are the safe ones.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -84,6 +111,8 @@ pub enum Error {
     NoUpgrade(String),
     /// Unknown driver id.
     NotFound(String),
+    /// The verified payload could not be loaded into the kernel.
+    Load(String),
 }
 
 impl core::fmt::Display for Error {
@@ -98,6 +127,7 @@ impl core::fmt::Display for Error {
             Error::ProbeFailed(id) => write!(f, "driver {id} failed its self-test"),
             Error::NoUpgrade(what) => write!(f, "no better driver available for {what}"),
             Error::NotFound(id) => write!(f, "unknown driver {id}"),
+            Error::Load(why) => write!(f, "loading the driver failed: {why}"),
         }
     }
 }
@@ -356,20 +386,50 @@ impl Manager {
         policy: &Policy,
         probe: &mut P,
     ) -> Result<String, Error> {
+        self.install_best_with_loader(dev, transport, policy, &mut NoopLoader, probe)
+    }
+
+    /// Download, verify, load into the kernel and probe the best driver for
+    /// one device.
+    pub fn install_best_with_loader<L: DriverLoader + ?Sized, P: FnMut(&DriverInfo) -> bool>(
+        &mut self,
+        dev: &Device,
+        transport: &mut dyn Transport,
+        policy: &Policy,
+        loader: &mut L,
+        probe: &mut P,
+    ) -> Result<String, Error> {
         let report = self.report_for(dev);
         let Some(info) = report.upgrade.clone() else {
             return Err(Error::NoUpgrade(dev.friendly_name()));
         };
-        self.install_driver(dev, &info, transport, policy, probe)
+        self.install_driver_with_loader(dev, &info, transport, policy, loader, probe)
     }
 
-    /// Download, verify and activate one specific driver for one device.
+    /// Download, verify and activate one specific driver for one device
+    /// (metadata-only convenience wrapper; see [`Self::install_driver_with_loader`]).
     pub fn install_driver<P: FnMut(&DriverInfo) -> bool>(
         &mut self,
         dev: &Device,
         info: &DriverInfo,
         transport: &mut dyn Transport,
         policy: &Policy,
+        probe: &mut P,
+    ) -> Result<String, Error> {
+        self.install_driver_with_loader(dev, info, transport, policy, &mut NoopLoader, probe)
+    }
+
+    /// Download, verify, load into the kernel and activate one specific
+    /// driver for one device. Order: fetch → policy/checksum verify → load →
+    /// probe. If loading or probing fails nothing is pinned and the previous
+    /// driver stays active (a loaded image is unloaded again).
+    pub fn install_driver_with_loader<L: DriverLoader + ?Sized, P: FnMut(&DriverInfo) -> bool>(
+        &mut self,
+        dev: &Device,
+        info: &DriverInfo,
+        transport: &mut dyn Transport,
+        policy: &Policy,
+        loader: &mut L,
         probe: &mut P,
     ) -> Result<String, Error> {
         if info.download_url.is_empty() {
@@ -392,9 +452,18 @@ impl Manager {
             });
             e
         })?;
-        self.say(format!("Verified {} ({}). Testing it before switching…", info.name, format_size(bytes.len() as u64)));
+        self.say(format!("Verified {} ({}). Loading it into the kernel…", info.name, format_size(bytes.len() as u64)));
+        if let Err(e) = loader.load(dev, info, &bytes) {
+            self.say(format!("“{}” could not be loaded ({e}); the driver that already works stays active.", info.name));
+            return Err(e);
+        }
+        self.say(format!("Loaded {} ({}). Testing it before switching…", info.name, format_size(bytes.len() as u64)));
         if !probe(info) {
-            self.say(format!("“{}” failed its self-test, so LoOS kept the driver that already works. You can try again later.", info.name));
+            if let Err(e) = loader.unload(dev, &info.id) {
+                self.say(format!("“{}” failed its self-test and unload also reported: {e}.", info.name));
+            } else {
+                self.say(format!("“{}” failed its self-test and was unloaded; LoOS kept the driver that already works.", info.name));
+            }
             return Err(Error::ProbeFailed(info.id.clone()));
         }
         // Swap: remember what worked, pin the new driver, no going back
@@ -422,13 +491,25 @@ impl Manager {
     }
 
     /// The one-button fix: for every device that has a better downloadable
-    /// driver, download → verify → probe → swap. Continues past failures
-    /// and reports each device in plain English.
+    /// driver, download → verify → load → probe → swap. Continues past
+    /// failures and reports each device in plain English.
     pub fn fix_all<P: FnMut(&DriverInfo) -> bool>(
         &mut self,
         devices: &[Device],
         transport: &mut dyn Transport,
         policy: &Policy,
+        probe: &mut P,
+    ) -> FixReport {
+        self.fix_all_with_loader(devices, transport, policy, &mut NoopLoader, probe)
+    }
+
+    /// Loader-aware one-button fix used by the kernel/shell backend.
+    pub fn fix_all_with_loader<L: DriverLoader + ?Sized, P: FnMut(&DriverInfo) -> bool>(
+        &mut self,
+        devices: &[Device],
+        transport: &mut dyn Transport,
+        policy: &Policy,
+        loader: &mut L,
         probe: &mut P,
     ) -> FixReport {
         let start = self.log.len();
@@ -438,7 +519,7 @@ impl Manager {
             if report.upgrade.is_none() {
                 continue;
             }
-            match self.install_driver(&report.device, report.upgrade.as_ref().unwrap(), transport, policy, probe) {
+            match self.install_driver_with_loader(&report.device, report.upgrade.as_ref().unwrap(), transport, policy, loader, probe) {
                 Ok(id) => installed.push(id),
                 Err(e) => self.say(format!("Skipped {}: {e}.", report.device.friendly_name())),
             }
@@ -459,10 +540,27 @@ impl Manager {
     /// Roll one device back to the driver it had before its last install.
     /// Returns false when there is nothing to roll back to.
     pub fn rollback(&mut self, dev: &Device) -> bool {
+        self.rollback_with_loader(dev, &mut NoopLoader)
+    }
+
+    /// Roll back and unload the currently active downloaded driver first.
+    pub fn rollback_with_loader<L: DriverLoader + ?Sized>(&mut self, dev: &Device, loader: &mut L) -> bool {
         let key = device_key(dev);
         let Some((_, prev)) = self.previous.iter().find(|(k, _)| *k == key).cloned() else {
             return false;
         };
+        let current = self
+            .pinned
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+            .or_else(|| self.report_for(dev).active.map(|a| a.id));
+        if let Some(cur) = current {
+            if let Err(e) = loader.unload(dev, &cur) {
+                self.say(format!("Could not unload “{cur}” while rolling {} back: {e}.", dev.friendly_name()));
+                return false;
+            }
+        }
         self.pinned.retain(|(k, _)| *k != key);
         self.pinned.push((key, prev.clone()));
         self.say(format!("Rolled {} back to “{prev}”.", dev.friendly_name()));
@@ -558,6 +656,26 @@ mod tests {
     impl Transport for FixtureTransport {
         fn fetch(&mut self, _url: &str) -> Result<Vec<u8>, Error> {
             Ok(self.payload.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLoader {
+        loads: Vec<(String, String, Vec<u8>)>,
+        unloads: Vec<(String, String)>,
+        fail_load: bool,
+    }
+    impl DriverLoader for RecordingLoader {
+        fn load(&mut self, dev: &Device, info: &DriverInfo, bytes: &[u8]) -> Result<(), Error> {
+            if self.fail_load {
+                return Err(Error::Load("test loader failure".to_string()));
+            }
+            self.loads.push((device_key(dev), info.id.clone(), bytes.to_vec()));
+            Ok(())
+        }
+        fn unload(&mut self, dev: &Device, id: &str) -> Result<(), Error> {
+            self.unloads.push((device_key(dev), id.to_string()));
+            Ok(())
         }
     }
 
@@ -691,5 +809,96 @@ mod tests {
         let reports = mgr.scan_devices(&[dev]);
         assert_eq!(reports[0].status, Status::NoDriver);
         assert!(reports[0].detail.contains("no generic driver"));
+    }
+
+    #[test]
+    fn fix_all_with_loader_loads_verified_payload_then_probes() {
+        let payload = alloc::vec![7u8; 4096];
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&payload));
+        let mut transport = FixtureTransport { payload: payload.clone() };
+        let mut loader = RecordingLoader::default();
+        let mut probed = 0;
+        let mut probe = |info: &DriverInfo| {
+            probed += 1;
+            assert_eq!(info.id, "linux-amdgpu");
+            true
+        };
+        let fix = mgr.fix_all_with_loader(&[radeon()], &mut transport, &Policy::default(), &mut loader, &mut probe);
+        assert_eq!(fix.installed, alloc::vec!["linux-amdgpu".to_string()]);
+        assert_eq!(probed, 1);
+        assert_eq!(loader.loads.len(), 1);
+        assert_eq!(loader.loads[0].0, device_key(&radeon()));
+        assert_eq!(loader.loads[0].1, "linux-amdgpu");
+        assert_eq!(loader.loads[0].2, payload, "loader receives the exact verified bytes");
+        assert!(loader.unloads.is_empty());
+    }
+
+    #[test]
+    fn loader_failure_keeps_generic_and_skips_probe() {
+        let payload = alloc::vec![9u8; 2048];
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&payload));
+        let mut transport = FixtureTransport { payload };
+        let mut loader = RecordingLoader { fail_load: true, ..Default::default() };
+        let mut probed = 0;
+        let mut probe = |_: &DriverInfo| {
+            probed += 1;
+            true
+        };
+        let fix = mgr.fix_all_with_loader(&[radeon()], &mut transport, &Policy::default(), &mut loader, &mut probe);
+        assert!(fix.installed.is_empty());
+        assert_eq!(probed, 0, "a failed load must not be probed or swapped in");
+        assert_eq!(fix.reports[0].active.as_ref().unwrap().id, "loos-basic-display");
+        assert!(fix.lines.iter().any(|l| l.contains("could not be loaded")));
+        assert!(loader.loads.is_empty());
+    }
+
+    #[test]
+    fn probe_failure_unloads_loaded_driver() {
+        let payload = alloc::vec![3u8; 1024];
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&payload));
+        let mut transport = FixtureTransport { payload };
+        let mut loader = RecordingLoader::default();
+        let mut probe = |_: &DriverInfo| false;
+        let fix = mgr.fix_all_with_loader(&[radeon()], &mut transport, &Policy::default(), &mut loader, &mut probe);
+        assert!(fix.installed.is_empty());
+        assert_eq!(loader.loads.len(), 1);
+        assert_eq!(loader.unloads, alloc::vec![(device_key(&radeon()), "linux-amdgpu".to_string())]);
+        assert_eq!(fix.reports[0].active.as_ref().unwrap().id, "loos-basic-display");
+        assert!(fix.lines.iter().any(|l| l.contains("was unloaded")));
+    }
+
+    #[test]
+    fn corrupted_payload_never_reaches_loader() {
+        let payload = alloc::vec![5u8; 512];
+        let mut mgr = Manager::new(builtin_catalog());
+        let mut info = downloadable_amdgpu(&payload);
+        info.sha256 = "0".repeat(64);
+        mgr.add_catalog(info);
+        let mut transport = FixtureTransport { payload };
+        let mut loader = RecordingLoader::default();
+        let mut probe = |_: &DriverInfo| true;
+        let fix = mgr.fix_all_with_loader(&[radeon()], &mut transport, &Policy::default(), &mut loader, &mut probe);
+        assert!(fix.installed.is_empty());
+        assert!(loader.loads.is_empty(), "checksum failure must happen before loading");
+    }
+
+    #[test]
+    fn rollback_with_loader_unloads_active_driver() {
+        let payload = alloc::vec![11u8; 1024];
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&payload));
+        let mut transport = FixtureTransport { payload };
+        let mut loader = RecordingLoader::default();
+        let mut probe = |_: &DriverInfo| true;
+        let fix = mgr.fix_all_with_loader(&[radeon()], &mut transport, &Policy::default(), &mut loader, &mut probe);
+        assert_eq!(fix.installed.len(), 1);
+        loader.unloads.clear();
+        assert!(mgr.rollback_with_loader(&radeon(), &mut loader));
+        assert_eq!(loader.unloads, alloc::vec![(device_key(&radeon()), "linux-amdgpu".to_string())]);
+        let reports = mgr.scan_devices(&[radeon()]);
+        assert_eq!(reports[0].active.as_ref().unwrap().id, "loos-basic-display");
     }
 }

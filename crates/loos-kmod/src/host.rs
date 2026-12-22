@@ -495,6 +495,22 @@ impl LinuxHost {
         ptr
     }
 
+    /// Attach an existing mapping (for example the kernel's identity-mapped
+    /// real device BAR) as the aperture for a physical range. The host does
+    /// not own or free the pointer.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for `size` bytes for as long as this host lives.
+    pub unsafe fn mmio_attach(&mut self, phys: u64, size: usize, ptr: *mut u8) {
+        if ptr.is_null() || size == 0 {
+            return;
+        }
+        if self.mmio.iter().any(|r| r.phys == phys || (phys >= r.phys && phys < r.phys + r.size as u64)) {
+            return;
+        }
+        self.mmio.push(MmioRec { phys, size, ptr });
+    }
+
     fn find_chr(&self, name: &str) -> Option<MiscDev> {
         self.misc.iter().chain(self.chrdevs.iter()).chain(self.name_map.iter().map(|(_, d)| d)).find(|d| d.name == name).cloned()
     }

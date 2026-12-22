@@ -981,6 +981,39 @@ impl NtHost {
         ptr
     }
 
+    /// Attach an existing mapping (for example the kernel's identity-mapped
+    /// real device BAR) as the aperture for a physical range. The host does
+    /// not own or free the pointer.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for `size` bytes for as long as this host lives.
+    pub unsafe fn mmio_attach(&mut self, phys: u64, size: usize, ptr: *mut u8) {
+        if ptr.is_null() || size == 0 {
+            return;
+        }
+        if self.mmio.iter().any(|r| r.phys == phys || (phys >= r.phys && phys < r.phys + r.size as u64)) {
+            return;
+        }
+        self.mmio.push(MmioRec { phys, size, ptr });
+    }
+
+    /// True when the guest registered a PnP AddDevice callback.
+    pub fn has_add_device(&self) -> bool {
+        !self.driver_extension.add_device.is_null()
+    }
+
+    /// Call the guest's DriverUnload callback, if any.
+    pub fn unload_driver(&mut self) {
+        let unload = self.driver_object.driver_unload as usize;
+        if unload == 0 {
+            return;
+        }
+        let drv = self.driver_object();
+        let prev = set_current(self);
+        let _ = crate::load::call_guest(unload as u64, &[drv as u64]);
+        set_current(prev);
+    }
+
     /// Write bytes into an MMIO aperture by physical address.
     pub fn mmio_write(&mut self, phys: u64, data: &[u8]) -> bool {
         let Some(rec) = self.mmio.iter().find(|r| phys >= r.phys && phys < r.phys + r.size as u64) else { return false };

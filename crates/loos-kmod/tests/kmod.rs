@@ -2,7 +2,7 @@
 //! byte-by-byte (`testdata`), loaded through the real loader, init called
 //! through the real SysV path, kernel APIs served by the real host.
 
-use loos_drivers::manager::{sha256_hex, Error as MgrError, Manager, Policy, Transport};
+use loos_drivers::manager::{sha256_hex, DriverLoader, Error as MgrError, Manager, Policy, Transport};
 use loos_drivers::{builtin_catalog, Device, DeviceId, DriverKind};
 use loos_kmod::elf::{assess, parse, KoKind, KoLevel};
 use loos_kmod::host::{kernel_crcs, KNOWN_SYMBOLS};
@@ -412,4 +412,65 @@ fn ko_flows_through_the_driver_manager() {
     assert_eq!(fix.installed, vec!["linux-loos_pci_net"]);
     assert_eq!(fix.reports[0].active.as_ref().unwrap().id, "linux-loos_pci_net");
     let _ = mgr3;
+}
+
+#[test]
+fn manager_download_loads_ko_into_the_kernel_host() {
+    use loos_drivers::DeviceId;
+
+    struct Mirror(Vec<u8>);
+    impl Transport for Mirror {
+        fn fetch(&mut self, _url: &str) -> Result<Vec<u8>, MgrError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct HostLoader {
+        host: Option<LinuxHost>,
+        loaded: Option<loos_kmod::LoadedKo>,
+        loads: usize,
+        unloads: usize,
+    }
+    impl DriverLoader for HostLoader {
+        fn load(&mut self, dev: &loos_drivers::Device, _info: &loos_drivers::DriverInfo, bytes: &[u8]) -> Result<(), MgrError> {
+            self.loads += 1;
+            let mut host = LinuxHost::new();
+            host.add_pci_device(dev.id.vendor, dev.id.device, dev.id.subsystem_vendor, dev.id.subsystem, dev.id.class_code);
+            let (loaded, status) = load_and_init(&mut host, bytes).map_err(MgrError::Load)?;
+            if status != 0 {
+                return Err(MgrError::Load(format!("init_module returned {status}")));
+            }
+            assert!(host.pci_drivers.iter().any(|d| !d.bound.is_empty()), "downloaded module bound its device");
+            assert!(!host.netdevs.is_empty(), "guest registered its netdev in the kernel host");
+            self.host = Some(host);
+            self.loaded = Some(loaded);
+            Ok(())
+        }
+        fn unload(&mut self, _dev: &loos_drivers::Device, _id: &str) -> Result<(), MgrError> {
+            self.unloads += 1;
+            if let (Some(mut host), Some(loaded)) = (self.host.take(), self.loaded.take()) {
+                let _ = call_cleanup(&mut host, &loaded);
+            }
+            Ok(())
+        }
+    }
+
+    let file = pci_net_driver();
+    let (info, _) = linux_driver_info(&file, "loos_pci_net.ko", "https://drivers.example.test").unwrap();
+    let dev = Device::at(DeviceId::pci(0x8086, 0x100e, 0x8086, 0x1234, 0x0200_00, 0), "PCI 00:03.0");
+    let mut mgr = Manager::new(builtin_catalog().into_iter().filter(|d| d.id != "intel-e1000").collect());
+    mgr.add_catalog(info);
+    let mut mirror = Mirror(file);
+    let mut loader = HostLoader::default();
+    let mut probe = |_: &loos_drivers::DriverInfo| true;
+    let fix = mgr.fix_all_with_loader(&[dev.clone()], &mut mirror, &Policy::default(), &mut loader, &mut probe);
+    assert_eq!(fix.installed, vec!["linux-loos_pci_net"]);
+    assert_eq!(loader.loads, 1);
+    assert!(loader.host.as_ref().is_some_and(|h| !h.netdevs.is_empty()), "loaded image stays resident in the kernel");
+    assert!(loader.host.as_mut().unwrap().net_open("ethX").is_ok());
+
+    assert!(mgr.rollback_with_loader(&dev, &mut loader));
+    assert_eq!(loader.unloads, 1);
+    assert!(loader.host.is_none(), "rollback unloaded the driver");
 }

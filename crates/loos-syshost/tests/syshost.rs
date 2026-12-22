@@ -68,6 +68,83 @@ Mfg="Realtek"
 }
 
 #[test]
+fn manager_download_loads_sys_into_the_kernel_host() {
+    use loos_drivers::manager::{sha256_hex, DriverLoader, Error as MgrError, Manager, Policy, Transport};
+    use loos_drivers::{builtin_catalog, Device, DeviceId};
+
+    struct Mirror(Vec<u8>);
+    impl Transport for Mirror {
+        fn fetch(&mut self, _url: &str) -> Result<Vec<u8>, MgrError> {
+            Ok(self.0.clone())
+        }
+    }
+    #[derive(Default)]
+    struct SysLoader {
+        host: Option<NtHost>,
+        loaded: Option<loos_syshost::LoadedSys>,
+        loads: usize,
+        unloads: usize,
+    }
+    impl DriverLoader for SysLoader {
+        fn load(&mut self, _dev: &Device, _info: &loos_drivers::DriverInfo, bytes: &[u8]) -> Result<(), MgrError> {
+            self.loads += 1;
+            let mut host = NtHost::new();
+            let (loaded, status) = load_and_start(&mut host, bytes).map_err(MgrError::Load)?;
+            if status != 0 {
+                return Err(MgrError::Load(format!("DriverEntry returned {status:#x}")));
+            }
+            assert!(host.device_names().contains(&"\\Device\\LoosEcho"));
+            let mut out = [0u8; 4];
+            let (st, n) = host.device_control("\\DosDevices\\LoosEcho", 0x222000, b"AB", &mut out);
+            assert_eq!((st, n, &out[..2]), (0, 2, &b"BC"[..]), "loaded guest answers IOCTLs in kernel host");
+            self.host = Some(host);
+            self.loaded = Some(loaded);
+            Ok(())
+        }
+        fn unload(&mut self, _dev: &Device, _id: &str) -> Result<(), MgrError> {
+            self.unloads += 1;
+            if let Some(mut host) = self.host.take() {
+                host.unload_driver();
+            }
+            self.loaded = None;
+            Ok(())
+        }
+    }
+
+    const INF: &str = r#"
+[Version]
+Class=Net
+Provider=Realtek
+[Manufacturer]
+%Mfg%=Realtek,NTamd64
+[Realtek.NTamd64]
+"Realtek PCIe GbE Family Controller"=Install,PCI\VEN_10EC&DEV_8168&SUBSYS_012310EC&REV_07
+[Install.NT.Services]
+AddService = RTK64,2,ServiceInstall
+[ServiceInstall]
+ServiceBinary = %12%\rtk64.sys
+[Strings]
+Mfg="Realtek"
+"#;
+    let (file, _) = class_driver();
+    let (info, _) = loos_syshost::inf::windows_driver_info(INF, "https://drivers.example.test", &file).unwrap();
+    assert_eq!(info.sha256, sha256_hex(&file));
+    let dev = Device::at(DeviceId::pci(0x10ec, 0x8168, 0x10ec, 0x0123, 0x0200_00, 7), "PCI 03:00.0");
+    let mut mgr = Manager::new(builtin_catalog());
+    mgr.add_catalog(info);
+    let mut mirror = Mirror(file);
+    let mut loader = SysLoader::default();
+    let mut probe = |_: &loos_drivers::DriverInfo| true;
+    let fix = mgr.fix_all_with_loader(&[dev.clone()], &mut mirror, &Policy::default(), &mut loader, &mut probe);
+    assert_eq!(fix.installed, vec!["win-rtk64"]);
+    assert_eq!(loader.loads, 1);
+    assert!(loader.host.as_ref().is_some_and(|h| h.device_names().contains(&"\\Device\\LoosEcho")));
+    assert!(mgr.rollback_with_loader(&dev, &mut loader));
+    assert_eq!(loader.unloads, 1);
+    assert!(loader.host.is_none());
+}
+
+#[test]
 fn class_driver_creates_device_and_answers_ioctl() {
     let (file, _us) = class_driver();
     let img = parse(&file).unwrap();

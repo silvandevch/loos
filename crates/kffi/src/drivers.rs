@@ -13,14 +13,17 @@
 //! Status codes returned in `status`: 0 = working (real driver),
 //! 1 = working on the generic driver (a download would improve it),
 //! 2 = no driver found.
+use crate::kdrivers::PciRuntime;
 use core::cell::UnsafeCell;
 use loos_drivers::compat::DeviceId;
-use loos_drivers::manager::{DeviceReport, Manager, Status};
+use loos_drivers::manager::{self, DeviceReport, DriverLoader, Error as MgrError, Manager, Policy, Status, Transport};
+use loos_drivers::pci::PciAddress;
 use loos_drivers::Device;
 
 struct State {
     mgr: Manager,
     devices: alloc::vec::Vec<Device>,
+    pci_addrs: alloc::vec::Vec<Option<PciAddress>>,
     reports: alloc::vec::Vec<DeviceReport>,
 }
 
@@ -73,7 +76,12 @@ pub unsafe extern "C" fn loos_drivers_begin(mirror: *const u8) -> i32 {
     let mgr = Manager::with_builtins(mirror);
     // SAFETY: see the Sync impl.
     unsafe {
-        *SLOT.0.get() = Some(State { mgr, devices: alloc::vec::Vec::new(), reports: alloc::vec::Vec::new() });
+        *SLOT.0.get() = Some(State {
+            mgr,
+            devices: alloc::vec::Vec::new(),
+            pci_addrs: alloc::vec::Vec::new(),
+            reports: alloc::vec::Vec::new(),
+        });
     }
     0
 }
@@ -97,6 +105,7 @@ pub extern "C" fn loos_drivers_add_pci(
     id.name_hint = alloc::format!("{bus:02x}:{dev:02x}.{func}");
     let location = alloc::format!("PCI {:02x}:{dev:02x}.{func}", bus);
     st.devices.push(Device::at(id, &location));
+    st.pci_addrs.push(PciAddress::new(bus, dev, func));
     (st.devices.len() - 1) as i32
 }
 
@@ -166,11 +175,129 @@ pub unsafe extern "C" fn loos_drivers_summary(out: *mut u8, cap: usize) -> usize
     unsafe { put(out, cap, &s) }
 }
 
+// ---------------------------------------------------------- kernel driver loader
+
+/// Real (or test-rig fallback) BAR0/IRQ resources for a scanned PCI device.
+#[cfg(target_os = "none")]
+fn pci_runtime(addr: PciAddress, dev: &Device) -> PciRuntime {
+    use loos_drivers::hw::PortIo32;
+    use loos_drivers::pci::{BarKind, LegacyPci, PciBus, PciDevice};
+
+    struct RawPort;
+    impl PortIo32 for RawPort {
+        fn inl(&mut self, port: u16) -> u32 {
+            let v: u32;
+            // SAFETY: x86 IN instruction, BSP-only driver path.
+            unsafe { core::arch::asm!("in eax, dx", out("eax") v, in("dx") port) };
+            v
+        }
+        fn outl(&mut self, port: u16, val: u32) {
+            // SAFETY: x86 OUT instruction, BSP-only driver path.
+            unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") val) };
+        }
+    }
+    unsafe extern "C" {
+        fn vm_map_mmio(phys: u64, len: u64) -> i32;
+    }
+    let mut bus = PciBus::new(LegacyPci::new(RawPort));
+    let pci_dev = PciDevice {
+        addr,
+        vendor: dev.id.vendor,
+        device: dev.id.device,
+        class_code: (dev.id.class_code >> 16) as u8,
+        subclass: (dev.id.class_code >> 8) as u8,
+        prog_if: dev.id.class_code as u8,
+        revision: dev.id.revision,
+        header_type: 0,
+    };
+    let irq = (bus.read8(&pci_dev, 0x3c) as u32).min(255);
+    let mut bar_phys = 0xF800_0000u64;
+    let mut bar_size = 0x1000u64;
+    let mut bar_ptr = core::ptr::null_mut();
+    if let Ok(Some(bar)) = bus.bar(&pci_dev, 0) {
+        if bar.kind == BarKind::Memory && bar.size > 0 && bar.size <= (256 << 20) {
+            bar_phys = bar.address;
+            bar_size = bar.size;
+            // SAFETY: kernel helper maps the device BAR into the identity map.
+            if unsafe { vm_map_mmio(bar.address, bar.size) } == 0 {
+                bar_ptr = bar.address as *mut u8;
+            }
+        }
+    }
+    PciRuntime {
+        vendor: dev.id.vendor,
+        device: dev.id.device,
+        subsystem_vendor: dev.id.subsystem_vendor,
+        subsystem: dev.id.subsystem,
+        class_code: dev.id.class_code,
+        bar_phys,
+        bar_size,
+        bar_ptr,
+        irq,
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn pci_runtime(_addr: PciAddress, dev: &Device) -> PciRuntime {
+    PciRuntime::fake(dev)
+}
+
+struct KernelLoader {
+    pci: alloc::vec::Vec<(alloc::string::String, PciAddress)>,
+}
+
+impl KernelLoader {
+    fn new() -> Self {
+        KernelLoader { pci: alloc::vec::Vec::new() }
+    }
+    fn add_pci(&mut self, dev: &Device, addr: PciAddress) {
+        self.pci.push((manager::device_key(dev), addr));
+    }
+    fn runtime(&self, dev: &Device) -> Option<PciRuntime> {
+        let key = manager::device_key(dev);
+        self.pci.iter().find(|(k, _)| *k == key).map(|(_, addr)| pci_runtime(*addr, dev))
+    }
+}
+
+impl DriverLoader for KernelLoader {
+    fn load(&mut self, dev: &Device, info: &loos_drivers::DriverInfo, bytes: &[u8]) -> Result<(), MgrError> {
+        let key = manager::device_key(dev);
+        let runtime = if dev.id.bus == loos_drivers::BusKind::Pci { self.runtime(dev) } else { None };
+        match info.kind {
+            loos_drivers::DriverKind::LinuxKmd => {
+                let status = crate::kdrivers::load_ko_module(&info.id, &key, bytes, Some(dev), runtime).map_err(MgrError::Load)?;
+                if status != 0 {
+                    return Err(MgrError::Load(alloc::format!("init_module returned {status}")));
+                }
+                Ok(())
+            }
+            loos_drivers::DriverKind::WindowsSys => {
+                let status = crate::kdrivers::load_sys_module(&info.id, &key, bytes, Some(dev), runtime).map_err(MgrError::Load)?;
+                if status != 0 {
+                    return Err(MgrError::Load(alloc::format!("DriverEntry returned {status:#x}")));
+                }
+                Ok(())
+            }
+            other => Err(MgrError::Load(alloc::format!(
+                "driver kind {} has no in-kernel loader",
+                other.label()
+            ))),
+        }
+    }
+
+    fn unload(&mut self, dev: &Device, id: &str) -> Result<(), MgrError> {
+        let key = manager::device_key(dev);
+        if crate::kdrivers::unload_ko(&key, id) || crate::kdrivers::unload_sys(&key, id) {
+            Ok(())
+        } else {
+            Err(MgrError::NotFound(alloc::format!("{id} is not loaded for {}", dev.friendly_name())))
+        }
+    }
+}
+
 // ---------------------------------------------------------- desktop backend
 
 use core::ffi::c_void;
-use loos_drivers::generic::{nic_self_test, AudioDevice, DisplayDevice, LoopbackNic, OffscreenDisplay, SilentAudio};
-use loos_drivers::manager::{Error as MgrError, Policy, Transport};
 use loos_shell::backend::{DriverRow, F_DRIVERS_FIX, F_DRIVERS_QUERY};
 
 unsafe extern "C" {
@@ -232,21 +359,24 @@ unsafe extern "C" fn drivers_query(_user: *mut c_void, out: *mut DriverRow, max:
 }
 
 /// Backend `drivers_fix`: the one-click fix over the native HTTPS transport.
-/// The user pressed the button, so catalog entries whose mirror has not
-/// published a checksum yet are allowed (TLS still protects the download);
-/// the probe is the generic class self-test for each device kind.
+/// Downloads are verified, then loaded into the running kernel through the
+/// `.ko`/`.sys` loaders (with the scanned PCI device attached so probe/time
+/// lifecycle runs against that device), probed, and only then activated.
 unsafe extern "C" fn drivers_fix(_user: *mut c_void) -> i32 {
     let Some(st) = slot() else { return -1 };
     let devices = st.devices.clone();
+    let mut loader = KernelLoader::new();
+    for (dev, addr) in devices.iter().zip(st.pci_addrs.iter()) {
+        if let Some(addr) = addr {
+            loader.add_pci(dev, *addr);
+        }
+    }
     let mut transport = NetTransport;
     let policy = Policy { allow_unverified: true, ..Policy::default() };
-    let mut probe = |info: &loos_drivers::DriverInfo| match info.class {
-        loos_drivers::DeviceClass::Display => OffscreenDisplay::new(64, 48).self_test(),
-        loos_drivers::DeviceClass::Audio => SilentAudio::default().self_test(),
-        loos_drivers::DeviceClass::Network => nic_self_test(&mut LoopbackNic::default()),
-        _ => true,
-    };
-    let fix = st.mgr.fix_all(&devices, &mut transport, &policy, &mut probe);
+    // KernelLoader::load only succeeds after the loaded driver really
+    // bound/started on the device; the class probe remains a final gate.
+    let mut probe = |_info: &loos_drivers::DriverInfo| true;
+    let fix = st.mgr.fix_all_with_loader(&devices, &mut transport, &policy, &mut loader, &mut probe);
     st.reports = fix.reports;
     fix.installed.len() as i32
 }

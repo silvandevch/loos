@@ -32,7 +32,7 @@ pub mod virtio_net;
 pub use catalog::{format_catalog, parse_catalog, sign_catalog, verify_and_parse_catalog, CatalogError};
 pub use compat::{builtin_catalog, vendor_catalog, BusKind, Capabilities, Device, DeviceClass, DeviceId, DriverInfo, DriverKind, Tier};
 pub use generic::{AudioDevice, DisplayDevice, InputQueue, LoopbackNic, OffscreenDisplay, SilentAudio};
-pub use manager::{DeviceReport, Manager, Policy, Status};
+pub use manager::{DeviceReport, DriverLoader, Manager, NoopLoader, Policy, Status};
 
 /// Errors common to all drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

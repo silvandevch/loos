@@ -264,13 +264,18 @@ without the dialogs):
 1. **Scan** — `scan_devices()` reports per device: working, working-on-basic
    (with the download that would fix it), or no driver. Rows come pre-written in
    plain English (`headline`, `detail`, `action_label`).
-2. **Fix** — `fix_all()` downloads each better driver through a caller-supplied
-   `Transport` (HTTPS-only and size-capped by `Policy`), verifies size + SHA-256,
-   runs the caller's hardware **probe** (display present / audio pump / NIC
-   loopback self-tests in `generic.rs`), and only then swaps. A failed probe or
-   checksum keeps the driver that was working — the user is never black-screened —
-   and one failure never blocks the others. `rollback()` returns a device to its
-   previous driver in one call.
+2. **Fix** — `fix_all_with_loader()` downloads each better driver through a
+   caller-supplied `Transport` (HTTPS-only and size-capped by `Policy`), verifies
+   size + SHA-256, loads the verified image through the kernel's `DriverLoader`
+   (`.ko` via `loos-kmod`, `.sys` via `loos-syshost`, with the scanned PCI
+   function and its BAR/IRQ attached), and runs the caller's hardware **probe**.
+   If loading or probing fails, any loaded image is unloaded and the previous
+   driver stays active — the user is never black-screened — and one failure
+   never blocks the others. `rollback_with_loader()` unloads the active driver
+   and returns the device to its previous driver in one call. The older
+   `fix_all()`/`rollback()` helpers use `NoopLoader` for metadata-only previews
+   and tests; `DriverKind::DownloadedNative` and `.loosdrv` native payloads have
+   no in-kernel loader and are refused rather than claimed as loaded.
 3. **Catalog** — `compat::vendor_catalog(mirror)` lists the downloadable vendor
    drivers users ask for first: AMD `amdgpu`, NVIDIA `nouveau`/NVK (the open
    Linux-KMS path above, firmware included), Realtek `r8169`, Intel `iwlwifi`.
