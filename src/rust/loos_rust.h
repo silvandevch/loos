@@ -1,7 +1,8 @@
 /* C ABI of the Rust crates (crates/ffi -> libloos_ffi.a). Link the `loos_rust` CMake target. Hand-maintained; the
  * Rust side is crates/ffi/src. Conventions: int functions return 0 / negative on error unless documented; every
  * pointer must be valid for the stated length; strings are NUL-terminated UTF-8; opaque handles are freed with their
- * *_free function. Functions that replace old C modules keep the old symbol names (see crypto.h, iso9660.h). */
+ * *_free function. Functions that replace old C modules keep the old symbol names (see crypto.h, iso9660.h).
+ * The freestanding kernel gets the same conventions from crates/kffi (loos-kffi staticlib). */
 #ifndef LOOS_RUST_H
 #define LOOS_RUST_H
 #include <stdbool.h>

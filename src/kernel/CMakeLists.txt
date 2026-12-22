@@ -1,15 +1,11 @@
-add_library(loos_kernel_core STATIC core.c)
-target_include_directories(loos_kernel_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(loos_kernel_core PRIVATE ${LOOS_C_WARNINGS})
+# Host-testable kernel helpers live in crates/ffi behind the original C ABI:
+# core.rs (run queue, syscall table, user ranges) and mem.rs (section/view/COW model).
+add_library(loos_kernel_core INTERFACE)
+target_include_directories(loos_kernel_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(loos_kernel_mm INTERFACE)
+target_include_directories(loos_kernel_mm INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(loos_kernel_mm STATIC mm.c)
-target_include_directories(loos_kernel_mm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(loos_kernel_mm PRIVATE ${LOOS_C_WARNINGS})
-
-if(TARGET loos_kcrt)
-    target_link_libraries(loos_kernel_core PUBLIC loos_kcrt)
-endif()
-
-if(TARGET loos_kcrt)
-    target_link_libraries(loos_kernel_mm PUBLIC loos_kcrt)
+if(TARGET loos_rust)
+    target_link_libraries(loos_kernel_core INTERFACE loos_rust)
+    target_link_libraries(loos_kernel_mm INTERFACE loos_rust)
 endif()

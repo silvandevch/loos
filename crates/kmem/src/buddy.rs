@@ -4,8 +4,11 @@ use crate::Error;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Largest block is `2^MAX_ORDER` frames (4 MiB with 4 KiB pages).
-pub const MAX_ORDER: usize = 10;
+/// Largest block is `2^MAX_ORDER` frames (256 MiB with 4 KiB pages).
+/// Sized for the stage-0 kernel's biggest single allocation (an
+/// 8192x8192 framebuffer back buffer), which the PMM in crates/kffi
+/// hands out as one buddy block.
+pub const MAX_ORDER: usize = 16;
 
 /// One bit per possible block start per order; a set bit means "free block of this order starts here".
 pub struct BuddyAllocator {
@@ -59,23 +62,33 @@ impl BuddyAllocator {
     }
 
     /// Releases `count` frames starting at absolute frame `start` into the free pool (boot-time memory map).
+    /// Atomic: on error the pool is unchanged (the whole range is validated before anything is inserted).
     pub fn add_free(&mut self, start: u64, count: u64) -> Result<(), Error> {
         let end = start.checked_add(count).ok_or(Error::BadAddress)?;
-        if start < self.base || end > self.end().ok_or(Error::BadAddress)? {
+        let pool_end = self.base.checked_add(self.frames).ok_or(Error::BadAddress)?;
+        if start < self.base || end > pool_end {
             return Err(Error::BadAddress);
         }
+        // Decompose first, validate every block, only then insert: a range
+        // that overlaps existing state halfway must not leak its head blocks.
+        let mut blocks = Vec::new();
         let (mut rel, mut left) = (start - self.base, count);
         while left > 0 {
             let mut o = MAX_ORDER;
             while o > 0 && (rel % (1 << o) != 0 || (1u64 << o) > left) {
                 o -= 1;
             }
-            if (rel..rel + (1 << o)).any(|f| self.is_allocated(f) || self.is_free_anywhere(f)) {
-                return Err(Error::DoubleFree);
-            }
-            self.free_block(rel, o);
+            blocks.push((rel, o));
             rel += 1 << o;
             left -= 1 << o;
+        }
+        for &(brel, o) in &blocks {
+            if (brel..brel + (1 << o)).any(|f| self.is_allocated(f) || self.is_free_anywhere(f)) {
+                return Err(Error::DoubleFree);
+            }
+        }
+        for (brel, o) in blocks {
+            self.free_block(brel, o);
         }
         Ok(())
     }

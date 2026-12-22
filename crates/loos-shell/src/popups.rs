@@ -52,10 +52,10 @@ pub enum ClipAct {
 }
 
 fn above_bar(c: &Compositor, w: i32, h: i32, gap: i32) -> Rect {
-    let bar = taskbar::rect(c);
+    let f = taskbar::free(c);
     let x = (c.lw() - w) / 2;
     // on the screen side of the taskbar, wherever it is
-    let y = if bar.y == 0 && bar.h > 0 { bar.y + bar.h + gap } else { bar.y - gap - h };
+    let y = if f.y > 0 && f.y + f.h == c.lh() { f.y + gap } else { f.y + f.h - gap - h };
     Rect::new(x, y, w, h)
 }
 

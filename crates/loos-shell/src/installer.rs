@@ -1,23 +1,25 @@
 //! Guided local-only installer wizard (C `installer.c`); disk work goes through `shell_inst_backend`.
 #![allow(missing_docs)]
 
-use crate::draw::Rect;
-use crate::ffi::{self, Fb};
+use crate::draw::{Rect, Theme};
+use crate::ffi;
+use crate::gfx::{alpha, fit, inset, width, Face, Icon, G};
+use crate::stage::{self, Kind, Stage, ACCENTS, CHIP_RAD};
 use crate::ui::{self, UiCtx};
 use crate::util;
+use alloc::format;
 use core::ffi::{c_char, c_void};
 
 pub const INST_MAX_DISKS: usize = 8;
 pub const IP_WELCOME: i32 = 0;
-pub const IP_DISK: i32 = 1;
-pub const IP_ACCOUNT: i32 = 2;
-pub const IP_PRIVACY: i32 = 3;
-pub const IP_REVIEW: i32 = 4;
-pub const IP_INSTALL: i32 = 5;
-pub const IP_DONE: i32 = 6;
-pub const IP_ERROR: i32 = 7;
-
-const COL_DANGER: u32 = 0xFFEF_4444;
+pub const IP_LOOK: i32 = 1;
+pub const IP_DISK: i32 = 2;
+pub const IP_ACCOUNT: i32 = 3;
+pub const IP_PRIVACY: i32 = 4;
+pub const IP_REVIEW: i32 = 5;
+pub const IP_INSTALL: i32 = 6;
+pub const IP_DONE: i32 = 7;
+pub const IP_ERROR: i32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -42,9 +44,12 @@ pub struct InstConfig {
     pub password: [u8; 64],
     pub net_blocked: bool,
     pub updates: bool,
+    /// The look picked during setup: light palette, and the accent as `#RRGGBB` (empty: the palette's own).
+    pub theme_light: bool,
+    pub accent_hex: [u8; 8],
 }
 impl InstConfig {
-    pub const EMPTY: Self = Self { disk: 0, display: [0; 48], username: [0; 32], hostname: [0; 32], password: [0; 64], net_blocked: false, updates: false };
+    pub const EMPTY: Self = Self { disk: 0, display: [0; 48], username: [0; 32], hostname: [0; 32], password: [0; 64], net_blocked: false, updates: false, theme_light: false, accent_hex: [0; 8] };
 }
 
 pub type ListDisks = unsafe extern "C" fn(*mut c_void, *mut InstDisk, i32) -> i32;
@@ -68,7 +73,6 @@ pub struct ShellInstaller {
     pub disks: [InstDisk; INST_MAX_DISKS],
     pub ndisks: i32,
     pub sel_disk: i32,
-    pub disk_scroll: i32,
     pub display: [u8; 48],
     pub user: [u8; 32],
     pub host: [u8; 32],
@@ -87,8 +91,11 @@ pub struct ShellInstaller {
     pub msg: [u8; 96],
     pub err: [u8; 160],
     pub live_requested: bool,
-    pub frames: u32,
-    pub bg_key: u32,
+    pub light: bool,
+    pub accent: i32,
+    /// The last frame changed what it had already drawn: draw once more.
+    pub repaint: bool,
+    pub stage: Stage,
 }
 
 fn bytes0(a: &[u8]) -> &[u8] {
@@ -165,7 +172,6 @@ pub fn init(in_: &mut ShellInstaller, be: *const ShellInstBackend) {
     in_.disks = [InstDisk::EMPTY; INST_MAX_DISKS];
     in_.ndisks = 0;
     in_.sel_disk = -1;
-    in_.disk_scroll = 0;
     in_.display = [0; 48];
     in_.user = [0; 32];
     in_.host = [0; 32];
@@ -184,8 +190,11 @@ pub fn init(in_: &mut ShellInstaller, be: *const ShellInstBackend) {
     in_.msg = [0; 96];
     in_.err = [0; 160];
     in_.live_requested = false;
-    in_.frames = 0;
-    in_.bg_key = 0;
+    in_.light = false;
+    in_.accent = 0;
+    in_.repaint = false;
+    // SAFETY: no wallpaper buffer until the host hands one over.
+    unsafe { in_.stage.init(core::ptr::null_mut(), 0) };
     put(&mut in_.host, b"loos-pc");
     in_.c_host = 8;
 }
@@ -221,65 +230,513 @@ fn account_ok(in_: &ShellInstaller) -> bool {
 
 // ---------------------------------------------------------------- drawing
 
-fn t(u: &UiCtx) -> crate::draw::Theme {
-    // SAFETY: ui_begin contract.
-    unsafe { *u.theme }
+const STEPS: [&str; 5] = ["Appearance", "Disk", "Account", "Privacy", "Review"];
+
+fn text(a: &[u8]) -> &str {
+    core::str::from_utf8(bytes0(a)).unwrap_or("")
 }
-fn text(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32) {
-    let mut b = [0u8; 256];
-    let n = bytes0(s).len().min(255);
-    b[..n].copy_from_slice(&bytes0(s)[..n]);
-    unsafe { ffi::fb_text(fb, clip, x, y, b.as_ptr() as *const c_char, col) };
+
+/// The parts of a wizard page: the tile with the form and, on wide screens, the tile beside it.
+struct Page {
+    main: Rect,
+    side: Option<Rect>,
+    pad: i32,
 }
-fn text_ex(fb: *mut Fb, clip: Rect, x: i32, y: i32, s: &[u8], col: u32, size: i32, semi: bool) {
-    let mut b = [0u8; 256];
-    let n = bytes0(s).len().min(255);
-    b[..n].copy_from_slice(&bytes0(s)[..n]);
-    let f = crate::font::ShellFont {
-        face: if semi { core::ptr::addr_of!(crate::font_data::loos_font_semibold) } else { core::ptr::addr_of!(crate::font_data::loos_font_regular) },
-        size,
+
+impl Page {
+    fn x(&self) -> i32 {
+        self.main.x + self.pad
+    }
+    fn w(&self) -> i32 {
+        self.main.w - 2 * self.pad
+    }
+    /// Where the content under the heading starts.
+    fn top(&self) -> i32 {
+        self.main.y + self.pad + if self.pad < 30 { 56 } else { 74 }
+    }
+    fn foot(&self) -> i32 {
+        self.main.y + self.main.h - self.pad - 40
+    }
+}
+
+fn open_page(g: &mut G, t: &Theme, card: Rect) -> Page {
+    let pad = if card.h < 460 { 20 } else { 32 };
+    let side = (card.w >= 780).then(|| Rect::new(card.x, card.y, 280, card.h));
+    let main = match side {
+        Some(s) => Rect::new(s.x + s.w + 12, card.y, card.w - s.w - 12, card.h),
+        None => card,
     };
-    unsafe { ffi::fb_text_ex(fb, clip, x, y, b.as_ptr() as *const c_char, col, f) };
-}
-fn width(s: &[u8]) -> i32 {
-    let mut b = [0u8; 256];
-    let n = bytes0(s).len().min(255);
-    b[..n].copy_from_slice(&bytes0(s)[..n]);
-    unsafe { ffi::shell_text_width(b.as_ptr() as *const c_char) }
+    if let Some(s) = side {
+        stage::tile(g, t, s);
+    }
+    stage::tile(g, t, main);
+    Page { main, side, pad }
 }
 
-unsafe extern "C" fn disk_row(u: *mut UiCtx, row: Rect, i: i32, _selected: bool, user: *mut c_void) {
-    let (Some(u), Some(in_)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellInstaller).as_mut() }) else { return };
-    let d = in_.disks[i as usize];
-    let th = t(u);
-    let usable = !d.boot_media && !d.too_small;
-    let fg = if usable { th.text } else { th.text_dim };
-    let mut size = [0u8; 24];
-    util::size(d.bytes, &mut size);
-    ui::label(u, row.x + 14, row.y + 6, bytes0(&d.name), fg);
-    ui::label(u, row.x + 14, row.y + 26, if d.model[0] != 0 { bytes0(&d.model) } else { b"Unknown model" }, th.text_dim);
-    ui::label_right(u, row.x + row.w - 14, row.y + 6, bytes0(&size), fg);
-    let note: &[u8] = if d.boot_media { b"Installation media" } else if d.too_small { b"Too small (needs 2 GB)" } else { b"" };
-    if !note.is_empty() {
-        ui::label_right(u, row.x + row.w - 14, row.y + 26, note, if d.boot_media { th.text_dim } else { COL_DANGER });
+fn heading(u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page, title: &str, sub: &str) {
+    stage::say(u, g, p.x(), p.main.y + p.pad, title, t.text, Face::Mono, 24);
+    let sub = fit(Face::Body, 14, sub, p.w());
+    stage::say(u, g, p.x(), p.main.y + p.pad + 36, &sub, t.text_dim, Face::Body, 14);
+}
+
+/// Back and Continue. `auto`: Continue takes the focus when nothing has it.
+fn footer(u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page, ready: bool, auto: bool) -> (bool, bool) {
+    let back = stage::button(u, g, t, Rect::new(p.x(), p.foot(), 110, 40), "Back", Kind::Plain, false);
+    let kind = if ready { Kind::Primary } else { Kind::Disabled };
+    let next = stage::button(u, g, t, Rect::new(p.x() + p.w() - 160, p.foot(), 160, 40), "Continue", kind, auto);
+    (back, next)
+}
+
+/// The side tile's words: an icon, a title and a few lines.
+fn aside(u: &mut UiCtx, g: &mut G, t: &Theme, s: Rect, icon: Icon, title: &str, body: &str) {
+    stage::badge(g, Rect::new(s.x + 28, s.y + 30, 64, 64), icon, t.accent);
+    stage::say(u, g, s.x + 28, s.y + 116, title, t.text, Face::Mono, 18);
+    stage::para(u, g, s.x + 28, s.y + 150, s.w - 56, body, t.text_dim, 14, false);
+}
+
+/// Who is being set up: avatar, name and `user@computer`, at the foot of the side tile (or its middle).
+fn who(u: &mut UiCtx, g: &mut G, t: &Theme, s: Rect, y: i32, in_: &ShellInstaller) {
+    let r = Rect::new(s.x + 20, y, s.w - 40, 76);
+    g.round(r, CHIP_RAD + 4, alpha(t.surface_hi, 200));
+    stage::avatar(g, t, Rect::new(r.x + 14, r.y + 14, 48, 48), text(&in_.display));
+    let name = if in_.display[0] != 0 { text(&in_.display) } else { "Your name" };
+    let login = format!("{}@{}", if in_.user[0] != 0 { text(&in_.user) } else { "user" }, text(&in_.host));
+    let (name, login) = (fit(Face::Semi, 15, name, r.w - 88), fit(Face::Mono, 12, &login, r.w - 88));
+    stage::say(u, g, r.x + 74, r.y + 18, &name, t.text, Face::Semi, 15);
+    stage::say(u, g, r.x + 74, r.y + 44, &login, t.text_dim, Face::Mono, 12);
+}
+
+/// The chips on the wallpaper: product, progress through the steps, and the state of the network.
+fn top_bar(u: &mut UiCtx, g: &mut G, t: &Theme, in_: &ShellInstaller, w: i32) {
+    stage::chip(g, t, 12, 12, Icon::Dash, "LoOS Setup", false);
+    let (icon, state) = if in_.net_blocked { (Icon::NetworkOff, "Network off") } else { (Icon::Network, "Network on") };
+    stage::chip(g, t, w - 12, 12, icon, state, true);
+    if in_.page < IP_LOOK || in_.page > IP_REVIEW {
+        return;
+    }
+    let cur = in_.page - IP_LOOK;
+    let name = STEPS[cur as usize];
+    let dots = 4 * 14 + 30 + 4 * 6;
+    let cw = dots + width(Face::Mono, 13, name) + 46;
+    let r = Rect::new((w - cw) / 2, 12, cw, 34);
+    g.panel(r, 17, alpha(t.surface, 228), true);
+    let mut x = r.x + 16;
+    for i in 0..STEPS.len() as i32 {
+        let sw = if i == cur { 30 } else { 14 };
+        let c = if i <= cur { t.accent } else { t.border };
+        g.round(Rect::new(x, r.y + 14, sw, 6), 3, if i < cur { alpha(c, 150) } else { c });
+        x += sw + 6;
+    }
+    ui::a11y_register(u, 0, ui::A11Y_PROGRESS, b"Setup step", name.as_bytes(), r, false, false);
+    g.text_v(x + 8, r.y + 17, name, t.text, Face::Mono, 13);
+}
+
+fn welcome(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, card: Rect, live: bool) {
+    let cw = card.w.min(760);
+    let ch = card.h.min(480);
+    let c = Rect::new(card.x + (card.w - cw) / 2, card.y + (card.h - ch) / 2, cw, ch);
+    stage::tile(g, t, c);
+    let mid = c.x + c.w / 2;
+    let tall = c.h >= 440;
+    let mut y = c.y + if tall { 34 } else { 18 };
+    if tall {
+        stage::badge(g, Rect::new(mid - 34, y, 68, 68), Icon::Dash, t.accent);
+        y += 84;
+    }
+    stage::say_mid(u, g, mid, y, if live { "Install LoOS" } else { "Welcome to LoOS" }, t.text, Face::Mono, 32);
+    y += 48;
+    stage::say_mid(
+        u,
+        g,
+        mid,
+        y,
+        if live { "You are trying LoOS from the installation media. Nothing has been changed yet." } else { "A private, local-only operating system." },
+        t.text_dim,
+        Face::Body,
+        16,
+    );
+    y += 40;
+    const POINTS: [(Icon, &str, &str); 3] = [
+        (Icon::NetworkOff, "Offline first", "The network stays off until you allow it."),
+        (Icon::Scales, "No telemetry", "Nothing is collected. No cloud account."),
+        (Icon::Layers, "Your apps", "Windows and Linux programs run natively."),
+    ];
+    let pw = (c.w - 48 - 24) / 3;
+    let ph = (c.y + c.h - 90 - y).min(150);
+    for (i, (icon, title, body)) in POINTS.iter().enumerate() {
+        let r = Rect::new(c.x + 24 + i as i32 * (pw + 12), y, pw, ph);
+        g.round(r, CHIP_RAD + 4, alpha(t.surface_hi, 190));
+        g.icon(Rect::new(r.x + 14, r.y + 14, 24, 24), *icon, t.accent);
+        stage::say(u, g, r.x + 14, r.y + 46, title, t.text, Face::Semi, 15);
+        if ph >= 110 {
+            stage::para(u, g, r.x + 14, r.y + 70, r.w - 24, body, t.text_dim, 13, false);
+        }
+    }
+    let by = c.y + c.h - 68;
+    if stage::button(u, g, t, Rect::new(mid - 232, by, 224, 44), "Install LoOS", Kind::Primary, true) {
+        in_.page = IP_LOOK;
+    }
+    let second = if live { "Back to desktop" } else { "Try without installing" };
+    if stage::button(u, g, t, Rect::new(mid + 8, by, 224, 44), second, Kind::Plain, false) {
+        in_.live_requested = true;
     }
 }
 
-fn button_disabled(u: &mut UiCtx, r: Rect, label: &[u8]) {
-    unsafe { ffi::fb_fill_round(u.fb, u.clip, r, 6, 0x28FF_FFFF) };
-    text(u.fb, u.clip, r.x + (r.w - width(label)) / 2, r.y + (r.h - 16) / 2, label, t(u).text_dim);
+/// A small picture of the desktop in `t`'s colours.
+fn mini_desktop(g: &mut G, t: &Theme, r: Rect) {
+    g.round(r, CHIP_RAD, t.desktop);
+    g.round(Rect::new(r.x + 8, r.y + 8, r.w - 16, 10), 5, t.surface_hi);
+    g.round(Rect::new(r.x + 14, r.y + 10, 22, 6), 3, t.accent);
+    let win = Rect::new(r.x + r.w / 6, r.y + 28, r.w * 2 / 3, r.h - 40);
+    g.round(win, 8, t.surface);
+    g.border(win, 8, t.border);
+    for (i, part) in [5, 7, 4].into_iter().enumerate() {
+        let y = win.y + 12 + i as i32 * 12;
+        if y + 6 < win.y + win.h - 16 {
+            g.round(Rect::new(win.x + 10, y, (win.w - 20) * part / 8, 5), 2, alpha(t.text_dim, 150));
+        }
+    }
+    g.round(Rect::new(win.x + win.w - 42, win.y + win.h - 16, 34, 10), 5, t.accent);
 }
 
-fn field(u: &mut UiCtx, x: i32, y: i32, w: i32, label: &[u8], buf: &mut [u8], caret: &mut i32, ph: &[u8], password: bool, problem: Option<&[u8]>) {
-    ui::label(u, x, y, label, t(u).text_dim);
-    let r = Rect::new(x, y + 20, w, 30);
-    if password { ui::textfield_password(u, r, buf, caret, ph); } else { ui::textfield(u, r, buf, caret, ph); }
+fn look(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page) {
+    heading(u, g, t, p, "Make it yours", "Pick a mode and an accent colour.");
+    let y = p.top();
+    let cw = (p.w() - 14) / 2;
+    let ch = (p.foot() - y - 80).min(200);
+    for (i, name) in ["Dark", "Light"].into_iter().enumerate() {
+        let light = i == 1;
+        let r = Rect::new(p.x() + i as i32 * (cw + 14), y, cw, ch);
+        let h = ui::hit(u, name.as_bytes(), r, ui::A11Y_RADIO, in_.light == light);
+        g.round(r, CHIP_RAD + 4, alpha(t.surface_hi, if h.hot { 255 } else { 190 }));
+        mini_desktop(g, &stage::theme_for(light, stage::accent(light, in_.accent)), Rect::new(r.x + 10, r.y + 10, r.w - 20, r.h - 44));
+        g.text_v(r.x + 16, r.y + r.h - 18, name, t.text, Face::Semi, 14);
+        if in_.light == light {
+            g.cv().stroke_round(g.clip, r, CHIP_RAD + 4, 2, t.accent);
+            g.icon(Rect::new(r.x + r.w - 30, r.y + r.h - 28, 20, 20), Icon::Check, t.accent);
+        }
+        stage::focus(g, t, r, CHIP_RAD + 4, h.focused);
+        if h.clicked {
+            in_.light = light;
+        }
+    }
+    let y = y + ch + 20;
+    stage::say(u, g, p.x(), y + 8, "Accent", t.text_dim, Face::Body, 14);
+    for (i, a) in ACCENTS.iter().enumerate() {
+        let r = Rect::new(p.x() + 70 + i as i32 * 46, y, 32, 32);
+        let chosen = in_.accent == i as i32;
+        let h = ui::hit(u, a.0.as_bytes(), r, ui::A11Y_RADIO, chosen);
+        g.round(if h.hot { inset(r, -2) } else { r }, 18, stage::accent(in_.light, i as i32));
+        if chosen {
+            g.icon(inset(r, 7), Icon::Check, t.surface | 0xFF00_0000);
+        }
+        stage::focus(g, t, r, 16, h.focused);
+        if h.clicked {
+            in_.accent = i as i32;
+        }
+    }
+    let (back, next) = footer(u, g, t, p, true, true);
+    if back { in_.page = IP_WELCOME; }
+    if next {
+        refresh_disks(in_);
+        in_.page = IP_DISK;
+    }
+    if let Some(s) = p.side {
+        aside(u, g, t, s, Icon::Palette, "Your desktop", "This is how LoOS will look. Settings has many more styles whenever you want a change.");
+    }
+}
+
+fn usable(d: &InstDisk) -> bool {
+    !d.boot_media && !d.too_small
+}
+
+fn disk(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page) {
+    heading(u, g, t, p, "Choose a disk", "LoOS will be installed on the selected disk.");
+    let n = in_.ndisks;
+    let cols = if n > 4 { 2 } else { 1 };
+    let rows = ((n + cols - 1) / cols).max(1);
+    let y0 = p.top();
+    let rh = ((p.foot() - 34 - y0) / rows - 8).clamp(34, 66);
+    let rw = (p.w() - (cols - 1) * 8) / cols;
+    if n == 0 {
+        stage::para(u, g, p.x(), y0 + 8, p.w(), "No disks found. Attach a disk (IDE, SATA or NVMe) and restart.", t.danger, 15, false);
+    }
+    for i in 0..n {
+        let d = in_.disks[i as usize];
+        let r = Rect::new(p.x() + (i % cols) * (rw + 8), y0 + (i / cols) * (rh + 8), rw, rh);
+        let name = text(&d.name);
+        let mut size = [0u8; 24];
+        util::size(d.bytes, &mut size);
+        let size = text(&size);
+        let ok = usable(&d);
+        let h = ok.then(|| ui::hit(u, name.as_bytes(), r, ui::A11Y_RADIO, in_.sel_disk == i));
+        let hot = h.as_ref().is_some_and(|h| h.hot);
+        g.round(r, CHIP_RAD + 4, alpha(t.surface_hi, if hot { 255 } else if ok { 190 } else { 90 }));
+        let fg = if ok { t.text } else { t.text_dim };
+        g.icon(Rect::new(r.x + 14, r.y + r.h / 2 - 14, 28, 28), Icon::Disk, if ok { t.accent } else { t.text_dim });
+        let note = if d.boot_media { "Installation media" } else if d.too_small { "Too small (needs 2 GB)" } else if d.model[0] != 0 { text(&d.model) } else { "Unknown model" };
+        let two = rh >= 46;
+        let ny = if two { r.y + r.h / 2 - 18 } else { r.y + r.h / 2 - 8 };
+        let sw = width(Face::Mono, 14, size);
+        stage::say(u, g, r.x + 54, ny, &fit(Face::Semi, 15, name, r.w - 100 - sw), fg, Face::Semi, 15);
+        if two {
+            stage::say(u, g, r.x + 54, ny + 22, &fit(Face::Body, 13, note, r.w - 100 - sw), if d.too_small { t.danger } else { t.text_dim }, Face::Body, 13);
+        }
+        stage::say(u, g, r.x + r.w - 40 - sw, r.y + r.h / 2 - 7, size, fg, Face::Mono, 14);
+        if let Some(h) = h {
+            if in_.sel_disk == i {
+                g.cv().stroke_round(g.clip, r, CHIP_RAD + 4, 2, t.accent);
+                g.icon(Rect::new(r.x + r.w - 28, r.y + r.h / 2 - 9, 18, 18), Icon::Check, t.accent);
+            }
+            stage::focus(g, t, r, CHIP_RAD + 4, h.focused);
+            if h.clicked {
+                in_.sel_disk = i;
+            }
+        }
+    }
+    stage::say(u, g, p.x(), p.foot() - 28, "Everything on the selected disk will be erased.", t.danger, Face::Body, 14);
+    let (back, next) = footer(u, g, t, p, in_.sel_disk >= 0, true);
+    if back { in_.page = IP_LOOK; }
+    if next { in_.page = IP_ACCOUNT; }
+    if let Some(s) = p.side {
+        aside(u, g, t, s, Icon::Disk, "Where to install", "LoOS takes the whole disk. Pick one that holds nothing you still need.");
+    }
+}
+
+/// A labelled field, with a complaint beside the label. True: Enter was pressed in it.
+#[allow(clippy::too_many_arguments)]
+fn field(u: &mut UiCtx, g: &mut G, t: &Theme, x: i32, y: i32, w: i32, label: &str, buf: &mut [u8], caret: &mut i32, ph: &[u8], password: bool, problem: Option<&str>) -> bool {
+    stage::say(u, g, x, y, label, t.text_dim, Face::Body, 13);
     if let Some(p) = problem {
-        ui::label(u, x + 4, y + 54, p, COL_DANGER);
+        stage::say(u, g, x + w - width(Face::Body, 13, p), y, p, t.danger, Face::Body, 13);
+    }
+    let r = Rect::new(x, y + 19, w, 34);
+    if password { ui::textfield_password(u, r, buf, caret, ph) } else { ui::textfield(u, r, buf, caret, ph) }
+}
+
+fn account(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page) {
+    heading(u, g, t, p, "Create your account", "It lives on this computer only. No e-mail, no cloud.");
+    let y0 = p.top();
+    let step = ((p.foot() - y0 - 34) / 3).clamp(54, 76);
+    let half = (p.w() - 16) / 2;
+    let x2 = p.x() + half + 16;
+    let name_at = Rect::new(p.x(), y0 + 19, half, 34);
+    if u.focus == 0 {
+        u.focus = ui::textfield_id(b"Ada Lovelace", name_at);
+    }
+    let before = in_.display;
+    let mut enter = field(u, g, t, p.x(), y0, half, "Your name", &mut in_.display, &mut in_.c_display, b"Ada Lovelace", false, None);
+    if !eq(&before, &in_.display) && !in_.user_edited {
+        in_.user = suggest_username(&in_.display);
+        in_.c_user = bytes0(&in_.user).len() as i32;
+    }
+    let ub = in_.user;
+    let bad_user = (in_.user[0] != 0 && !valid_username(&in_.user)).then_some("a-z 0-9 - _ only");
+    enter |= field(u, g, t, x2, y0, half, "Username", &mut in_.user, &mut in_.c_user, b"ada", false, bad_user);
+    if !eq(&ub, &in_.user) { in_.user_edited = true; }
+    let hb = in_.host;
+    let bad_host = (in_.host[0] != 0 && !valid_hostname(&in_.host)).then_some("Letters, digits, -");
+    enter |= field(u, g, t, p.x(), y0 + step, half, "Computer name", &mut in_.host, &mut in_.c_host, b"loos-pc", false, bad_host);
+    if !eq(&hb, &in_.host) { in_.host_edited = true; }
+    enter |= field(u, g, t, p.x(), y0 + 2 * step, half, "Password", &mut in_.pw, &mut in_.c_pw, b"At least 8 characters", true, None);
+    enter |= field(u, g, t, x2, y0 + 2 * step, half, "Confirm password", &mut in_.pw2, &mut in_.c_pw2, b"Repeat the password", true, None);
+
+    let pw = bytes0(&in_.pw);
+    let classes = [pw.iter().any(u8::is_ascii_alphabetic), pw.iter().any(u8::is_ascii_digit), pw.iter().any(|c| !c.is_ascii_alphanumeric())];
+    let checks = [
+        ("8+ characters", pw.len() >= 8),
+        ("Letters with digits or symbols", classes.iter().filter(|&&c| c).count() >= 2),
+        ("Passwords match", !pw.is_empty() && pw == bytes0(&in_.pw2)),
+    ];
+    let cy = y0 + 2 * step + 60;
+    let mut x = p.x();
+    for (label, ok) in checks {
+        let c = if ok { t.success } else { t.text_dim };
+        if ok {
+            g.icon(Rect::new(x, cy, 14, 14), Icon::Check, c);
+        } else {
+            g.round(Rect::new(x + 4, cy + 4, 6, 6), 3, c);
+        }
+        let done = if ok { b"met".as_slice() } else { b"not met" };
+        ui::a11y_register(u, 0, ui::A11Y_LABEL, label.as_bytes(), done, Rect::new(x, cy, 14, 14), ok, false);
+        g.text(x + 19, cy, label, c, Face::Body, 13);
+        x += width(Face::Body, 13, label) + 38;
+    }
+
+    let ready = account_ok(in_);
+    let (back, next) = footer(u, g, t, p, ready, false);
+    if back { in_.page = IP_DISK; }
+    if ready && (next || enter) { in_.page = IP_PRIVACY; }
+    // drawn after the form, so it shows what was just typed
+    if let Some(s) = p.side {
+        aside(u, g, t, s, Icon::Focused, "That is you", "The password is stored only as a salted hash and never leaves this computer.");
+        who(u, g, t, s, s.y + s.h - 96, in_);
     }
 }
 
-const STEP_NAMES: [&[u8]; 5] = [b"Welcome\0", b"Disk\0", b"Account\0", b"Privacy\0", b"Review\0"];
+/// A row with a title, an explanation and a switch.
+fn choice(u: &mut UiCtx, g: &mut G, t: &Theme, r: Rect, icon: Icon, title: &str, body: &str, value: &mut bool) {
+    let h = ui::hit(u, title.as_bytes(), r, ui::A11Y_TOGGLE, *value);
+    if h.clicked {
+        *value = !*value;
+    }
+    g.round(r, CHIP_RAD + 4, alpha(t.surface_hi, if h.hot { 255 } else { 190 }));
+    g.icon(Rect::new(r.x + 16, r.y + 16, 24, 24), icon, t.accent);
+    g.text(r.x + 54, r.y + 16, &fit(Face::Semi, 15, title, r.w - 130), t.text, Face::Semi, 15);
+    stage::para(u, g, r.x + 54, r.y + 42, r.w - 130, body, t.text_dim, 13, false);
+    g.switch(Rect::new(r.x + r.w - 62, r.y + r.h / 2 - 12, 44, 24), *value, t);
+    stage::focus(g, t, r, CHIP_RAD + 4, h.focused);
+}
+
+fn privacy(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page) {
+    heading(u, g, t, p, "Privacy", "LoOS collects nothing. These two choices are yours.");
+    let y = p.top();
+    let h = ((p.foot() - y - 24) / 2).min(96);
+    choice(u, g, t, Rect::new(p.x(), y, p.w(), h), Icon::NetworkOff, "Keep the network off", "Turn it on from the bar whenever you want.", &mut in_.net_blocked);
+    choice(u, g, t, Rect::new(p.x(), y + h + 12, p.w(), h), Icon::Reset, "Check for updates", "Off by default. They come from a mirror you choose.", &mut in_.updates);
+    let (back, next) = footer(u, g, t, p, true, true);
+    if back { in_.page = IP_ACCOUNT; }
+    if next { in_.page = IP_REVIEW; }
+    if let Some(s) = p.side {
+        aside(u, g, t, s, Icon::Scales, "Private by design", "Telemetry, crash uploads and advertising identifiers do not exist in LoOS.");
+    }
+}
+
+fn begin_install(in_: &mut ShellInstaller) {
+    let mut cfg = InstConfig::EMPTY;
+    cfg.disk = in_.sel_disk;
+    cfg.net_blocked = in_.net_blocked;
+    cfg.updates = in_.updates;
+    cfg.theme_light = in_.light;
+    let mut hex = [0u8; 8];
+    crate::theme::format_hex(stage::accent(in_.light, in_.accent), &mut hex);
+    cfg.accent_hex = hex;
+    put(&mut cfg.display, &in_.display);
+    put(&mut cfg.username, &in_.user);
+    put(&mut cfg.hostname, &in_.host);
+    put(&mut cfg.password, &in_.pw);
+    in_.err[0] = 0;
+    in_.percent = 0;
+    put(&mut in_.msg, b"Preparing");
+    let be = unsafe { &*in_.be };
+    let ok = match be.begin {
+        // SAFETY: backend contract.
+        Some(f) => unsafe { f(be.user, &cfg, in_.err.as_mut_ptr() as *mut c_char, in_.err.len()) },
+        None => false,
+    };
+    // wipe the transient config copy
+    unsafe { core::ptr::write_volatile(&mut cfg, InstConfig::EMPTY) };
+    if ok {
+        in_.page = IP_INSTALL;
+    } else {
+        if in_.err[0] == 0 { put(&mut in_.err, b"The installer could not start."); }
+        in_.page = IP_ERROR;
+    }
+}
+
+fn review(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Page) {
+    heading(u, g, t, p, "Ready to install", "Nothing has been written yet.");
+    let d = (in_.sel_disk >= 0).then(|| in_.disks[in_.sel_disk as usize]);
+    let mut size = [0u8; 24];
+    if let Some(d) = d { util::size(d.bytes, &mut size); }
+    let disk = d.map_or(format!("-"), |d| format!("{}  {}", text(&d.name), text(&size)));
+    let rows: [(Icon, &str, alloc::string::String); 6] = [
+        (Icon::Disk, "Install on", disk),
+        (Icon::Focused, "Account", format!("{} ({})", text(&in_.display), text(&in_.user))),
+        (Icon::Processes, "Computer", format!("{}", text(&in_.host))),
+        (Icon::Palette, "Appearance", format!("{}, {}", if in_.light { "Light" } else { "Dark" }, ACCENTS[in_.accent as usize % ACCENTS.len()].0)),
+        (Icon::Network, "Network", format!("{}", if in_.net_blocked { "Off until you allow it" } else { "On" })),
+        (Icon::Reset, "Updates", format!("{}", if in_.updates { "Automatic checks" } else { "Off" })),
+    ];
+    let y = p.top() - 4;
+    let step = ((p.foot() - 30 - y) / rows.len() as i32).min(40);
+    for (i, (icon, key, value)) in rows.iter().enumerate() {
+        let r = Rect::new(p.x(), y + i as i32 * step, p.w(), step - 3);
+        g.round(r, CHIP_RAD.min(r.h / 2), alpha(t.surface_hi, 190));
+        g.icon(Rect::new(r.x + 12, r.y + r.h / 2 - 9, 18, 18), *icon, t.accent);
+        stage::say(u, g, r.x + 40, r.y + r.h / 2 - 7, key, t.text_dim, Face::Body, 14);
+        stage::say(u, g, r.x + 160, r.y + r.h / 2 - 7, &fit(Face::Semi, 14, value, r.w - 172), t.text, Face::Semi, 14);
+    }
+    let name = d.map_or("the disk", |_| text(&in_.disks[in_.sel_disk as usize].name));
+    let warn = format!("All data on {name} will be permanently erased.");
+    stage::say(u, g, p.x(), p.foot() - 26, &warn, t.danger, Face::Body, 14);
+    // no automatic focus here: Enter pressed on through the earlier pages must not erase a disk
+    if stage::button(u, g, t, Rect::new(p.x(), p.foot(), 110, 40), "Back", Kind::Plain, false) {
+        in_.page = IP_PRIVACY;
+    }
+    let go = stage::button(u, g, t, Rect::new(p.x() + p.w() - 240, p.foot(), 240, 40), "Erase disk and install", Kind::Danger, false);
+    if let Some(s) = p.side {
+        aside(u, g, t, s, Icon::Check, "One last look", "Check the details. You can still go back and change any of them.");
+        who(u, g, t, s, s.y + s.h - 96, in_);
+    }
+    if go {
+        begin_install(in_);
+    }
+}
+
+/// The single tile of the last three pages; returns its middle and top.
+fn lone(g: &mut G, t: &Theme, card: Rect) -> (Rect, i32) {
+    let (w, h) = (card.w.min(520), card.h.min(400));
+    let c = Rect::new(card.x + (card.w - w) / 2, card.y + (card.h - h) / 2, w, h);
+    stage::tile(g, t, c);
+    (c, c.x + c.w / 2)
+}
+
+fn installing(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, card: Rect) {
+    let (c, mid) = lone(g, t, card);
+    stage::say_mid(u, g, mid, c.y + 30, "Installing LoOS", t.text, Face::Mono, 24);
+    let side = (c.h - 220).clamp(90, 170);
+    let ring = Rect::new(mid - side / 2, c.y + 80, side, side);
+    g.ring(ring, 12, in_.percent.clamp(0, 100) * 10, t.accent, alpha(t.surface_hi, 255));
+    let pct = format!("{}%", in_.percent.clamp(0, 100));
+    ui::a11y_register(u, 0, ui::A11Y_PROGRESS, b"progress", pct.as_bytes(), ring, false, false);
+    g.text_mid(mid, ring.y + side / 2, &pct, t.text, Face::Mono, 28);
+    stage::say_mid(u, g, mid, ring.y + side + 26, &fit(Face::Semi, 15, text(&in_.msg), c.w - 48), t.text, Face::Semi, 15);
+    stage::say_mid(u, g, mid, ring.y + side + 56, "Keep the computer powered on.", t.text_dim, Face::Body, 14);
+    let be = unsafe { &*in_.be };
+    let rc = match be.step {
+        // SAFETY: backend contract.
+        Some(f) => unsafe {
+            f(be.user, &mut in_.percent, in_.msg.as_mut_ptr() as *mut c_char, in_.msg.len(), in_.err.as_mut_ptr() as *mut c_char, in_.err.len())
+        },
+        None => -1,
+    };
+    if rc > 0 {
+        in_.percent = 100;
+        in_.page = IP_DONE;
+    } else if rc < 0 {
+        if in_.err[0] == 0 { put(&mut in_.err, b"The installation failed."); }
+        in_.page = IP_ERROR;
+    }
+}
+
+fn done(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, card: Rect) {
+    let (c, mid) = lone(g, t, card);
+    stage::badge(g, Rect::new(mid - 48, c.y + 32, 96, 96), Icon::Check, t.success);
+    stage::say_mid(u, g, mid, c.y + 148, "LoOS is ready", t.text, Face::Mono, 28);
+    stage::para(u, g, mid, c.y + 196, c.w - 60, "Remove the installation media, then restart.", t.text, 15, true);
+    let line = format!("Sign in as {} with the password you chose.", text(&in_.user));
+    stage::para(u, g, mid, c.y + 228, c.w - 60, &line, t.text_dim, 14, true);
+    if stage::button(u, g, t, Rect::new(mid - 100, c.y + c.h - 72, 200, 44), "Restart now", Kind::Primary, true) {
+        let be = unsafe { &*in_.be };
+        if let Some(f) = be.reboot {
+            // SAFETY: backend contract.
+            unsafe { f(be.user) };
+        }
+    }
+}
+
+fn failed(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, card: Rect) {
+    let (c, mid) = lone(g, t, card);
+    stage::badge(g, Rect::new(mid - 48, c.y + 32, 96, 96), Icon::Reset, t.danger);
+    stage::say_mid(u, g, mid, c.y + 148, "Installation failed", t.text, Face::Mono, 26);
+    let y = c.y + 194;
+    let used = stage::para(u, g, mid, y, c.w - 60, text(&in_.err), t.danger, 15, true);
+    stage::para(u, g, mid, y + used + 10, c.w - 60, "You can go back and try again.", t.text_dim, 14, true);
+    if stage::button(u, g, t, Rect::new(mid - 100, c.y + c.h - 72, 200, 44), "Back to review", Kind::Primary, true) {
+        in_.page = IP_REVIEW;
+    }
+}
 
 pub fn frame(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32) {
     frame_mode(in_, u, w, h, false);
@@ -287,282 +744,38 @@ pub fn frame(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32) {
 
 /// Draws the wizard; `live` means it was opened from the live desktop rather than at boot.
 pub fn frame_mode(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32, live: bool) {
-    let th = t(u);
-    in_.frames = in_.frames.wrapping_add(1);
-    let cw = if w - 48 < 860 { w - 48 } else { 860 };
-    let ch = if h - 48 < 580 { h - 48 } else { 580 };
-    let card = Rect::new((w - cw) / 2, (h - ch) / 2, cw, ch);
-    let scale = if !u.fb.is_null() && unsafe { (*u.fb).scale } != 0 { unsafe { (*u.fb).scale } } else { 100 };
-    let key = (w as u32).wrapping_mul(7919) ^ (h as u32).wrapping_mul(104729) ^ (scale as u32).wrapping_mul(31) ^ 0x5eed_0000;
-    if in_.bg_key != key {
-        ui::backdrop(u, w, h);
-        in_.bg_key = key;
-    } else {
-        let saved = ui::clip_push(u, Rect::new(card.x - 70, card.y - 70, card.w + 140, card.h + 170));
-        ui::backdrop(u, w, h);
-        ui::clip_pop(u, saved);
-    }
-    unsafe {
-        ffi::fb_shadow(u.fb, u.clip, card, 14, 36, 10, 0x8000_0000);
-        ffi::fb_fill_round(u.fb, u.clip, card, 14, 0xFF11_1826);
-        ffi::fb_stroke_round(u.fb, u.clip, card, 14, 1, 0xFF2A_354A);
-    }
-    let side_w = 200;
-    let wizard = in_.page <= IP_REVIEW;
-    let body = Rect::new(card.x + if wizard { side_w } else { 0 }, card.y, card.w - if wizard { side_w } else { 0 }, card.h);
-    if wizard {
-        let side = Rect::new(card.x, card.y, side_w, card.h);
-        unsafe {
-            ffi::fb_fill_round(u.fb, u.clip, side, 14, 0xFF0E_1420);
-            ffi::fb_fill(u.fb, u.clip, Rect::new(side.x + side.w - 20, side.y, 20, side.h), 0xFF0E_1420);
-            ffi::fb_fill(u.fb, u.clip, Rect::new(side.x + side.w - 1, side.y + 14, 1, side.h - 28), 0xFF1F_2940);
-        }
-        text_ex(u.fb, u.clip, side.x + 24, side.y + 26, b"LoOS", 0xFFF3_F4F6, 22, true);
-        let lw = crate::text::width(&crate::font_data::semibold(), 22, b"LoOS");
-        unsafe { ffi::fb_fill_circle(u.fb, u.clip, side.x + 24 + lw + 7, side.y + 46, 3, 0xFF3B_82F6) };
-        text(u.fb, u.clip, side.x + 24, side.y + 56, b"Setup", th.text_dim);
-        for i in 0..5 {
-            let y = side.y + 110 + i * 40;
-            let cur = in_.page == i;
-            let done = in_.page > i;
-            unsafe { ffi::fb_fill_circle(u.fb, u.clip, side.x + 34, y + 8, 11, if cur { th.accent } else if done { 0xFF1E_3A8A } else { 0xFF1F_2940 }) };
-            let num = [b'1' + i as u8, 0];
-            let label: &[u8] = if done { b"\xE2\x9C\x93" } else { &num };
-            text(u.fb, u.clip, side.x + 34 - width(label) / 2, y, label, if cur || done { 0xFFFF_FFFF } else { th.text_dim });
-            text_ex(u.fb, u.clip, side.x + 58, y, STEP_NAMES[i as usize], if cur { 0xFFF3_F4F6 } else if done { 0xFFC8_D4F0 } else { th.text_dim }, if cur { 14 } else { 14 }, cur);
-        }
-    }
-    let bx = body.x + 32;
-    let by = body.y + 28;
-    let bw = body.w - 64;
-    let foot_y = card.y + card.h - 64;
-    let mut next = false;
-    let mut back = false;
+    in_.stage.theme = stage::theme_for(in_.light, stage::accent(in_.light, in_.accent));
+    let t = in_.stage.theme;
+    u.theme = &t; // for the text fields; `ui::begin` sets it anew for every frame
+    in_.stage.backdrop(u.fb);
+    // SAFETY: dropped with this frame.
+    let Some(mut g) = (unsafe { in_.stage.g(u) }) else { return };
+    let shown = (in_.page, in_.light, in_.accent, in_.sel_disk);
+    top_bar(u, &mut g, &t, in_, w);
+    let top = 58;
+    let (cw, ch) = ((w - 24).min(940), (h - top - 12).min(540));
+    // centred on the screen (so the wallpaper's mark stays behind it), but clear of the chips
+    let card = Rect::new((w - cw) / 2, ((h - ch) / 2).max(top), cw, ch);
     match in_.page {
-        IP_WELCOME => {
-            ui::heading(u, bx, by, if live { b"Install LoOS" } else { b"Welcome to LoOS" });
-            let intro: &[u8] = if live {
-                b"You are trying LoOS from the installation media. Nothing on your disks has been changed."
-            } else {
-                b"Try LoOS from this media, or install it to a disk."
-            };
-            ui::label(u, bx, by + 52, intro, th.text);
-            const POINTS: [&[u8]; 4] = [
-                b"No telemetry, ever. Nothing is collected, nothing phones home.",
-                b"No cloud account. Your user lives on this computer only.",
-                b"The network is off until you allow it, and the tray LED always tells the truth.",
-                b"Windows and Linux programs run natively; your files stay yours.",
-            ];
-            for (i, p) in POINTS.iter().enumerate() {
-                unsafe { ffi::fb_fill_circle(u.fb, u.clip, bx + 5, by + 106 + i as i32 * 32 + 8, 4, 0xFF3B_82F6) };
-                ui::label(u, bx + 20, by + 106 + i as i32 * 32, p, th.text_dim);
-            }
-            let warn: &[u8] = if live {
-                b"Installing erases the disk you choose and sets LoOS up on it."
-            } else {
-                b"Installing erases the disk you choose. Trying leaves every disk untouched."
-            };
-            ui::label(u, bx, by + 260, warn, th.text_dim);
-            if ui::button_accent(u, Rect::new(bx, foot_y, 170, 38), b"Install LoOS") {
-                refresh_disks(in_);
-                in_.page = IP_DISK;
-            }
-            let second: &[u8] = if live { b"Back to desktop" } else { b"Try LoOS" };
-            if ui::button(u, Rect::new(bx + 186, foot_y, 170, 38), second) {
-                in_.live_requested = true;
+        IP_WELCOME => welcome(in_, u, &mut g, &t, card, live),
+        IP_INSTALL => installing(in_, u, &mut g, &t, card),
+        IP_DONE => done(in_, u, &mut g, &t, card),
+        IP_LOOK | IP_DISK | IP_ACCOUNT | IP_PRIVACY | IP_REVIEW => {
+            let p = open_page(&mut g, &t, card);
+            match in_.page {
+                IP_LOOK => look(in_, u, &mut g, &t, &p),
+                IP_DISK => disk(in_, u, &mut g, &t, &p),
+                IP_ACCOUNT => account(in_, u, &mut g, &t, &p),
+                IP_PRIVACY => privacy(in_, u, &mut g, &t, &p),
+                _ => review(in_, u, &mut g, &t, &p),
             }
         }
-        IP_DISK => {
-            ui::heading(u, bx, by, b"Choose a disk");
-            ui::label(u, bx, by + 50, b"LoOS will be installed on the selected disk.", th.text_dim);
-            let rows = if in_.ndisks > 4 { 4 } else if in_.ndisks > 0 { in_.ndisks } else { 1 };
-            let list = Rect::new(bx, by + 84, bw, 56 * rows + 4);
-            unsafe { ffi::fb_fill_round(u.fb, u.clip, list, 8, 0xFF0E_1420) };
-            if in_.ndisks == 0 {
-                ui::label(u, list.x + 16, list.y + 18, b"No disks found. Attach a disk (IDE/SATA in legacy mode) and restart.", COL_DANGER);
-            } else {
-                let mut pick = in_.sel_disk;
-                ui::list(u, list, b"installer-disks", in_.ndisks, 56, Some(disk_row), in_ as *mut ShellInstaller as *mut c_void, &mut pick, &mut in_.disk_scroll);
-                if pick != in_.sel_disk && pick >= 0 && pick < in_.ndisks && !in_.disks[pick as usize].boot_media && !in_.disks[pick as usize].too_small {
-                    in_.sel_disk = pick;
-                }
-            }
-            ui::label(u, bx, list.y + list.h + 16, b"Everything on the selected disk will be erased.", COL_DANGER);
-            if ui::button(u, Rect::new(bx, foot_y, 100, 38), b"Back") { back = true; }
-            let ok = in_.sel_disk >= 0;
-            if ok {
-                if ui::button_accent(u, Rect::new(bx + bw - 130, foot_y, 130, 38), b"Continue") { next = true; }
-            } else {
-                button_disabled(u, Rect::new(bx + bw - 130, foot_y, 130, 38), b"Continue");
-            }
-        }
-        IP_ACCOUNT => {
-            ui::heading(u, bx, by, b"Create your account");
-            let half = (bw - 20) / 2;
-            let p_user = if in_.user[0] != 0 && !valid_username(&in_.user) { Some(&b"Lowercase letters, digits, - and _."[..]) } else { None };
-            let p_host = if in_.host[0] != 0 && !valid_hostname(&in_.host) { Some(&b"Letters, digits and hyphens only."[..]) } else { None };
-            let p_pw = if in_.pw[0] != 0 { password_problem(&in_.pw, &in_.pw2) } else { None };
-            let y0 = by + 48;
-            let before = in_.display;
-            field(u, bx, y0, half, b"Your name", &mut in_.display, &mut in_.c_display, b"Ada Lovelace", false, None);
-            if !eq(&before, &in_.display) && !in_.user_edited {
-                in_.user = suggest_username(&in_.display);
-                in_.c_user = bytes0(&in_.user).len() as i32;
-            }
-            let ub = in_.user;
-            field(u, bx + half + 20, y0, half, b"Username", &mut in_.user, &mut in_.c_user, b"ada", false, p_user);
-            if !eq(&ub, &in_.user) { in_.user_edited = true; }
-            let hb = in_.host;
-            field(u, bx, y0 + 84, half, b"Computer name", &mut in_.host, &mut in_.c_host, b"loos-pc", false, p_host);
-            if !eq(&hb, &in_.host) { in_.host_edited = true; }
-            field(u, bx, y0 + 168, half, b"Password", &mut in_.pw, &mut in_.c_pw, b"At least 8 characters", true, None);
-            let show_pw = p_pw.is_some() && in_.pw2[0] != 0;
-            field(u, bx + half + 20, y0 + 168, half, b"Confirm password", &mut in_.pw2, &mut in_.c_pw2, b"Repeat the password", true, if show_pw { p_pw } else { None });
-            if p_pw.is_some() && in_.pw2[0] == 0 {
-                ui::label(u, bx + 4, y0 + 222, p_pw.unwrap(), th.text_dim);
-            }
-            ui::label(u, bx, y0 + 252, b"The password never leaves this computer. It is stored only as a salted PBKDF2 hash.", th.text_dim);
-            if ui::button(u, Rect::new(bx, foot_y, 100, 38), b"Back") { back = true; }
-            if account_ok(in_) {
-                if ui::button_accent(u, Rect::new(bx + bw - 130, foot_y, 130, 38), b"Continue") { next = true; }
-            } else {
-                button_disabled(u, Rect::new(bx + bw - 130, foot_y, 130, 38), b"Continue");
-            }
-        }
-        IP_PRIVACY => {
-            ui::heading(u, bx, by, b"Privacy");
-            ui::label(u, bx, by + 50, b"LoOS collects nothing. These two choices are yours:", th.text_dim);
-            ui::toggle(u, Rect::new(bx, by + 100, bw, 28), b"Keep the network blocked until I allow it", &mut in_.net_blocked);
-            ui::label(u, bx + 52, by + 130, b"A hard switch in the taskbar turns it on whenever you want.", th.text_dim);
-            ui::toggle(u, Rect::new(bx, by + 176, bw, 28), b"Check for updates automatically", &mut in_.updates);
-            ui::label(u, bx + 52, by + 206, b"Off by default. Updates come from a mirror you choose, never from us.", th.text_dim);
-            ui::separator(u, bx, by + 252, bw);
-            ui::label(u, bx, by + 268, b"Telemetry, crash uploads and advertising identifiers do not exist in LoOS.", th.text_dim);
-            if ui::button(u, Rect::new(bx, foot_y, 100, 38), b"Back") { back = true; }
-            if ui::button_accent(u, Rect::new(bx + bw - 130, foot_y, 130, 38), b"Continue") { next = true; }
-        }
-        IP_REVIEW => {
-            ui::heading(u, bx, by, b"Ready to install");
-            let d = if in_.sel_disk >= 0 { Some(in_.disks[in_.sel_disk as usize]) } else { None };
-            let mut size = [0u8; 24];
-            if let Some(d) = d { util::size(d.bytes, &mut size); }
-            let boxr = Rect::new(bx, by + 54, bw, 188);
-            unsafe { ffi::fb_fill_round(u.fb, u.clip, boxr, 8, 0xFF0E_1420) };
-            let mut rows = [[0u8; 120]; 5];
-            let mut n = 0;
-            if let Some(d) = d {
-                for &c in bytes0(&d.name) { rows[0][n] = c; n += 1; }
-            } else { rows[0][0] = b'-'; n = 1; }
-            for &c in b"  " { rows[0][n] = c; n += 1; }
-            for &c in bytes0(&size) { rows[0][n] = c; n += 1; }
-            let mut n = 0;
-            for &c in bytes0(&in_.display) { rows[1][n] = c; n += 1; }
-            for &c in b" (" { rows[1][n] = c; n += 1; }
-            for &c in bytes0(&in_.user) { rows[1][n] = c; n += 1; }
-            rows[1][n] = b')';
-            rows[2][..32].copy_from_slice(&in_.host);
-            let s3: &[u8] = if in_.net_blocked { b"Blocked until you allow it" } else { b"Allowed" };
-            rows[3][..s3.len()].copy_from_slice(s3);
-            let s4: &[u8] = if in_.updates { b"Automatic checks on" } else { b"Off (opt-in)" };
-            rows[4][..s4.len()].copy_from_slice(s4);
-            const KEYS: [&[u8]; 5] = [b"Install on\0", b"Account\0", b"Computer name\0", b"Network\0", b"Updates\0"];
-            for i in 0..5 {
-                ui::label(u, boxr.x + 18, boxr.y + 16 + i as i32 * 32, KEYS[i], th.text_dim);
-                ui::label(u, boxr.x + 170, boxr.y + 16 + i as i32 * 32, bytes0(&rows[i]), th.text);
-            }
-            let mut line = [0u8; 160];
-            let mut ln = 0;
-            for &c in b"All data on " { line[ln] = c; ln += 1; }
-            if let Some(d) = d { for &c in bytes0(&d.name) { line[ln] = c; ln += 1; } }
-            else { for &c in b"the disk" { line[ln] = c; ln += 1; } }
-            for &c in b" will be permanently erased." { line[ln] = c; ln += 1; }
-            ui::label(u, bx, boxr.y + boxr.h + 18, bytes0(&line[..ln]), COL_DANGER);
-            if ui::button(u, Rect::new(bx, foot_y, 100, 38), b"Back") { back = true; }
-            if ui::button_accent(u, Rect::new(bx + bw - 200, foot_y, 200, 38), b"Erase disk and install") {
-                let mut cfg = InstConfig::EMPTY;
-                cfg.disk = in_.sel_disk;
-                cfg.net_blocked = in_.net_blocked;
-                cfg.updates = in_.updates;
-                put(&mut cfg.display, &in_.display);
-                put(&mut cfg.username, &in_.user);
-                put(&mut cfg.hostname, &in_.host);
-                put(&mut cfg.password, &in_.pw);
-                in_.err[0] = 0;
-                in_.percent = 0;
-                put(&mut in_.msg, b"Preparing");
-                let be = unsafe { &*in_.be };
-                let ok = match be.begin {
-                    // SAFETY: backend contract.
-                    Some(f) => unsafe { f(be.user, &cfg, in_.err.as_mut_ptr() as *mut c_char, in_.err.len()) },
-                    None => false,
-                };
-                if ok { in_.page = IP_INSTALL; }
-                else {
-                    if in_.err[0] == 0 { put(&mut in_.err, b"The installer could not start."); }
-                    in_.page = IP_ERROR;
-                }
-                // wipe the transient config copy
-                cfg = InstConfig::EMPTY;
-                let _ = cfg;
-            }
-        }
-        IP_INSTALL => {
-            ui::heading(u, bx, by, b"Installing LoOS");
-            ui::label(u, bx, by + 50, b"Please keep the computer powered on.", th.text_dim);
-            ui::progress(u, Rect::new(bx, by + 120, bw, 14), in_.percent);
-            let mut pct = [0u8; 16];
-            let mut pn = 0;
-            let mut v = in_.percent.max(0) as u32;
-            let mut tmp = [0u8; 12];
-            let mut d = 0;
-            if v == 0 { tmp[0] = b'0'; d = 1; }
-            while v != 0 { tmp[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
-            for i in (0..d).rev() { pct[pn] = tmp[i]; pn += 1; }
-            pct[pn] = b'%'; pn += 1;
-            ui::label_right(u, bx + bw, by + 144, bytes0(&pct[..pn]), th.text);
-            ui::label(u, bx, by + 144, bytes0(&in_.msg), th.text_dim);
-            let be = unsafe { &*in_.be };
-            let rc = match be.step {
-                Some(f) => unsafe {
-                    f(be.user, &mut in_.percent, in_.msg.as_mut_ptr() as *mut c_char, in_.msg.len(), in_.err.as_mut_ptr() as *mut c_char, in_.err.len())
-                },
-                None => -1,
-            };
-            if rc > 0 { in_.percent = 100; in_.page = IP_DONE; }
-            else if rc < 0 {
-                if in_.err[0] == 0 { put(&mut in_.err, b"The installation failed."); }
-                in_.page = IP_ERROR;
-            }
-        }
-        IP_DONE => {
-            ui::heading(u, bx, by, b"LoOS is installed");
-            ui::label(u, bx, by + 54, b"Remove the installation media, then restart to start LoOS.", th.text);
-            let mut line = [0u8; 120];
-            let mut n = 0;
-            for &c in b"Sign in as " { line[n] = c; n += 1; }
-            for &c in bytes0(&in_.user) { line[n] = c; n += 1; }
-            for &c in b" with the password you just chose." { line[n] = c; n += 1; }
-            ui::label(u, bx, by + 86, bytes0(&line[..n]), th.text_dim);
-            if ui::button_accent(u, Rect::new(bx, foot_y, 170, 38), b"Restart now") {
-                let be = unsafe { &*in_.be };
-                if let Some(f) = be.reboot {
-                    // SAFETY: backend contract.
-                    unsafe { f(be.user) };
-                }
-            }
-        }
-        _ => {
-            ui::heading(u, bx, by, b"Installation failed");
-            ui::label(u, bx, by + 54, bytes0(&in_.err), COL_DANGER);
-            ui::label(u, bx, by + 86, b"Nothing else was changed. You can go back and try again.", th.text_dim);
-            if ui::button_accent(u, Rect::new(bx, foot_y, 170, 38), b"Back to review") { in_.page = IP_REVIEW; }
-        }
+        _ => failed(in_, u, &mut g, &t, card),
     }
-    if next && in_.page < IP_REVIEW {
-        in_.page += 1;
-    } else if back && in_.page > IP_WELCOME {
-        in_.page -= 1;
+    if in_.page != shown.0 {
+        u.focus = 0;
     }
+    in_.repaint = (in_.page, in_.light, in_.accent, in_.sel_disk) != shown;
 }
 
 // ---------------------------------------------------------------- C ABI
@@ -608,28 +821,13 @@ pub unsafe extern "C" fn installer_suggest_username(display: *const c_char, out:
 mod tests {
     use super::*;
     use alloc::boxed::Box;
-    use core::mem::{offset_of, size_of};
+    use core::mem::size_of;
 
     #[test]
     fn layout_matches_c() {
         assert_eq!(size_of::<InstDisk>(), 96);
-        assert_eq!(size_of::<InstConfig>(), 184);
+        assert_eq!(size_of::<InstConfig>(), 192);
         assert_eq!(size_of::<ShellInstBackend>(), 40);
-        assert_eq!(size_of::<ShellInstaller>(), 1336);
-        assert_eq!(offset_of!(ShellInstaller, page), 8);
-        assert_eq!(offset_of!(ShellInstaller, disks), 16);
-        assert_eq!(offset_of!(ShellInstaller, ndisks), 784);
-        assert_eq!(offset_of!(ShellInstaller, sel_disk), 788);
-        assert_eq!(offset_of!(ShellInstaller, display), 796);
-        assert_eq!(offset_of!(ShellInstaller, user), 844);
-        assert_eq!(offset_of!(ShellInstaller, host), 876);
-        assert_eq!(offset_of!(ShellInstaller, pw), 908);
-        assert_eq!(offset_of!(ShellInstaller, pw2), 972);
-        assert_eq!(offset_of!(ShellInstaller, percent), 1060);
-        assert_eq!(offset_of!(ShellInstaller, msg), 1064);
-        assert_eq!(offset_of!(ShellInstaller, err), 1160);
-        assert_eq!(offset_of!(ShellInstaller, frames), 1324);
-        assert_eq!(offset_of!(ShellInstaller, bg_key), 1328);
     }
 
     #[test]

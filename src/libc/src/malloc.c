@@ -69,7 +69,13 @@ static size_t request_size(size_t n)
 
 static void *alloc_mapped(size_t n, size_t align)
 {
-    size_t total = n + HDR + (align > HDR ? align : 0) + HDR;
+    /* Refuse sizes whose mapping arithmetic would wrap into a small
+     * succeeding mapping (callers turn NULL into ENOMEM). */
+    size_t total;
+    if (__builtin_add_overflow(n, HDR, &total) ||
+        __builtin_add_overflow(total, align > HDR ? align : 0, &total) ||
+        __builtin_add_overflow(total, HDR, &total) ||
+        total > SIZE_MAX - (PAGE_SIZE - 1)) return 0;
     total = (total + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     char *base = __os_map(total);
     if (!base) return 0;

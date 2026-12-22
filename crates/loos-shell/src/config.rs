@@ -54,8 +54,11 @@ pub struct Key {
     pub doc: &'static str,
 }
 
-const BASES: &[&str] = &["dark", "light", "hc", "amoled", "nord", "dracula", "solarized", "gruvbox", "paper"];
-const LOOK_IDS: &[&str] = &["", "loos", "classic", "dock", "tiler", "paper", "midnight", "lean", "large"];
+const BASES: &[&str] = &["dark", "light", "hc", "amoled", "nord", "dracula", "solarized", "gruvbox", "paper", "mocha", "latte", "ayu", "everforest", "equilibrium", "tokyo", "rosepine", "onedark", "kanagawa"];
+const LOOK_IDS: &[&str] = &["", "loos", "classic", "dock", "tiler", "paper", "midnight", "lean", "large", "glow"];
+
+/// Bar styles, in the order of `bar::STYLE_*`.
+pub const STYLES: &[&str] = &["classic", "full", "floating", "split"];
 
 const fn k(name: &'static str, kind: Kind, default: &'static str, gui: &'static str, doc: &'static str) -> Key {
     Key { name, kind, default, saved: true, gui, doc }
@@ -64,24 +67,26 @@ const fn k(name: &'static str, kind: Kind, default: &'static str, gui: &'static 
 /// Every key, in the order the docs and the saved text list them.
 pub const KEYS: &[Key] = &[
     // ---- theme
-    k("ui.base", Kind::Choice(BASES), "dark", "Personalize", "Base palette."),
-    k("ui.accent_hex", Kind::Color, "", "Personalize, Quick Settings", "Accent colour. Empty: the legacy `ui.accent` swatch."),
+    k("ui.base", Kind::Choice(BASES), "mocha", "Personalize", "Base palette."),
+    k("ui.accent_hex", Kind::Color, "", "Personalize, Quick Settings", "Accent colour. Empty: the palette's own (or the legacy `ui.accent` swatch when one was picked)."),
     k("ui.accent", Kind::Int(0, 5), "0", "Appearance", "Legacy accent swatch (0-5), used when `ui.accent_hex` is empty."),
     k("ui.theme", Kind::Int(0, 2), "0", "Appearance", "Legacy theme: 0 dark, 1 light, 2 high contrast. `ui.base` wins when set."),
     k("ui.high_contrast", Kind::Bool, "0", "Accessibility", "High-contrast palette. Overrides every theme."),
     k("ui.tint", Kind::Int(0, 100), "0", "Personalize", "Lean surfaces and borders toward the accent hue (%)."),
-    k("ui.radius", Kind::Int(-1, 24), "-1", "Personalize", "Window corner radius in px. -1: default (8)."),
+    k("ui.radius", Kind::Int(-1, 24), "14", "Personalize, Theming", "Corner radius in px of windows; tiles, chips and panels scale with it. -1: 8."),
     k("ui.title_h", Kind::Auto(20, 48), "0", "Personalize", "Title bar height in px. 0: default."),
     k("ui.border", Kind::Auto(1, 4), "0", "Personalize", "Window border width in px. 0: default."),
     k("ui.shadow", Kind::Int(0, 150), "100", "Personalize", "Window drop shadow strength (%)."),
     k("ui.glow", Kind::Int(0, 150), "100", "Personalize", "Wallpaper glow strength (%). 0: flat gradient, cheapest to draw."),
-    k("ui.opacity", Kind::Int(40, 100), "92", "Personalize, Quick Settings", "Taskbar opacity (%). Flyouts over windows stay opaque."),
+    k("ui.opacity", Kind::Int(40, 100), "92", "Personalize, Quick Settings", "Opacity (%) of the bar, tiles and panels. What shows through is the wallpaper (blurred with `ui.blur`), never a window."),
     k("ui.icons", Kind::Int(0, 2), "0", "Personalize", "App tile shape: 0 rounded, 1 circle, 2 square."),
-    k("ui.wallpaper", Kind::Int(0, 4), "0", "Personalize", "Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`)."),
+    k("ui.wallpaper", Kind::Int(0, 5), "5", "Personalize, Dash (Wallpapers)", "Wallpaper: 5 lines around the accent colour with the LoOS mark, 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`)."),
     k("ui.wallpaper_image", Kind::Text(63), "", "Personalize; Files and desktop menu: Set as desktop background", "Picture file for wallpaper 4: PNG, JPEG (baseline or progressive) or BMP. Empty or unreadable: the glow gradient, with a notification saying why."),
     k("ui.wallpaper_fit", Kind::Int(0, 4), "0", "Personalize", "How the picture covers the screen: 0 fill (crop), 1 fit (bars in the desktop colour), 2 stretch, 3 centre, 4 tile."),
     k("ui.guard", Kind::Bool, "1", "Personalize", "Contrast guard: keep text at least 4.5:1 against its background."),
     k("ui.c.<token>", Kind::Color, "", "Personalize", "Override one theme colour token. Empty: from the palette."),
+    k("ui.blur", Kind::Bool, "1", "Dash (Theming)", "Blur the wallpaper behind the bar, tiles, quick settings and the dash."),
+    k("ui.mono", Kind::Int(0, 2), "1", "Dash (Theming)", "Monospaced font: 0 nowhere, 1 the bar, clocks and headings, 2 everywhere."),
     // ---- keyboard shortcuts
     k("keys.<action>", Kind::Chord, "", "Behavior (listed)", "Shortcut for one shell action. Empty: the built-in one (table below); `none`: off."),
     k("ui.look", Kind::Choice(LOOK_IDS), "", "Looks", "Last applied Look (informational: applying a Look writes its keys)."),
@@ -90,6 +95,15 @@ pub const KEYS: &[Key] = &[
     k("ui.reduce_motion", Kind::Bool, "0", "Appearance, Accessibility, Quick Settings", "No animations."),
     k("ui.night", Kind::Int(0, 100), "0", "Behavior", "Night light strength (%). 0: off."),
     // ---- taskbar
+    k("ui.taskbar.style", Kind::Choice(STYLES), "full", "Personalize, Dash (Theming)", "`classic` Windows-like taskbar and Start; `full` chip bar over the whole edge; `floating` chip bar as a centered pill; `split` full bar plus a separate dock with the center chips on the other edge."),
+    k("ui.bar.left", Kind::Text(95), "dash,workspaces,media,system", "Dash (Applets), right click on a chip", "Chips at the start of the bar, comma separated. Every id is listed below."),
+    k("ui.bar.center", Kind::Text(95), "search,apps,sep,calculator", "Dash (Applets), right click on a chip", "Chips in the middle of the bar (the dock with `split`)."),
+    k("ui.bar.right", Kind::Text(95), "battery,network,volume,date,clock,bell", "Dash (Applets), right click on a chip", "Chips at the end of the bar."),
+    k("ui.dash.tiles", Kind::Text(95), "clock,date,apps:3,system,battery,media,apps", "Dash (Applets), right click on a tile", "Tiles of the dash in order. `apps:3` places the next three apps, `apps` all that are left."),
+    k("ui.dash.columns", Kind::Auto(3, 10), "0", "Dash (Theming)", "Tiles per row in the dash. 0: from the screen width."),
+    k("ui.desktop.widgets", Kind::Text(95), "clock:-191:0,date:-1:0,media:-1:190", "Dash (Applets), drag on the desktop", "Tiles on the desktop as `id:x:y`, in pixels from the left and the top; below 0 from the right and the bottom (-1 touches that edge)."),
+    k("clock.zone", Kind::Int(-720, 840), "0", "Dash (Theming)", "How far this computer's clock is ahead of UTC, in minutes. Only the world clocks use it."),
+    k("clock.world", Kind::Text(95), "UTC 0,Shanghai 480", "", "World clocks in quick settings: name and minutes ahead of UTC. The offsets are fixed: daylight saving is not followed."),
     k("ui.taskbar.center", Kind::Bool, "1", "Personalize, Quick Settings", "Center the taskbar icons."),
     k("ui.taskbar.labels", Kind::Bool, "0", "Personalize, Quick Settings", "Show window titles next to taskbar icons."),
     k("ui.taskbar.top", Kind::Bool, "0", "Personalize", "Taskbar at the top of the screen."),
@@ -308,6 +322,10 @@ pub fn markdown() -> String {
     }
     let toks: Vec<&str> = crate::theme::TOKEN_NAMES.iter().map(|t| core::str::from_utf8(&t[..t.len() - 1]).unwrap_or("")).collect();
     o.push_str(&format!("\n`<token>` is one of: {}.\n", toks.join(", ")));
+    o.push_str("\nChips (`ui.bar.*`) and tiles (`ui.dash.tiles`, `ui.desktop.widgets`):\n\n| Id | Applet | Chip | Tile |\n|---|---|---|---|\n");
+    for a in crate::applets::ALL {
+        o.push_str(&format!("| `{}` | {} | {} | {} |\n", a.id, a.name, if a.zone.is_some() { "yes" } else { "" }, if a.units > 0 { "yes" } else { "" }));
+    }
     o.push_str("\n`<action>` and its built-in shortcut:\n\n| Action | Default | Does |\n|---|---|---|\n");
     for a in crate::shortcuts::ACTIONS.iter() {
         o.push_str(&format!("| `{}` | {} | {} |\n", a.id, a.default, a.label));

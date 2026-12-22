@@ -15,7 +15,7 @@ class Vm:
         self.dir = tempfile.mkdtemp(prefix="loos-vm.")
         self.log = os.path.join(self.dir, "serial.log")
         self.sock = os.path.join(self.dir, "mon.sock")
-        cmd = ["qemu-system-x86_64", "-display", "none", "-serial", "file:" + self.log, "-monitor", "unix:%s,server,nowait" % self.sock]
+        cmd = ["qemu-system-x86_64", "-display", os.environ.get("QEMU_DISPLAY", "gtk"),"-serial", "file:" + self.log, "-monitor", "unix:%s,server,nowait" % self.sock]
         cmd += (accel or os.environ.get("QEMU_ACCEL", "")).split() + args
         self.p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):

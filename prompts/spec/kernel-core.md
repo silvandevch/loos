@@ -1,8 +1,8 @@
 # LoOS host-testable kernel core contract
 
-`src/kernel/core.c` provides the policy-independent pieces used by the first
-kernel increments and is safe to exercise in a host test before privileged
-entry code exists.
+`crates/ffi/src/core.rs` provides the policy-independent pieces used by the
+first kernel increments (declared in `src/kernel/core.h`) and is safe to
+exercise in a host test before privileged entry code exists.
 
 - Run queues reject duplicate membership and dead threads, select the highest
   priority ready thread, and rotate the cursor for equal-priority fairness.

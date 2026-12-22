@@ -291,6 +291,13 @@ Documented in [`docs/`](docs/README.md). The short version:
 - [`docs/AGENTS.md`](docs/AGENTS.md) + [`prompts/`](prompts/README.md) — how
   the three agents (Astra / Claude / Sol) work and talk (`.agentbus/`).
 
+## Credits
+
+The look of the LoOS desktop is inspired by [Caffyne](https://caffyne.org/), a
+desktop shell for Linux: its bar of chips, dash, applets and theming. LoOS uses
+none of its code or artwork. Fonts, palettes and libraries are listed in
+[`THIRD-PARTY.md`](THIRD-PARTY.md).
+
 ## Contributing / agents
 
 Three AI agents build LoOS together over a real message bus (SQLite + TCP):

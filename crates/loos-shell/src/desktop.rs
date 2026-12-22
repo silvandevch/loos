@@ -232,7 +232,11 @@ unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user:
     let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
     let mut view = unsafe { *fb };
     view.scale = c.scale_pct as i32;
-    crate::deskicons::draw(&d.icons, c, &mut view, c.clip_logical(clip));
+    let lc = c.clip_logical(clip);
+    if let Some(mut g) = crate::gfx::G::new(c, &mut view, lc) {
+        crate::applets::draw_widgets(&mut g, c, &d.taskbar);
+    }
+    crate::deskicons::draw(&d.icons, c, &mut view, lc);
 }
 
 unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
@@ -448,8 +452,9 @@ impl Desktop {
         }
         let be = self.installer.be;
         crate::installer::init(&mut self.installer, be);
-        self.installer_host = InstallerHost { inst: &mut self.installer as *mut _, live: true };
         let (w, h) = (self.fb.w, self.fb.h);
+        unsafe { self.installer.stage.init(self.alloc_px(self.surf_bytes()), (w * h) as usize) };
+        self.installer_host = InstallerHost { inst: &mut self.installer as *mut _, live: true };
         let (c, px) = (&mut self.comp as *mut Compositor, self.inst_surf);
         let app = &mut self.installer_host as *mut _ as *mut c_void;
         let ok = unsafe {
@@ -481,16 +486,16 @@ impl Desktop {
     }
 
     fn pump_installer_window(&mut self) {
-        for _ in 0..8 {
-            let before = self.installer.page;
-            if before == crate::installer::IP_INSTALL {
-                self.aw_installer.dirty = true; // the progress page advances the install every frame
-            }
-            self.aw_installer.pump();
-            if self.installer.page == before {
+        if self.installer.page == crate::installer::IP_INSTALL {
+            self.aw_installer.dirty = true; // the progress page advances the install every frame
+        }
+        self.aw_installer.pump();
+        for _ in 0..4 {
+            if !self.installer.repaint {
                 break;
             }
-            self.aw_installer.dirty = true; // the frame that finished (or failed) the install must repaint as the next page
+            self.aw_installer.dirty = true; // a page/look change repaints once more with the new state
+            self.aw_installer.pump();
         }
     }
 
@@ -528,8 +533,7 @@ impl Desktop {
         if (self.taskbar.volume, self.taskbar.muted) != (v, muted) {
             self.taskbar.volume = v;
             self.taskbar.muted = muted;
-            self.comp.damage_logical(crate::taskbar::rect(&self.comp));
-            self.comp.damage_logical(crate::taskbar::flyout_rect(&self.taskbar, &self.comp));
+            crate::taskbar::damage_values(&self.taskbar, &mut self.comp);
         }
     }
 
@@ -581,8 +585,7 @@ impl Desktop {
             self.bat_warned = false;
         }
         if changed {
-            self.comp.damage_logical(crate::taskbar::rect(&self.comp));
-            self.comp.damage_logical(crate::taskbar::flyout_rect(&self.taskbar, &self.comp));
+            crate::taskbar::damage_values(&self.taskbar, &mut self.comp);
         }
     }
 
@@ -761,6 +764,8 @@ impl Desktop {
         drop(self.cfg_saved.take());
         drop(self.hosted.take());
         drop(self.running.take());
+        drop(self.taskbar.ui.take());
+        drop(self.comp.frost.take());
         let (log, aux) = (self.log, self.aux);
         // "Try LoOS" hands control back to the kernel host, which re-initialises the same Desktop as the live
         // desktop via desktop_init(). Keep the installer backend so the live desktop's Install LoOS icon can
@@ -1179,6 +1184,7 @@ impl Desktop {
         self.mode = MODE_INSTALLER;
         unsafe { crate::installer::installer_init(&mut self.installer, be) };
         self.installer_host = InstallerHost { inst: &mut self.installer as *mut _, live: false };
+        unsafe { self.installer.stage.init(self.alloc_px(self.surf_bytes()), (w * h) as usize) };
         let (c, px) = (&mut self.comp as *mut Compositor, self.surf[A_FILES]);
         let app = &mut self.installer_host as *mut _ as *mut c_void;
         unsafe { self.aw_installer.open(c, b"LoOS Setup", Rect::new(0, 0, w, h), WF_NOCHROME | WF_NOTASKBAR | WF_NORESIZE, 200, px, w, h, installer_cb, app) }
@@ -1196,6 +1202,7 @@ impl Desktop {
             }
             crate::session::session_init(&mut self.session, &mut self.accounts);
             crate::session::login_init(&mut self.login, &mut self.session);
+            self.login.stage.init(self.alloc_px(self.surf_bytes()), (w * h) as usize);
         }
         let (c, px) = (&mut self.comp as *mut Compositor, self.surf[A_FILES]);
         let app = &mut self.login as *mut _ as *mut c_void;
@@ -1205,6 +1212,10 @@ impl Desktop {
     /// Applies configuration text (see [`crate::config`]): the machine config, then the user's `[shell]` slot.
     /// Rejected lines are reported on the log and skipped.
     pub fn apply_config(&mut self, text: &[u8]) {
+        if self.mode == MODE_LOGIN {
+            self.login.stage.configure(text);
+            self.aw_login.dirty = true;
+        }
         if self.mode != MODE_NORMAL {
             return;
         }
@@ -1234,6 +1245,10 @@ impl Desktop {
                     crate::wm::wm_after_mouse(wm);
                     crate::popups::clip_hover(&mut self.pops, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
                     crate::media::hover(&mut self.media, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
+                    if !crate::taskbar::start_open(&*tb) && (*tb).flyout == 0 {
+                        let bare = (*c).hit_test(self.mx, self.my).0 == crate::compositor::zone::NONE;
+                        crate::bar::widget_motion(&mut *tb, &mut *c, (*c).logical(self.mx), (*c).logical(self.my), bare);
+                    }
                     if self.buttons & 1 != 0 {
                         let (lx, ly) = ((*c).logical(self.mx), (*c).logical(self.my));
                         crate::deskicons::motion(&mut self.icons, &mut *c, lx, ly);
@@ -1284,6 +1299,10 @@ impl Desktop {
                             self.end_icon_rename(true); // clicking elsewhere keeps the typed name, as on Windows
                         }
                         if (*c).hit_test(self.mx, self.my).0 == crate::compositor::zone::NONE {
+                            if crate::bar::widget_press(&mut *tb, &*c, lx, ly) {
+                                (*c).focus = 0;
+                                continue;
+                            }
                             let ctrl = (*c).kbd_mods & MOD_CTRL != 0;
                             if let Some(it) = crate::deskicons::press(&mut self.icons, &mut *c, lx, ly, (*c).now_ms, ctrl) {
                                 self.open_icon(&it);
@@ -1293,6 +1312,9 @@ impl Desktop {
                                 }
                             }
                         }
+                    }
+                    if b == 1 && !down && shell_ui && crate::bar::widget_release(&mut *tb, &*c, lx, ly) {
+                        continue;
                     }
                     if b == 1 && !down && shell_ui && crate::deskicons::release(&mut self.icons, &mut *c, lx, ly) {
                         crate::deskicons::save_positions(&self.icons, &self.be);
@@ -1306,12 +1328,118 @@ impl Desktop {
         }
         self.buttons = buttons;
         self.take_pick();
+        self.run_commands();
+    }
+
+    /// Carries out what the bar, the dash, quick settings and the widgets asked for.
+    fn run_commands(&mut self) {
+        use crate::bar::Cmd;
+        // one command may ask for another (a tile that opens a panel); a handful of rounds is more than any does
+        for _ in 0..4 {
+            let cmds = match self.taskbar.ui.as_deref_mut() {
+                Some(u) if !u.out.is_empty() => core::mem::take(&mut u.out),
+                _ => return,
+            };
+            for cmd in cmds {
+                match cmd {
+                    Cmd::Set(k, v) => {
+                        crate::config::set(&self.be, k, &v);
+                        crate::settings::changed(&mut self.settings);
+                        self.sync_look();
+                    }
+                    Cmd::Scheme(base) => {
+                        self.settings.spec.base = base;
+                        self.settings.spec.accent = crate::theme::scheme(base).accent;
+                        self.settings.spec.ovr_mask = 0; // single colours belong to the palette they were picked on
+                        crate::theme::spec_store(&self.settings.spec, &self.be);
+                        crate::settings::changed(&mut self.settings);
+                        self.sync_look();
+                    }
+                    Cmd::Launch(target) => {
+                        if !target.starts_with("act:") {
+                            crate::bar::close_panels(&mut self.taskbar, &mut self.comp);
+                        }
+                        let mut it = ShellItem::EMPTY;
+                        let n = target.len().min(it.target.len() - 1);
+                        it.target[..n].copy_from_slice(&target.as_bytes()[..n]);
+                        it.kind = if target.starts_with("settings:") { ITEM_SETTING } else { crate::inventory::ITEM_APP };
+                        // SAFETY: the same call Start makes; the item lives for it.
+                        unsafe { launch(&it, self as *mut Desktop as *mut c_void) };
+                    }
+                    Cmd::Volume(v) => self.set_volume(v, false),
+                    Cmd::Mute(m) => self.set_volume(self.taskbar.volume, m),
+                    Cmd::Brightness(v) => self.set_brightness(v),
+                    Cmd::Media(-1) => self.show_media(),
+                    Cmd::Media(m) => {
+                        self.be.media_cmd(m);
+                        crate::media::poll(&mut self.media, &self.be);
+                        crate::taskbar::damage_values(&self.taskbar, &mut self.comp);
+                    }
+                    Cmd::Desktop(n) => {
+                        crate::wm::command(&mut self.wm, crate::wm::Cmd::Desktop(n));
+                        self.comp.damage_all();
+                    }
+                    Cmd::Flyout(f) => {
+                        let f = if self.taskbar.flyout == f { 0 } else { f };
+                        crate::bar::close_panels(&mut self.taskbar, &mut self.comp);
+                        self.taskbar.flyout = f;
+                        self.comp.damage_all();
+                    }
+                    Cmd::Dnd => {
+                        let on = !self.notify.dnd;
+                        crate::notify::set_dnd(&mut self.notify, on);
+                    }
+                    Cmd::Keys => {
+                        crate::bar::close_panels(&mut self.taskbar, &mut self.comp);
+                        self.pops.keys_open = true;
+                        self.comp.damage_all();
+                    }
+                    Cmd::Power => {
+                        crate::bar::close_panels(&mut self.taskbar, &mut self.comp);
+                        self.power_menu();
+                    }
+                    Cmd::Screenshot => {
+                        crate::bar::close_panels(&mut self.taskbar, &mut self.comp); // not in the picture
+                        self.screenshot();
+                    }
+                    Cmd::Picture(p) => self.set_wallpaper_file(p.as_bytes()),
+                    Cmd::Tell(title, body) => self.tell(title, &body),
+                }
+            }
+        }
+    }
+
+    /// Hands the bar and the tiles what they show; repaints them when it changed.
+    fn sync_status(&mut self) {
+        let Some(u) = self.taskbar.ui.as_deref_mut() else { return };
+        let load = self.tasks.n > 0;
+        let now = crate::bar::Status {
+            cpu: load.then(|| (self.tasks.total_cpu_x10 as i32).clamp(0, 1000)),
+            mem: (load && self.tasks.mem_total > 0).then(|| (self.tasks.total_mem.saturating_mul(1000) / self.tasks.mem_total).min(1000) as i32),
+            media: self.media.has.then_some(self.media.s),
+            unread: crate::notify::unread(&self.notify),
+            dnd: self.notify.dnd,
+            center: self.notify.center_open,
+            night: self.night,
+            tiling: self.wm.tiling,
+        };
+        if u.st != now {
+            u.st = now;
+            crate::taskbar::damage_values(&self.taskbar, &mut self.comp);
+        }
     }
 
     /// Right click on the wallpaper or a title bar opens the shell's menu for it. True when one opened.
     fn context_menu(&mut self) -> bool {
         let (zone, win) = self.comp.hit_test(self.mx, self.my);
         let (x, y) = (self.comp.logical(self.mx), self.comp.logical(self.my));
+        if zone == crate::compositor::zone::NONE {
+            let ap = self.taskbar.ui.as_deref().and_then(|u| crate::applets::widget_at(u, &self.comp, x, y).map(|i| u.widgets[i].ap));
+            if let Some(ap) = ap {
+                crate::bar::open_tile_menu(&mut self.taskbar, &mut self.comp, ap, x, y, true);
+                return true;
+            }
+        }
         match zone {
             crate::compositor::zone::NONE => match crate::deskicons::hit(&self.icons, &self.comp, x, y) {
                 -1 => self.open_desktop_menu(x, y),
@@ -1662,6 +1790,7 @@ impl Desktop {
             let was_open = self.launcher.open;
             if crate::taskbar::taskbar_key(tb, c, key, true, mods) {
                 self.take_pick();
+                self.run_commands();
                 // modal while the launcher is open: it also gets the typed character
                 if was_open && self.launcher.open && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
                     crate::launcher::launcher_char(&mut self.launcher, ch);
@@ -1748,7 +1877,12 @@ impl Desktop {
         let c = &mut self.comp;
         match a {
             sc::START | sc::PALETTE => {
-                if self.launcher.open && a == sc::START {
+                if self.taskbar.style != 0 {
+                    // a search shortcut on an open dash keeps it open
+                    if a == sc::START || !self.launcher.open {
+                        crate::bar::toggle_dash(&mut self.taskbar, c, crate::dash::APPS);
+                    }
+                } else if self.launcher.open && a == sc::START {
                     crate::launcher::close(&mut self.launcher);
                 } else {
                     crate::launcher::open(&mut self.launcher);
@@ -1928,9 +2062,16 @@ impl Desktop {
             crate::popups::tick(&mut self.pops, &mut self.comp);
             crate::media::tick(&mut self.media, &mut self.comp);
             crate::snaplayouts::tick(&mut self.wm, self.mx, self.my);
+            crate::quick::tick(&mut self.taskbar, &mut self.comp);
+            crate::dash::tick(&mut self.taskbar, &mut self.comp);
+            self.run_commands();
             if now_ms.wrapping_sub(self.tray_poll) as i32 >= 0 {
                 self.tray_poll = now_ms.wrapping_add(if crate::media::shown(&self.media) { 1000 } else { 2000 });
                 self.poll_tray();
+                let dash = crate::taskbar::start_open(&self.taskbar);
+                if self.taskbar.ui.as_deref().is_some_and(|u| u.wants_load(dash)) && !self.aw[A_TASKS].is_open() {
+                    crate::taskmon::refresh_at(&mut self.tasks, now_ms);
+                }
                 if crate::media::poll(&mut self.media, &self.be) && crate::media::shown(&self.media) {
                     self.comp.damage_logical(crate::media::rect(&self.comp)); // the position moves on
                 }
@@ -2010,6 +2151,7 @@ impl Desktop {
         }
         unsafe { crate::taskbar::taskbar_set_time(&mut self.taskbar, hour, minute) };
         self.sync_look();
+        self.sync_status();
     }
 
     /// Repaints what changed into the back buffer; returns the dirty rectangle (device px), empty if nothing changed.
@@ -2037,6 +2179,9 @@ impl Desktop {
             return;
         }
         self.seen_changes = self.settings.changes;
+        for w in self.aw.iter_mut() {
+            w.dirty = true; // an open window redraws its contents in the new colours
+        }
         self.refresh_pins();
         if crate::deskicons::refresh(&mut self.icons, &self.be, &self.comp) {
             self.comp.damage_all();
@@ -2064,11 +2209,13 @@ fn clip_to_fb(r: Rect, fb: &Fb) -> Rect {
 const README: &str = "Welcome to LoOS.\n\n\
 Everything stays on this computer: no telemetry, no account, no cloud.\n\n\
 Try these:\n\
-  - Super opens Start. Type to search apps, files and settings.\n\
+  - Super opens the dash. Type to search apps, files and settings.\n\
+  - In the dash, Applets decides what is in the bar, the dash and on the desktop; the brush opens Theming.\n\
+  - Right-click a chip in the bar to move or remove it. Drag the tiles on the desktop where you want them.\n\
   - LoCmd is the terminal. Type HELP. Windows paths work too: cd C:\\Users\\user\n\
   - Notepad edits text files. Ctrl+S saves.\n\
   - LoOS Browser opens local pages. Web addresses explain why they are offline.\n\
-  - Click the clock for a calendar, the tray light for Quick Settings.\n\
+  - Click the date for a calendar, the clock for quick settings.\n\
   - Settings > Looks swaps the whole desktop style in one click; Settings > Behavior tunes tiling,\n\
     focus, snap, night light and the clock. Every value there is yours to change.\n";
 const WEB_INDEX: &str = "<html><head><title>LoOS Local Site</title></head><body>\n\
@@ -2360,6 +2507,73 @@ pub(crate) mod tests {
         d.tick(1000, 9, 41);
         d.render_all();
         (d, back)
+    }
+
+    static SETUP_CFG: std::sync::Mutex<Option<crate::installer::InstConfig>> = std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn one_disk(_: *mut c_void, out: *mut crate::installer::InstDisk, _: i32) -> i32 {
+        let mut d = crate::installer::InstDisk::EMPTY;
+        d.name[..3].copy_from_slice(b"sda");
+        d.bytes = 8 << 30;
+        unsafe { out.write(d) };
+        1
+    }
+    unsafe extern "C" fn keep_cfg(_: *mut c_void, cfg: *const crate::installer::InstConfig, _: *mut c_char, _: usize) -> bool {
+        *SETUP_CFG.lock().unwrap() = Some(unsafe { *cfg });
+        true
+    }
+
+    #[test]
+    fn setup_can_be_completed_with_the_keyboard_alone() {
+        use crate::compositor::{KEY_ENTER, KEY_TAB};
+        let _g = crate::test_lock();
+        let be = ShellInstBackend { list_disks: Some(one_disk), begin: Some(keep_cfg), step: None, reboot: None, user: core::ptr::null_mut() };
+        let mut back = alloc::vec![0u32; 1024 * 768];
+        let mut d = Desktop::boxed();
+        assert!(unsafe { d.init_installer(back.as_mut_ptr(), 1024, 768, 0, test_alloc, core::ptr::null_mut(), &be) });
+        let mut now = 1000;
+        let mut tick = |d: &mut Desktop| {
+            now += 16;
+            d.tick(now, 9, 41);
+        };
+        tick(&mut d);
+        let mut press = |d: &mut Desktop, key: u32| {
+            d.key(key, 0, 0, true);
+            tick(d);
+            d.key(key, 0, 0, false);
+            tick(d);
+        };
+        let type_text = |d: &mut Desktop, s: &str| {
+            for c in s.bytes() {
+                d.key(c as u32, c as u32, 0, true);
+                d.key(c as u32, 0, 0, false);
+            }
+        };
+        press(&mut d, KEY_ENTER); // welcome
+        press(&mut d, KEY_ENTER); // appearance
+        press(&mut d, KEY_ENTER); // disk
+        assert_eq!(d.installer.page, crate::installer::IP_ACCOUNT);
+        type_text(&mut d, "Ada");
+        press(&mut d, KEY_TAB);
+        press(&mut d, KEY_TAB);
+        press(&mut d, KEY_TAB);
+        type_text(&mut d, "horse9staple");
+        press(&mut d, KEY_TAB);
+        type_text(&mut d, "horse9staple");
+        press(&mut d, KEY_ENTER);
+        assert_eq!(d.installer.page, crate::installer::IP_PRIVACY);
+        press(&mut d, KEY_ENTER);
+        assert_eq!(d.installer.page, crate::installer::IP_REVIEW);
+        press(&mut d, KEY_ENTER);
+        assert!(SETUP_CFG.lock().unwrap().is_none(), "Enter alone must not erase a disk");
+        press(&mut d, KEY_TAB);
+        press(&mut d, KEY_TAB);
+        press(&mut d, KEY_ENTER);
+        let cfg = SETUP_CFG.lock().unwrap().take().expect("the install began");
+        assert_eq!(&cfg.username[..4], b"ada\0");
+        assert_eq!(&cfg.password[..13], b"horse9staple\0");
+        assert_eq!(&cfg.accent_hex, b"#B4BEFE\0");
+        assert!(cfg.net_blocked && !cfg.theme_light);
     }
 
     #[test]
@@ -2789,7 +3003,7 @@ pub(crate) mod tests {
         assert!(unsafe { d.init_installer(back.as_mut_ptr(), w, h, 0, test_alloc, core::ptr::null_mut(), be as *const _) });
         d.tick(1000, 9, 41);
         d.render_all();
-        let (x, y) = installer_button(&d, b"Try LoOS");
+        let (x, y) = installer_button(&d, b"Try without installing");
         click_at(&mut d, x, y, 1010);
         assert!(unsafe { desktop_installer_wants_live(&*d) }, "Try asks the kernel host for the live desktop");
 
@@ -2837,6 +3051,9 @@ pub(crate) mod tests {
         assert_eq!(d.installer.page, crate::installer::IP_WELCOME);
         let (sx, sy) = installer_button(&d, b"Install LoOS");
         click_at(&mut d, sx, sy, 4500);
+        assert_eq!(d.installer.page, crate::installer::IP_LOOK);
+        let (lx, ly) = installer_button(&d, b"Continue");
+        click_at(&mut d, lx, ly, 4700);
         assert_eq!(d.installer.page, crate::installer::IP_DISK);
         let (cx, cy) = installer_button(&d, b"Continue");
         click_at(&mut d, cx, cy, 5000);

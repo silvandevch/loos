@@ -41,6 +41,8 @@ typedef struct {
     char display[48], username[32], hostname[32], password[64];
     bool net_blocked;
     bool updates;
+    bool theme_light;
+    char accent_hex[8];
 } inst_config;
 typedef struct shell_inst_backend {
     int  (*list_disks)(void *u, inst_disk *out, int max);

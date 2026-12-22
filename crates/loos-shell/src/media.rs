@@ -28,9 +28,9 @@ pub struct Media {
 }
 
 pub fn rect(c: &Compositor) -> Rect {
-    let bar = crate::taskbar::rect(c);
+    let f = crate::taskbar::free(c);
     let x = c.lw() - W - 12;
-    let y = if bar.y == 0 && bar.h > 0 { bar.y + bar.h + 12 } else { bar.y - 12 - H };
+    let y = if f.y > 0 { f.y + 12 } else { f.y + f.h - 12 - H };
     Rect::new(x, y, W, H)
 }
 

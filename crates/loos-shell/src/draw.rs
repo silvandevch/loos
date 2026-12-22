@@ -133,7 +133,7 @@ pub fn mix(a: u32, b: u32, t: i32) -> u32 {
     0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
-fn isqrt(mut v: u32) -> u32 {
+pub(crate) fn isqrt(mut v: u32) -> u32 {
     let (mut r, mut b) = (0u32, 1u32 << 30);
     while b > v {
         b >>= 2;
@@ -151,7 +151,7 @@ fn isqrt(mut v: u32) -> u32 {
 }
 
 /// 0..255 coverage of rounded rect `r` (device px, radius `rad`) at pixel (px, py).
-fn rr_cov(r: Rect, rad: i32, px: i32, py: i32) -> i32 {
+pub(crate) fn rr_cov(r: Rect, rad: i32, px: i32, py: i32) -> i32 {
     if px < r.x || py < r.y || px >= r.x + r.w || py >= r.y + r.h {
         return 0;
     }
@@ -202,7 +202,7 @@ impl Canvas<'_> {
         let sc = self.sc();
         if sc == 100 { v } else { fdiv(v as i64 * sc as i64 * 2 + 100, 200) }
     }
-    fn drect(&self, r: Rect) -> Rect {
+    pub(crate) fn drect(&self, r: Rect) -> Rect {
         if self.sc() == 100 {
             return r;
         }

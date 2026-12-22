@@ -26,6 +26,8 @@ pub const KIND_WINDOW: u8 = 3;
 pub const KIND_FILES: u8 = 4;
 pub const KIND_ICONS: u8 = 5;
 pub const KIND_POWER: u8 = 6;
+/// A chip, a dash tile or a desktop widget ([`crate::bar::menu_pick`]).
+pub const KIND_APPLET: u8 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -272,7 +274,7 @@ mod tests {
         fn wallpaper_and_title_bar_menus() {
             let _g = crate::test_lock();
             let (mut d, _b) = desk(1280, 720);
-            right_click(&mut d, 1200, 300);
+            right_click(&mut d, 1200, 500);
             assert_eq!(d.taskbar.menu.kind, KIND_DESKTOP);
             // opening and drawing the menu repaints only around it, well inside the 50 ms budget
             let t0 = std::time::Instant::now();
@@ -297,7 +299,7 @@ mod tests {
             assert!(!d.taskbar.menu.open);
             assert!(d.comp.get(win).unwrap().flags & WF_MAXIMIZED != 0);
             // Esc closes without doing anything
-            right_click(&mut d, 1200, 300);
+            right_click(&mut d, 1200, 500);
             d.key(KEY_ESC, 0, 0, true);
             assert!(!d.taskbar.menu.open);
         }

@@ -39,7 +39,7 @@ fn preview(u: &mut UiCtx, r: Rect, l: &look::Look) {
 pub fn page_looks(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     let saved = ui::clip_push(u, c);
-    let total = 76 + LOOKS.len() as i32 * (CARD_H + CARD_GAP);
+    let total = 76 + LOOKS.len() as i32 * (CARD_H + CARD_GAP) + 24;
     let max_scroll = (total - c.h).max(0);
     s.p_scroll = s.p_scroll.clamp(0, max_scroll);
     let oy = c.y - s.p_scroll;
@@ -67,6 +67,7 @@ pub fn page_looks(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
             apply_look(s, i);
         }
     }
+    ui::label(u, c.x, oy + 66 + LOOKS.len() as i32 * (CARD_H + CARD_GAP), crate::dash::CREDIT.as_bytes(), t.text_dim);
     ui::vscroll(u, b"looks_scroll", c, total, &mut s.p_scroll);
     ui::clip_pop(u, saved);
 }

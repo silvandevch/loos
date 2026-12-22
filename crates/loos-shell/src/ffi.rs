@@ -15,7 +15,7 @@ pub struct Fb {
     pub(crate) scale: i32,
 }
 
-unsafe fn canvas<'a>(fb: *mut Fb) -> Option<Canvas<'a>> {
+pub(crate) unsafe fn canvas<'a>(fb: *mut Fb) -> Option<Canvas<'a>> {
     // SAFETY: caller passes a live shell_fb whose px covers stride*h pixels.
     let f = unsafe { fb.as_mut()? };
     if f.px.is_null() || f.w <= 0 || f.h <= 0 || f.stride < f.w {
@@ -116,6 +116,9 @@ pub(crate) unsafe fn c_bytes<'a>(p: *const c_char) -> &'a [u8] {
 unsafe fn glyph_view(f: *const LoosFont) -> Option<Font<'static>> {
     if f.is_null() {
         return None;
+    }
+    if crate::font_data::mono_mode() == 2 {
+        return Some(crate::font_mono::mono()); // `ui.mono=2`: every face is the monospaced one
     }
     // SAFETY: `f` points to a live loos_font.
     let f = unsafe { &*f };

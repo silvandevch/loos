@@ -40,11 +40,13 @@ on the host; PE desktop apps cross-compile with MinGW-w64. The NT 5.2 study tree
 builds under Wine. Rust is wired in with corrosion; deps are vendored and built
 offline.
 
-The current privileged-independent kernel libraries are in `src/kernel/`.
-`kernel.core_test` and `kernel.mm_test` exercise the host-buildable kernel core
-and memory helpers under CTest, without booting a VM. `security.crypto_block_test`
-checks the block and SHA-256 primitives. Architecture entry code and a bootable
-image are separate work; see `prompts/spec/kernel-core.md`.
+The privileged-independent kernel helpers are exposed through the Rust FFI
+library (`crates/ffi/src/core.rs`, `mem.rs`, `block.rs`) under the C headers in
+`src/kernel/` and `src/io/`. `kernel.core_test` and `kernel.mm_test` exercise
+the host-buildable kernel core and memory helpers under CTest, without booting
+a VM. `security.crypto_block_test` checks the block and SHA-256 primitives.
+Architecture entry code and a bootable image are separate work; see
+`prompts/spec/kernel-core.md`.
 
 ## The loop
 

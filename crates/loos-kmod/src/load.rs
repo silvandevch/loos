@@ -81,16 +81,14 @@ pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
         }
         // SAFETY: kernel bump allocator + page-flag adjustment.
         let p = unsafe { kalloc(need as u64, 4096) };
-        if !p.is_null() {
-            unsafe { vm_protect(p as u64, need as u64, 1, 1) };
+        if !p.is_null() && unsafe { vm_protect(p as u64, need as u64, 1, 1) } != 0 {
+            return ptr::null_mut();
         }
         p
     }
 }
 
-/// Free executable memory. On the host this unmaps; in the kernel the block
-/// goes back to the loader pool for reuse by later driver loads/calls (the
-/// stage-0 bump allocator itself still owns the pages).
+/// Free executable memory. On the host this unmaps; in the kernel the block goes back to the loader pool for reuse.
 pub(crate) fn free_exec_mem(p: *mut u8, len: usize) {
     if p.is_null() || len == 0 {
         return;
@@ -322,14 +320,19 @@ pub fn load_ko(file: &[u8]) -> Result<LoadedKo, String> {
             if section_addrs[i] == 0 || s.size == 0 {
                 continue;
             }
-            // SAFETY: ranges are inside the image just loaded.
-            unsafe {
+            // SAFETY: ranges are inside the image just loaded. Failure means
+            // the section keeps wider rights than intended: refuse the load.
+            let st = unsafe {
                 vm_protect(
                     section_addrs[i],
                     s.size,
                     if s.flags & elf::SHF_WRITE != 0 { 1 } else { 0 },
                     if s.flags & elf::SHF_EXECINSTR != 0 { 1 } else { 0 },
-                );
+                )
+            };
+            if st != 0 {
+                free_exec_mem(base, total);
+                return Err("vm_protect failed for module image".to_string());
             }
         }
     }

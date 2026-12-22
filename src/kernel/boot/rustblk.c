@@ -42,7 +42,7 @@ int ahci_probe(void)
         void *dma = arena(AHCI_ARENA);
         if (!dma) continue;
         int32_t ctl = loos_ahci_attach(bar, dma, (uint64_t)(uintptr_t)dma, AHCI_ARENA);
-        if (ctl < 0) { serial_puts("ahci: controller init failed\n"); continue; }
+        if (ctl < 0) { serial_puts("ahci: controller init failed\n"); kfree(dma); continue; }
         for (int32_t k = 0, nd = loos_ahci_disks(ctl); k < nd; k++) {
             struct blkdev *d = blk_add();
             struct rdisk *r = kalloc(sizeof *r, 8);
@@ -70,7 +70,7 @@ int nvme_probe(void)
         void *dma = arena(NVME_ARENA);
         if (!dma) continue;
         int32_t ctl = loos_nvme_attach(bar, dma, (uint64_t)(uintptr_t)dma, NVME_ARENA);
-        if (ctl < 0) { serial_puts("nvme: controller init failed\n"); continue; }
+        if (ctl < 0) { serial_puts("nvme: controller init failed\n"); kfree(dma); continue; }
         struct blkdev *d = blk_add();
         struct rdisk *r = kalloc(sizeof *r, 8);
         if (!d || !r) continue;

@@ -37,29 +37,40 @@ wm.tiling=1
 
 | Key | Type | Default | GUI | Meaning |
 |---|---|---|---|---|
-| `ui.base` | dark \| light \| hc \| amoled \| nord \| dracula \| solarized \| gruvbox \| paper | `dark` | Personalize | Base palette. |
-| `ui.accent_hex` | `#RRGGBB` or empty | `(empty)` | Personalize, Quick Settings | Accent colour. Empty: the legacy `ui.accent` swatch. |
+| `ui.base` | dark \| light \| hc \| amoled \| nord \| dracula \| solarized \| gruvbox \| paper \| mocha \| latte \| ayu \| everforest \| equilibrium \| tokyo \| rosepine \| onedark \| kanagawa | `mocha` | Personalize | Base palette. |
+| `ui.accent_hex` | `#RRGGBB` or empty | `(empty)` | Personalize, Quick Settings | Accent colour. Empty: the palette's own (or the legacy `ui.accent` swatch when one was picked). |
 | `ui.accent` | int 0..5 | `0` | Appearance | Legacy accent swatch (0-5), used when `ui.accent_hex` is empty. |
 | `ui.theme` | int 0..2 | `0` | Appearance | Legacy theme: 0 dark, 1 light, 2 high contrast. `ui.base` wins when set. |
 | `ui.high_contrast` | bool (0/1) | `0` | Accessibility | High-contrast palette. Overrides every theme. |
 | `ui.tint` | int 0..100 | `0` | Personalize | Lean surfaces and borders toward the accent hue (%). |
-| `ui.radius` | int -1..24 | `-1` | Personalize | Window corner radius in px. -1: default (8). |
+| `ui.radius` | int -1..24 | `14` | Personalize, Theming | Corner radius in px of windows; tiles, chips and panels scale with it. -1: 8. |
 | `ui.title_h` | 0 or int 20..48 | `0` | Personalize | Title bar height in px. 0: default. |
 | `ui.border` | 0 or int 1..4 | `0` | Personalize | Window border width in px. 0: default. |
 | `ui.shadow` | int 0..150 | `100` | Personalize | Window drop shadow strength (%). |
 | `ui.glow` | int 0..150 | `100` | Personalize | Wallpaper glow strength (%). 0: flat gradient, cheapest to draw. |
-| `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Taskbar opacity (%). Flyouts over windows stay opaque. |
+| `ui.opacity` | int 40..100 | `92` | Personalize, Quick Settings | Opacity (%) of the bar, tiles and panels. What shows through is the wallpaper (blurred with `ui.blur`), never a window. |
 | `ui.icons` | int 0..2 | `0` | Personalize | App tile shape: 0 rounded, 1 circle, 2 square. |
-| `ui.wallpaper` | int 0..4 | `0` | Personalize | Wallpaper: 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`). |
+| `ui.wallpaper` | int 0..5 | `5` | Personalize, Dash (Wallpapers) | Wallpaper: 5 lines around the accent colour with the LoOS mark, 0 gradient with glows, 1 plain gradient, 2 aurora bands, 3 flat colour, 4 picture (`ui.wallpaper_image`). |
 | `ui.wallpaper_image` | text ≤63 bytes | `(empty)` | Personalize; Files and desktop menu: Set as desktop background | Picture file for wallpaper 4: PNG, JPEG (baseline or progressive) or BMP. Empty or unreadable: the glow gradient, with a notification saying why. |
 | `ui.wallpaper_fit` | int 0..4 | `0` | Personalize | How the picture covers the screen: 0 fill (crop), 1 fit (bars in the desktop colour), 2 stretch, 3 centre, 4 tile. |
 | `ui.guard` | bool (0/1) | `1` | Personalize | Contrast guard: keep text at least 4.5:1 against its background. |
 | `ui.c.<token>` | `#RRGGBB` or empty | `(empty)` | Personalize | Override one theme colour token. Empty: from the palette. |
+| `ui.blur` | bool (0/1) | `1` | Dash (Theming) | Blur the wallpaper behind the bar, tiles, quick settings and the dash. |
+| `ui.mono` | int 0..2 | `1` | Dash (Theming) | Monospaced font: 0 nowhere, 1 the bar, clocks and headings, 2 everywhere. |
 | `keys.<action>` | shortcut, `none` or empty | `(empty)` | Behavior (listed) | Shortcut for one shell action. Empty: the built-in one (table below); `none`: off. |
-| `ui.look` | (empty) \| loos \| classic \| dock \| tiler \| paper \| midnight \| lean \| large | `(empty)` | Looks | Last applied Look (informational: applying a Look writes its keys). |
+| `ui.look` | (empty) \| loos \| classic \| dock \| tiler \| paper \| midnight \| lean \| large \| glow | `(empty)` | Looks | Last applied Look (informational: applying a Look writes its keys). |
 | `ui.scale` | 0 or int 100..300 | `0` | Appearance, Accessibility | UI scale (%). 0: automatic from the screen resolution. |
 | `ui.reduce_motion` | bool (0/1) | `0` | Appearance, Accessibility, Quick Settings | No animations. |
 | `ui.night` | int 0..100 | `0` | Behavior | Night light strength (%). 0: off. |
+| `ui.taskbar.style` | classic \| full \| floating \| split | `full` | Personalize, Dash (Theming) | `classic` Windows-like taskbar and Start; `full` chip bar over the whole edge; `floating` chip bar as a centered pill; `split` full bar plus a separate dock with the center chips on the other edge. |
+| `ui.bar.left` | text ≤95 bytes | `dash,workspaces,media,system` | Dash (Applets), right click on a chip | Chips at the start of the bar, comma separated. Every id is listed below. |
+| `ui.bar.center` | text ≤95 bytes | `search,apps,sep,calculator` | Dash (Applets), right click on a chip | Chips in the middle of the bar (the dock with `split`). |
+| `ui.bar.right` | text ≤95 bytes | `battery,network,volume,date,clock,bell` | Dash (Applets), right click on a chip | Chips at the end of the bar. |
+| `ui.dash.tiles` | text ≤95 bytes | `clock,date,apps:3,system,battery,media,apps` | Dash (Applets), right click on a tile | Tiles of the dash in order. `apps:3` places the next three apps, `apps` all that are left. |
+| `ui.dash.columns` | 0 or int 3..10 | `0` | Dash (Theming) | Tiles per row in the dash. 0: from the screen width. |
+| `ui.desktop.widgets` | text ≤95 bytes | `clock:-191:0,date:-1:0,media:-1:190` | Dash (Applets), drag on the desktop | Tiles on the desktop as `id:x:y`, in pixels from the left and the top; below 0 from the right and the bottom (-1 touches that edge). |
+| `clock.zone` | int -720..840 | `0` | Dash (Theming) | How far this computer's clock is ahead of UTC, in minutes. Only the world clocks use it. |
+| `clock.world` | text ≤95 bytes | `UTC 0,Shanghai 480` | config only | World clocks in quick settings: name and minutes ahead of UTC. The offsets are fixed: daylight saving is not followed. |
 | `ui.taskbar.center` | bool (0/1) | `1` | Personalize, Quick Settings | Center the taskbar icons. |
 | `ui.taskbar.labels` | bool (0/1) | `0` | Personalize, Quick Settings | Show window titles next to taskbar icons. |
 | `ui.taskbar.top` | bool (0/1) | `0` | Personalize | Taskbar at the top of the screen. |
@@ -87,6 +98,31 @@ wm.tiling=1
 | `display` | text ≤31 bytes | `(empty)` | config only | Display mode, set by the installer. Not written back by the shell. |
 
 `<token>` is one of: desktop, surface, surface_hi, border, text, text_dim, accent, accent_text, danger, title_inactive, warning, success.
+
+Chips (`ui.bar.*`) and tiles (`ui.dash.tiles`, `ui.desktop.widgets`):
+
+| Id | Applet | Chip | Tile |
+|---|---|---|---|
+| `dash` | Dash | yes |  |
+| `search` | Search | yes |  |
+| `apps` | Dock | yes |  |
+| `workspaces` | Workspaces | yes |  |
+| `focused` | Focused | yes |  |
+| `system` | Processes | yes | yes |
+| `clock` | Clock | yes | yes |
+| `date` | Calendar | yes | yes |
+| `media` | Media | yes | yes |
+| `calculator` | Calculator | yes | yes |
+| `bell` | Notifications | yes | yes |
+| `network` | Network | yes | yes |
+| `volume` | Volume | yes | yes |
+| `brightness` | Brightness | yes | yes |
+| `battery` | Energy | yes | yes |
+| `night` | Night light | yes | yes |
+| `keyboard` | Keyboard | yes | yes |
+| `settings` | Settings | yes | yes |
+| `session` | Session | yes | yes |
+| `sep` | Separator | yes |  |
 
 `<action>` and its built-in shortcut:
 

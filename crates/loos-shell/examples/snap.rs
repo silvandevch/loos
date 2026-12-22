@@ -1,9 +1,12 @@
 //! Renders the desktop headlessly to PPM files, one per Look, for review and docs.
 //! `cargo run -p loos-shell --example snap -- <out-dir> [width height]`
 //! Output: `<out-dir>/<look-id>.ppm` (desktop with Files, Task Manager and Settings > Looks open).
+//! With `--setup`: every page of the setup wizard and the sign-in screen instead.
 use loos_shell::desktop::Desktop;
+use loos_shell::installer::*;
+use loos_shell::session::{accounts_init_core, create, ShellAccounts};
 use loos_shell::look::LOOKS;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::io::Write;
 
 unsafe extern "C" fn alloc(bytes: usize, _aux: *mut c_void) -> *mut c_void {
@@ -18,6 +21,10 @@ fn main() {
     let out = a.get(1).map(String::as_str).unwrap_or(".");
     let (w, h): (i32, i32) = (a.get(2).and_then(|s| s.parse().ok()).unwrap_or(1280), a.get(3).and_then(|s| s.parse().ok()).unwrap_or(720));
     std::fs::create_dir_all(out).unwrap();
+    if a.iter().any(|x| x == "--setup") {
+        setup(out, w, h);
+        return;
+    }
     let mut back = vec![0u32; (w * h) as usize];
     let mut d = Desktop::boxed();
     assert!(d.init(back.as_mut_ptr(), w, h, 0, alloc, std::ptr::null_mut()));
@@ -78,6 +85,54 @@ fn main() {
         d.tick(2700, 9, 41);
         d.render_all();
         save(&back, &format!("{out}/layouts.ppm"));
+        return;
+    }
+    if a.iter().any(|x| x == "--dash") {
+        // The chip bar with something in every part: desktop, dash pages, quick settings, and the other bar styles.
+        use loos_shell::bar::{self, Cmd};
+        let m = d.mem.as_mut().unwrap();
+        m.audio = Some(loos_shell::backend::AudioState { volume: 64, muted: false, device: [0; 48] });
+        m.power = Some(loos_shell::backend::PowerState { percent: 73, charging: false, on_ac: false, minutes: 142 });
+        let mut s = loos_shell::backend::MediaState::EMPTY;
+        let put = |dst: &mut [u8], t: &str| dst[..t.len()].copy_from_slice(t.as_bytes());
+        put(&mut s.title, "Clair de Lune");
+        put(&mut s.artist, "Claude Debussy");
+        put(&mut s.app, "LoOS Music");
+        (s.can_prev, s.can_next, s.pos_s, s.len_s, s.playing) = (true, true, 83, 301, true);
+        m.media = Some(s);
+        loos_shell::taskbar::set_date(&mut d.taskbar, 21, 8, 2026);
+        let mut t = 1000;
+        let mut shot = |d: &mut Desktop, name: &str| {
+            for _ in 0..4 {
+                t += 2100;
+                d.tick(t, 9, 41);
+                d.render();
+            }
+            let t0 = std::time::Instant::now();
+            d.render_all();
+            println!("{name}: full repaint {} us", t0.elapsed().as_micros());
+            save(&back, &format!("{out}/{name}.ppm"));
+        };
+        shot(&mut d, "windows");
+        d.key(b'd' as u32, b'd' as u32, loos_shell::compositor::MOD_SUPER, true);
+        shot(&mut d, "desktop");
+        for (page, name) in ["dash", "applets", "theming", "wallpapers"].into_iter().enumerate() {
+            bar::toggle_dash(&mut d.taskbar, &mut d.comp, page as i32);
+            shot(&mut d, name);
+        }
+        bar::close_panels(&mut d.taskbar, &mut d.comp);
+        d.taskbar.flyout = 1;
+        shot(&mut d, "quick");
+        d.taskbar.flyout = 2;
+        shot(&mut d, "calendar");
+        d.taskbar.flyout = 0;
+        for style in ["floating", "split"] {
+            d.taskbar.ui.as_deref_mut().unwrap().push(Cmd::Set("ui.taskbar.style", style.into()));
+            shot(&mut d, style);
+        }
+        d.taskbar.ui.as_deref_mut().unwrap().push(Cmd::Scheme(loos_shell::theme::counterpart(loos_shell::theme::TB_MOCHA, true)));
+        bar::toggle_dash(&mut d.taskbar, &mut d.comp, loos_shell::dash::THEMING);
+        shot(&mut d, "light");
         return;
     }
     if a.iter().any(|x| x == "--popups") {
@@ -232,7 +287,7 @@ fn main() {
         d.aw[0].close();
         d.aw[2].close();
         d.comp.toggle_maximize(d.aw[1].win);
-        for (n, pg) in [loos_shell::settings::PG_LOOKS, loos_shell::settings::PG_BEHAVIOR].into_iter().enumerate() {
+        for (n, pg) in [loos_shell::settings::PG_LOOKS, loos_shell::settings::PG_BEHAVIOR, loos_shell::settings::PG_PERSONALIZE].into_iter().enumerate() {
             d.settings.page = pg;
             d.aw[1].dirty = true;
             for t in 0..4 {
@@ -274,4 +329,88 @@ fn main() {
         f.write_all(&rgb).unwrap();
         println!("{path}");
     }
+}
+
+unsafe extern "C" fn disks(_: *mut c_void, out: *mut InstDisk, _: i32) -> i32 {
+    let mut d = [InstDisk::EMPTY; 3];
+    for (i, (name, model, gb)) in [("sda", "Samsung SSD 870", 500u64), ("sdb", "USB DISK 3.0", 16), ("nvme0n1", "WD Black SN850X", 1000)].iter().enumerate() {
+        d[i].name[..name.len()].copy_from_slice(name.as_bytes());
+        d[i].model[..model.len()].copy_from_slice(model.as_bytes());
+        d[i].bytes = gb << 30;
+        d[i].boot_media = i == 1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out, 3) };
+    3
+}
+unsafe extern "C" fn step(_: *mut c_void, percent: *mut i32, msg: *mut c_char, _: usize, _: *mut c_char, _: usize) -> i32 {
+    let m = b"Copying system files\0";
+    unsafe {
+        *percent = 58;
+        std::ptr::copy_nonoverlapping(m.as_ptr() as *const c_char, msg, m.len());
+    }
+    0
+}
+
+fn save(back: &[u32], w: i32, h: i32, path: String) {
+    let mut f = std::fs::File::create(&path).unwrap();
+    write!(f, "P6\n{w} {h}\n255\n").unwrap();
+    let rgb: Vec<u8> = back.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    f.write_all(&rgb).unwrap();
+    println!("{path}");
+}
+
+fn setup(out: &str, w: i32, h: i32) {
+    let be = ShellInstBackend { list_disks: Some(disks), begin: None, step: Some(step), reboot: None, user: std::ptr::null_mut() };
+    let mut back = vec![0u32; (w * h) as usize];
+    let mut d = Desktop::boxed();
+    assert!(unsafe { d.init_installer(back.as_mut_ptr(), w, h, 0, alloc, std::ptr::null_mut(), &be) });
+    let pages: [(&str, i32, bool); 11] = [
+        ("0-welcome", IP_WELCOME, false),
+        ("1-look", IP_LOOK, false),
+        ("1-look-light", IP_LOOK, true),
+        ("2-disk", IP_DISK, false),
+        ("3-account", IP_ACCOUNT, false),
+        ("4-privacy", IP_PRIVACY, false),
+        ("5-review", IP_REVIEW, false),
+        ("5-review-light", IP_REVIEW, true),
+        ("6-install", IP_INSTALL, false),
+        ("7-done", IP_DONE, false),
+        ("8-error", IP_ERROR, false),
+    ];
+    for (i, (name, page, light)) in pages.into_iter().enumerate() {
+        let s = &mut d.installer;
+        s.page = page;
+        s.light = light;
+        if page == IP_DISK {
+            s.ndisks = unsafe { disks(std::ptr::null_mut(), s.disks.as_mut_ptr(), 8) };
+            s.sel_disk = 0;
+        }
+        if page >= IP_ACCOUNT {
+            s.display[..12].copy_from_slice(b"Ada Lovelace");
+            s.user[..3].copy_from_slice(b"ada");
+            s.pw[..11].copy_from_slice(b"horse9stapl");
+            s.pw2[..5].copy_from_slice(b"horse");
+            s.err[..34].copy_from_slice(b"Write error on the target disk.\0\0\0");
+        }
+        d.aw_installer.dirty = true;
+        d.tick(2000 + i as u32 * 100, 9, 41);
+        if page == IP_INSTALL {
+            d.tick(2000 + i as u32 * 100 + 16, 9, 41); // the second frame shows the first step's progress
+        }
+        d.render_all();
+        save(&back, w, h, format!("{out}/{name}.ppm"));
+    }
+    let mut accounts = vec![0u8; 4096];
+    let mut db: Box<ShellAccounts> = unsafe { Box::new(std::mem::zeroed()) };
+    accounts_init_core(&mut db, 1000);
+    for (name, display) in [(b"ada".as_slice(), b"Ada Lovelace".as_slice()), (b"grace", b"Grace Hopper")] {
+        assert!(create(&mut db, name, display, b"horse9staple", [7u8; 16].as_ptr(), true));
+    }
+    let n = loos_shell::session::save(&db, accounts.as_mut_ptr(), accounts.len());
+    assert!(n > 0);
+    let mut d = Desktop::boxed();
+    assert!(unsafe { d.init_login(back.as_mut_ptr(), w, h, 0, alloc, std::ptr::null_mut(), accounts.as_ptr() as *const c_char, 1000) });
+    d.tick(5000, 9, 41);
+    d.render_all();
+    save(&back, w, h, format!("{out}/9-login.ppm"));
 }

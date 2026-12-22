@@ -15,7 +15,16 @@ pub const TB_DRACULA: i32 = 5;
 pub const TB_SOLARIZED: i32 = 6;
 pub const TB_GRUVBOX: i32 = 7;
 pub const TB_PAPER: i32 = 8;
-pub const TB_COUNT: usize = 9;
+pub const TB_MOCHA: i32 = 9;
+pub const TB_LATTE: i32 = 10;
+pub const TB_AYU: i32 = 11;
+pub const TB_EVERFOREST: i32 = 12;
+pub const TB_EQUILIBRIUM: i32 = 13;
+pub const TB_TOKYO: i32 = 14;
+pub const TB_ROSEPINE: i32 = 15;
+pub const TB_ONEDARK: i32 = 16;
+pub const TB_KANAGAWA: i32 = 17;
+pub const TB_COUNT: usize = 18;
 
 pub const TK_DESKTOP: usize = 0;
 pub const TK_SURFACE: usize = 1;
@@ -75,7 +84,8 @@ pub struct CStrPtr(pub *const c_char);
 // SAFETY: the pointed-to strings are immutable static data.
 unsafe impl Sync for CStrPtr {}
 
-pub const BASE_NAMES: [&[u8]; TB_COUNT] = [b"dark\0", b"light\0", b"hc\0", b"amoled\0", b"nord\0", b"dracula\0", b"solarized\0", b"gruvbox\0", b"paper\0"];
+pub const BASE_NAMES: [&[u8]; TB_COUNT] = [b"dark\0", b"light\0", b"hc\0", b"amoled\0", b"nord\0", b"dracula\0", b"solarized\0", b"gruvbox\0", b"paper\0",
+    b"mocha\0", b"latte\0", b"ayu\0", b"everforest\0", b"equilibrium\0", b"tokyo\0", b"rosepine\0", b"onedark\0", b"kanagawa\0"];
 pub const TOKEN_NAMES: [&[u8]; TK_COUNT] = [
     b"desktop\0",
     b"surface\0",
@@ -102,6 +112,15 @@ pub static theme_base_name: [CStrPtr; TB_COUNT] = [
     CStrPtr(b"solarized\0".as_ptr() as *const c_char),
     CStrPtr(b"gruvbox\0".as_ptr() as *const c_char),
     CStrPtr(b"paper\0".as_ptr() as *const c_char),
+    CStrPtr(b"mocha\0".as_ptr() as *const c_char),
+    CStrPtr(b"latte\0".as_ptr() as *const c_char),
+    CStrPtr(b"ayu\0".as_ptr() as *const c_char),
+    CStrPtr(b"everforest\0".as_ptr() as *const c_char),
+    CStrPtr(b"equilibrium\0".as_ptr() as *const c_char),
+    CStrPtr(b"tokyo\0".as_ptr() as *const c_char),
+    CStrPtr(b"rosepine\0".as_ptr() as *const c_char),
+    CStrPtr(b"onedark\0".as_ptr() as *const c_char),
+    CStrPtr(b"kanagawa\0".as_ptr() as *const c_char),
 ];
 #[no_mangle]
 pub static theme_token_name: [CStrPtr; TK_COUNT] = [
@@ -139,8 +158,68 @@ fn base_palette(b: i32) -> Theme {
         TB_SOLARIZED => pal(rgb(0x00, 0x1F, 0x27), rgb(0x00, 0x2B, 0x36), rgb(0x07, 0x40, 0x4F), rgb(0x58, 0x6E, 0x75), rgb(0xEE, 0xE8, 0xD5), rgb(0x93, 0xA1, 0xA1), rgb(0xDC, 0x32, 0x2F), rgb(0x04, 0x36, 0x42)),
         TB_GRUVBOX => pal(rgb(0x1D, 0x20, 0x21), rgb(0x28, 0x28, 0x28), rgb(0x3C, 0x38, 0x36), rgb(0x50, 0x49, 0x45), rgb(0xEB, 0xDB, 0xB2), rgb(0xA8, 0x99, 0x84), rgb(0xFB, 0x49, 0x34), rgb(0x2C, 0x2B, 0x2A)),
         TB_PAPER => pal(rgb(0xED, 0xE6, 0xD6), rgb(0xFA, 0xF6, 0xEC), rgb(0xFF, 0xFD, 0xF7), rgb(0xD8, 0xCF, 0xBB), rgb(0x2B, 0x2A, 0x26), rgb(0x6B, 0x64, 0x55), rgb(0xC0, 0x39, 0x2B), rgb(0xF1, 0xEC, 0xDF)),
+        TB_MOCHA => pal(0xFF1E_1E2E, 0xFF1E_1E2E, 0xFF31_3244, 0xFF45_475A, 0xFFCD_D6F4, 0xFF8D_92AD, 0xFFF3_8BA8, 0xFF18_1825),
+        TB_LATTE => pal(0xFFE6_E9EF, 0xFFEF_F1F5, 0xFFDC_E0E8, 0xFFBC_C0CC, 0xFF4C_4F69, 0xFF7C_7F93, 0xFFD2_0F39, 0xFFE6_E9EF),
+        TB_AYU => pal(0xFF1F_2430, 0xFF24_2936, 0xFF33_415E, 0xFF3D_4A66, 0xFFCC_CAC2, 0xFF8A_93A3, 0xFFF2_8779, 0xFF1F_2430),
+        TB_EVERFOREST => pal(0xFF2D_353B, 0xFF2D_353B, 0xFF3D_484D, 0xFF47_5258, 0xFFD3_C6AA, 0xFF85_9289, 0xFFE6_7E80, 0xFF23_2A2E),
+        TB_EQUILIBRIUM => pal(0xFF0C_1118, 0xFF0C_1118, 0xFF22_262D, 0xFF34_3941, 0xFFAF_ABA2, 0xFF94_9088, 0xFFF0_4339, 0xFF18_1C22),
+        TB_TOKYO => pal(0xFF1A_1B26, 0xFF1A_1B26, 0xFF29_2E42, 0xFF3B_4261, 0xFFC0_CAF5, 0xFF78_7C99, 0xFFF7_768E, 0xFF16_161E),
+        TB_ROSEPINE => pal(0xFF19_1724, 0xFF1F_1D2E, 0xFF2A_273F, 0xFF40_3D52, 0xFFE0_DEF4, 0xFF90_8CAA, 0xFFEB_6F92, 0xFF19_1724),
+        TB_ONEDARK => pal(0xFF21_252B, 0xFF28_2C34, 0xFF35_3B45, 0xFF3E_4451, 0xFFC5_CAD3, 0xFF7F_848E, 0xFFE0_6C75, 0xFF21_252B),
+        TB_KANAGAWA => pal(0xFF1F_1F28, 0xFF1F_1F28, 0xFF2A_2A37, 0xFF54_546D, 0xFFDC_D7BA, 0xFF8A_8980, 0xFFE4_6876, 0xFF16_161D),
         _ => Theme::dark(0xFF3B_82F6),
     }
+}
+
+/// A colour scheme as the Theming page offers it: palette, name, its own accent and four sample colours.
+pub struct Scheme {
+    pub base: i32,
+    pub name: &'static str,
+    pub accent: u32,
+    pub dots: [u32; 4],
+}
+const fn sch(base: i32, name: &'static str, accent: u32, dots: [u32; 4]) -> Scheme {
+    Scheme { base, name, accent, dots }
+}
+pub const SCHEMES: [Scheme; TB_COUNT] = [
+    sch(TB_MOCHA, "Catppuccin Mocha", 0xFFB4_BEFE, [0xFFB4_BEFE, 0xFFF5_C2E7, 0xFFA6_E3A1, 0xFFFA_B387]),
+    sch(TB_LATTE, "Catppuccin Latte", 0xFF72_87FD, [0xFF72_87FD, 0xFFEA_76CB, 0xFF40_A02B, 0xFFFE_640B]),
+    sch(TB_AYU, "Ayu Mirage", 0xFFFF_CC66, [0xFFFF_CC66, 0xFF73_D0FF, 0xFFD5_FF80, 0xFFF2_8779]),
+    sch(TB_EQUILIBRIUM, "Equilibrium", 0xFFBB_8801, [0xFFBB_8801, 0xFF00_8DD1, 0xFF7F_8B00, 0xFFF0_4339]),
+    sch(TB_EVERFOREST, "Everforest", 0xFFA7_C080, [0xFFA7_C080, 0xFF7F_BBB3, 0xFFDB_BC7F, 0xFFE6_7E80]),
+    sch(TB_TOKYO, "Tokyo Night", 0xFF7A_A2F7, [0xFF7A_A2F7, 0xFFBB_9AF7, 0xFF9E_CE6A, 0xFFF7_768E]),
+    sch(TB_ROSEPINE, "Rosé Pine", 0xFFC4_A7E7, [0xFFC4_A7E7, 0xFFEB_BCBA, 0xFF9C_CFD8, 0xFFEB_6F92]),
+    sch(TB_KANAGAWA, "Kanagawa", 0xFF7E_9CD8, [0xFF7E_9CD8, 0xFF95_7FB8, 0xFF98_BB6C, 0xFFE4_6876]),
+    sch(TB_ONEDARK, "One Dark", 0xFF61_AFEF, [0xFF61_AFEF, 0xFFC6_78DD, 0xFF98_C379, 0xFFE0_6C75]),
+    sch(TB_NORD, "Nord", 0xFF88_C0D0, [0xFF88_C0D0, 0xFFB4_8EAD, 0xFFA3_BE8C, 0xFFBF_616A]),
+    sch(TB_DRACULA, "Dracula", 0xFFBD_93F9, [0xFFBD_93F9, 0xFFFF_79C6, 0xFF50_FA7B, 0xFFFF_5555]),
+    sch(TB_GRUVBOX, "Gruvbox", 0xFFFA_BD2F, [0xFFFA_BD2F, 0xFF83_A598, 0xFFB8_BB26, 0xFFFB_4934]),
+    sch(TB_SOLARIZED, "Solarized", 0xFF2A_A198, [0xFF2A_A198, 0xFF26_8BD2, 0xFF85_9900, 0xFFDC_322F]),
+    sch(TB_PAPER, "Paper", 0xFFB4_5309, [0xFFB4_5309, 0xFF25_63EB, 0xFF10_B981, 0xFFC0_392B]),
+    sch(TB_DARK, "LoOS Dark", 0xFF3B_82F6, [0xFF3B_82F6, 0xFF8B_5CF6, 0xFF10_B981, 0xFFEF_4444]),
+    sch(TB_LIGHT, "LoOS Light", 0xFF3B_82F6, [0xFF3B_82F6, 0xFF8B_5CF6, 0xFF10_B981, 0xFFEF_4444]),
+    sch(TB_AMOLED, "AMOLED", 0xFF22_D3EE, [0xFF22_D3EE, 0xFFA7_8BFA, 0xFF10_B981, 0xFFEF_4444]),
+    sch(TB_HC, "High contrast", 0xFF00_FFFF, [0xFF00_FFFF, 0xFFFF_FFFF, 0xFF00_FF00, 0xFFFF_0000]),
+];
+pub fn scheme(base: i32) -> &'static Scheme {
+    SCHEMES.iter().find(|s| s.base == base).unwrap_or(&SCHEMES[0])
+}
+/// The palette that goes with `base` in light or dark mode.
+pub fn counterpart(base: i32, light: bool) -> i32 {
+    match (light, base) {
+        (true, TB_LATTE | TB_PAPER | TB_LIGHT) => base,
+        (true, TB_DARK) => TB_LIGHT,
+        (true, TB_GRUVBOX) => TB_PAPER,
+        (true, _) => TB_LATTE,
+        (false, TB_LATTE) => TB_MOCHA,
+        (false, TB_PAPER) => TB_GRUVBOX,
+        (false, TB_LIGHT) => TB_DARK,
+        (false, _) => base,
+    }
+}
+/// A light colour (dark text goes on it).
+pub fn is_light(c: u32) -> bool {
+    (c >> 16 & 255) + (c >> 8 & 255) + (c & 255) > 384
 }
 
 fn iabs(v: i32) -> i32 {
@@ -290,7 +369,7 @@ fn clamp_spec(s: &mut ThemeSpec) {
     s.glow = clampi(s.glow, 0, 150);
     s.opacity = clampi(s.opacity, 40, 100);
     s.icons = clampi(s.icons, 0, 2);
-    s.wallpaper = clampi(s.wallpaper, 0, 4);
+    s.wallpaper = clampi(s.wallpaper, 0, 5);
     if s.base < 0 || s.base as usize >= TB_COUNT {
         s.base = TB_DARK;
     }
@@ -334,6 +413,11 @@ pub fn resolve(s: &ThemeSpec) -> Theme {
     let mut t = base_palette(s.base);
     if s.base != TB_HC {
         t.accent = s.accent | 0xFF00_0000;
+    }
+    if s.base >= TB_MOCHA {
+        // soft accents carry the palette's own dark (or light) ink rather than plain white
+        let ink = if is_light(t.surface) { [t.surface, t.text] } else { [t.text, t.desktop] };
+        t.accent_text = if contrast_x100(ink[0], t.accent) > contrast_x100(ink[1], t.accent) { ink[0] } else { ink[1] };
     }
     let tint = clampi(s.tint, 0, 100);
     if tint != 0 && s.base != TB_HC {
@@ -393,19 +477,17 @@ pub fn spec_load(s: &mut ThemeSpec, be: &ShellBackend, legacy_accent: u32) {
     let mut v = [0u8; 96];
     let legacy = crate::config::int(be, "ui.theme");
     s.base = if legacy == 1 { TB_LIGHT } else if legacy == 2 { TB_HC } else { TB_DARK };
-    if be.cfg_get(b"ui.base\0", &mut v) {
-        let n = v.iter().position(|&b| b == 0).unwrap_or(v.len());
-        for (i, name) in BASE_NAMES.iter().enumerate() {
-            if &v[..n] == &name[..name.len() - 1] {
-                s.base = i as i32;
-            }
+    // a legacy `ui.theme` of its own only counts while no palette was ever chosen
+    let set = be.cfg_get(b"ui.base\0", &mut v) && v[0] != 0;
+    if set || legacy == 0 {
+        let base = crate::config::get(be, "ui.base");
+        s.base = BASE_NAMES.iter().position(|n| &n[..n.len() - 1] == base.as_bytes()).unwrap_or(0) as i32;
+        if !be.cfg_get(b"ui.accent\0", &mut v) || v[0] == 0 {
+            s.accent = scheme(s.base).accent;
         }
     }
-    if be.cfg_get(b"ui.accent_hex\0", &mut v) {
-        let n = v.iter().position(|&b| b == 0).unwrap_or(v.len());
-        if let Some(a) = parse_hex(&v[..n]) {
-            s.accent = a;
-        }
+    if let Some(a) = parse_hex(crate::config::get(be, "ui.accent_hex").as_bytes()) {
+        s.accent = a;
     }
     s.tint = crate::config::int(be, "ui.tint");
     s.radius = crate::config::int(be, "ui.radius");
@@ -454,7 +536,7 @@ pub fn spec_store(s: &ThemeSpec, be: &ShellBackend) {
             be.cfg_set(&k, b"\0");
         }
     }
-    let legacy = if s.base == TB_LIGHT || s.base == TB_PAPER { 1 } else if s.base == TB_HC { 2 } else { 0 };
+    let legacy = if matches!(s.base, TB_LIGHT | TB_PAPER | TB_LATTE) { 1 } else if s.base == TB_HC { 2 } else { 0 };
     cfg_set_int(be, b"ui.theme\0", legacy);
     cfg_set_bool(be, b"ui.high_contrast\0", s.base == TB_HC);
 }
@@ -687,7 +769,7 @@ struct Preset {
     shadow: i32,
     glow: i32,
 }
-const PRESETS: [Preset; 12] = [
+const PRESETS: [Preset; 21] = [
     Preset { name: b"LoOS Dark\0", base: TB_DARK, accent: 0xFF3B_82F6, tint: 0, radius: -1, title_h: 0, border: 0, shadow: 100, glow: 100 },
     Preset { name: b"LoOS Light\0", base: TB_LIGHT, accent: 0xFF3B_82F6, tint: 0, radius: -1, title_h: 0, border: 0, shadow: 100, glow: 100 },
     Preset { name: b"High contrast\0", base: TB_HC, accent: 0xFF00_FFFF, tint: 0, radius: -1, title_h: 0, border: 2, shadow: 0, glow: 0 },
@@ -700,6 +782,15 @@ const PRESETS: [Preset; 12] = [
     Preset { name: b"Glass\0", base: TB_DARK, accent: 0xFF60_A5FA, tint: 18, radius: 16, title_h: 32, border: 0, shadow: 140, glow: 150 },
     Preset { name: b"Compact\0", base: TB_DARK, accent: 0xFF3B_82F6, tint: 0, radius: 4, title_h: 24, border: 1, shadow: 40, glow: 0 },
     Preset { name: b"Performance\0", base: TB_DARK, accent: 0xFF3B_82F6, tint: 0, radius: 0, title_h: 24, border: 1, shadow: 0, glow: 0 },
+    Preset { name: b"Catppuccin\0", base: TB_MOCHA, accent: 0xFFB4_BEFE, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Latte\0", base: TB_LATTE, accent: 0xFF72_87FD, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Ayu Mirage\0", base: TB_AYU, accent: 0xFFFF_CC66, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Everforest\0", base: TB_EVERFOREST, accent: 0xFFA7_C080, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Equilibrium\0", base: TB_EQUILIBRIUM, accent: 0xFFBB_8801, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Tokyo Night\0", base: TB_TOKYO, accent: 0xFF7A_A2F7, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Rose Pine\0", base: TB_ROSEPINE, accent: 0xFFC4_A7E7, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"One Dark\0", base: TB_ONEDARK, accent: 0xFF61_AFEF, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
+    Preset { name: b"Kanagawa\0", base: TB_KANAGAWA, accent: 0xFF7E_9CD8, tint: 0, radius: 14, title_h: 0, border: 0, shadow: 100, glow: 100 },
 ];
 
 pub fn preset_count() -> i32 {
@@ -902,7 +993,7 @@ mod tests {
 
     #[test]
     fn presets_cover_the_documented_set() {
-        assert_eq!(preset_count(), 12);
+        assert_eq!(preset_count(), 21);
         let mut s = ThemeSpec::EMPTY;
         assert!(unsafe { theme_preset(0, &mut s) });
         assert_eq!(s.base, TB_DARK);

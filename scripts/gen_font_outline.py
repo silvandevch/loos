@@ -205,4 +205,5 @@ def main():
     print("wrote src/shell/font_data.c")
 
 
-main()
+if __name__ == "__main__":
+    main()

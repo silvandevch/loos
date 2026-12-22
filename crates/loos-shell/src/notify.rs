@@ -379,9 +379,7 @@ pub fn set_center(n: &mut ShellNotify, open: bool) {
 
 /// The free screen above (or below) the taskbar.
 fn work(c: &Compositor) -> Rect {
-    let tb = crate::taskbar::rect(c);
-    let top = if tb.y <= 0 { tb.h } else { 0 };
-    Rect::new(0, top, c.lw(), c.lh() - tb.h)
+    crate::taskbar::free(c)
 }
 pub fn center_rect(c: &Compositor) -> Rect {
     let w = work(c);
@@ -638,7 +636,8 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     let t = &c.theme;
     let bell = bell_rect(c);
     let unread = unread(n);
-    unsafe {
+    let classic = c.taskbar.is_null() || unsafe { (*(c.taskbar as *const crate::taskbar::ShellTaskbar)).style } == 0;
+    if classic { unsafe {
         if n.center_open {
             ffi::fb_fill_round(&mut view, lclip, bell, 6, (t.text & 0x00FF_FFFF) | 0x2000_0000);
         }
@@ -657,7 +656,7 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
         if unread != 0 && !n.dnd {
             ffi::fb_fill_round(&mut view, lclip, Rect::new(bell.x + bell.w - 9, bell.y + 2, 8, 8), 4, t.accent);
         }
-    }
+    } }
     let idx = ordered(n);
     let cnt = count(n);
     if n.center_open {

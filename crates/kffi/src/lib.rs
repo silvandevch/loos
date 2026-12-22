@@ -7,10 +7,13 @@
 extern crate alloc;
 
 pub mod heap;
+#[cfg(target_os = "none")]
+mod pmm;
 pub mod support;
 
 #[cfg(target_os = "none")]
 mod compat;
+mod crypto;
 mod drivers;
 mod kdrivers;
 mod komodule;
@@ -24,8 +27,6 @@ mod win;
 
 #[cfg(target_os = "none")]
 use core::alloc::{GlobalAlloc, Layout};
-#[cfg(target_os = "none")]
-use loos_ksync::SpinLock;
 use core::cell::UnsafeCell;
 use loos_kdump::format::{Context, DumpWriter, Header, SliceSink};
 pub use loos_shell; // shell drawing core for the boot desktop
@@ -44,26 +45,70 @@ extern "C" {
 }
 
 #[cfg(target_os = "none")]
-struct KAlloc(SpinLock<heap::Heap>);
+struct KAlloc(loos_ksync::SpinLock<heap::Heap>);
+
+// SAFETY: Heap's raw pointers are not Send, but every access goes through
+// the ticket lock with interrupts off (see GlobalAlloc below), so no two
+// CPUs — and no interrupt-time re-entry on one CPU — can touch it at once.
+#[cfg(target_os = "none")]
+unsafe impl Sync for KAlloc {}
+
 #[cfg(target_os = "none")]
 fn kalloc_grow(size: usize, align: usize) -> *mut u8 {
-    // SAFETY: plain C bump allocation (identity-mapped RAM, above 4 GiB when there is any).
+    // SAFETY: kalloc_high is the C bump allocator before the PMM goes live and the buddy PMM after;
+    // neither allocates Rust heap memory, so the heap lock cannot be re-entered from here.
     unsafe { kalloc_high(size as u64, align as u64) }
 }
+
+/// Interrupts-off bracket for the heap lock: APs and the timer IRQ must not
+/// be able to enter the allocator while a holder on another CPU (or an
+/// interrupted context on this one) is updating the free lists. Restoring
+/// the saved flags keeps the caller's original interrupt state.
+#[cfg(target_os = "none")]
+pub(crate) struct IrqOff(u64);
+
+#[cfg(target_os = "none")]
+impl IrqOff {
+    pub(crate) fn new() -> Self {
+        let flags: u64;
+        // SAFETY: pushfq/pop reads RFLAGS without side effects; cli clears IF.
+        unsafe {
+            core::arch::asm!("pushfq; pop {flags}", flags = out(reg) flags, options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        Self(flags)
+    }
+}
+
+#[cfg(target_os = "none")]
+impl Drop for IrqOff {
+    fn drop(&mut self) {
+        // SAFETY: restores the RFLAGS saved on entry (including the caller's IF).
+        unsafe { core::arch::asm!("push {flags}; popfq", flags = in(reg) self.0, options(nomem, nostack)) };
+    }
+}
+
 #[cfg(target_os = "none")]
 unsafe impl GlobalAlloc for KAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        // SAFETY: the ticket lock serialises every CPU; interrupts are off in kernel context.
-        unsafe { self.0.lock().alloc(l) }
+        let _irq = IrqOff::new();
+        let mut heap = self.0.lock();
+        // SAFETY: the ticket lock + IRQs off serialise every heap user, on
+        // every CPU and against interrupt-time re-entry. The grow callback
+        // is plain C (kalloc_high) and never allocates Rust memory, so the
+        // lock cannot be re-entered from inside an allocation.
+        unsafe { heap.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let _irq = IrqOff::new();
+        let mut heap = self.0.lock();
         // SAFETY: as above; `p` came from `alloc(l)`.
-        unsafe { self.0.lock().dealloc(p, l) }
+        unsafe { heap.dealloc(p, l) }
     }
 }
 #[cfg(target_os = "none")]
 #[global_allocator]
-static A: KAlloc = KAlloc(SpinLock::new(heap::Heap::new(kalloc_grow)));
+static A: KAlloc = KAlloc(loos_ksync::SpinLock::new(heap::Heap::new(kalloc_grow)));
 
 #[cfg(target_os = "none")]
 #[panic_handler]

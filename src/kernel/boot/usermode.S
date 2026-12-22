@@ -124,11 +124,112 @@ kipi_stub:
     swapgs
     iretq
 10: pushq %rax
+    pushq %rdx
+    movq %cr3, %rdx                   /* may be a user CR3 (run_user transition window): LAPIC needs kernel tables */
+    movq %gs:24, %rax
+    testq %rax, %rax
+    jz 12f
+    cmpq %rdx, %rax
+    je 12f
+    pushq %rdx                        /* save the interrupted CR3 */
+    movq %rax, %cr3                   /* kernel tables */
     movq %gs:56, %rax
+    testq %rax, %rax
+    jz 11f
+    movl $0, (%rax)
+11: popq %rdx
+    movq %rdx, %cr3                   /* restore the interrupted CR3 */
+    popq %rdx
+    popq %rax
+    iretq
+12: movq %gs:56, %rax
     testq %rax, %rax
     jz 3f
     movl $0, (%rax)
-3:  popq %rax
+3:  popq %rdx
+    popq %rax
+    iretq
+
+/* Vector 0x22: TLB shootdown (sender: smp_tlb_shootdown in crates/kffi/src/smp.rs).
+ * Flushes [TLB_FROM, TLB_TO): invlpg per page up to 4096 pages, else one CR3 reload.
+ * Writes the generation into this CPU's ack cell (ucpu+16, installed by ap_entry;
+ * skipped while still zero during bring-up) and EOIs via ucpu+56.
+ * Ring-3 delivery mirrors kipi_stub: GS/CR3 are the user's, so switch to the kernel
+ * tables on the per-CPU entry stack, preserving the three registers the flush uses. */
+.global ktlb_stub
+ktlb_stub:
+    testb $3, 8(%rsp)                   /* interrupted ring 3? CS at rsp+8 */
+    jnz 1f
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    movq %cr3, %rdx
+    pushq %rdx                        /* saved current CR3 (may be a user CR3 in a transition window) */
+    xorl %edx, %edx                     /* path flag: 0 = ring 0, no CR3 switch needed */
+    movq %gs:24, %rax                   /* kernel CR3 */
+    testq %rax, %rax
+    jz 3f
+    cmpq %rdx, %rax
+    je 3f
+    movq %rax, %cr3                     /* flush + EOI need the kernel tables (LAPIC mapped there) */
+    movl $2, %edx                     /* path flag: 2 = restore saved CR3 on exit */
+    jmp 3f
+1:  swapgs
+    /* The CPU already switched to the rsp0 stack and pushed the iretq frame there:
+     * push/pop around it and iretq back to it — never switch stacks in this path. */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    movq %cr3, %rdx
+    pushq %rdx                        /* user CR3, restored below */
+    movq %gs:24, %rax
+    movq %rax, %cr3                     /* kernel tables: globals + LAPIC reachable */
+    movl $1, %edx                     /* path flag: 1 = ring 3 */
+3:  movq TLB_FROM(%rip), %rax
+    movq TLB_TO(%rip), %rcx
+    subq %rax, %rcx
+    shrq $12, %rcx                      /* pages in range */
+    cmpq $4096, %rcx
+    ja 4f                               /* wide range: full flush */
+    testq %rcx, %rcx
+    jz 5f
+2:  invlpg (%rax)
+    addq $4096, %rax
+    decq %rcx
+    jnz 2b
+    jmp 5f
+4:  movq %cr3, %rax
+    movq %rax, %cr3                     /* reload flushes all non-global entries */
+5:  movq %gs:16, %rax                   /* this CPU's ack cell */
+    testq %rax, %rax
+    jz 6f
+    movq TLB_GEN(%rip), %rcx
+    movq %rcx, (%rax)
+6:  movq %gs:56, %rax                   /* LAPIC EOI register */
+    testq %rax, %rax
+    jz 7f
+    movl $0, (%rax)
+7:  testl %edx, %edx
+    jnz 8f
+    popq %rdx                           /* saved CR3 (unchanged) */
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+8:  cmpl $2, %edx
+    jne 10f
+    popq %rdx                           /* CR3 saved in the ring-0 transition window */
+    movq %rdx, %cr3
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+10: popq %rdx                           /* user CR3 (ring-3 delivery) */
+    movq %rdx, %cr3
+    popq %rdx
+    popq %rcx
+    popq %rax                           /* rsp is back at the CPU-pushed frame on the rsp0 stack */
+    swapgs
     iretq
 
 /* Every other vector >= 0x20: spurious APIC interrupts (0xff, no EOI) and masked 8259 lines. */

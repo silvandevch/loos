@@ -107,6 +107,10 @@ pub struct ShellTaskbar {
     pub bri_drag: bool,
     /// Hover previews of a button's windows ([`crate::preview`]).
     pub pv: crate::preview::Preview,
+    /// `ui.taskbar.style` ([`crate::bar`]): 0 is this classic bar, anything else the chip bar.
+    pub style: i32,
+    /// Applets, dash, quick settings and widgets. `None` until the config is read.
+    pub ui: Option<alloc::boxed::Box<crate::bar::Ui>>,
 }
 
 pub const MAX_PINS: usize = 10;
@@ -236,13 +240,13 @@ pub fn menu_items(b: &Btn) -> alloc::vec::Vec<(u8, &'static [u8])> {
     v
 }
 
-fn open_button_menu(t: &mut ShellTaskbar, c: &Compositor, i: i32) {
+pub(crate) fn open_button_menu(t: &mut ShellTaskbar, c: &Compositor, i: i32) {
     let Some(b) = buttons(t, c).get(i as usize).copied() else { return };
     let items: alloc::vec::Vec<(u16, &[u8], u8)> = menu_items(&b).iter().map(|&(code, l)| (code as u16, l, 0)).collect();
     let br = button_rect(t, c, i);
     let screen = Rect::new(0, 0, c.lw(), c.lh());
     let x = br.x + br.w / 2 - crate::menu::W / 2;
-    if t.top {
+    if br.y < c.lh() / 2 {
         crate::menu::open(&mut t.menu, crate::menu::KIND_TASKBAR, i, x, br.y + br.h + 8, &items, screen);
     } else {
         crate::menu::open_above(&mut t.menu, crate::menu::KIND_TASKBAR, i, x, br.y - 8, &items, screen);
@@ -251,7 +255,7 @@ fn open_button_menu(t: &mut ShellTaskbar, c: &Compositor, i: i32) {
 
 /// A menu result: taskbar picks are handled here, others are left in `picked` for the host. Hover, keys and closing
 /// repaint only the menu's area; whatever a pick changes repaints itself.
-fn menu_result(t: &mut ShellTaskbar, c: &mut Compositor, hit: crate::menu::Hit) -> bool {
+pub(crate) fn menu_result(t: &mut ShellTaskbar, c: &mut Compositor, hit: crate::menu::Hit) -> bool {
     use crate::menu::Hit;
     if hit == Hit::None {
         return false;
@@ -265,6 +269,7 @@ fn menu_result(t: &mut ShellTaskbar, c: &mut Compositor, hit: crate::menu::Hit) 
                 menu_pick(t, c, b, code as u8);
             }
         }
+        Hit::Picked(crate::menu::KIND_APPLET, i, code) => crate::bar::menu_pick(t, c, i, code),
         Hit::Picked(k, target, code) => t.picked = (k, target, code),
     }
     true
@@ -327,6 +332,8 @@ impl ShellTaskbar {
         brightness: 100,
         bri_drag: false,
         pv: crate::preview::Preview::EMPTY,
+        style: 0,
+        ui: None,
     };
 }
 
@@ -351,24 +358,81 @@ pub fn configure(t: &mut ShellTaskbar, centered: bool, labels: bool, top: bool, 
     t.labels = labels;
     t.top = top;
     t.size = if !(0..=2).contains(&size) { 1 } else { size };
-    set_taskbar_h(40 + 8 * t.size);
+    let (over, under) = if t.style != 0 { crate::bar::reserves(t) } else if top { (40 + 8 * t.size, 0) } else { (0, 40 + 8 * t.size) };
+    set_taskbar_h(over + under);
     let Some(c) = comp(t) else { return };
-    let dev_h = taskbar_h() * c.scale_pct as i32 / 100;
-    c.bottom_reserve = if top { 0 } else { taskbar_h() };
-    c.top_reserve = if top { taskbar_h() } else { 0 };
-    c.set_work_area(Rect::new(0, if top { dev_h } else { 0 }, c.screen_w, c.screen_h - dev_h));
+    let dev = |v: i32| v * c.scale_pct as i32 / 100;
+    let area = Rect::new(0, dev(over), c.screen_w, c.screen_h - dev(over) - dev(under));
+    c.bottom_reserve = under;
+    c.top_reserve = over;
+    c.set_work_area(area);
     c.damage_all();
 }
 
+/// The screen without the bar (and dock), logical px.
+pub fn free(c: &Compositor) -> Rect {
+    Rect::new(0, c.top_reserve, c.lw(), c.lh() - c.top_reserve - c.bottom_reserve)
+}
+
+/// The launcher (Start, or the dash's search).
+pub(crate) fn start<'a>(t: &ShellTaskbar) -> Option<&'a mut ShellLauncher> {
+    // SAFETY: the launcher is another field of the desktop; it is only touched from these event handlers.
+    unsafe { t.launcher.as_mut() }
+}
+pub(crate) fn start_ref(t: &ShellTaskbar) -> Option<&ShellLauncher> {
+    // SAFETY: as above.
+    unsafe { t.launcher.as_ref() }
+}
+pub(crate) fn start_open(t: &ShellTaskbar) -> bool {
+    start_ref(t).is_some_and(|l| l.open)
+}
+/// The dash is open: it hides every window.
+pub(crate) fn dash_covers(c: &Compositor) -> bool {
+    chips(c).is_some_and(start_open)
+}
+fn chips(c: &Compositor) -> Option<&ShellTaskbar> {
+    // SAFETY: `init` stored the taskbar that lives beside the compositor.
+    unsafe { (c.taskbar as *const ShellTaskbar).as_ref() }.filter(|t| t.style != 0)
+}
+
+/// The bar (the dock when the chip bar is split in two).
 pub fn rect(c: &Compositor) -> Rect {
+    if let Some(t) = chips(c) {
+        return crate::bar::layout(t, c).bars[0];
+    }
     let top = if c.taskbar.is_null() { false } else { unsafe { (*(c.taskbar as *const ShellTaskbar)).top } };
     Rect::new(0, if top { 0 } else { c.lh() - taskbar_h() }, c.lw(), taskbar_h())
 }
 
 fn dirty(t: &mut ShellTaskbar) {
     if let Some(c) = comp(t) {
-        let r = rect(c);
-        c.damage_logical(r);
+        damage(t, c);
+    }
+}
+fn dirty_values(t: &mut ShellTaskbar) {
+    if let Some(c) = comp(t) {
+        damage_values(t, c);
+    }
+}
+/// Repaints the bar, and what else shows its values: the open panel, the widgets and the dash.
+pub fn damage(t: &ShellTaskbar, c: &mut Compositor) {
+    if t.style == 0 {
+        c.damage_logical(rect(c));
+    } else {
+        crate::bar::damage(t, c);
+    }
+}
+pub fn damage_values(t: &ShellTaskbar, c: &mut Compositor) {
+    damage(t, c);
+    c.damage_logical(flyout_rect(t, c));
+    if let Some(u) = t.ui.as_deref() {
+        for w in &u.widgets {
+            let r = crate::applets::widget_rect(c, w);
+            c.damage_logical(r);
+        }
+    }
+    if t.style != 0 && start_open(t) {
+        c.damage_all();
     }
 }
 
@@ -376,7 +440,7 @@ pub fn set_time(t: &mut ShellTaskbar, h: i32, m: i32) {
     if t.hour != h || t.minute != m {
         t.hour = h;
         t.minute = m;
-        dirty(t);
+        dirty_values(t);
     }
 }
 pub fn set_date(t: &mut ShellTaskbar, d: i32, m: i32, y: i32) {
@@ -384,13 +448,13 @@ pub fn set_date(t: &mut ShellTaskbar, d: i32, m: i32, y: i32) {
         t.day = d;
         t.month = m;
         t.year = y;
-        dirty(t);
+        dirty_values(t);
     }
 }
 pub fn set_net(t: &mut ShellTaskbar, sockets: i32) {
     if t.net_sockets != sockets {
         t.net_sockets = sockets;
-        dirty(t);
+        dirty_values(t);
     }
 }
 pub fn net_state(t: &ShellTaskbar) -> i32 {
@@ -449,6 +513,9 @@ fn group_x(t: &ShellTaskbar, c: &Compositor) -> i32 {
     if x < 8 { 8 } else { x }
 }
 pub fn button_rect(t: &ShellTaskbar, c: &Compositor, index: i32) -> Rect {
+    if t.style != 0 {
+        return crate::bar::button_rect(t, c, index);
+    }
     let n = button_count(t, c);
     let w = button_w(t, c, n);
     let bar = rect(c);
@@ -456,6 +523,9 @@ pub fn button_rect(t: &ShellTaskbar, c: &Compositor, index: i32) -> Rect {
 }
 
 fn start_rect(c: &Compositor) -> Rect {
+    if let Some(t) = chips(c) {
+        return crate::bar::slot(t, c, crate::applets::Ap::Dash);
+    }
     let b = rect(c);
     let x = if c.taskbar.is_null() { 8 } else { group_x(unsafe { &*(c.taskbar as *const ShellTaskbar) }, c) };
     Rect::new(x, b.y + 4, START_W, taskbar_h() - 8)
@@ -484,8 +554,11 @@ fn tray(c: &Compositor) -> Tray {
 fn net_toggle_rect(c: &Compositor) -> Rect {
     tray(c).net
 }
-/// The notification bell, between the network switch and the clock ([`crate::notify`] draws and handles it).
+/// The notification bell; empty when the chip bar has none ([`crate::notify`] handles it, and draws the classic one).
 pub fn bell_rect(c: &Compositor) -> Rect {
+    if let Some(t) = chips(c) {
+        return crate::bar::slot(t, c, crate::applets::Ap::Bell);
+    }
     tray(c).bell
 }
 fn clock_rect(c: &Compositor) -> Rect {
@@ -554,7 +627,12 @@ pub fn flyout_rect(t: &ShellTaskbar, c: &Compositor) -> Rect {
     if t.flyout == 0 {
         return Rect::new(0, 0, 0, 0);
     }
-    let (w, h) = if t.flyout == 1 { (QS_W, qs_h(t)) } else { (CAL_W, CAL_H) };
+    let (w, h) = if t.flyout != 1 { (CAL_W, CAL_H) } else if t.style != 0 { crate::quick::size(t, c) } else { (QS_W, qs_h(t)) };
+    if t.style != 0 {
+        let f = free(c);
+        let y = if crate::bar::panels_at_top(t) { f.y + 10 } else { f.y + f.h - 10 - h };
+        return Rect::new(f.x + f.w - w - 10, y.max(4), w, h);
+    }
     Rect::new(c.lw() - w - 12, if t.top { taskbar_h() + 12 } else { c.lh() - taskbar_h() - 12 - h }, w, h)
 }
 
@@ -721,7 +799,7 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     }
     let sm = reg(12);
     let hd = semi(14);
-    if t.flyout == 1 {
+    if t.flyout == 1 && t.style == 0 {
         for i in 0..6 {
             let mut q = qs_tile(i);
             q.x += r.x;
@@ -849,6 +927,12 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
 pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i32, down: bool) -> bool {
     let x = c.logical(x);
     let y = c.logical(y);
+    if t.style != 0 {
+        return crate::bar::mouse(t, c, x, y, button, down);
+    }
+    if crate::bar::slide(t, c, x, button, down) {
+        return true; // a slider on a desktop widget
+    }
     if t.vol_drag || t.bri_drag {
         // a slider follows the pointer until the button goes up
         if button == 1 && !down {
@@ -985,6 +1069,9 @@ pub fn key(t: &mut ShellTaskbar, c: &mut Compositor, key: u32, down: bool, mods:
         return true;
     }
     if !t.launcher.is_null() && unsafe { (*t.launcher).open } && key != KEY_SUPER {
+        if t.style != 0 {
+            return crate::dash::key(t, c, key, mods);
+        }
         let r = launcher::key(unsafe { &mut *t.launcher }, key, mods);
         c.damage_all();
         return r;
@@ -1051,7 +1138,15 @@ fn draw_logo(fb: *mut Fb, clip: Rect, cx: i32, cy: i32, a: u32, hot: bool) {
     }
 }
 
+/// One of the button's windows has the focus.
+pub(crate) fn is_focused(c: &Compositor, b: &Btn) -> bool {
+    b.count > 0 && c.get(c.focus).is_some_and(|f| group_key(f) == b.owner && (f.flags & WF_MINIMIZED) == 0)
+}
+
 pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
+    if t.style != 0 {
+        return crate::bar::draw(t, c, fb, clip);
+    }
     let th = &c.theme;
     let bar = rect(c);
     if !bar.overlaps(clip) {
@@ -1071,7 +1166,7 @@ pub fn draw(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
         let i = i as i32;
         let w = c.get(b.win).copied();
         let r = button_rect(t, c, i);
-        let focused = b.count > 0 && c.get(c.focus).is_some_and(|f| group_key(f) == b.owner && (f.flags & WF_MINIMIZED) == 0);
+        let focused = is_focused(c, b);
         let hov = t.hover_btn == 1 + i || (t.menu.open && t.menu.kind == crate::menu::KIND_TASKBAR && t.menu.target == i);
         if focused || hov {
             unsafe { ffi::fb_fill_round(fb, clip, r, 6, (th.text & 0x00FF_FFFF) | (if focused { 0x2000_0000 } else { 0x1400_0000 })) };
@@ -1235,10 +1330,17 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     let mut view = unsafe { *fb };
     view.scale = c.scale_pct as i32;
     let lc = c.clip_logical(clip);
+    if t.style != 0 {
+        crate::dash::draw(t, c, &mut view, lc);
+    }
     draw(t, c, &mut view, lc);
     crate::preview::draw(t, c, &mut view, lc);
-    draw_flyout(t, c, &mut view, lc);
-    if !t.launcher.is_null() {
+    if t.style != 0 && t.flyout == 1 {
+        crate::quick::draw(t, c, &mut view, lc);
+    } else {
+        draw_flyout(t, c, &mut view, lc);
+    }
+    if !t.launcher.is_null() && t.style == 0 {
         launcher::draw(unsafe { &*t.launcher }, c, &mut view, lc);
     }
     crate::menu::draw(&t.menu, c, &mut view, lc);
@@ -1354,7 +1456,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskbar>(), 2688); // Rust-only: no C code allocates it
+        assert_eq!(size_of::<ShellTaskbar>(), 2696); // Rust-only: no C code allocates it
         assert_eq!(offset_of!(ShellTaskbar, launcher), 8);
         assert_eq!(offset_of!(ShellTaskbar, hover_btn), 16);
         assert_eq!(offset_of!(ShellTaskbar, net_hard_off), 24);
@@ -1408,6 +1510,12 @@ mod tests {
         use crate::desktop::tests::desk;
         use crate::desktop::Desktop;
 
+        /// The classic bar, chosen the way the Theming page does.
+        fn classic(d: &mut Desktop) {
+            d.taskbar.ui.as_deref_mut().unwrap().push(crate::bar::Cmd::Set("ui.taskbar.style", "classic".into()));
+            d.tick(1, 9, 41);
+            assert_eq!(d.taskbar.style, 0);
+        }
         fn press(d: &mut Desktop, r: Rect, bit: u32) {
             let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
             d.pointer(x - d.mx, y - d.my, 0);
@@ -1499,6 +1607,7 @@ mod tests {
             use crate::backend::{AudioState, PowerState};
             use crate::compositor::{KEY_UP, MOD_CTRL, MOD_SUPER};
             let (mut d, _b) = desk(1280, 720);
+            classic(&mut d);
             d.tick(10_000, 9, 41);
             assert!(!d.taskbar.audio && !d.taskbar.battery, "the demo machine has neither");
             assert!(tray(&d.comp).battery.is_none(), "no battery icon without a battery");
@@ -1547,6 +1656,7 @@ mod tests {
         fn show_desktop_hides_and_brings_back_the_windows() {
             let _g = crate::test_lock();
             let (mut d, _b) = desk(1280, 720);
+            classic(&mut d);
             let shown = |d: &Desktop| (1..200).filter(|&id| d.comp.get(id).is_some_and(|w| d.comp.is_shown(w) && w.flags & crate::compositor::WF_NOTASKBAR == 0)).count();
             let before = shown(&d);
             assert!(before > 0);

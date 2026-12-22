@@ -14,6 +14,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 
 
+# which face the shell's text uses (`ui.mono`)
+MONO_SWITCH = """\
+/// `ui.mono`: 0 no monospaced text, 1 the bar, clocks and headings, 2 everything.
+static MONO: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn mono_mode() -> u8 {
+    MONO.load(core::sync::atomic::Ordering::Relaxed)
+}
+pub fn set_mono_mode(v: i32) {
+    MONO.store(v.clamp(0, 2) as u8, core::sync::atomic::Ordering::Relaxed);
+}
+"""
+
+
 def numbers(block):
     block = re.sub(r"/\*.*?\*/", "", block, flags=re.S)
     return [int(v) for v in re.findall(r"-?\d+", block)]
@@ -42,6 +55,7 @@ def convert(src, dst):
         "use crate::font::{Font, LoosFont, LoosGlyph};",
         "",
     ]
+    out += MONO_SWITCH.split("\n")
     fonts = []
     for face in ("regular", "semibold"):
         for kind, ty in (("pts", "i16"), ("on", "u8"), ("ends", "u16")):
@@ -74,6 +88,9 @@ def convert(src, dst):
             "",
             f"/// `loos_font_{face}` as a safe view over the static tables.",
             f"pub fn {face}() -> Font<'static> {{",
+            "    if mono_mode() == 2 {",
+            "        return crate::font_mono::mono();",
+            "    }",
             f"    Font::new({upm}, {ascent}, {descent}, &{up}_GLYPHS, &{up}_PTS, &{up}_ON, &{up}_ENDS)",
             "}",
             "",

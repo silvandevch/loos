@@ -12,7 +12,6 @@ for s in entry.S trap.S usermode.S cpu.c user.c bugcheck.c bootmenu.c kclib.c se
 done
 $cc $flags -DLOOS_LIBC_PURE=1 -fno-builtin -I"$root/src/libc/src" -c "$root/src/libc/src/string.c" -o "$out/k_libc_string.o"; objs+=("$out/k_libc_string.o")
 for f in fs/btrfs/btrfs fs/btrfs/mkfs fs/diskfmt/gpt fs/diskfmt/fat32; do $cc $flags -c "$root/src/$f.c" -o "$out/k_$(basename $f).o"; objs+=("$out/k_$(basename $f).o"); done
-for f in crypto kdf; do $cc $flags -c "$root/src/security/$f.c" -o "$out/k_sec_$f.o"; objs+=("$out/k_sec_$f.o"); done
 $cc $flags -c "$root/crates/khal/src/ap_tramp.S" -o "$out/k_aptramp.o"; objs+=("$out/k_aptramp.o")
 # Rust executive (no_std staticlib, crates/kffi)
 rtarget=${CARGO_TARGET_DIR:-${LOOS_RUST_TARGET:-/tmp/opencode/loos-target}}

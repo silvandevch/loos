@@ -366,6 +366,23 @@ fn kbd_activate(u: &mut UiCtx, id: u32) -> bool {
     take_key(u, KEY_ENTER, 0) || take_key(u, KEY_SPACE, 0)
 }
 
+/// What [`hit`] saw of a control the caller draws itself.
+pub struct Hit {
+    pub id: u32,
+    pub clicked: bool,
+    pub hot: bool,
+    pub focused: bool,
+}
+
+/// The behaviour of a custom-drawn control: mouse, keyboard focus and Enter/Space, and its accessibility entry.
+pub fn hit(u: &mut UiCtx, name: &[u8], r: Rect, role: i32, checked: bool) -> Hit {
+    let id = id(name) ^ (r.x * 31 + r.y * 17) as u32;
+    let mut clicked = click_logic(u, id, r);
+    a11y_reg(u, id, role, name, b"", r, checked, true);
+    clicked |= kbd_activate(u, id);
+    Hit { id, clicked, hot: u.hot == id || u.next_hot == id, focused: u.focus == id }
+}
+
 fn focus_ring(u: &UiCtx, r: Rect) {
     let th = t(u);
     unsafe {
@@ -619,11 +636,9 @@ fn textfield_padded(u: &mut UiCtx, r: Rect, buf: &mut [u8], caret: &mut i32, pla
     }
     let f = u.fb;
     unsafe {
-        ffi::fb_fill_round(f, u.clip, r, 6, th.surface_hi);
-        ffi::fb_frame(f, u.clip, r, if focused { th.accent } else { th.border });
-        if focused && u.high_contrast {
-            ffi::fb_frame(f, u.clip, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), th.accent);
-        }
+        ffi::fb_fill_round(f, u.clip, r, 8, th.surface_hi);
+        let edge = if focused && u.high_contrast { 2 } else { 1 };
+        ffi::fb_stroke_round(f, u.clip, r, 8, edge, if focused { th.accent } else { th.border });
     }
     let saved = clip_push(u, Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4));
     let ty = r.y + (r.h - 16) / 2;

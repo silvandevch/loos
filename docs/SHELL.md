@@ -27,7 +27,8 @@ The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone;
 | Desktop menu extras | `deskicons.rs` | New folder and New text document (free name, then rename at once), Sort by name; Ctrl+A selects every icon |
 | Clipboard pins, preview middle-click | `clipboard.rs`, `popups.rs`, `preview.rs` | a pin (or P) keeps a clipboard entry through "Clear all" and out of the 25-entry limit; middle-click on a taskbar preview card closes its window |
 | Context menus | `menu.rs` | one shell menu at a time: desktop, title bar (and Alt+Space), taskbar buttons, Files entries; keyboard and mouse |
-| Taskbar + launcher | `taskbar.rs`, `launcher.rs`, `inventory.rs` | window buttons (pins from `taskbar.pins`, one button per app, right-click menu), network LED + hard "no network" switch, clock, Alt+Tab (`switcher.rs`: most recent first, thumbnails), Super / Ctrl+Space, fuzzy local search, sums (`12*7`), power menu (Restart, Shut down via ACPI) |
+| Chip bar, dash, applets | `bar.rs`, `dash.rs`, `quick.rs`, `applets.rs`, drawn with `gfx.rs` (icons, rings, sliders), `frost.rs` (blurred wallpaper), `wallart.rs` ("Lines") | the default desktop; see UI-CUSTOMIZATION.md. Clicks push a `bar::Cmd`, which `Desktop::run_commands` carries out. `Ui` holds all its state, boxed in the taskbar |
+| Classic taskbar + launcher | `taskbar.rs`, `launcher.rs`, `inventory.rs` | window buttons (pins from `taskbar.pins`, one button per app, right-click menu), network LED + hard "no network" switch, clock, Alt+Tab (`switcher.rs`: most recent first, thumbnails), Super / Ctrl+Space, fuzzy local search, sums (`12*7`), power menu (Restart, Shut down via ACPI) |
 | Toolkit | `ui.rs`, `apphost.rs` | immediate-mode widgets, focus ring, accessibility registry, `AppWindow` hosts a frame function in a compositor window |
 | Theme + Looks | `theme.rs`, `look.rs`, `looks_ui.rs`, `settings.rs` | base palettes, HSL accent, token overrides, 8 whole-desktop **Looks**, behaviour keys, night light (see [UI-CUSTOMIZATION.md](UI-CUSTOMIZATION.md)) |
 | Backend contract | `backend.rs`, `backend_mem.rs` | the only way shell code reaches the OS (NetMonitor/Firewall, Perms, Fs, Ps, local config). `MemBackend` is the in-process reference |
@@ -80,12 +81,15 @@ Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920
 
 ## Installer and login
 
-`installer.rs` is a six-step wizard (welcome, disk, account, privacy, review, progress) with strict validation (RFC 1123 host
+`installer.rs` is the setup wizard (welcome, appearance, disk, account, privacy, review, progress) with strict validation (RFC 1123 host
 names, `[a-z][a-z0-9_-]*` user names, password policy) and private defaults (network blocked, updates off). It talks to a
 `shell_inst_backend`; the kernel's backend (`src/kernel/boot/install.c`) installs a BIOS (MBR) or UEFI (GPT + FAT32 ESP) layout to any
 ATA/AHCI/NVMe disk, formats the data partition as btrfs, stores the account as a salted PBKDF2 hash
 (iterations calibrated to ~0.3 s on the machine) in the config area, and verifies everything by reading it back.
-`session.rs`'s login screen (same gradient backdrop as the installer via `ui_backdrop`) then guards the installed system. See [BOOT.md](BOOT.md).
+The mode and accent picked under *appearance* are written as `ui.base` / `ui.accent_hex` in the machine configuration.
+`session.rs`'s login screen then guards the installed system in that look; both pages are drawn with `stage.rs` (lines
+wallpaper, frosted tiles, pill buttons). `cargo run -p loos-shell --example snap -- <dir> --setup` renders every page.
+Every step works from the keyboard; on the review page nothing is focused, so Enter alone never erases a disk. See [BOOT.md](BOOT.md).
 
 Start search answers: sums, unit conversions ("5 km to mi", "100 c to f", "2 gib in mb", "90 min to h"; length,
 weight, data, time, volume, temperature), bases ("0x1f", "255 in hex", "5 to bin") and "15% of 80"; Enter with no result

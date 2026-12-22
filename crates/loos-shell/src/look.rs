@@ -26,18 +26,19 @@ pub struct Look {
     pub bar_centered: bool,
 }
 
-pub const LOOKS: [Look; 8] = [
+pub const LOOKS: [Look; 9] = [
     Look {
         id: "loos",
         name: "LoOS",
-        blurb: "Dark, soft corners, centered taskbar.",
+        blurb: "Chip bar, dash and tiles in soft pastels.",
         keys: &[
-            ("ui.base", "dark"), ("ui.accent_hex", "#3B82F6"), ("ui.tint", "20"), ("ui.radius", "-1"), ("ui.title_h", "0"),
+            ("ui.base", "mocha"), ("ui.accent_hex", "#B4BEFE"), ("ui.tint", "0"), ("ui.radius", "14"), ("ui.title_h", "0"),
             ("ui.border", "0"), ("ui.shadow", "100"), ("ui.glow", "100"), ("ui.opacity", "92"), ("ui.icons", "0"),
-            ("ui.wallpaper", "0"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
+            ("ui.wallpaper", "5"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "1"), ("wm.tiling", "0"), ("wm.gap", "6"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "full"), ("ui.mono", "1"), ("ui.blur", "1"),
         ],
-        preview: [0xFF0E1522, 0xFF1B2433, 0xFF3B82F6],
+        preview: [0xFF1E1E2E, 0xFF313244, 0xFFB4BEFE],
         bar_top: false,
         bar_centered: true,
     },
@@ -50,6 +51,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "1"), ("ui.shadow", "60"), ("ui.glow", "0"), ("ui.opacity", "100"), ("ui.icons", "2"),
             ("ui.wallpaper", "1"), ("ui.taskbar.center", "0"), ("ui.taskbar.labels", "1"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "1"), ("wm.tiling", "0"), ("wm.gap", "6"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
         ],
         preview: [0xFF1B2A2A, 0xFF26323A, 0xFF10B981],
         bar_top: false,
@@ -64,6 +66,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "0"), ("ui.shadow", "130"), ("ui.glow", "120"), ("ui.opacity", "86"), ("ui.icons", "1"),
             ("ui.wallpaper", "2"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "2"), ("wm.tiling", "0"), ("wm.gap", "10"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "floating"), ("ui.mono", "0"), ("ui.blur", "1"),
         ],
         preview: [0xFF2E3440, 0xFF3B4252, 0xFF88C0D0],
         bar_top: false,
@@ -78,6 +81,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "2"), ("ui.shadow", "0"), ("ui.glow", "0"), ("ui.opacity", "100"), ("ui.icons", "2"),
             ("ui.wallpaper", "3"), ("ui.taskbar.center", "0"), ("ui.taskbar.labels", "1"), ("ui.taskbar.top", "1"),
             ("ui.taskbar.size", "0"), ("wm.tiling", "1"), ("wm.gap", "8"), ("wm.focus", "1"), ("ui.reduce_motion", "1"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
         ],
         preview: [0xFF282828, 0xFF3C3836, 0xFFFABD2F],
         bar_top: true,
@@ -92,6 +96,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "1"), ("ui.shadow", "70"), ("ui.glow", "0"), ("ui.opacity", "96"), ("ui.icons", "0"),
             ("ui.wallpaper", "1"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "1"), ("wm.tiling", "0"), ("wm.gap", "6"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
         ],
         preview: [0xFFE8E2D4, 0xFFF7F3EA, 0xFF2563EB],
         bar_top: false,
@@ -106,6 +111,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "1"), ("ui.shadow", "100"), ("ui.glow", "60"), ("ui.opacity", "90"), ("ui.icons", "1"),
             ("ui.wallpaper", "0"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "1"), ("wm.tiling", "0"), ("wm.gap", "6"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
         ],
         preview: [0xFF000000, 0xFF0B0B10, 0xFFA78BFA],
         bar_top: false,
@@ -120,6 +126,7 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "1"), ("ui.shadow", "0"), ("ui.glow", "0"), ("ui.opacity", "100"), ("ui.icons", "2"),
             ("ui.wallpaper", "3"), ("ui.taskbar.center", "0"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "0"), ("wm.tiling", "0"), ("wm.gap", "0"), ("wm.focus", "0"), ("ui.reduce_motion", "1"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
         ],
         preview: [0xFF121824, 0xFF1B2330, 0xFF3B82F6],
         bar_top: false,
@@ -134,11 +141,27 @@ pub const LOOKS: [Look; 8] = [
             ("ui.border", "3"), ("ui.shadow", "0"), ("ui.glow", "0"), ("ui.opacity", "100"), ("ui.icons", "2"),
             ("ui.wallpaper", "3"), ("ui.taskbar.center", "0"), ("ui.taskbar.labels", "1"), ("ui.taskbar.top", "0"),
             ("ui.taskbar.size", "2"), ("wm.tiling", "0"), ("wm.gap", "8"), ("wm.focus", "0"), ("ui.reduce_motion", "1"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
             ("ui.scale", "150"),
         ],
         preview: [0xFF000000, 0xFF000000, 0xFFFFD400],
         bar_top: false,
         bar_centered: false,
+    },
+    Look {
+        id: "glow",
+        name: "LoOS Glow",
+        blurb: "The earlier default: blue glow, centered taskbar.",
+        keys: &[
+            ("ui.base", "dark"), ("ui.accent_hex", "#3B82F6"), ("ui.tint", "20"), ("ui.radius", "-1"), ("ui.title_h", "0"),
+            ("ui.border", "0"), ("ui.shadow", "100"), ("ui.glow", "100"), ("ui.opacity", "92"), ("ui.icons", "0"),
+            ("ui.wallpaper", "0"), ("ui.taskbar.center", "1"), ("ui.taskbar.labels", "0"), ("ui.taskbar.top", "0"),
+            ("ui.taskbar.size", "1"), ("wm.tiling", "0"), ("wm.gap", "6"), ("wm.focus", "0"), ("ui.reduce_motion", "0"),
+            ("ui.taskbar.style", "classic"), ("ui.mono", "0"), ("ui.blur", "0"),
+        ],
+        preview: [0xFF0E1522, 0xFF1B2433, 0xFF3B82F6],
+        bar_top: false,
+        bar_centered: true,
     },
 ];
 
@@ -190,6 +213,12 @@ pub fn apply_behavior(be: &ShellBackend, wm: &mut ShellWm, c: &mut Compositor, t
     if want || wm.tiling {
         wm::set_tiling(wm, want); // also re-tiles with the new gap / master width
     }
+    let mono = crate::config::int(be, "ui.mono");
+    if mono != crate::font_data::mono_mode() as i32 {
+        crate::font_data::set_mono_mode(mono);
+        crate::ffi::font_cache_flush();
+    }
+    crate::bar::load(tb, be);
     crate::taskbar::configure(
         tb,
         crate::config::boolean(be, "ui.taskbar.center"),

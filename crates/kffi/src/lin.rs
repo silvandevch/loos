@@ -350,7 +350,7 @@ pub(crate) fn free_pml4(pml4: u64) {
     }
 }
 
-fn read_cr3() -> u64 {
+pub(crate) fn read_cr3() -> u64 {
     let v: u64;
     // SAFETY: reading CR3 is side-effect free.
     unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack)) };

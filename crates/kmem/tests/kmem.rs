@@ -3,18 +3,18 @@ use loos_kmem::*;
 
 #[test]
 fn buddy_alloc_free_coalesce() {
-    let mut b = BuddyAllocator::new(0x100, 1024);
-    b.add_free(0x100, 1024).unwrap();
-    assert_eq!(b.free_frames(), 1024);
+    let mut b = BuddyAllocator::new(0x100, 65536);
+    b.add_free(0x100, 65536).unwrap();
+    assert_eq!(b.free_frames(), 65536);
     let a = b.alloc(0).unwrap();
     let c = b.alloc(3).unwrap();
     assert_eq!(a, 0x100);
     assert_eq!(c % 8, 0x100 % 8 + (8 - 0x100 % 8) % 8 * 0, "order-3 block is 8-frame aligned relative to base");
     assert_eq!((c - 0x100) % 8, 0);
-    assert_eq!(b.free_frames(), 1024 - 1 - 8);
+    assert_eq!(b.free_frames(), 65536 - 1 - 8);
     b.free(a).unwrap();
     b.free(c).unwrap();
-    assert_eq!(b.free_frames(), 1024);
+    assert_eq!(b.free_frames(), 65536);
     assert_eq!(b.alloc(MAX_ORDER), Ok(0x100), "everything coalesced back to a max-order block");
 }
 
@@ -69,9 +69,25 @@ fn buddy_rejects_free_overlaps_and_wrapping_ranges() {
 }
 
 #[test]
+fn buddy_add_free_is_atomic_and_overflow_checked() {
+    let mut b = BuddyAllocator::new(0, 64);
+    b.add_free(0, 8).unwrap();
+    b.add_free(24, 8).unwrap();
+    assert_eq!(b.free_frames(), 16);
+    // 18..24 is new but 24..32 is already free: the greedy decomposition
+    // inserts 18..24 in small blocks first, then hits the overlap. The
+    // whole call must fail without inserting anything.
+    assert_eq!(b.add_free(18, 14), Err(Error::DoubleFree));
+    assert_eq!(b.free_frames(), 16, "failed add_free leaves the pool unchanged");
+    assert!(b.alloc(3).is_ok());
+    // start+count wrapping past u64::MAX must be BadAddress, not a panic.
+    assert_eq!(b.add_free(u64::MAX - 3, 16), Err(Error::BadAddress));
+}
+
+#[test]
 fn buddy_stress_randomised() {
-    let mut b = BuddyAllocator::new(0, 4096);
-    b.add_free(0, 4096).unwrap();
+    let mut b = BuddyAllocator::new(0, 65536);
+    b.add_free(0, 65536).unwrap();
     let mut live: Vec<(u64, usize)> = vec![];
     let mut x = 0x2545_f491_4f6c_dd1du64;
     for _ in 0..20_000 {
@@ -94,7 +110,7 @@ fn buddy_stress_randomised() {
     for (f, _) in live {
         b.free(f).unwrap();
     }
-    assert_eq!(b.free_frames(), 4096);
+    assert_eq!(b.free_frames(), 65536);
     assert_eq!(b.alloc(MAX_ORDER).map(|_| ()), Ok(()));
 }
 
@@ -293,6 +309,13 @@ mod ws {
         assert_eq!(w.size(), 2);
         assert_eq!(t.len(), 2);
         assert!(WorkingSet::new(5, 4).is_err());
+        // A resident page at the very top of the address space must not
+        // overflow the clock hand (hand was p + 1).
+        let mut top = WorkingSet::new(0, 2).unwrap();
+        top.fault_in(u64::MAX);
+        top.fault_in(0);
+        top.fault_in(4096);
+        assert_eq!(top.size(), 2);
         let dropped = w.set_limits(0, 1).unwrap();
         assert_eq!(dropped.len(), 1);
         assert!(w.remove(w_first(&w)) || true);

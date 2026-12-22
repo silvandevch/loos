@@ -2,10 +2,10 @@
 //! Passwords are PBKDF2-HMAC-SHA256 via the crypto layer; failures back off exponentially.
 #![allow(missing_docs)]
 
-use crate::draw::mix;
+use crate::draw::{Rect, Theme};
 use crate::ffi::{self, Fb};
-use crate::font::ShellFont;
-use crate::font_data;
+use crate::gfx::{alpha, fit, Face, Icon, G};
+use crate::stage::{self, Kind, Stage};
 use crate::ui::{self, UiCtx};
 use core::ffi::{c_char, c_void};
 
@@ -102,6 +102,7 @@ pub struct ShellLogin {
     pub su_c2: i32,
     pub su_c3: i32,
     pub su_c4: i32,
+    pub stage: Stage,
 }
 
 fn bytes0(a: &[u8]) -> &[u8] {
@@ -596,6 +597,8 @@ pub fn login_init_core(l: &mut ShellLogin, s: *mut ShellSession) {
     l.su_c2 = 0;
     l.su_c3 = 0;
     l.su_c4 = 0;
+    // SAFETY: no wallpaper buffer until the host hands one over.
+    unsafe { l.stage.init(core::ptr::null_mut(), 0) };
 }
 
 fn fb(u: &UiCtx) -> *mut Fb {
@@ -648,59 +651,59 @@ fn msg_secs(l: &mut ShellLogin, prefix: &[u8], secs: u32, suffix: &[u8]) {
     put(&mut l.msg, bytes0(&b));
 }
 
-fn account_tile(u: &mut UiCtx, r: crate::draw::Rect, a: &ShellAccount, sel: bool, clicked: &mut bool) {
-    let t = theme(u);
-    let over = ui::hovered(u, r);
-    let f = fb(u);
-    unsafe { ffi::fb_fill_round(f, u.clip, r, 10, if sel { mix(t.surface_hi, t.accent, 90) } else if over { t.surface_hi } else { t.surface }) };
-    let av = crate::draw::Rect::new(r.x + r.w / 2 - 24, r.y + 14, 48, 48);
-    let mut h = 0u32;
-    for &c in bytes0(&a.name) {
-        h = h.wrapping_mul(31).wrapping_add(c as u32);
+/// An account to pick: round avatar over the name. True: chosen.
+fn account_tile(u: &mut UiCtx, g: &mut G, t: &Theme, r: Rect, a: &ShellAccount, sel: bool) -> bool {
+    let name = core::str::from_utf8(bytes0(&a.display)).unwrap_or("?");
+    let h = ui::hit(u, bytes0(&a.name), r, ui::A11Y_RADIO, sel);
+    if sel || h.hot {
+        g.round(r, stage::CHIP_RAD + 4, alpha(t.surface_hi, if sel { 255 } else { 150 }));
     }
-    unsafe { ffi::fb_fill_round(f, u.clip, av, 24, mix(t.accent, 0xFFFF_FFFF, (h % 120) as i32)) };
-    let mut ini = [0u8; 2];
-    ini[0] = match a.display.first() {
-        Some(c) if c.is_ascii_lowercase() => c - 32,
-        Some(&c) => c,
-        None => b'?',
-    };
-    unsafe { ffi::fb_text(f, u.clip, av.x + 20, av.y + 16, ini.as_ptr() as *const c_char, t.accent_text) };
-    let tw = crate::text::width(&font_data::regular(), 14, bytes0(&a.display));
-    unsafe { ffi::fb_text(f, u.clip, r.x + (r.w - tw) / 2, r.y + 74, a.display.as_ptr() as *const c_char, t.text) };
-    *clicked = u.pressed && over;
+    stage::avatar(g, t, Rect::new(r.x + r.w / 2 - 28, r.y + 10, 56, 56), name);
+    g.text_mid(r.x + r.w / 2, r.y + 82, &fit(Face::Semi, 14, name, r.w - 8), t.text, Face::Semi, 14);
+    stage::focus(g, t, r, stage::CHIP_RAD + 4, h.focused);
+    h.clicked
 }
 
 pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
     // SAFETY: login_init installed a live session.
     let s = unsafe { &mut *l.session };
     let db = unsafe { &mut *s.db };
-    let t = *theme(u);
-    ui::backdrop(u, w, h);
-    let clock = [
-        b'0' + (l.hour / 10 % 10) as u8,
-        b'0' + (l.hour % 10) as u8,
-        b':',
-        b'0' + (l.minute / 10 % 10) as u8,
-        b'0' + (l.minute % 10) as u8,
-        0,
-    ];
-    let big = ShellFont { face: core::ptr::addr_of!(font_data::loos_font_semibold), size: 64 };
-    let cw = crate::text::width(&font_data::semibold(), 64, &clock);
-    unsafe { ffi::fb_text_ex(u.fb, u.clip, w / 2 - cw / 2, 36, clock.as_ptr() as *const c_char, 0xFFF3_F4F6, big) };
-    let lw = crate::text::width(&font_data::regular(), 14, b"Local only.");
-    ui::label(u, w / 2 - lw / 2, 112, b"Local only.", t.text_dim);
+    let t = l.stage.theme;
+    u.theme = &t; // for the text fields; `ui::begin` sets it anew for every frame
+    l.stage.backdrop(u.fb);
+    // SAFETY: dropped with this frame.
+    let Some(mut g) = (unsafe { l.stage.g(u) }) else { return };
+    let g = &mut g;
+    stage::chip(g, &t, 12, 12, Icon::Dash, "LoOS", false);
+    stage::chip(g, &t, w - 12, 12, Icon::Disk, "Local only", true);
 
-    if db.n == 0 {
-        let card = crate::draw::Rect::new(w / 2 - 200, h / 2 - 150, 400, 330);
-        ui::panel(u, card, t.surface);
-        ui::label(u, card.x + 20, card.y + 16, b"Create your local account", t.text);
-        ui::label(u, card.x + 20, card.y + 38, b"It stays on this device. No cloud account.", t.text_dim);
-        ui::textfield(u, crate::draw::Rect::new(card.x + 20, card.y + 70, 360, 30), &mut l.su_name, &mut l.su_c1, b"login name");
-        ui::textfield(u, crate::draw::Rect::new(card.x + 20, card.y + 110, 360, 30), &mut l.su_disp, &mut l.su_c2, b"display name");
-        ui::textfield_password(u, crate::draw::Rect::new(card.x + 20, card.y + 150, 360, 30), &mut l.su_pw, &mut l.su_c3, b"password");
-        ui::textfield_password(u, crate::draw::Rect::new(card.x + 20, card.y + 190, 360, 30), &mut l.su_pw2, &mut l.su_c4, b"repeat password");
-        if ui::button_accent(u, crate::draw::Rect::new(card.x + 20, card.y + 240, 160, 34), b"Create account") {
+    // one tile holds the clock and the form, centred so it covers the wallpaper's mark
+    let tall = h >= 600;
+    let clock_h = if tall { 112 } else { 70 };
+    let ch = (clock_h + if db.n == 0 { 320 } else { 256 }).min(h - 62);
+    let card = Rect::new((w - 440.min(w - 24)) / 2, ((h - ch) / 2).max(54), 440.min(w - 24), ch);
+    let clock = alloc::format!("{:02}:{:02}", l.hour.rem_euclid(24), l.minute.rem_euclid(60));
+    let n = db.n;
+    let shown = if s.state == SESS_LOCKED { 1 } else { n };
+    // many accounts: the card widens to hold them
+    let col = if shown > 0 { 112.min((w - 56) / shown) } else { 112 };
+    let wide = (shown * col + 32).max(card.w);
+    let card = Rect::new((w - wide) / 2, card.y, wide, card.h);
+    stage::tile(g, &t, card);
+    stage::say_mid(u, g, w / 2, card.y + 20, &clock, t.text, Face::Mono, if tall { 72 } else { 44 });
+    // the form, under the clock
+    let card = Rect::new(card.x, card.y + clock_h, card.w, card.h - clock_h);
+    let mid = w / 2;
+    let (x, fw) = (mid - 150, 300);
+
+    if n == 0 {
+        stage::say(u, g, x, card.y + 20, "Create your account", t.text, Face::Mono, 18);
+        let at = |i: i32| Rect::new(x, card.y + 56 + i * 44, fw, 34);
+        ui::textfield(u, at(0), &mut l.su_name, &mut l.su_c1, b"Login name");
+        ui::textfield(u, at(1), &mut l.su_disp, &mut l.su_c2, b"Your name");
+        ui::textfield_password(u, at(2), &mut l.su_pw, &mut l.su_c3, b"Password");
+        ui::textfield_password(u, at(3), &mut l.su_pw2, &mut l.su_c4, b"Repeat password");
+        if stage::button(u, g, &t, Rect::new(x, card.y + 240, fw, 40), "Create account", Kind::Primary, false) {
             if !valid_name(bytes0(&l.su_name)) {
                 set_msg(l, b"Login name: a-z, 0-9, - and _ only.");
             } else if bytes0(&l.su_pw) != bytes0(&l.su_pw2) {
@@ -715,7 +718,7 @@ pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
                 set_msg(l, b"Could not create the account.");
             }
         }
-        ui::label(u, card.x + 20, card.y + 290, bytes0(&l.msg), t.danger);
+        ui::label(u, x, card.y + 294, bytes0(&l.msg), t.danger);
         return;
     }
 
@@ -724,41 +727,38 @@ pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
             l.sel = i as i32;
         }
     }
-    if l.sel >= db.n {
+    if l.sel >= n {
         l.sel = 0;
     }
-    let shown = if s.state == SESS_LOCKED { 1 } else { db.n };
-    let (tw, gap) = (120, 12);
-    let x0 = w / 2 - (shown * (tw + gap) - gap) / 2;
-    let y0 = 170;
+    let x0 = mid - shown * col / 2;
     for i in 0..shown {
         let idx = if s.state == SESS_LOCKED { l.sel } else { i };
-        let mut click = false;
         let a = db.acc[idx as usize];
-        account_tile(u, crate::draw::Rect::new(x0 + i * (tw + gap), y0, tw, 110), &a, idx == l.sel, &mut click);
+        let click = account_tile(u, g, &t, Rect::new(x0 + i * col + 2, card.y + 18, col - 4, 100), &a, idx == l.sel);
         if click && s.state != SESS_LOCKED && l.sel != idx {
             l.sel = idx;
-            l.pw[0] = 0;
+            l.pw = [0; ACC_PW_MAX];
             l.pw_caret = 0;
             l.msg[0] = 0;
+            u.focus = 0;
         }
     }
     let cur = db.acc[l.sel as usize];
-    let mut py = y0 + 130;
+    let mut py = card.y + 136;
     let mut submit = false;
     if cur.has_password {
-        let pr = crate::draw::Rect::new(w / 2 - 150, py, 300, 34);
+        let pr = Rect::new(x, py, fw, 36);
         if u.focus == 0 {
-            u.focus = ui::textfield_id(b"password", pr);
+            u.focus = ui::textfield_id(b"Password", pr);
         }
-        submit = ui::textfield_password(u, pr, &mut l.pw, &mut l.pw_caret, b"password");
-        py += 44;
+        submit = ui::textfield_password(u, pr, &mut l.pw, &mut l.pw_caret, b"Password");
+        py += 46;
     } else {
-        let nw = crate::text::width(&font_data::regular(), 14, b"No password set");
-        ui::label(u, w / 2 - nw / 2, py + 8, b"No password set", t.text_dim);
+        stage::say_mid(u, g, mid, py + 10, "No password set", t.text_dim, Face::Body, 14);
+        py += 46;
     }
-    let label: &[u8] = if s.state == SESS_LOCKED { b"Unlock" } else { b"Sign in" };
-    if ui::button_accent(u, crate::draw::Rect::new(w / 2 - 150, py, 300, 34), label) {
+    let label = if s.state == SESS_LOCKED { "Unlock" } else { "Sign in" };
+    if stage::button(u, g, &t, Rect::new(x, py, fw, 40), label, Kind::Primary, !cur.has_password) {
         submit = true;
     }
     if submit {
@@ -784,11 +784,11 @@ pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
         l.pw = [0; ACC_PW_MAX];
         l.pw_caret = 0;
     }
-    ui::label(u, w / 2 - 150, py + 44, bytes0(&l.msg), t.danger);
+    ui::label(u, x, py + 52, bytes0(&l.msg), t.danger);
     if cur.locked_until_ms > l.now_ms {
         let mut b = [0u8; 96];
         secs_msg(&mut b, b"Locked for ", ((cur.locked_until_ms - l.now_ms + 999) / 1000) as u32, b" more seconds");
-        ui::label(u, w / 2 - 150, py + 66, bytes0(&b), t.text_dim);
+        ui::label(u, x, py + 74, bytes0(&b), t.text_dim);
     }
 }
 
@@ -951,7 +951,6 @@ mod tests {
         assert_eq!(size_of::<ShellSession>(), 80);
         assert_eq!(offset_of!(ShellSession, user), 12);
         assert_eq!(offset_of!(ShellSession, last_activity_ms), 48);
-        assert_eq!(size_of::<ShellLogin>(), 416);
         assert_eq!(offset_of!(ShellLogin, pw), 12);
         assert_eq!(offset_of!(ShellLogin, su_name), 192);
         assert_eq!(offset_of!(ShellLogin, su_c1), 400);

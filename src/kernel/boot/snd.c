@@ -32,7 +32,7 @@ int snd_probe(void)
         if (!dma) continue;
         memset(dma, 0, SND_ARENA);
         int32_t rc = loos_snd_attach(bar, dma, (uint64_t)(uintptr_t)dma, SND_ARENA);
-        if (rc != 0) { serial_puts("snd: HD Audio controller found, no usable output ("); serial_dec((uint64_t)-rc); serial_puts(")\n"); continue; }
+        if (rc != 0) { serial_puts("snd: HD Audio controller found, no usable output ("); serial_dec((uint64_t)-rc); serial_puts(")\n"); kfree(dma); continue; }
         uint32_t info[4];
         loos_snd_info(info);
         static const char *kind[] = { "Line out", "Speakers", "Headphones" };

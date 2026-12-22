@@ -93,6 +93,10 @@ static void test_malloc(void)
     CHECK(calloc(SIZE_MAX / 2, 4) == NULL && errno == ENOMEM);
     void *al = aligned_alloc(4096, 100); CHECK(al && ((uintptr_t)al & 4095) == 0); memset(al, 7, 100); free(al);
     void *pm; CHECK(posix_memalign(&pm, 64, 10) == 0 && ((uintptr_t)pm & 63) == 0); free(pm);
+    /* size arithmetic must not wrap into a small succeeding mapping */
+    CHECK(aligned_alloc(4096, SIZE_MAX - 100) == NULL && errno == ENOMEM);
+    CHECK(aligned_alloc(64, SIZE_MAX - 8) == NULL && errno == ENOMEM);
+    CHECK(posix_memalign(&pm, 4096, SIZE_MAX - 100) == ENOMEM);
     CHECK(malloc_usable_size(malloc(10)) >= 10);
     free(NULL);
     /* a freed block is reused rather than leaked */

@@ -241,6 +241,8 @@ int shellhost_login(struct video *v, int scale_pct, const char *accounts_text, c
 {
     desktop_set_log(DESK, host_log, 0);
     if (!desktop_init_login(DESK, v->back, v->w, v->h, scale_pct, host_alloc, 0, accounts_text, 10000)) return -1;
+    if (g_accounts_text) desktop_apply_config(DESK, g_accounts_text);
+    { static char slot[2048]; if (install_read_settings(slot, sizeof slot) > 0) desktop_apply_config(DESK, slot); }   /* a look changed since setup */
     settle(v);
     report(v, "login");
     video_present(v, 0, 0, v->w, v->h);

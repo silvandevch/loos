@@ -36,13 +36,16 @@ int loos_gpu_virtio_probe(uint64_t mmio, uint32_t common, uint32_t notify, uint3
 /* crates/kffi (Rust, no_std) */
 uint64_t loos_kexec_init(uint32_t cpus);                /* System pid, 0 on failure */
 uint32_t loos_smp_selftest(uint32_t cpus);              /* AP worker smoke test */
+uint32_t loos_tlb_selftest(uint32_t cpus);              /* ring-3 TLB shootdown test (loos.tlbtest) */
 int loos_kexec_syscall(uint32_t number, const uint64_t args6[6], uint64_t *value);
 size_t loos_kbugcheck_name(uint32_t code, char *out, size_t cap);
 
 /* kalloc.c */
 void kalloc_init(const struct loos_bootinfo *bi);
+void kalloc_pmm_init(void);                          /* hand both arenas to the buddy PMM (crates/kffi/src/pmm.rs) */
 void *kalloc(uint64_t size, uint64_t align);        /* NULL when out of memory */
 void *kalloc_high(uint64_t size, uint64_t align);   /* prefers RAM above 4 GiB; falls back to kalloc */
+void kfree(void *p);                                 /* return a kalloc/kalloc_high block to the PMM pool */
 uint64_t kalloc_free(void);
 uint64_t kalloc_total(void);                        /* bytes in the kernel-allocator arena */
 uint64_t kalloc_used(void);                         /* bytes handed out by kalloc + kalloc_high */
@@ -164,6 +167,7 @@ int acpi_poweroff(void);   /* S5 via FADT + DSDT _S5_; returns only if the machi
 uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c);   /* returns CPUs online incl. BSP */
 void smp_wake_aps(void);                                                            /* IPI all APs: drain their run queues */
 uint32_t smp_online_count(void);
+void smp_tlb_shootdown(uint64_t from, uint64_t to);                                 /* flush [from,to) on every other CPU (vm.c) */
 
 /* cpu.c: per-CPU GDT/TSS/IST/stack/LAPIC state for application processors */
 #define SMP_MAX_CPUS 32

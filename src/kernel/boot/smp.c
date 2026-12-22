@@ -7,6 +7,7 @@
 
 extern const char ap_tramp_start[], ap_data_start[], ap_tramp_end[];
 extern void loos_ap_main(uint32_t cpu);
+extern volatile uint64_t TLB_ACK[];   /* crates/kffi/src/smp.rs shootdown ack cells */
 #define TRAMP_PHYS 0x8000u
 
 static volatile uint32_t cpus_online = 1;
@@ -33,6 +34,11 @@ void ap_entry(void)
     const uint64_t *data = (const uint64_t *)(uintptr_t)(TRAMP_PHYS + (ap_data_start - ap_tramp_start));
     uint32_t cpu = (uint32_t)data[3];
     cpu_init_ap(cpu);
+    /* Install this CPU's TLB-shootdown ack cell at ucpu+16 (ktlb_stub), then
+     * enable interrupts so the lock-free IPI handler can preempt the idle
+     * loops and ring-3 execution on this AP. */
+    *(uint64_t *)(cpu_locals[cpu].ucpu + 16) = (uint64_t)(uintptr_t)&TLB_ACK[cpu];
+    __asm__ volatile("sti" ::: "memory");
     __atomic_fetch_add(&cpus_online, 1, __ATOMIC_SEQ_CST);
     loos_ap_main(cpu);
     for (;;) __asm__ volatile("cli; hlt");

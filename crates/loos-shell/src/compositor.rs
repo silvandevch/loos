@@ -283,6 +283,9 @@ pub struct Compositor {
     pub wall_image: *const u32,
     /// Bumped whenever `wall_image` changes, so the cached wallpaper is redrawn.
     pub wall_gen: u32,
+    /// `ui.blur`: keep [`Compositor::frost`], the blurred wallpaper that panels show through.
+    pub blur: bool,
+    pub frost: Option<alloc::boxed::Box<crate::frost::Frost>>,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -355,6 +358,8 @@ impl Compositor {
         self.last_click_win = 0;
         self.last_click_ms = 0;
         self.now_ms = 0;
+        self.blur = false;
+        self.frost = None;
         self.damage_all();
     }
 
@@ -398,7 +403,7 @@ impl Compositor {
         n.glow_pct = n.glow_pct.clamp(0, 150);
         n.opacity_pct = if n.opacity_pct <= 0 { 92 } else { n.opacity_pct.clamp(40, 100) };
         n.icon_shape = if !(0..=2).contains(&n.icon_shape) { 0 } else { n.icon_shape };
-        n.wallpaper = if !(0..=4).contains(&n.wallpaper) { 0 } else { n.wallpaper };
+        n.wallpaper = if !(0..=5).contains(&n.wallpaper) { 0 } else { n.wallpaper };
         self.style = n;
         metrics_for(&mut self.m, &self.style, self.scale_pct);
         self.damage_all();
@@ -1333,16 +1338,27 @@ fn draw_cursor(c: &Compositor, fb: *mut Fb, clip: Rect) {
 const BAYER4: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 fn paint_wallpaper_live(c: &Compositor, fb: *mut Fb, clip: Rect) {
+    wallpaper_into(c, c.style.wallpaper, fb, c.screen_w, c.screen_h, clip);
+}
+
+/// Paints wallpaper `style` composed for a `w` x `h` screen (the real one, or a preview card) into `fb`.
+pub fn wallpaper_into(c: &Compositor, style: i32, fb: *mut Fb, w: i32, h: i32, clip: Rect) {
     let t = &c.theme;
-    let v = clip.intersect(Rect::new(0, 0, c.screen_w, c.screen_h));
+    let v = clip.intersect(Rect::new(0, 0, w, h));
     if v.is_empty() {
         return;
     }
-    if c.high_contrast || c.style.wallpaper == 3 {
+    if c.high_contrast || style == 3 {
         unsafe { ffi::fb_fill(fb, v, v, t.desktop) };
         return;
     }
-    if c.style.wallpaper == 4 && !c.wall_image.is_null() {
+    if style == 5 {
+        // SAFETY: `fb` covers `v`, which was clipped to w x h.
+        let (stride, px) = unsafe { ((*fb).stride, fb_px(fb)) };
+        crate::wallart::paint(px, stride, w, h, v, t, c.style.glow_pct);
+        return;
+    }
+    if style == 4 && !c.wall_image.is_null() && (w, h) == (c.screen_w, c.screen_h) {
         let stride = unsafe { (*fb).stride } as usize;
         let dst = unsafe { fb_px(fb) };
         // SAFETY: the host keeps screen_w*screen_h pixels alive while the pointer is set.
@@ -1361,7 +1377,6 @@ fn paint_wallpaper_live(c: &Compositor, fb: *mut Fb, clip: Rect) {
     let bot = if light { mix(d, t.accent, 26) } else { mix(d, 0xFF00_0000, 70) };
     let glow_a = t.accent;
     let glow_b = if light { 0xFFFF_FFFF } else { 0xFF7C_3AED };
-    let (w, h) = (c.screen_w, c.screen_h);
     let gx1 = w * 78 / 100;
     let gy1 = h * 18 / 100;
     let gr1 = w * 55 / 100;
@@ -1370,11 +1385,11 @@ fn paint_wallpaper_live(c: &Compositor, fb: *mut Fb, clip: Rect) {
     let gr2 = w * 45 / 100;
     let mut g1 = (if light { 70 } else { 100 }) * c.style.glow_pct / 100;
     let mut g2 = (if light { 40 } else { 60 }) * c.style.glow_pct / 100;
-    if c.style.wallpaper == 1 {
+    if style == 1 {
         g1 = 0;
         g2 = 0;
     }
-    if c.style.wallpaper == 2 {
+    if style == 2 {
         let stride = unsafe { (*fb).stride };
         let px = unsafe { fb_px(fb) };
         for y in v.y..v.y + v.h {
@@ -1448,7 +1463,7 @@ fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
     }
     let t = &c.theme;
     let mut key = 2_166_136_261u32;
-    let parts = [t.desktop, t.accent, c.style.glow_pct as u32, c.screen_w as u32, c.screen_h as u32, c.high_contrast as u32, c.style.wallpaper as u32, c.wall_gen];
+    let parts = [t.desktop, t.surface_hi, t.accent, c.style.glow_pct as u32, c.screen_w as u32, c.screen_h as u32, c.high_contrast as u32, c.style.wallpaper as u32, c.wall_gen];
     for p in parts {
         key = (key ^ p).wrapping_mul(16_777_619);
     }
@@ -1459,6 +1474,14 @@ fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         let mut cf = Fb { px: c.wall_cache, w: c.screen_w, h: c.screen_h, stride: c.screen_w, scale: unsafe { (*fb).scale } };
         paint_wallpaper_live(c, &mut cf as *mut Fb, Rect::new(0, 0, c.screen_w, c.screen_h));
         c.wall_key = key;
+    }
+    if c.blur && c.frost.as_ref().map_or(true, |f| f.key != key) {
+        let mut f = c.frost.take().unwrap_or_default();
+        // SAFETY: the cache is screen_w*screen_h pixels owned by the host, just painted for `key`.
+        f.build(unsafe { core::slice::from_raw_parts(c.wall_cache, (c.screen_w * c.screen_h) as usize) }, c.screen_w, c.screen_h, key, (c.style.wallpaper == 5).then_some(c.theme.desktop));
+        c.frost = Some(f);
+    } else if !c.blur {
+        c.frost = None;
     }
     let v = clip.intersect(Rect::new(0, 0, c.screen_w, c.screen_h));
     if v.is_empty() {
@@ -1654,7 +1677,9 @@ fn window_hides(c: &Compositor, w: &Window, clip: Rect) -> bool {
 
 fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
     let mut start = 0;
-    if !c.no_cull {
+    // the open dash covers everything but the wallpaper it is made from
+    let dash = crate::taskbar::dash_covers(c);
+    if !c.no_cull && !dash {
         for i in (0..c.nwin as usize).rev() {
             if let Some(w) = c.get(c.order[i]) {
                 if c.is_shown(w) && window_hides(c, w, clip) {
@@ -1668,13 +1693,13 @@ fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         c.stat_culled += 1;
     } else {
         paint_wallpaper(c, fb, clip);
-        if let Some(f) = c.backdrop.func {
+        if let Some(f) = c.backdrop.func.filter(|_| !dash) {
             // SAFETY: host-installed, valid for the compositor's lifetime.
             unsafe { f(c as *mut Compositor, fb, clip, c.backdrop.user) };
         }
     }
     let (hz, hz_win) = c.hit_test(c.mouse_x, c.mouse_y);
-    for i in start..c.nwin as usize {
+    for i in if dash { c.nwin as usize } else { start }..c.nwin as usize {
         let Some(w) = c.get(c.order[i]) else { continue };
         if !c.is_shown(w) {
             continue;
@@ -2019,7 +2044,7 @@ mod tests {
         assert_eq!(size_of::<Window>(), 1728);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 222344);
+        assert_eq!(size_of::<Compositor>(), 222352);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);

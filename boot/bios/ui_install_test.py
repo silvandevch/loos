@@ -34,15 +34,16 @@ vm = Vm(["-vga", "std", "-smp", "2", "-m", "512M", "-drive", "file=%s,format=raw
 try:
     check(vm.wait("installer: 1 windows", 90), "installer UI did not start")
     vm.shot(os.path.join(work, "welcome.ppm"))
-    vm.keys("tab ret")                                   # Install LoOS
-    vm.keys("tab tab tab ret")                           # disk page: list, Back, Continue
-    vm.keys("tab"); vm.text("ada")                       # name; the user name follows
+    vm.keys("ret")                                       # welcome: Install LoOS has the focus
+    vm.keys("ret")                                       # appearance: Continue
+    vm.keys("ret")                                       # disk: Continue (the first usable disk is selected)
+    vm.text("ada")                                       # account: the name has the focus, the user name follows
     vm.keys("tab tab tab"); vm.text(PASSWORD)            # username, computer name, password
     vm.keys("tab"); vm.text(PASSWORD)                    # confirm
     vm.shot(os.path.join(work, "account.ppm"))
-    vm.keys("tab tab ret")                               # Back, Continue
-    vm.keys("tab tab tab tab ret")                       # privacy: two toggles, Back, Continue
-    vm.keys("tab tab ret")                               # review: Back, Erase disk and install
+    vm.keys("ret")                                       # Enter submits
+    vm.keys("ret")                                       # privacy: Continue
+    vm.keys("tab tab ret")                               # review (nothing focused): Back, Erase disk and install
     check(vm.wait("install: ok (verified)", 240), "installation did not finish")
     vm.shot(os.path.join(work, "done.ppm"))
 finally:

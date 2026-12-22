@@ -152,9 +152,7 @@ pub fn column_w(d: &DeskIcons) -> i32 {
 
 /// Where the grid may go: the screen minus the taskbar.
 fn area(c: &Compositor) -> Rect {
-    let tb = crate::taskbar::rect(c);
-    let top = if tb.y <= 0 { tb.h } else { 0 };
-    Rect::new(0, top, c.lw(), c.lh() - tb.h)
+    crate::taskbar::free(c)
 }
 
 /// Rows and columns of the grid.
@@ -889,7 +887,7 @@ mod tests {
         let cwd = &d.files.cwd;
         assert_eq!(&cwd[..cwd.iter().position(|&b| b == 0).unwrap()], b"/home/user");
         // a click on empty wallpaper clears the selection
-        click(&mut d, 1000, 300, 20_000);
+        click(&mut d, 1000, 500, 20_000);
         assert_eq!(d.icons.sel, -1);
         crate::config::set(&d.be, "desktop.icons", "0");
         d.settings.changes += 1;

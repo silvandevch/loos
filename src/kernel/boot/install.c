@@ -442,8 +442,9 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         if (!account_create(&db, S.cfg.username, S.cfg.display, S.cfg.password, NULL, true)) return fail(err, ecap, "Cannot create the account.");
         memset(S.cfg.password, 0, sizeof S.cfg.password);   /* the plain password is gone from here on */
         char *c = (char *)S.config;
-        int n = snprintf(c, sizeof S.config, "LOOSCFG1\nhostname=%s\ndisplay=%s\nnet.hard_off=%d\nupdates.enabled=%d\n[accounts]\n",
-                         S.cfg.hostname, S.cfg.display, S.cfg.net_blocked ? 1 : 0, S.cfg.updates ? 1 : 0);
+        int n = snprintf(c, sizeof S.config, "LOOSCFG1\nhostname=%s\ndisplay=%s\nnet.hard_off=%d\nupdates.enabled=%d\nui.base=%s\nui.accent_hex=%s\n[accounts]\n",
+                         S.cfg.hostname, S.cfg.display, S.cfg.net_blocked ? 1 : 0, S.cfg.updates ? 1 : 0,
+                         S.cfg.theme_light ? "latte" : "mocha", S.cfg.accent_hex);
         if (n < 0 || (size_t)n >= sizeof S.config) return fail(err, ecap, "Configuration too large.");
         if (!accounts_save(&db, c + n, sizeof S.config - (size_t)n)) return fail(err, ecap, "Cannot store the account.");
         memset(&db, 0, sizeof db);

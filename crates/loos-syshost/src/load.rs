@@ -83,8 +83,8 @@ pub(crate) fn alloc_exec_mem(len: usize) -> *mut u8 {
         // SAFETY: kalloc is the kernel bump allocator; vm_protect sets the
         // leaf PTE flags for the range (see vm.c).
         let p = unsafe { kalloc(need as u64, 4096) };
-        if !p.is_null() {
-            unsafe { vm_protect(p as u64, need as u64, 1, 1) };
+        if !p.is_null() && unsafe { vm_protect(p as u64, need as u64, 1, 1) } != 0 {
+            return ptr::null_mut();
         }
         p
     }
@@ -95,8 +95,7 @@ pub fn free_exec_mem_public(p: *mut u8, len: usize) {
     free_exec_mem(p, len);
 }
 
-/// Free executable memory from `alloc_exec_mem` (host: munmap; kernel:
-/// return to the loader pool for reuse by the next load/call).
+/// Free executable memory. On the host this unmaps; in the kernel the block goes back to the loader pool for reuse.
 pub(crate) fn free_exec_mem(p: *mut u8, len: usize) {
     if p.is_null() || len == 0 {
         return;
@@ -372,17 +371,29 @@ pub fn load_image(file: &[u8]) -> Result<LoadedSys, String> {
         unsafe extern "C" {
             fn vm_protect(va: u64, len: u64, writable: i32, executable: i32) -> i32;
         }
-        // SAFETY: base/rva/len are image ranges from the validated PE.
+        // SAFETY: base/rva/len are image ranges from the validated PE. A
+        // failure leaves the image less protected than intended, so the
+        // load is refused rather than running a driver with loose pages.
         unsafe {
-            vm_protect(base as u64, image.size_of_headers as u64, 0, 0);
-            for s in &image.sections {
-                let len = (s.vsize.max(1)) as u64;
-                vm_protect(
-                    (base as u64) + s.rva as u64,
-                    len,
-                    if s.chars & 0x8000_0000 != 0 { 1 } else { 0 },
-                    if s.chars & 0x2000_0000 != 0 { 1 } else { 0 },
-                );
+            let mut failed = vm_protect(base as u64, image.size_of_headers as u64, 0, 0) != 0;
+            if !failed {
+                for s in &image.sections {
+                    let len = (s.vsize.max(1)) as u64;
+                    if vm_protect(
+                        (base as u64) + s.rva as u64,
+                        len,
+                        if s.chars & 0x8000_0000 != 0 { 1 } else { 0 },
+                        if s.chars & 0x2000_0000 != 0 { 1 } else { 0 },
+                    ) != 0 {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                free_exec_mem(base, size);
+                free_exec_mem(thunk_page, thunk_len);
+                return Err("vm_protect failed for driver image".to_string());
             }
         }
     }

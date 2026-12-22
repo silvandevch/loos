@@ -3,6 +3,15 @@
 
 use crate::font::{Font, LoosFont, LoosGlyph};
 
+/// `ui.mono`: 0 no monospaced text, 1 the bar, clocks and headings, 2 everything.
+static MONO: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn mono_mode() -> u8 {
+    MONO.load(core::sync::atomic::Ordering::Relaxed)
+}
+pub fn set_mono_mode(v: i32) {
+    MONO.store(v.clamp(0, 2) as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
 static REGULAR_PTS: [i16; 11474] = [
     204, 479, 192, 1490, 396, 1490, 383, 479, 295, -13, 239, -13, 160, 66, 160, 121,
     160, 177, 239, 256, 295, 256, 351, 256, 429, 177, 429, 121, 429, 66, 351, -13,
@@ -2613,6 +2622,9 @@ pub static loos_font_regular: LoosFont = LoosFont {
 
 /// `loos_font_regular` as a safe view over the static tables.
 pub fn regular() -> Font<'static> {
+    if mono_mode() == 2 {
+        return crate::font_mono::mono();
+    }
     Font::new(2048, 1984, -494, &REGULAR_GLYPHS, &REGULAR_PTS, &REGULAR_ON, &REGULAR_ENDS)
 }
 
@@ -2626,5 +2638,8 @@ pub static loos_font_semibold: LoosFont = LoosFont {
 
 /// `loos_font_semibold` as a safe view over the static tables.
 pub fn semibold() -> Font<'static> {
+    if mono_mode() == 2 {
+        return crate::font_mono::mono();
+    }
     Font::new(2048, 1984, -494, &SEMIBOLD_GLYPHS, &SEMIBOLD_PTS, &SEMIBOLD_ON, &SEMIBOLD_ENDS)
 }

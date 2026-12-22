@@ -158,7 +158,7 @@ static void net_gpu_probe(void)
             void *dma = kalloc(E1000_ARENA, 4096);
             if (!dma) continue;
             memset(dma, 0, E1000_ARENA);
-            if (loos_net_attach_e1000(bar, dma, (uint64_t)(uintptr_t)dma, E1000_ARENA, 0, 0) < 0) { serial_puts("net: e1000 init failed\n"); continue; }
+            if (loos_net_attach_e1000(bar, dma, (uint64_t)(uintptr_t)dma, E1000_ARENA, 0, 0) < 0) { serial_puts("net: e1000 init failed\n"); kfree(dma); continue; }
             uint32_t cfg[4] = { 0 };
             for (uint32_t t0 = time_ms(); !loos_net_config(cfg) && time_ms() - t0 < 6000;) loos_net_poll(time_ms());   /* DHCP; the main loops keep polling */
             if (!cfg[0]) { serial_puts("net: e1000 up, waiting for DHCP\n"); continue; }
@@ -201,7 +201,7 @@ static void usb_probe(void)
         memset(dma, 0, XHCI_ARENA);
         uint32_t c[4] = { 0 };
         int32_t r = loos_xhci_probe(bar, dma, (uint64_t)(uintptr_t)dma, XHCI_ARENA, c);
-        if (r < 0) { serial_puts("usb: xHCI init failed, code "); serial_dec((uint64_t)(-r)); serial_puts("\n"); continue; }
+        if (r < 0) { serial_puts("usb: xHCI init failed, code "); serial_dec((uint64_t)(-r)); serial_puts("\n"); kfree(dma); continue; }
         serial_puts("usb: xHCI "); serial_hex(devs[i].vendor); serial_puts(":"); serial_hex(devs[i].device);
         serial_puts(", devices "); serial_dec((uint64_t)r); serial_puts(" (keyboards "); serial_dec(c[0]);
         serial_puts(", mice "); serial_dec(c[1]); serial_puts(", storage "); serial_dec(c[2]);
@@ -256,6 +256,7 @@ void kmain(const struct loos_bootinfo *bi)
 
     trap_init(bi);
     kalloc_init(bi);
+    kalloc_pmm_init();                               /* buddy PMM takes over both arenas from here on */
     time_init();
     int test_mode = cmdline_get(bi, "loos.test") != 0;
     int safe_mode = cmdline_get(bi, "safemode") != 0;           /* one CPU, no splash, 100% scale */
@@ -321,6 +322,7 @@ void kmain(const struct loos_bootinfo *bi)
     uint32_t online = safe_mode ? 1 : smp_start_aps(bi, &cpus);
     serial_puts("SMP: "); serial_dec(online); serial_puts(" CPUs online\n");
     if (online > 1) { serial_puts("smp: workers "); serial_puts(loos_smp_selftest(online) ? "ok\n" : "FAILED\n"); }
+    if (cmdline_get(bi, "loos.tlbtest")) { serial_puts("tlb: ring3 shootdown "); serial_puts(loos_tlb_selftest(online) ? "ok\n" : "FAILED\n"); }
 
     const char *lin_cmd = cmdline_get(bi, "loos.lin");          /* run a Linux program from the initrd: loos.lin=/bin/prog,arg,... */
     if (lin_cmd && *lin_cmd) {
@@ -476,6 +478,7 @@ void kmain(const struct loos_bootinfo *bi)
             }
         } else if (accounts) {
             char user[32] = "";
+            shellhost_set_config(cfg_text);                        /* sign-in takes the chosen look from it */
             rc = shellhost_login(&vid, scale, accounts, user, sizeof user, test_mode);
             if (rc == 0 && test_mode) {                            /* self-test of the stored account: wrong password refused, right one accepted */
                 const char *lt = cmdline_get(bi, "login.test");

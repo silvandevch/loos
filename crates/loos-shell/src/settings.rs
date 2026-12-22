@@ -178,6 +178,7 @@ pub fn apply(s: &mut ShellSettings) {
         if c.scale_pct != target as u32 { c.set_scale(target as u32); }
         s.scale = target;
         c.reduce_motion = crate::config::boolean(b, "ui.reduce_motion");
+        c.blur = crate::config::boolean(b, "ui.blur");
         c.high_contrast = s.spec.base == TB_HC;
         c.damage_all();
     }
@@ -187,8 +188,7 @@ pub fn apply(s: &mut ShellSettings) {
         if t.net_hard_off != off {
             t.net_hard_off = off;
             if let Some(c) = comp(s) {
-                let r = crate::taskbar::rect(c);
-                c.damage.add(r);
+                crate::taskbar::damage_values(t, c);
             }
         }
     }
@@ -616,7 +616,9 @@ pub fn quick(s: &mut ShellSettings, action: i32, value: u32) {
             changed(s);
         }
         QS_DARK => {
-            s.spec.base = if s.spec.base == theme::TB_DARK { theme::TB_LIGHT } else { theme::TB_DARK };
+            let light = theme::is_light(theme::resolve(&s.spec).surface);
+            s.spec.base = theme::counterpart(s.spec.base, !light);
+            s.spec.accent = theme::scheme(s.spec.base).accent;
             pers_commit(s);
         }
         QS_ACCENT => {
@@ -731,9 +733,18 @@ fn page_personalize(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let mut tt = tb.as_ref().map_or(false, |t| t.top);
     let mut tsz = tb.as_ref().map_or(1, |t| t.size);
     let mut tch = false;
+    // its applets are picked in the dash (Applets), where the bar's right-click menu also leads
+    const BARS: [&[u8]; 4] = [b"Classic\0", b"Full\0", b"Floating\0", b"Bar + dock\0"];
+    let mut bar = tb.as_ref().map_or(1, |t| t.style);
+    for i in 0..4 {
+        if ui::radio(u, Rect::new(x2 + i * (half / 4), y(top + 246, s), half / 4 - 4, 26), BARS[i as usize], &mut bar, i) {
+            crate::config::set(be(s), "ui.taskbar.style", crate::config::STYLES[i as usize]);
+            changed(s);
+        }
+    }
     tch |= ui::toggle(u, Rect::new(c.x, y(top + 274, s), half, 26), b"Center icons", &mut tc);
     tch |= ui::toggle(u, Rect::new(x2, y(top + 274, s), half, 26), b"Show window titles", &mut tl);
-    tch |= ui::toggle(u, Rect::new(c.x, y(top + 306, s), half, 26), b"Taskbar at the top", &mut tt);
+    tch |= ui::toggle(u, Rect::new(c.x, y(top + 306, s), half, 26), b"Swap top and bottom", &mut tt);
     const SIZES: [&[u8]; 3] = [b"Small\0", b"Medium\0", b"Large\0"];
     for i in 0..3 {
         if ui::radio(u, Rect::new(x2 + i * (half / 3), y(top + 306, s), half / 3 - 4, 26), SIZES[i as usize], &mut tsz, i) {
@@ -755,15 +766,15 @@ fn page_personalize(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     v = if s.spec.opacity != 0 { s.spec.opacity } else { 92 };
     if pers_slider(u, c.x, y(top + 366, s), half - 80, b"Panel opacity %", &mut v, 40, 100) { s.spec.opacity = v; pers_commit(s); }
     const SHAPES: [&[u8]; 3] = [b"Rounded\0", b"Circle\0", b"Square\0"];
-    const WALLS: [&[u8]; 5] = [b"Glow\0", b"Gradient\0", b"Aurora\0", b"Solid\0", b"Picture\0"];
+    const WALLS: [&[u8]; 6] = [b"Glow\0", b"Gradient\0", b"Aurora\0", b"Solid\0", b"Picture\0", b"Lines\0"];
     let mut shp = s.spec.icons;
     let mut wal = s.spec.wallpaper;
     for i in 0..3 {
         if ui::radio(u, Rect::new(x2 + i * (half / 3), y(top + 372, s), half / 3 - 4, 26), SHAPES[i as usize], &mut shp, i) { s.spec.icons = i; pers_commit(s); }
     }
     ui::label(u, c.x, y(top + 414, s), b"Wallpaper", t.text_dim);
-    for i in 0..5 {
-        if ui::radio(u, Rect::new(c.x + i * (c.w / 5), y(top + 436, s), c.w / 5 - 4, 26), WALLS[i as usize], &mut wal, i) { s.spec.wallpaper = i; pers_commit(s); }
+    for i in 0..6 {
+        if ui::radio(u, Rect::new(c.x + i * (c.w / 6), y(top + 436, s), c.w / 6 - 4, 26), WALLS[i as usize], &mut wal, i) { s.spec.wallpaper = i; pers_commit(s); }
     }
     // the picture: a path (Files and the desktop also offer "Set as desktop background") and how it covers the screen
     ui::textfield(u, Rect::new(c.x, y(top + 470, s), half - 96, 26), &mut s.p_wall, &mut s.p_wall_caret, b"/home/user/Pictures/photo.jpg");
@@ -992,7 +1003,7 @@ mod tests {
         let s = Box::leak(Box::new(unsafe { core::mem::zeroed::<ShellSettings>() }));
         init(s, &be, core::ptr::null_mut(), core::ptr::null_mut());
         assert_eq!(s.page, PG_PRIVACY);
-        assert_eq!(s.spec.base, theme::TB_DARK);
+        assert_eq!(s.spec.base, theme::TB_MOCHA);
         assert!(s.spec.guard);
         assert_eq!(s.changes, 0);
     }

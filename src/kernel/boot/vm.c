@@ -58,14 +58,26 @@ static uint64_t *vm_leaf(uint64_t cr3, uint64_t va)
 }
 
 /* Sets the writable/executable flags of every already-mapped 4 KiB page covering [va, va+len).
- * 0 ok, -1 when part of the range is not mapped. Used to give loaded .sys images
- * per-section protections (text RX, data RW-) without relaxing the kernel image's W^X. */
+ * 0 ok, -1 when the range wraps the address space or part of it is not mapped (in which case
+ * nothing is changed: the range is validated before any leaf is split or modified, apart from
+ * a split_leaf allocation failure mid-range). Used to give loaded .sys images per-section
+ * protections (text RX, data RW-) without relaxing the kernel image's W^X.
+ *
+ * SMP: after the local invlpg loop, smp_tlb_shootdown() flushes the range on every other CPU
+ * (Rust sender in crates/kffi/src/smp.rs, ktlb_stub receiver on vector 0x22). */
 int vm_protect(uint64_t va, uint64_t len, int writable, int executable)
 {
+    if (len == 0) return 0;
+    if (len > UINT64_MAX - va) return -1;
     uint64_t cr3;
     __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
-    uint64_t end = (va + len + 0xfff) & ~0xfffull;
-    for (uint64_t a = va & ~0xfffull; a < end; a += 0x1000) {
+    const uint64_t first = va & ~0xfffull;
+    const uint64_t last = (va + len - 1) & ~0xfffull;
+    for (uint64_t a = first;; a += 0x1000) {
+        if (!vm_pte(cr3, a, 0)) return -1;
+        if (a == last) break;
+    }
+    for (uint64_t a = first;; a += 0x1000) {
         uint64_t *pte = vm_leaf(cr3, a);
         if (!pte || !(*pte & 1ull)) return -1;
         uint64_t v = *pte & ~((1ull << 63) | 2ull);
@@ -73,7 +85,9 @@ int vm_protect(uint64_t va, uint64_t len, int writable, int executable)
         if (writable) v |= 2ull;
         *pte = v;
         __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)a) : "memory");
+        if (a == last) break;
     }
+    smp_tlb_shootdown(first, last + 0x1000);
     return 0;
 }
 
@@ -84,7 +98,12 @@ int vm_unmap_page(uint64_t cr3, uint64_t va)
     for (int level = 4; level >= 1; level--) {
         uint64_t *e = &((uint64_t *)(uintptr_t)t)[(va >> (12 + 9 * (level - 1))) & 511];
         if (!(*e & 1) || (level > 1 && (*e & 0x80))) return -1;
-        if (level == 1) { *e &= ~1ull; __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); return 0; }
+        if (level == 1) {
+            *e &= ~1ull;
+            __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+            smp_tlb_shootdown(va & ~0xfffull, (va & ~0xfffull) + 0x1000);
+            return 0;
+        }
         t = *e & 0x000ffffffffff000ull;
     }
     return -1;
@@ -110,22 +129,25 @@ static uint64_t *new_table(void)
  * the low 4 GiB (and RAM): 64-bit PCI BARs of NVMe/AHCI controllers can live above that. */
 int vm_map_mmio(uint64_t phys, uint64_t len)
 {
+    if (len == 0) return 0;
+    if (len > UINT64_MAX - phys) return -1;
     uint64_t cr3;
     __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
     uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & PTE_ADDR);
+    uint64_t inst_lo = UINT64_MAX, inst_hi = 0;   /* span of leaves installed by this call (for shootdown) */
     for (uint64_t a = phys & ~0x1fffffull; a < phys + len; a += 0x200000) {
-        if (a >= (1ull << 47)) return -1;                                   /* beyond the lower canonical half */
+        if (a >= (1ull << 47)) goto fail;                                   /* beyond the lower canonical half */
         uint64_t *e4 = &pml4[(a >> 39) & 511];                              /* OVMF may place 64-bit BARs above 512 GiB */
         if (!(*e4 & PTE_P)) {
             uint64_t *t = new_table();
-            if (!t) return -1;
+            if (!t) goto fail;
             *e4 = (uint64_t)(uintptr_t)t | PTE_P | PTE_W;
         }
         uint64_t *pdpt = (uint64_t *)(uintptr_t)(*e4 & PTE_ADDR);
         uint64_t *e3 = &pdpt[(a >> 30) & 511];
         if (!(*e3 & PTE_P)) {
             uint64_t *pd = new_table();
-            if (!pd) return -1;
+            if (!pd) goto fail;
             *e3 = (uint64_t)(uintptr_t)pd | PTE_P | PTE_W;
         } else if (*e3 & PTE_PS) {
             continue;                                                       /* a 1 GiB page already covers it */
@@ -135,6 +157,12 @@ int vm_map_mmio(uint64_t phys, uint64_t len)
         if (*e2 & PTE_P) continue;                                          /* already mapped (RAM or earlier mapping) */
         *e2 = a | PTE_P | PTE_W | PTE_PS | PTE_PWT | PTE_PCD | PTE_NX;
         __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)a) : "memory");
+        if (a < inst_lo) inst_lo = a;
+        inst_hi = a + 0x200000;
     }
+    if (inst_lo != UINT64_MAX) smp_tlb_shootdown(inst_lo, inst_hi);
     return 0;
+fail:
+    if (inst_lo != UINT64_MAX) smp_tlb_shootdown(inst_lo, inst_hi);
+    return -1;
 }

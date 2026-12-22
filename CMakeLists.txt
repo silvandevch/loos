@@ -67,6 +67,10 @@ if(BUILD_TESTING AND NOT LOOS_FREESTANDING_BUILD)
     target_compile_options(kernel_mm_test PRIVATE ${LOOS_C_WARNINGS})
     add_test(NAME kernel.mm_test COMMAND kernel_mm_test)
 
+    add_executable(kernel_kalloc_test tests/kernel/kalloc_test.c)
+    target_compile_options(kernel_kalloc_test PRIVATE ${LOOS_C_WARNINGS})
+    add_test(NAME kernel.kalloc_test COMMAND kernel_kalloc_test)
+
     add_executable(crypto_block_test tests/kernel/crypto_block_test.c)
     target_link_libraries(crypto_block_test PRIVATE loos_block loos_crypto)
     target_compile_options(crypto_block_test PRIVATE ${LOOS_C_WARNINGS})

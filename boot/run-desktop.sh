@@ -2,7 +2,7 @@
 # Builds the kernel + boot image and boots the LoOS desktop in a QEMU window to explore.
 #   boot/run-desktop.sh [bios|uefi] [extra kernel cmdline words...]
 # Keys: Super = Start, F8 during boot = startup menu, Ctrl+Alt+G releases the mouse.
-#   Extra words go to the kernel: loos.look=<id> (loos classic dock tiler paper midnight lean large), loos.night=<0-100>, scale=<pct>.
+#   Extra words go to the kernel: loos.look=<id> (loos classic dock tiler paper midnight lean large glow), loos.night=<0-100>, scale=<pct>.
 #   ./loos qemu bios --look tiler   is shorthand for loos.look=tiler.
 # Env: LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
 set -euo pipefail
