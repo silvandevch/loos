@@ -74,6 +74,13 @@ const NAPPS: usize = 8;
 pub type AllocFn = unsafe extern "C" fn(usize, *mut c_void) -> *mut c_void;
 pub type LogFn = unsafe extern "C" fn(*const c_char, *mut c_void);
 
+/// What the installer window callback receives: the wizard state and whether it was opened from the live desktop.
+/// All-zero is valid (no wizard state).
+pub struct InstallerHost {
+    pub inst: *mut ShellInstaller,
+    pub live: bool,
+}
+
 /// All desktop state. Zero is a valid initial value (the kernel keeps one in `.bss`); the only non-POD field is
 /// `mem`, an `Option<Box<_>>` whose all-zero pattern is `None`.
 pub struct Desktop {
@@ -82,6 +89,8 @@ pub struct Desktop {
     pub aw_installer: AppWindow,
     /// Client surface for the installer opened from the live desktop (the boot wizard uses `surf[A_FILES]`).
     pub inst_surf: *mut u32,
+    /// Callback argument for `aw_installer` (`InstallerHost`; plain data so zero is valid).
+    pub installer_host: InstallerHost,
     pub accounts: ShellAccounts,
     pub session: ShellSession,
     pub login: ShellLogin,
@@ -195,7 +204,9 @@ unsafe extern "C" fn tasks_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
     unsafe { crate::taskmon::tm_frame(a as *mut ShellTaskmon, u, w, h) }
 }
 unsafe extern "C" fn installer_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
-    unsafe { crate::installer::installer_frame(a as *mut ShellInstaller, u, w, h) }
+    let Some(host) = (unsafe { (a as *const InstallerHost).as_ref() }) else { return };
+    let Some(inst) = (unsafe { host.inst.as_mut() }) else { return };
+    crate::installer::frame_mode(inst, unsafe { &mut *u }, w, h, host.live);
 }
 unsafe extern "C" fn login_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
     unsafe { crate::session::login_frame(a as *mut ShellLogin, u, w, h) }
@@ -437,10 +448,10 @@ impl Desktop {
         }
         let be = self.installer.be;
         crate::installer::init(&mut self.installer, be);
-        crate::installer::start_at_disks(&mut self.installer);
+        self.installer_host = InstallerHost { inst: &mut self.installer as *mut _, live: true };
         let (w, h) = (self.fb.w, self.fb.h);
         let (c, px) = (&mut self.comp as *mut Compositor, self.inst_surf);
-        let app = &mut self.installer as *mut _ as *mut c_void;
+        let app = &mut self.installer_host as *mut _ as *mut c_void;
         let ok = unsafe {
             self.aw_installer.open(
                 c,
@@ -1167,8 +1178,9 @@ impl Desktop {
         }
         self.mode = MODE_INSTALLER;
         unsafe { crate::installer::installer_init(&mut self.installer, be) };
+        self.installer_host = InstallerHost { inst: &mut self.installer as *mut _, live: false };
         let (c, px) = (&mut self.comp as *mut Compositor, self.surf[A_FILES]);
-        let app = &mut self.installer as *mut _ as *mut c_void;
+        let app = &mut self.installer_host as *mut _ as *mut c_void;
         unsafe { self.aw_installer.open(c, b"LoOS Setup", Rect::new(0, 0, w, h), WF_NOCHROME | WF_NOTASKBAR | WF_NORESIZE, 200, px, w, h, installer_cb, app) }
     }
 
@@ -1495,6 +1507,10 @@ impl Desktop {
     pub fn key(&mut self, key: u32, ch: u32, mods: u32, down: bool) {
         // the wizard opened from the live desktop is modal: keys go straight to it
         if self.live_installer_open() {
+            if down && key == crate::compositor::KEY_ESC && self.installer.page <= crate::installer::IP_REVIEW {
+                self.close_live_installer();
+                return;
+            }
             self.comp.key(key, down, mods);
             if down && ch != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 {
                 self.comp.char_event(ch);
@@ -2685,6 +2701,7 @@ pub(crate) mod tests {
     static FAKE_BEGIN: AtomicI32 = AtomicI32::new(0);
     static FAKE_STEP: AtomicI32 = AtomicI32::new(0);
     static FAKE_REBOOT: AtomicI32 = AtomicI32::new(0);
+    static FAKE_CFG_OK: AtomicI32 = AtomicI32::new(0);
 
     unsafe extern "C" fn fake_list_disks(_u: *mut c_void, out: *mut crate::installer::InstDisk, max: i32) -> i32 {
         if out.is_null() || max < 1 {
@@ -2699,8 +2716,13 @@ pub(crate) mod tests {
         unsafe { *out = d };
         1
     }
-    unsafe extern "C" fn fake_begin(_u: *mut c_void, _cfg: *const crate::installer::InstConfig, _err: *mut c_char, _cap: usize) -> bool {
+    unsafe extern "C" fn fake_begin(_u: *mut c_void, cfg: *const crate::installer::InstConfig, _err: *mut c_char, _cap: usize) -> bool {
         FAKE_BEGIN.fetch_add(1, Ordering::SeqCst);
+        if let Some(cfg) = unsafe { cfg.as_ref() } {
+            if cfg.disk == 0 && nul(&cfg.username) == b"ada" && nul(&cfg.hostname) == b"loos-live" && nul(&cfg.display) == b"Ada" {
+                FAKE_CFG_OK.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         true
     }
     unsafe extern "C" fn fake_step(
@@ -2716,6 +2738,7 @@ pub(crate) mod tests {
         FAKE_BEGIN.store(0, Ordering::SeqCst);
         FAKE_STEP.store(0, Ordering::SeqCst);
         FAKE_REBOOT.store(0, Ordering::SeqCst);
+        FAKE_CFG_OK.store(0, Ordering::SeqCst);
         Box::leak(Box::new(ShellInstBackend {
             list_disks: Some(fake_list_disks),
             begin: Some(fake_begin),
@@ -2736,7 +2759,7 @@ pub(crate) mod tests {
         let ui = &d.aw_installer.ui;
         let item = ui.a11y[..ui.na11y as usize]
             .iter()
-            .find(|a| nul(&a.name) == name)
+            .find(|a| a.role == crate::ui::A11Y_BUTTON && nul(&a.name) == name)
             .unwrap_or_else(|| panic!("wizard button {:?} is not on the page", core::str::from_utf8(name)));
         let w = d.comp.get(d.aw_installer.win).expect("wizard window");
         let cr = d.comp.client_rect(w);
@@ -2766,7 +2789,7 @@ pub(crate) mod tests {
         assert!(unsafe { d.init_installer(back.as_mut_ptr(), w, h, 0, test_alloc, core::ptr::null_mut(), be as *const _) });
         d.tick(1000, 9, 41);
         d.render_all();
-        let (x, y) = installer_button(&d, b"Try LoOS without installing");
+        let (x, y) = installer_button(&d, b"Try LoOS");
         click_at(&mut d, x, y, 1010);
         assert!(unsafe { desktop_installer_wants_live(&*d) }, "Try asks the kernel host for the live desktop");
 
@@ -2786,28 +2809,34 @@ pub(crate) mod tests {
         d.tick(1300, 9, 41);
         d.render_all();
 
-        // Click the desktop icon: the wizard opens on the disk page over the live desktop.
+        // Click the desktop icon: the wizard opens as a modal over the live desktop with live wording.
         let r = crate::deskicons::cell(&d.icons, &d.comp, icon);
         let (ix, iy) = (r.x + r.w / 2, r.y + r.h / 2);
         click_at(&mut d, ix, iy, 2000);
         assert!(d.aw_installer.is_open());
         assert!(d.live_installer_open());
-        assert_eq!(d.installer.page, crate::installer::IP_DISK);
+        assert_eq!(d.installer.page, crate::installer::IP_WELCOME);
         assert_eq!(d.comp.focus, d.aw_installer.win);
         assert!(d.icons.items[icon as usize].fixed(), "the icon is still there behind the wizard");
-
-        // Back -> Welcome -> Try returns to the live desktop without losing the installer icon.
-        let (bx, by) = installer_button(&d, b"Back");
+        // "Back to desktop" returns to the live desktop without losing the installer icon or backend.
+        let (bx, by) = installer_button(&d, b"Back to desktop");
         click_at(&mut d, bx, by, 3000);
-        assert_eq!(d.installer.page, crate::installer::IP_WELCOME);
-        let (tx, ty) = installer_button(&d, b"Try LoOS without installing");
-        click_at(&mut d, tx, ty, 3100);
-        assert!(!d.aw_installer.is_open(), "Try closes the wizard and stays on the live desktop");
+        assert!(!d.aw_installer.is_open(), "Back to desktop closes the wizard and stays live");
         assert!(d.live_install_available());
 
-        // Open it again from the same icon and run the full wizard to a verified install.
+        // Escape cancels before installation starts, too.
+        click_at(&mut d, ix, iy, 3500);
+        assert!(d.live_installer_open());
+        d.key(crate::compositor::KEY_ESC, 0, 0, true);
+        d.tick(3600, 9, 41);
+        assert!(!d.aw_installer.is_open());
+
+        // Open it again and run the full wizard to a verified install.
         click_at(&mut d, ix, iy, 4000);
         assert!(d.aw_installer.is_open());
+        assert_eq!(d.installer.page, crate::installer::IP_WELCOME);
+        let (sx, sy) = installer_button(&d, b"Install LoOS");
+        click_at(&mut d, sx, sy, 4500);
         assert_eq!(d.installer.page, crate::installer::IP_DISK);
         let (cx, cy) = installer_button(&d, b"Continue");
         click_at(&mut d, cx, cy, 5000);
@@ -2829,6 +2858,7 @@ pub(crate) mod tests {
         click_at(&mut d, ex, ey, 5400);
         assert_eq!(FAKE_BEGIN.load(Ordering::SeqCst), 1);
         assert_eq!(FAKE_STEP.load(Ordering::SeqCst), 1);
+        assert_eq!(FAKE_CFG_OK.load(Ordering::SeqCst), 1, "the account and disk choices reached the backend");
         assert_eq!(d.installer.page, crate::installer::IP_DONE);
     }
 }

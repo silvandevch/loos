@@ -215,13 +215,6 @@ fn refresh_disks(in_: &mut ShellInstaller) {
     }
 }
 
-/// Opens the wizard straight on the disk step: the live desktop already offered "Try", so the
-/// desktop installer icon goes directly to choosing a target disk.
-pub fn start_at_disks(in_: &mut ShellInstaller) {
-    refresh_disks(in_);
-    in_.page = IP_DISK;
-}
-
 fn account_ok(in_: &ShellInstaller) -> bool {
     in_.display[0] != 0 && valid_username(&in_.user) && valid_hostname(&in_.host) && password_problem(&in_.pw, &in_.pw2).is_none()
 }
@@ -289,6 +282,11 @@ fn field(u: &mut UiCtx, x: i32, y: i32, w: i32, label: &[u8], buf: &mut [u8], ca
 const STEP_NAMES: [&[u8]; 5] = [b"Welcome\0", b"Disk\0", b"Account\0", b"Privacy\0", b"Review\0"];
 
 pub fn frame(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32) {
+    frame_mode(in_, u, w, h, false);
+}
+
+/// Draws the wizard; `live` means it was opened from the live desktop rather than at boot.
+pub fn frame_mode(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32, live: bool) {
     let th = t(u);
     in_.frames = in_.frames.wrapping_add(1);
     let cw = if w - 48 < 860 { w - 48 } else { 860 };
@@ -342,8 +340,13 @@ pub fn frame(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32) {
     let mut back = false;
     match in_.page {
         IP_WELCOME => {
-            ui::heading(u, bx, by, b"Welcome to LoOS");
-            ui::label(u, bx, by + 52, b"A private, local-only operating system.", th.text);
+            ui::heading(u, bx, by, if live { b"Install LoOS" } else { b"Welcome to LoOS" });
+            let intro: &[u8] = if live {
+                b"You are trying LoOS from the installation media. Nothing on your disks has been changed."
+            } else {
+                b"Try LoOS from this media, or install it to a disk."
+            };
+            ui::label(u, bx, by + 52, intro, th.text);
             const POINTS: [&[u8]; 4] = [
                 b"No telemetry, ever. Nothing is collected, nothing phones home.",
                 b"No cloud account. Your user lives on this computer only.",
@@ -354,12 +357,18 @@ pub fn frame(in_: &mut ShellInstaller, u: &mut UiCtx, w: i32, h: i32) {
                 unsafe { ffi::fb_fill_circle(u.fb, u.clip, bx + 5, by + 106 + i as i32 * 32 + 8, 4, 0xFF3B_82F6) };
                 ui::label(u, bx + 20, by + 106 + i as i32 * 32, p, th.text_dim);
             }
-            ui::label(u, bx, by + 260, b"This installer erases the disk you choose and sets LoOS up on it.", th.text_dim);
+            let warn: &[u8] = if live {
+                b"Installing erases the disk you choose and sets LoOS up on it."
+            } else {
+                b"Installing erases the disk you choose. Trying leaves every disk untouched."
+            };
+            ui::label(u, bx, by + 260, warn, th.text_dim);
             if ui::button_accent(u, Rect::new(bx, foot_y, 170, 38), b"Install LoOS") {
                 refresh_disks(in_);
                 in_.page = IP_DISK;
             }
-            if ui::button(u, Rect::new(bx + 186, foot_y, 230, 38), b"Try LoOS without installing") {
+            let second: &[u8] = if live { b"Back to desktop" } else { b"Try LoOS" };
+            if ui::button(u, Rect::new(bx + 186, foot_y, 170, 38), second) {
                 in_.live_requested = true;
             }
         }
