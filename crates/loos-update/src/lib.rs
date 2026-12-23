@@ -28,7 +28,7 @@ use loos_security::hash::sha256;
 /// Public half of the release key.
 pub const RELEASE_KEY: &[u8; 65] = include_bytes!("../update-key.pub");
 /// Where updates come from unless `updates.mirror` names another place.
-pub const DEFAULT_URL: &str = "http://92.5.150.102/updates";
+pub const DEFAULT_URL: &str = "https://loos.farted.net/updates";
 /// The running version (`LOOS_VERSION` at build time overrides the workspace version).
 pub const VERSION: &str = match option_env!("LOOS_VERSION") {
     Some(v) => v,

@@ -17,8 +17,9 @@ start and shows a notification; it never installs by itself.
   the next power-on starts the old kernel and LoOS says the update did not start.
   A kernel that hangs needs that power cycle from you: there is no watchdog.
 
-An attacker on the server can still withhold updates (serve the old manifest), and the current server has no
-domain yet, so it is plain HTTP: traffic can be read and blocked, not forged.
+An attacker on the server can still withhold updates (serve the old manifest). The site is
+<https://loos.farted.net>. Releases up to 0.1.2 ask `http://92.5.150.102/updates` instead, so the bare address
+stays reachable over plain HTTP: their traffic can be read and blocked, not forged.
 
 ## Limits
 
@@ -50,6 +51,8 @@ install -d -o ubuntu -g ubuntu /var/www/loos /opt/loos-web
 install -m 644 loos-web.service /etc/systemd/system/
 install -m 644 nginx-loos.conf /etc/nginx/sites-available/loos
 ln -s /etc/nginx/sites-available/loos /etc/nginx/sites-enabled/loos
+# before the first nginx reload, with the two port-80 blocks only (the third needs the certificate):
+certbot certonly --webroot -w /var/www/letsencrypt -d loos.farted.net
 ```
 
 then `python3 server/release.py site` from the laptop, and on the server
