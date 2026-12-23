@@ -34,3 +34,11 @@ pub const ETIMEDOUT: i64 = 110;
 pub const EOWNERDEAD: i64 = 130;
 /// File too large.
 pub const EFBIG: i64 = 27;
+/// Device or resource busy.
+pub const EBUSY: i64 = 16;
+/// Link or rename across file systems.
+pub const EXDEV: i64 = 18;
+/// No space left on device.
+pub const ENOSPC: i64 = 28;
+/// Read-only file system.
+pub const EROFS: i64 = 30;

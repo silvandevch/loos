@@ -330,6 +330,11 @@ fn files_dirs_mmap_brk_and_misc_syscalls() {
     let rel_new = put(&mut sys, t, "b.txt");
     assert_eq!(sc(&mut sys, t, 82, &[rel_old, rel_new]), 0);
     assert!(sys.fs.file("/tmp/sub/b.txt").is_some());
+    let (abs, here) = (put(&mut sys, t, "/tmp/sub/b.txt"), sc(&mut sys, t, 257, &[(-100i64) as u64, nd, 0o200000]));
+    let ln = put(&mut sys, t, "ln");
+    assert_eq!(sc(&mut sys, t, 266, &[abs, here as u64, ln]), 0, "symlinkat");
+    assert_eq!(sys.fs.readlink("/tmp/sub/ln").unwrap(), "/tmp/sub/b.txt");
+    assert_eq!((sc(&mut sys, t, 74, &[fd as u64]), sc(&mut sys, t, 162, &[])), (0, 0));
     assert_eq!(sc(&mut sys, t, 87, &[rel_new]), 0);
     let ne = put(&mut sys, t, "/nonexistent");
     assert_eq!(sc(&mut sys, t, 80, &[ne]), -ENOENT);

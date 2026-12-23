@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use loos_lin::fs::{LinFs, MemFs};
+use loos_lin::fs::LinFs;
+use loos_vfs::Vfs;
 use loos_lin::mem::{UserMem, PROT_EXEC, PROT_WRITE};
 use loos_lin::sys::{Delivery, LinSystem, Pid, Sys};
 use loos_shell::desktop::Desktop;
@@ -224,7 +225,7 @@ pub(crate) const MSR_FS_BASE: u32 = 0xC000_0100;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// Decimal / hex number on the serial line and the on-screen console.
-fn dec(v: u64) {
+pub(crate) fn dec(v: u64) {
     say(&alloc::format!("{v}"));
 }
 fn hex(v: u64) {
@@ -471,7 +472,7 @@ impl loos_lin::sys::LinNet for KLinNet {
 }
 
 struct Lin {
-    sys: LinSystem<MemFs>,
+    sys: LinSystem<Vfs>,
     /// LoOS Prism: macOS (Mach-O) processes living in `sys`.
     prism: loos_prism::Prism,
     pml4: BTreeMap<Pid, (u64, u64)>,
@@ -773,7 +774,7 @@ impl Lin {
                 Sys::ExecForeign => return false,
                 _ => {}
             }
-            if !LinSystem::<MemFs>::io_neutral(nr) {
+            if !LinSystem::<Vfs>::io_neutral(nr) {
                 self.present_wayland();
             }
             return self.sys.thread(tid).is_some();
@@ -1540,7 +1541,7 @@ impl Lin {
                 *self.sys_cycles.entry(nr).or_default() += iter_sys;
                 self.add_cpu(pid, iter_sys);
                 // New Wayland frames only arrive through socket I/O (the heartbeat and idle paths present too).
-                if !LinSystem::<MemFs>::io_neutral(nr) {
+                if !LinSystem::<Vfs>::io_neutral(nr) {
                     self.present_wayland();
                 }
                 self.prof[4] += rdtsc().wrapping_sub(t_sys);
@@ -1678,22 +1679,23 @@ pub unsafe extern "C" fn loos_lin_boot(
         // The boot module is never freed: the root filesystem borrows file contents from it.
         (if initrd.is_null() { &[][..] } else { core::slice::from_raw_parts::<'static, u8>(initrd, len) }, String::from_utf8_lossy(core::slice::from_raw_parts(cmd, n)).into_owned())
     };
-    let fs = rootfs(tar);
+    let mut fs = crate::compat::tree(tar);
     // The kernel command line ends at a space, so arguments spell space/comma as %20 / %2C.
     let mut argv: Vec<String> = cmd.split(',').map(|a| a.replace("%20", " ").replace("%2C", ",").replace("%25", "%")).collect();
     let fs_args = argv.first().filter(|a| a.starts_with('@')).map(|a| a[1..].to_string());
     // loos.lin=@/file: one entry per line (strace, VAR=value..., program, arguments) for command lines
     // longer than the kernel's.
     if let Some(path) = fs_args {
-        match fs.file(&path) {
-            Some(text) => argv = String::from_utf8_lossy(text).lines().filter(|l| !l.is_empty()).map(String::from).collect(),
-            None => {
+        let mut text = alloc::vec![0; fs.lstat(&path).map_or(0, |st| st.size as usize)];
+        match LinFs::read(&mut fs, &path, 0, &mut text) {
+            Ok(_) => argv = String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).map(String::from).collect(),
+            Err(_) => {
                 say("lin: argument file not in the rootfs\n");
                 return -1;
             }
         }
     }
-    session(fs, argv, back, width, height).0
+    session(fs, argv, back, width, height)
 }
 
 /// Memory for the desktop when the session brings it up (lives as long as the kernel).
@@ -1706,41 +1708,18 @@ unsafe extern "C" fn shell_alloc(bytes: usize, _: *mut core::ffi::c_void) -> *mu
 }
 
 /// What a maximized Wayland window may fill: the shell's work area (the screen minus the taskbar).
-fn lin_set_work_area(sys: &mut LinSystem<MemFs>, w: i32, h: i32) {
+fn lin_set_work_area(sys: &mut LinSystem<Vfs>, w: i32, h: i32) {
     sys.wayland_work_area = (w.max(1) as u32, h.max(1) as u32);
-}
-
-/// The compat runtime's root file system from the boot module (`initrd`): the Linux root, Wine's prefix in
-/// /home/.wine and macOS bundles in /Applications. Contents stay borrowed from the module until written.
-pub(crate) fn rootfs(tar: &'static [u8]) -> MemFs {
-    let mut fs = MemFs::new();
-    for d in ["/bin", "/usr/bin", "/lib", "/lib64", "/etc", "/tmp", "/dev", "/proc", "/home", "/run", "/run/user", "/run/user/1000"] {
-        fs.add_dir(d);
-    }
-    let files = fs.load_tar_static(tar);
-    // One home (/home) for Linux, Wine (its prefix is /home/.wine) and macOS programs; macOS ones expect the
-    // standard ~/Library folders to exist (NSUserDefaults, caches, Application Support).
-    for d in ["/home/Library/Preferences", "/home/Library/Application Support", "/home/Library/Caches", "/home/Documents", "/home/Downloads", "/home/Desktop"] {
-        if fs.lstat(d).is_err() {
-            fs.add_dir(d);
-        }
-    }
-    fs.mark_base();
-    say("lin: rootfs ");
-    dec(files as u64);
-    say(" entries\n");
-    fs
 }
 
 /// Run one program (and everything it starts) in the compat runtime on `fs` until it exits; `argv` is
 /// `[strace[:nrs]] [VAR=value...] program args...`. Mach-O programs and bundles go to Prism, the rest to the
-/// Linux layer (Wine is a Linux program). Returns the wait status (negative when it could not start) and the
-/// file system, so what the program wrote stays for the next one.
-pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i32, height: i32) -> (i32, MemFs) {
+/// Linux layer (Wine is a Linux program). Returns the wait status (negative when it could not start).
+pub(crate) fn session(fs: Vfs, mut argv: Vec<String>, back: *mut u32, width: i32, height: i32) -> i32 {
     // SAFETY: (re)initialises the user-mode entry state; idempotent.
     unsafe { user_init() };
     if argv.is_empty() {
-        return (-1, fs);
+        return -1;
     }
     // `strace` traces every syscall, `strace:46,47` only those numbers.
     let trace_arg = argv.first().filter(|a| *a == "strace" || a.starts_with("strace:") || a.starts_with("strace@")).cloned();
@@ -1772,7 +1751,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     sys.set_bridge(alloc::boxed::Box::new(loos_lin::bridge::Win32Bridge::new(desk.clone())));
     let mut env = alloc::vec![
         String::from("PATH=/bin:/usr/bin"),
-        String::from("HOME=/home"),
+        String::from("HOME=/home/user"),
         String::from("TMPDIR=/tmp"),
         String::from("TMP=/tmp"),
         String::from("TERM=linux"),
@@ -1797,7 +1776,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
         env.push(var);
     }
     if argv.is_empty() {
-        return (-1, core::mem::take(&mut sys.fs));
+        return -1;
     }
     // Mach-O files and .app bundles go to LoOS Prism; everything else is a Linux program.
     let mut prism = loos_prism::Prism::new();
@@ -1818,7 +1797,7 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
             say("lin: cannot execute (errno ");
             dec(e as u64);
             say(")\n");
-            return (-1, core::mem::take(&mut sys.fs));
+            return -1;
         }
     };
     // The program's windows live on the LoOS desktop. Started from the desktop, the shell is already up; booted
@@ -1922,5 +1901,5 @@ pub(crate) fn session(fs: MemFs, mut argv: Vec<String>, back: *mut u32, width: i
     dec(st as u32 as u64);
     say("\n");
     crate::sys::clear_sys();
-    (st, core::mem::take(&mut lin.sys.fs))
+    st
 }

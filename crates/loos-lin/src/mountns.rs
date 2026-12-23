@@ -112,6 +112,12 @@ impl LinFs for NsFs<'_> {
     fn list(&mut self, p: &str) -> Result<Vec<DirEnt>, i64> {
         self.fs.list(&self.ns.translate(p))
     }
+    fn chmod(&mut self, p: &str, mode: u32) -> Result<(), i64> {
+        self.fs.chmod(&self.ns.translate(p), mode)
+    }
+    fn link(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        self.fs.link(&self.ns.translate(from), &self.ns.translate(to))
+    }
 }
 
 fn join(base: &str, rel: &str) -> String {

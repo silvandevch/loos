@@ -30,7 +30,6 @@ pub mod syscalls_generated {
     include!("syscalls_generated.rs");
 }
 pub mod vdso;
-pub mod vfs;
 pub mod wayland;
 
 pub use sys::{Delivery, LinSystem, Regs, Sys};

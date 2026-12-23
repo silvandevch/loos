@@ -17,6 +17,7 @@ use crate::loader;
 use crate::mem::*;
 use crate::mountns::MountNs;
 use crate::ntsync::{self, NtSync};
+use loos_vfs::UNLINKED_DIR;
 use crate::wayland::{Frame as WaylandFrame, InFd, OutFd, Server as WaylandServer, SharedFd, KEYMAP_PATH};
 use core::cell::RefCell;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -33,9 +34,6 @@ const SHARED_FUTEX: Pid = 0x8000_0000;
 /// Base of the `liblooswin` bridge syscall range ("LO" << 16).
 pub const BRIDGE_BASE: u64 = 0x4C4F_0000;
 const AT_FDCWD: i32 = -100;
-/// Where unlinked-but-open files live until their last descriptor closes.
-const UNLINKED: &str = "/.loos-unlinked/";
-
 /// Wall-clock epoch offset (2025-10-09) added to the monotonic clock.
 pub const EPOCH_BASE_S: u64 = 1_760_000_000;
 const PIPE_CAP: usize = 64 * 1024;
@@ -1311,10 +1309,12 @@ impl<F: LinFs> LinSystem<F> {
             return self.fs.remove(abs, false);
         }
         self.fs.lstat(abs)?;
-        let hidden = format!("{UNLINKED}{}", self.next_id);
+        // On the same mount: a rename cannot leave it.
+        let dir = format!("{}/{UNLINKED_DIR}", self.fs.mount_of(abs).trim_end_matches('/'));
+        let hidden = format!("{dir}/{}", self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
-        if self.fs.lstat(UNLINKED.trim_end_matches('/')).is_err() {
-            self.fs.mkdir(UNLINKED.trim_end_matches('/'), 0o700)?;
+        if self.fs.lstat(&dir).is_err() {
+            self.fs.mkdir(&dir, 0o700)?;
         }
         self.fs.rename(abs, &hidden)?;
         // Distinct open-file objects (dup'd and inherited descriptors share one).
@@ -3168,6 +3168,7 @@ impl<F: LinFs> LinSystem<F> {
                         self.procs.insert(pid, q);
                     }
                 }
+                self.fs.sync()?;
                 ok(0)
             }
             227 | 164 => err(EPERM), // clock_settime / settimeofday: no CAP_SYS_TIME
@@ -3599,8 +3600,8 @@ impl<F: LinFs> LinSystem<F> {
                 self.fs.link(&f, &t)?;
                 ok(0)
             }
-            83 | 258 | 84 | 87 | 263 | 82 | 264 | 88 => {
-                // mkdir/mkdirat rmdir unlink/unlinkat rename/renameat symlink chmod(ignored)
+            83 | 258 | 84 | 87 | 263 | 82 | 264 | 88 | 266 => {
+                // mkdir/mkdirat rmdir unlink/unlinkat rename/renameat symlink/symlinkat
                 match nr {
                     83 | 258 => {
                         let (d, pp, m) = if nr == 83 { (AT_FDCWD, a[0], a[1]) } else { (a[0] as i32, a[1], a[2]) };
@@ -3631,9 +3632,10 @@ impl<F: LinFs> LinSystem<F> {
                         self.cache_invalidate(&f);
                         self.cache_invalidate(&t);
                     }
-                    88 => {
-                        let (t, l) = (p.mem.read_cstr(a[0], 4096)?, p.mem.read_cstr(a[1], 4096)?);
-                        let abs = self.path_for(p, AT_FDCWD, &l, false)?;
+                    88 | 266 => {
+                        let (d, link) = if nr == 88 { (AT_FDCWD, a[1]) } else { (a[1] as i32, a[2]) };
+                        let (t, l) = (p.mem.read_cstr(a[0], 4096)?, p.mem.read_cstr(link, 4096)?);
+                        let abs = self.path_for(p, d, &l, false)?;
                         self.fs.symlink(&t, &abs)?;
                     }
                     _ => {}
@@ -3729,7 +3731,14 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 ok(0)
             }
-            74 | 75 | 73 | 92 | 93 | 94 | 306 | 266 => ok(0), // fsync, flock, chown family
+            74 | 75 | 306 => {
+                // fsync, fdatasync, syncfs: a commit covers the whole volume, so they are the same.
+                self.fd(p, a[0] as i32)?;
+                self.sync_maps(p, 0, u64::MAX);
+                self.fs.sync()?;
+                ok(0)
+            }
+            73 | 92 | 93 | 94 => ok(0), // flock, chown family
             // setxattr .. fremovexattr: the file systems keep no extended attributes. Linux answers EOPNOTSUPP for
             // such a file system (ENOSYS made Wine fail storing security descriptors: access denied).
             188..=199 => err(EOPNOTSUPP),
@@ -3969,7 +3978,7 @@ impl<F: LinFs> LinSystem<F> {
             61 => self.sys_wait4(p, tid, nr, a),
             247 => self.sys_waitid(p, tid, nr, a),
             137 | 138 => {
-                // statfs / fstatfs: one tmpfs-like filesystem backs the whole tree.
+                // statfs / fstatfs: reported as one tmpfs-like filesystem with the size of the root volume.
                 if nr == 137 {
                     let path = p.mem.read_cstr(a[0], 4096)?;
                     let abs = self.path_for(p, AT_FDCWD, &path, true)?;
@@ -3978,7 +3987,8 @@ impl<F: LinFs> LinSystem<F> {
                     self.fd(p, a[0] as i32)?;
                 }
                 let mut b = [0u8; 120];
-                for (o, v) in [(0usize, 0x0102_1994u64), (8, 4096), (16, 1 << 20), (24, 1 << 19), (32, 1 << 19), (40, 1 << 20), (48, 1 << 19), (64, 255), (72, 4096)] {
+                let (total, free) = self.fs.space().map_or((1 << 20, 1 << 19), |(t, f)| (t / 4096, f / 4096));
+                for (o, v) in [(0usize, 0x0102_1994u64), (8, 4096), (16, total), (24, free), (32, free), (40, 1 << 20), (48, 1 << 19), (64, 255), (72, 4096)] {
                     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
                 }
                 p.mem.write(a[1], &b)?;

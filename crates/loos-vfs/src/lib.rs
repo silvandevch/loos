@@ -9,12 +9,20 @@
 extern crate alloc;
 
 pub mod appsnap;
+pub mod ops;
+pub mod overlay;
+mod ramfs;
+pub mod records;
 pub mod squashfs;
+
+pub use ramfs::RamFs;
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 use loos_fs::{Entry, FsError};
 
@@ -94,6 +102,8 @@ pub enum VfsError {
     Unsupported,
     /// A handle was already closed.
     HandleClosed,
+    /// A rename or link would cross from one volume to another.
+    CrossDevice,
 }
 
 impl From<FsError> for VfsError {
@@ -116,8 +126,18 @@ impl fmt::Display for VfsError {
             Self::Busy => f.write_str("mount is busy"),
             Self::Unsupported => f.write_str("unsupported operation"),
             Self::HandleClosed => f.write_str("handle is closed"),
+            Self::CrossDevice => f.write_str("the two names are on different volumes"),
         }
     }
+}
+
+/// Size of a volume in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// All of it.
+    pub total: u64,
+    /// What new files can use.
+    pub free: u64,
 }
 
 /// A mounted filesystem backend.
@@ -163,7 +183,35 @@ pub trait FileSystem {
         let _ = (from, to);
         Err(VfsError::Unsupported)
     }
-    /// Flushes completed writes.
+    /// Gives a regular file a second name. Backends without hard links keep the default; callers then copy.
+    fn link(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let _ = (from, to);
+        Err(VfsError::Unsupported)
+    }
+    /// Sets the permission bits. Backends without Unix modes accept and ignore it.
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), VfsError> {
+        let _ = mode;
+        self.stat(path).map(drop)
+    }
+    /// Sets the modification time (Unix seconds). Backends that keep their own times ignore it.
+    fn set_mtime(&mut self, path: &str, secs: u64) -> Result<(), VfsError> {
+        let _ = secs;
+        self.stat(path).map(drop)
+    }
+    /// The wall-clock time (Unix seconds) to stamp on entries as they change.
+    fn set_now(&mut self, secs: u64) {
+        let _ = secs;
+    }
+    /// Size of the volume, if known.
+    fn space(&mut self) -> Option<Space> {
+        None
+    }
+    /// The mountpoint `path` belongs to; a single file system is one mount.
+    fn mount_of(&mut self, path: &str) -> String {
+        let _ = path;
+        String::from("/")
+    }
+    /// Makes completed writes durable.
     fn flush(&mut self) -> Result<(), VfsError> {
         Ok(())
     }
@@ -175,7 +223,7 @@ pub trait FileSystem {
 
 /// Normalizes an absolute path using `/` separators.
 ///
-/// Backslashes are accepted as separators. Empty and `.` components are removed, while `..`
+/// A backslash is an ordinary character, as in Linux file names; [`winpath`] translates Windows paths. Empty and `.` components are removed, while `..`
 /// removes one component and is clamped at the root. This function never lets `..` escape `/` and
 /// never uses string-prefix matching for component boundaries.
 pub fn normalize_absolute(path: &str) -> Result<String, VfsError> {
@@ -183,7 +231,7 @@ pub fn normalize_absolute(path: &str) -> Result<String, VfsError> {
         return Err(VfsError::InvalidPath);
     }
     let mut components: Vec<&str> = Vec::new();
-    for component in path.split(|c| c == '/' || c == '\\') {
+    for component in path.split('/') {
         match component {
             "" | "." => {}
             ".." => {
@@ -459,13 +507,62 @@ impl MountManager {
         let (i1, s1) = self.resolve(from)?;
         let (i2, s2) = self.resolve(to)?;
         if i1 != i2 {
-            return Err(VfsError::Unsupported);
+            return Err(VfsError::CrossDevice);
         }
         if self.mounts[i1].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
         let vi = self.mounts[i1].volume_index;
         self.volumes[vi].backend.rename(&s1, &s2)
+    }
+
+    /// The backend and inner path for a change to `path`, unless its mount is read-only.
+    fn writable(&mut self, path: &str) -> Result<(&mut dyn FileSystem, String), VfsError> {
+        let (index, subpath) = self.resolve(path)?;
+        if self.mounts[index].info.read_only {
+            return Err(VfsError::Fs(FsError::ReadOnly));
+        }
+        let vi = self.mounts[index].volume_index;
+        Ok((self.volumes[vi].backend.as_mut(), subpath))
+    }
+
+    /// Links within one mount.
+    pub fn link(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        let ((i1, s1), (i2, _)) = (self.resolve(from)?, self.resolve(to)?);
+        if i1 != i2 {
+            return Err(VfsError::CrossDevice);
+        }
+        let (fs, s2) = self.writable(to)?;
+        fs.link(&s1, &s2)
+    }
+
+    /// Sets permission bits.
+    pub fn chmod(&mut self, path: &str, mode: u32) -> Result<(), VfsError> {
+        let (fs, p) = self.writable(path)?;
+        fs.chmod(&p, mode)
+    }
+
+    /// Sets the modification time.
+    pub fn set_mtime(&mut self, path: &str, secs: u64) -> Result<(), VfsError> {
+        let (fs, p) = self.writable(path)?;
+        fs.set_mtime(&p, secs)
+    }
+
+    /// Tells every volume the time.
+    pub fn set_now(&mut self, secs: u64) {
+        self.volumes.iter_mut().for_each(|v| v.backend.set_now(secs));
+    }
+
+    /// Size of the volume holding `path`.
+    pub fn space(&mut self, path: &str) -> Option<Space> {
+        let (index, _) = self.resolve(path).ok()?;
+        let vi = self.mounts[index].volume_index;
+        self.volumes[vi].backend.space()
+    }
+
+    /// Flushes every volume; the first error is returned after all were tried.
+    pub fn flush_all(&mut self) -> Result<(), VfsError> {
+        self.volumes.iter_mut().fold(Ok(()), |r, v| r.and(v.backend.flush()))
     }
 
     /// Flushes the volume holding `path`.
@@ -545,7 +642,7 @@ impl MountManager {
             } else {
                 normalize_absolute(&format!(
                     "/{}",
-                    rest.trim_start_matches(|c| c == '/' || c == '\\')
+                    rest.replace('\\', "/")
                 ))?
             };
             return join_paths(&alias, &tail);
@@ -571,6 +668,89 @@ impl MountManager {
             return join_paths(&mount.info.mountpoint, suffix);
         }
         Ok(normalized)
+    }
+}
+
+/// Where the Linux layer keeps files that were deleted while open; one per mount, never listed.
+pub const UNLINKED_DIR: &str = ".loos-unlinked";
+
+/// The one file tree, shared by the desktop and the programs it runs. Clones are the same tree.
+#[derive(Clone, Default)]
+pub struct Vfs(Rc<RefCell<MountManager>>);
+
+impl Vfs {
+    /// Shares a configured mount table.
+    pub fn new(manager: MountManager) -> Self {
+        Self(Rc::new(RefCell::new(manager)))
+    }
+    /// A tree with `root` mounted at `/`. `/programs`, where the desktop once showed the programs' separate tree, is
+    /// another name for it, so that saved shortcuts keep working; it is not listed.
+    pub fn with_root(root: impl FileSystem + 'static) -> Self {
+        let mut m = MountManager::new();
+        // Neither call can fail on an empty table.
+        let _ = m.register_volume(VolumeId::new([0; 16]), root).and_then(|()| m.mount(VolumeId::new([0; 16]), "/", &["/programs"], false));
+        Self::new(m)
+    }
+    /// The mount table. Must be dropped before the next call on any clone.
+    pub fn manager(&self) -> core::cell::RefMut<'_, MountManager> {
+        self.0.borrow_mut()
+    }
+}
+
+impl FileSystem for Vfs {
+    fn stat(&mut self, path: &str) -> Result<Entry, VfsError> {
+        self.manager().stat(path)
+    }
+    fn read_dir(&mut self, path: &str) -> Result<Vec<Entry>, VfsError> {
+        let mut l = self.manager().read_dir(path)?;
+        l.retain(|e| e.name != UNLINKED_DIR);
+        Ok(l)
+    }
+    fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.manager().read(path, offset, buf)
+    }
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), VfsError> {
+        self.manager().write(path, offset, data)
+    }
+    fn create_file(&mut self, path: &str) -> Result<(), VfsError> {
+        self.manager().create_file(path)
+    }
+    fn truncate(&mut self, path: &str, len: u64) -> Result<(), VfsError> {
+        self.manager().truncate(path, len)
+    }
+    fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), VfsError> {
+        self.manager().mkdir(path, mode)
+    }
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        self.manager().remove(path, directory)
+    }
+    fn symlink(&mut self, target: &str, path: &str) -> Result<(), VfsError> {
+        self.manager().symlink(target, path)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        self.manager().rename(from, to)
+    }
+    fn link(&mut self, from: &str, to: &str) -> Result<(), VfsError> {
+        self.manager().link(from, to)
+    }
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), VfsError> {
+        self.manager().chmod(path, mode)
+    }
+    fn set_mtime(&mut self, path: &str, secs: u64) -> Result<(), VfsError> {
+        self.manager().set_mtime(path, secs)
+    }
+    fn set_now(&mut self, secs: u64) {
+        self.manager().set_now(secs);
+    }
+    fn space(&mut self) -> Option<Space> {
+        self.manager().space("/")
+    }
+    fn mount_of(&mut self, path: &str) -> String {
+        let m = self.manager();
+        m.resolve(path).map_or_else(|_| "/".into(), |(i, _)| m.mounts[i].info.mountpoint.clone())
+    }
+    fn flush(&mut self) -> Result<(), VfsError> {
+        self.manager().flush_all()
     }
 }
 

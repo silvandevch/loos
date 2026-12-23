@@ -1,37 +1,25 @@
-//! In-process reference backend (was `src/shell/backend_mem.c`): config store, in-memory filesystem, process list,
-//! firewall and permission tables behind the 24-entry [`ShellBackend`] vtable. Used by the desktop until the real
-//! services exist, and by every host test. Nothing here touches the network or the disk.
+//! In-process backend: config store, process list, firewall and permission tables behind the [`ShellBackend`] vtable,
+//! and the file calls, which go to a [`Vfs`]: the kernel's one tree, or a RAM tree in host tests. Nothing here
+//! touches the network.
 #![allow(missing_docs)]
 
 use crate::backend::{AudioState, FsEntry, FsVolume, FwRule, NetConn, PowerState, PsProc, ShellBackend, FSA_EXEC};
 use crate::ffi::c_bytes;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
+use loos_fs::{Entry, FileKind};
+use loos_vfs::{normalize_absolute, ops, FileSystem, RamFs, Vfs};
 
 pub const MAX_CONN: usize = 64;
 pub const MAX_RULES: usize = 64;
 pub const MAX_APPS: usize = 32;
 pub const MAX_CFG: usize = 256;
-pub const MAX_NODES: usize = 1024;
-pub const MAX_FILES: usize = 64;
-pub const FILE_BYTES: usize = 4 << 20;
 pub const MAX_PROCS: usize = 64;
 pub const RES_COUNT: i32 = 5;
-pub const FSA_READONLY: u32 = 2;
 
 pub const PERM_RES_NAMES: [&str; 5] = ["Camera", "Microphone", "Files", "Notifications", "Location"];
-
-struct Node {
-    path: Vec<u8>,
-    dir: bool,
-    size: u64,
-    mtime: i64,
-    attrs: u32,
-}
-struct File {
-    path: Vec<u8>,
-    data: Vec<u8>,
-}
 
 /// The reference backend state. `vtable()` hands the shell a [`ShellBackend`] that points back at it.
 pub struct MemBackend {
@@ -41,11 +29,9 @@ pub struct MemBackend {
     perm: Vec<u8>,
     decided: Vec<u8>,
     cfg: Vec<([u8; 40], [u8; 96])>,
-    node: Vec<Node>,
+    vfs: Vfs,
     vol: Vec<FsVolume>,
     proc_: Vec<PsProc>,
-    file: Vec<File>,
-    mounts: Vec<(Vec<u8>, ShellBackend)>,
     /// The audio output, if any. None (the default): no device, as until LoOS has an audio driver.
     pub audio: Option<AudioState>,
     /// A media session (None: no player has one) and the last command sent to it.
@@ -70,29 +56,6 @@ fn copy_str<const N: usize>(dst: &mut [u8; N], src: &[u8]) {
 fn nul(a: &[u8]) -> &[u8] {
     &a[..a.iter().position(|&b| b == 0).unwrap_or(a.len())]
 }
-fn norm(p: &[u8]) -> Vec<u8> {
-    let mut n = p.len();
-    while n > 1 && p[n - 1] == b'/' {
-        n -= 1;
-    }
-    p[..n.min(159)].to_vec()
-}
-fn base(p: &[u8]) -> &[u8] {
-    match p.iter().rposition(|&c| c == b'/') {
-        Some(i) => &p[i + 1..],
-        None => p,
-    }
-}
-fn is_child(dir: &[u8], p: &[u8]) -> bool {
-    if dir == b"/" {
-        return p.len() > 1 && p[0] == b'/' && !p[1..].contains(&b'/');
-    }
-    p.len() > dir.len() + 1 && p.starts_with(dir) && p[dir.len()] == b'/' && !p[dir.len() + 1..].contains(&b'/')
-}
-fn under(p: &[u8], root: &[u8]) -> bool {
-    p == root || (p.starts_with(root) && p.get(root.len()) == Some(&b'/'))
-}
-
 impl Default for MemBackend {
     fn default() -> Self {
         Self::new()
@@ -100,7 +63,11 @@ impl Default for MemBackend {
 }
 
 impl MemBackend {
-    pub const fn new() -> Self {
+    /// A backend on an empty RAM tree.
+    pub fn new() -> Self {
+        Self::with_vfs(Vfs::with_root(RamFs::new()))
+    }
+    pub fn with_vfs(vfs: Vfs) -> Self {
         Self {
             conn: Vec::new(),
             rule: Vec::new(),
@@ -108,11 +75,9 @@ impl MemBackend {
             perm: Vec::new(),
             decided: Vec::new(),
             cfg: Vec::new(),
-            node: Vec::new(),
+            vfs,
             vol: Vec::new(),
             proc_: Vec::new(),
-            file: Vec::new(),
-            mounts: Vec::new(),
             audio: None,
             media: None,
             media_last_cmd: 0,
@@ -145,29 +110,6 @@ impl MemBackend {
                 fp!(fs_symlink),
             ],
         }
-    }
-
-    /// Show another backend's file system under `prefix` (e.g. the compat runtime's root at "/programs"): its
-    /// folder appears in the parent, a volume is listed, and every file call below `prefix` goes there with
-    /// the path made relative to it.
-    pub fn mount(&mut self, prefix: &str, label: &str, fstype: &str, total: u64, avail: u64, be: ShellBackend) -> bool {
-        let p = norm(prefix.as_bytes());
-        if p == b"/" || self.mounts.iter().any(|(m, _)| *m == p) {
-            return false;
-        }
-        if self.node_find(&p).is_none() && !self.add_node_b(&p, true, 0, 1_700_000_000, FSA_READONLY) {
-            return false;
-        }
-        self.add_volume(prefix, label, fstype, total, avail, false);
-        self.mounts.push((p, be));
-        true
-    }
-    /// The backend and NUL-terminated inner path for `p` when it lies in a mount.
-    fn route(&self, p: &[u8]) -> Option<(ShellBackend, Vec<u8>)> {
-        let (pre, be) = self.mounts.iter().find(|(m, _)| under(p, m))?;
-        let mut inner = if p.len() == pre.len() { b"/".to_vec() } else { p[pre.len()..].to_vec() };
-        inner.push(0);
-        Some((*be, inner))
     }
 
     // ---- config
@@ -227,15 +169,28 @@ impl MemBackend {
         self.decided.push(0);
         true
     }
+    /// Makes a folder or a file of `size` zero bytes, and the folders leading to it.
     pub fn add_node(&mut self, path: &str, dir: bool, size: u64, mtime: i64, attrs: u32) -> bool {
-        self.add_node_b(&norm(path.as_bytes()), dir, size, mtime, attrs)
-    }
-    fn add_node_b(&mut self, p: &[u8], dir: bool, size: u64, mtime: i64, attrs: u32) -> bool {
-        if self.node.len() >= MAX_NODES || self.node_find(p).is_some() {
+        let Ok(p) = normalize_absolute(path) else { return false };
+        if self.vfs.stat(&p).is_ok() {
             return false;
         }
-        self.node.push(Node { path: p.to_vec(), dir, size: if dir { 0 } else { size }, mtime, attrs });
-        true
+        let parent = &p[..p.rfind('/').unwrap_or(0)];
+        let v = &mut self.vfs;
+        let made = (|| {
+            if !parent.is_empty() {
+                ops::make_dirs(v, parent)?;
+            }
+            if dir {
+                v.mkdir(&p, 0o755)?;
+            } else {
+                v.create_file(&p)?;
+                v.truncate(&p, size)?;
+                v.chmod(&p, if attrs & FSA_EXEC != 0 { 0o755 } else { 0o644 })?;
+            }
+            v.set_mtime(&p, mtime.max(0) as u64)
+        })();
+        made.is_ok()
     }
     pub fn add_volume(&mut self, mount: &str, label: &str, fstype: &str, total: u64, avail: u64, ro: bool) {
         if self.vol.len() >= 4 {
@@ -250,13 +205,6 @@ impl MemBackend {
         v.readonly = ro;
         self.vol.push(v);
     }
-    /// Replaces the size of volume `idx` (the real partition size, once the kernel has read it).
-    pub fn set_volume_size(&mut self, idx: usize, total: u64, used: u64) {
-        if let Some(v) = self.vol.get_mut(idx) {
-            v.total = total;
-            v.avail = total.saturating_sub(used);
-        }
-    }
     pub fn add_proc(&mut self, pid: u32, ppid: u32, name: &str, threads: u32, mem: u64, cpu_x10: u32) {
         if self.proc_.len() >= MAX_PROCS {
             return;
@@ -265,63 +213,44 @@ impl MemBackend {
         copy_str(&mut p.name, name.as_bytes());
         self.proc_.push(p);
     }
-    /// Convenience used by the seed: create or replace a file with text contents.
+    /// Creates or replaces a file. The old contents stay until the new ones are complete.
     pub fn put_file(&mut self, path: &str, data: &[u8]) -> bool {
-        self.write(&norm(path.as_bytes()), data)
+        let v = &mut self.vfs;
+        let Ok(p) = normalize_absolute(path).and_then(|p| ops::resolve(v, &p, true)) else { return false };
+        let mode = match v.stat(&p) {
+            Ok(e) if e.kind == FileKind::Dir => return false,
+            Ok(e) => e.mode,
+            Err(_) => 0o644,
+        };
+        let new = format!("{}/.loos-save~", &p[..p.rfind('/').unwrap_or(0)]);
+        let done = (|| {
+            v.create_file(&new)?;
+            for (i, part) in data.chunks(1 << 20).enumerate() {
+                v.write(&new, (i as u64) << 20, part)?;
+            }
+            v.chmod(&new, mode)?;
+            v.rename(&new, &p)
+        })();
+        if done.is_err() {
+            let _ = v.remove(&new, false);
+        }
+        done.is_ok()
     }
 
     // ---- filesystem
-    fn node_find(&self, p: &[u8]) -> Option<usize> {
-        self.node.iter().position(|n| n.path == p)
-    }
-    fn file_find(&self, p: &[u8]) -> Option<usize> {
-        self.file.iter().position(|f| f.path == p)
-    }
-    fn parent_is_dir(&self, p: &[u8]) -> bool {
-        match p.iter().rposition(|&c| c == b'/') {
-            None => false,
-            Some(0) => true,
-            Some(i) => self.node_find(&p[..i]).map_or(false, |n| self.node[n].dir),
-        }
-    }
-    fn entry(&self, i: usize) -> FsEntry {
-        let n = &self.node[i];
-        let mut e = FsEntry::EMPTY;
-        copy_str(&mut e.name, base(&n.path));
-        e.is_dir = n.dir;
-        e.size = n.size;
-        e.mtime = n.mtime;
-        e.attrs = n.attrs;
-        e
-    }
-    fn write(&mut self, p: &[u8], data: &[u8]) -> bool {
-        if data.len() > FILE_BYTES || !self.parent_is_dir(p) {
-            return false;
-        }
-        let n = self.node_find(p);
-        if let Some(n) = n {
-            if self.node[n].dir || self.node[n].attrs & FSA_READONLY != 0 {
-                return false;
-            }
-        }
-        let f = match self.file_find(p) {
-            Some(f) => f,
-            None => {
-                if self.file.len() >= MAX_FILES {
-                    return false;
-                }
-                self.file.push(File { path: p.to_vec(), data: Vec::new() });
-                self.file.len() - 1
-            }
+    /// The entry of `p` as Files shows it: a link counts as what it points at (Wine's dosdevices/c:), a dangling one as itself.
+    fn shown(&mut self, p: &str, e: Entry) -> FsEntry {
+        let to = match e.kind {
+            FileKind::Symlink => ops::resolve(&mut self.vfs, p, true).and_then(|t| self.vfs.stat(&t)).unwrap_or(e),
+            _ => e,
         };
-        if n.is_none() && !self.add_node_b(p, false, 0, 1_700_000_000, 0) {
-            self.file.pop();
-            return false;
-        }
-        let n = self.node_find(p).unwrap_or(0);
-        self.file[f].data = data.to_vec();
-        self.node[n].size = data.len() as u64;
-        true
+        let mut o = FsEntry::EMPTY;
+        copy_str(&mut o.name, p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/").as_bytes());
+        o.is_dir = to.kind == FileKind::Dir;
+        o.size = to.size;
+        o.mtime = to.mtime as i64;
+        o.attrs = if to.kind == FileKind::File && to.mode & 0o111 != 0 { FSA_EXEC } else { 0 };
+        o
     }
     fn app_index(&self, a: &[u8]) -> Option<usize> {
         self.app.iter().position(|n| nul(n) == a)
@@ -524,96 +453,49 @@ unsafe extern "C" fn perm_reset(u: *mut c_void, app: *const c_char, r: i32) -> b
     m.decided[i] &= !(1 << r);
     true
 }
+/// A path from the shell with its links resolved; `follow` is about the last component. None when it is not a
+/// valid absolute path or leads nowhere.
+unsafe fn arg(m: &mut MemBackend, path: *const c_char, follow: bool) -> Option<String> {
+    // SAFETY: NUL-terminated, per the vtable contract.
+    let p = normalize_absolute(core::str::from_utf8(unsafe { c_bytes(path) }).ok()?).ok()?;
+    ops::resolve(&mut m.vfs, &p, follow).ok()
+}
 unsafe extern "C" fn fs_list(u: *mut c_void, path: *const c_char, out: *mut c_void, max: i32) -> i32 {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        return be.fs_list(inner.as_ptr() as *const c_char, out, max);
-    }
-    if p != b"/" && !m.node_find(&p).map_or(false, |i| m.node[i].dir) {
-        return -1;
-    }
+    let Some(p) = (unsafe { arg(m, path, true) }) else { return -1 };
+    let Ok(list) = m.vfs.read_dir(&p) else { return -1 };
     let o = unsafe { out_slice(out as *mut FsEntry, max) };
-    let mut n = 0;
-    for i in 0..m.node.len() {
-        if n >= o.len() {
-            break;
-        }
-        if is_child(&p, &m.node[i].path) {
-            o[n] = m.entry(i);
-            n += 1;
-        }
+    let n = list.len().min(o.len());
+    for (o, e) in o.iter_mut().zip(list) {
+        *o = m.shown(&format!("{}/{}", p.trim_end_matches('/'), e.name), e);
     }
     n as i32
 }
 unsafe extern "C" fn fs_stat(u: *mut c_void, path: *const c_char, out: *mut FsEntry) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        return be.fs_stat(inner.as_ptr() as *const c_char, out);
-    }
-    let Some(o) = (unsafe { out.as_mut() }) else { return false };
-    match m.node_find(&p) {
-        Some(i) => {
-            *o = m.entry(i);
-            true
-        }
-        None if p == b"/" => {
-            *o = FsEntry::EMPTY;
-            o.name[0] = b'/';
-            o.is_dir = true;
-            true
-        }
-        None => false,
-    }
+    let (Some(p), Some(o)) = (unsafe { arg(m, path, false) }, unsafe { out.as_mut() }) else { return false };
+    let Ok(e) = m.vfs.stat(&p) else { return false };
+    *o = m.shown(&p, e);
+    true
 }
 unsafe extern "C" fn fs_mkdir(u: *mut c_void, path: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        return be.fs_mkdir(inner.as_ptr() as *const c_char);
-    }
-    m.parent_is_dir(&p) && m.add_node_b(&p, true, 0, 1_700_000_000, 0)
+    unsafe { arg(m, path, false) }.is_some_and(|p| m.vfs.mkdir(&p, 0o755).is_ok())
 }
 unsafe extern "C" fn fs_read(u: *mut c_void, path: *const c_char, out: *mut c_char, cap: usize) -> i64 {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        let n = be.fs_read(inner.as_ptr() as *const c_char, out, cap);
-        if n > 0 {
-            m.io_read += n as u64;
-        }
-        return n;
-    }
-    let r = match m.node_find(&p) {
-        Some(n) if !m.node[n].dir => {
-            let data: &[u8] = m.file_find(&p).map_or(&[], |f| &m.file[f].data);
-            let len = data.len().min(cap);
-            if len > 0 {
-                // SAFETY: caller provides `cap` bytes.
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out as *mut u8, len) };
-            }
-            len as i64
-        }
-        _ => -1,
-    };
-    if r > 0 {
-        m.io_read += r as u64;
-    }
-    r
+    let Some(p) = (unsafe { arg(m, path, true) }) else { return -1 };
+    // SAFETY: caller provides `cap` bytes.
+    let buf = if cap == 0 || out.is_null() { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(out as *mut u8, cap) } };
+    let Ok(n) = m.vfs.read(&p, 0, buf) else { return -1 };
+    m.io_read += n as u64;
+    n as i64
 }
 unsafe extern "C" fn fs_write(u: *mut c_void, path: *const c_char, data: *const c_char, len: usize) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        let ok = be.fs_write(inner.as_ptr() as *const c_char, data, len);
-        if ok {
-            m.io_write += len as u64;
-        }
-        return ok;
-    }
+    // SAFETY: caller provides `len` bytes.
     let d: &[u8] = if len == 0 || data.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(data as *const u8, len) } };
-    let ok = m.write(&p, d);
+    let ok = unsafe { arg(m, path, true) }.is_some_and(|p| m.put_file(&p, d));
     if ok {
         m.io_write += len as u64;
     }
@@ -621,88 +503,35 @@ unsafe extern "C" fn fs_write(u: *mut c_void, path: *const c_char, data: *const 
 }
 unsafe extern "C" fn fs_remove(u: *mut c_void, path: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        return be.fs_remove(inner.as_ptr() as *const c_char);
-    }
-    match m.node_find(&p) {
-        Some(i) if m.node[i].attrs & FSA_READONLY == 0 => {
-            m.node.retain(|n| !under(&n.path, &p));
-            m.file.retain(|f| !under(&f.path, &p));
-            true
-        }
-        _ => false,
-    }
+    unsafe { arg(m, path, false) }.is_some_and(|p| p != "/" && ops::remove_tree(&mut m.vfs, &p).is_ok())
 }
-fn rebase(path: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    let mut v = to.to_vec();
-    v.extend_from_slice(&path[from.len()..]);
-    v
+/// Both names of a rename or copy; the new one must be free.
+unsafe fn pair(m: &mut MemBackend, from: *const c_char, to: *const c_char) -> Option<(String, String)> {
+    let (f, t) = unsafe { (arg(m, from, false)?, arg(m, to, false)?) };
+    m.vfs.stat(&t).is_err().then_some((f, t))
 }
 unsafe extern "C" fn fs_rename(u: *mut c_void, from: *const c_char, to: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    let (f, t) = (norm(unsafe { c_bytes(from) }), norm(unsafe { c_bytes(to) }));
-    match (m.route(&f), m.route(&t)) {
-        (None, None) => {}
-        // within one mounted file system: its own call; across file systems: not supported (yet)
-        (Some((a, fi)), Some((_, ti))) if m.mounts.iter().any(|(pre, _)| under(&f, pre) && under(&t, pre)) => {
-            return a.fs_rename(fi.as_ptr() as *const c_char, ti.as_ptr() as *const c_char);
-        }
-        _ => return false,
-    }
-    let Some(i) = m.node_find(&f) else { return false };
-    if m.node_find(&t).is_some() || !m.parent_is_dir(&t) {
-        return false;
-    }
-    if m.node[i].dir && under(&t, &f) {
-        return false; // into itself
-    }
-    for n in m.node.iter_mut().filter(|n| under(&n.path, &f)) {
-        n.path = rebase(&n.path, &f, &t);
-    }
-    for fl in m.file.iter_mut().filter(|n| under(&n.path, &f)) {
-        fl.path = rebase(&fl.path, &f, &t); // contents follow the file
-    }
-    true
+    unsafe { pair(m, from, to) }.is_some_and(|(f, t)| ops::move_tree(&mut m.vfs, &f, &t).is_ok())
 }
 unsafe extern "C" fn fs_copy(u: *mut c_void, from: *const c_char, to: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    let (f, t) = (norm(unsafe { c_bytes(from) }), norm(unsafe { c_bytes(to) }));
-    match (m.route(&f), m.route(&t)) {
-        (None, None) => {}
-        // within one mounted file system: its own call; across file systems: not supported (yet)
-        (Some((a, fi)), Some((_, ti))) if m.mounts.iter().any(|(pre, _)| under(&f, pre) && under(&t, pre)) => {
-            return a.fs_copy(fi.as_ptr() as *const c_char, ti.as_ptr() as *const c_char);
-        }
-        _ => return false,
+    let Some((f, t)) = (unsafe { pair(m, from, to) }) else { return false };
+    let ok = ops::copy_tree(&mut m.vfs, &f, &t).is_ok();
+    if !ok {
+        let _ = ops::remove_tree(&mut m.vfs, &t); // no half copies
     }
-    let Some(i) = m.node_find(&f) else { return false };
-    if m.node_find(&t).is_some() || !m.parent_is_dir(&t) || (m.node[i].dir && under(&t, &f)) {
-        return false;
-    }
-    let src: Vec<(Vec<u8>, bool, u64, i64, u32)> =
-        m.node.iter().filter(|n| under(&n.path, &f)).map(|n| (n.path.clone(), n.dir, n.size, n.mtime, n.attrs)).collect();
-    for (p, dir, size, mtime, attrs) in src {
-        if m.node.len() >= MAX_NODES {
-            return false;
-        }
-        let np = rebase(&p, &f, &t);
-        m.add_node_b(&np, dir, size, mtime, attrs & !FSA_READONLY);
-        if !dir {
-            if let Some(fi) = m.file_find(&p) {
-                if m.file.len() < MAX_FILES {
-                    let data = m.file[fi].data.clone();
-                    m.file.push(File { path: np, data });
-                }
-            }
-        }
-    }
-    true
+    ok
 }
 unsafe extern "C" fn fs_volumes(u: *mut c_void, out: *mut FsVolume, max: i32) -> i32 {
     let (m, o) = unsafe { (m(u), out_slice(out, max)) };
     let n = m.vol.len().min(o.len());
-    o[..n].copy_from_slice(&m.vol[..n]);
+    for (o, v) in o.iter_mut().zip(&m.vol) {
+        *o = *v;
+        if let Some(s) = core::str::from_utf8(nul(&v.mount)).ok().and_then(|p| m.vfs.manager().space(p)) {
+            (o.total, o.avail) = (s.total, s.free);
+        }
+    }
     n as i32
 }
 unsafe extern "C" fn ps_snapshot(u: *mut c_void, out: *mut PsProc, max: i32) -> i32 {
@@ -809,24 +638,48 @@ unsafe extern "C" fn power_get(u: *mut c_void, out: *mut PowerState) -> bool {
         _ => false,
     }
 }
-/// Links exist only on mounted file systems that have them; the built-in one does not.
+/// Makes a link, replacing a file or link of that name.
 unsafe extern "C" fn fs_symlink(u: *mut c_void, target: *const c_char, path: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    m.route(&p).is_some_and(|(be, inner)| be.fs_symlink(target, inner.as_ptr() as *const c_char))
+    let (Ok(t), Some(p)) = (core::str::from_utf8(unsafe { c_bytes(target) }), unsafe { arg(m, path, false) }) else { return false };
+    if m.vfs.stat(&p).is_ok_and(|e| e.kind != FileKind::Dir) {
+        let _ = m.vfs.remove(&p, false);
+    }
+    m.vfs.symlink(t, &p).is_ok()
 }
 unsafe extern "C" fn fs_set_exec(u: *mut c_void, path: *const c_char, on: bool) -> bool {
     let m = unsafe { m(u) };
-    let p = norm(unsafe { c_bytes(path) });
-    if let Some((be, inner)) = m.route(&p) {
-        return be.fs_set_exec(inner.as_ptr() as *const c_char, on);
-    }
-    match m.node_find(&p) {
-        Some(i) if !m.node[i].dir && m.node[i].attrs & FSA_READONLY == 0 => {
-            if on { m.node[i].attrs |= FSA_EXEC } else { m.node[i].attrs &= !FSA_EXEC }
-            true
-        }
-        _ => false,
+    let Some(p) = (unsafe { arg(m, path, true) }) else { return false };
+    let Some(e) = m.vfs.stat(&p).ok().filter(|e| e.kind == FileKind::File) else { return false };
+    // like `chmod +x`: everyone who may read it may run it
+    let mode = if on { e.mode | (e.mode & 0o444) >> 2 } else { e.mode & !0o111 };
+    m.vfs.chmod(&p, mode).is_ok()
+}
+
+/// File operations through the calls Files makes, for boot tests, separated by commas: `write:PATH:TEXT`, `mkdir:PATH`,
+/// `rm:PATH`, `mv:PATH:PATH`, `cp:PATH:PATH`, `cat:PATH`. Each result goes to `log`.
+pub fn file_script(be: &ShellBackend, script: &str, log: &mut dyn FnMut(&str)) {
+    let c = |s: &str| alloc::ffi::CString::new(s).unwrap_or_default();
+    for op in script.split(',').filter(|o| !o.is_empty()) {
+        let mut f = op.splitn(3, ':');
+        let (what, a, b) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        let (ca, cb) = (c(a), c(b));
+        let mut text = alloc::vec![0u8; 256];
+        let mut len = 0;
+        let ok = match what {
+            "write" => be.fs_write(ca.as_ptr(), cb.as_ptr(), b.len()),
+            "mkdir" => be.fs_mkdir(ca.as_ptr()),
+            "rm" => be.fs_remove(ca.as_ptr()),
+            "mv" => be.fs_rename(ca.as_ptr(), cb.as_ptr()),
+            "cp" => be.fs_copy(ca.as_ptr(), cb.as_ptr()),
+            "cat" => {
+                len = be.fs_read(ca.as_ptr(), text.as_mut_ptr().cast(), text.len());
+                len >= 0
+            }
+            _ => false,
+        };
+        let text = String::from_utf8_lossy(&text[..len.max(0) as usize]);
+        log(&format!("files: {op} = {} {}\n", if ok { "ok" } else { "no" }, text.trim_end()));
     }
 }
 
@@ -855,28 +708,33 @@ mod tests {
     }
 
     #[test]
-    fn mounted_file_system_answers_below_its_folder() {
-        let (mut outer, be) = setup();
-        let (mut inner, ibe) = setup();
-        inner.add_node("/bin", true, 0, 1, 0);
-        assert!(ibe.fs_write(c"/bin/tool".as_ptr(), b"\x7fELF".as_ptr() as *const c_char, 4));
-        assert!(outer.mount("/programs", "Programs", "compat", 1 << 30, 1 << 29, ibe));
-        let mut ents = [FsEntry::EMPTY; 8];
-        assert_eq!(be.fs_list(c"/".as_ptr(), ents.as_mut_ptr() as *mut c_void, 8), 1, "the mount folder shows in its parent");
-        assert_eq!(nul(&ents[0].name), b"programs");
-        assert_eq!(be.fs_list(c"/programs".as_ptr(), ents.as_mut_ptr() as *mut c_void, 8), 1);
-        assert_eq!(nul(&ents[0].name), b"bin");
-        let mut head = [0u8; 2];
-        assert_eq!(be.fs_read(c"/programs/bin/tool".as_ptr(), head.as_mut_ptr() as *mut c_char, 2), 2, "partial read of the head");
+    fn a_long_path_is_never_cut_to_another_file() {
+        let (mut m, be) = setup();
+        let dir = format!("/{}", "d".repeat(150));
+        m.add_node(&dir, true, 0, 1, 0);
+        let (short, long) = (format!("{dir}/12345678\0"), format!("{dir}/12345678-and-more\0"));
+        assert!(m.put_file(short.trim_end_matches('\0'), b"keep"));
+        assert!(!be.fs_remove(long.as_ptr() as *const c_char));
+        assert!(be.fs_write(long.as_ptr() as *const c_char, b"new".as_ptr() as *const c_char, 3));
+        let mut buf = [0u8; 8];
+        assert_eq!(be.fs_read(short.as_ptr() as *const c_char, buf.as_mut_ptr() as *mut c_char, 8), 4);
+        assert_eq!(&buf[..4], b"keep");
+        assert!(!be.fs_mkdir(c"relative".as_ptr()));
+    }
+
+    #[test]
+    fn links_modes_and_copies() {
+        let (mut m, be) = setup();
+        m.add_node("/bin/tool", false, 4, 1, 0);
+        assert!(be.fs_symlink(c"tool".as_ptr(), c"/bin/alias".as_ptr()) && be.fs_symlink(c"/nowhere".as_ptr(), c"/bin/dead".as_ptr()));
+        assert!(be.fs_set_exec(c"/bin/alias".as_ptr(), true));
         let mut st = FsEntry::EMPTY;
-        assert!(be.fs_stat(c"/programs/bin/tool".as_ptr(), &mut st) && st.attrs & FSA_EXEC == 0);
-        assert!(be.fs_set_exec(c"/programs/bin/tool".as_ptr(), true));
-        assert!(be.fs_stat(c"/programs/bin/tool".as_ptr(), &mut st) && st.attrs & FSA_EXEC != 0);
-        assert!(be.fs_copy(c"/programs/bin/tool".as_ptr(), c"/programs/bin/tool2".as_ptr()), "copy inside the mount");
-        assert!(!be.fs_copy(c"/programs/bin/tool".as_ptr(), c"/tool".as_ptr()), "not across file systems");
-        assert!(!be.fs_remove(c"/programs".as_ptr()), "the mount folder itself stays");
-        let mut v = [FsVolume::EMPTY; 4];
-        assert_eq!(be.fs_volumes(v.as_mut_ptr(), 4), 1);
+        assert!(be.fs_stat(c"/bin/tool".as_ptr(), &mut st) && st.attrs == FSA_EXEC && st.size == 4);
+        assert!(be.fs_copy(c"/bin".as_ptr(), c"/bin2".as_ptr()) && !be.fs_copy(c"/bin".as_ptr(), c"/bin/in".as_ptr()));
+        assert!(be.fs_remove(c"/bin/alias".as_ptr()) && be.fs_stat(c"/bin/tool".as_ptr(), &mut st), "the link goes, not its target");
+        let mut ents = [FsEntry::EMPTY; 8];
+        assert_eq!(be.fs_list(c"/bin2".as_ptr(), ents.as_mut_ptr() as *mut c_void, 8), 3, "a dangling link is listed, so it can be deleted");
+        assert!(!be.fs_remove(c"/".as_ptr()));
     }
 
     #[test]

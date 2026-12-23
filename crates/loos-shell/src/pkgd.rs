@@ -734,7 +734,7 @@ impl Pkgd {
         let cmd = alloc::format!(
             "set -e; mkdir -p /run/dbus; /usr/bin/dbus-daemon --config-file=/flatpak/system.conf --fork --nopidfile; F=/usr/bin/flatpak; $F remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; $F info --user {id} >/dev/null 2>&1 || $F install --user --noninteractive '{ref_path}'; exec $F run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}"
         );
-        let env = ["HOME=/home", "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/libexec", "XDG_DATA_HOME=/home/.local/share", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"];
+        let env = ["HOME=/home/user", "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/libexec", "XDG_DATA_HOME=/home/.local/share", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"];
         let name = id.rsplit('.').next().unwrap_or(id);
         if !self.register(id, name, &env, &["/bin/sh".into(), "-c".into(), cmd], true) {
             return Err("the Programs volume rejected the Flathub launcher".into());

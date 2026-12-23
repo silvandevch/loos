@@ -119,8 +119,6 @@ pub struct Desktop {
     /// `settings.changes` last seen by [`Desktop::sync_look`].
     pub seen_changes: i32,
     pub night: i32,
-    /// Where the compat runtime's file system is mounted ("/programs"); programs run from there.
-    pub compat_prefix: [u8; 32],
     /// Windows of programs outside the shell ([`crate::hosted`]). Boxed so all-zero is `None`.
     pub hosted: Option<Box<alloc::vec::Vec<crate::hosted::Hosted>>>,
     /// Modifiers held on the evdev keyboard path ([`Desktop::key_evdev`]): `MOD_*` bits.
@@ -384,15 +382,13 @@ impl Desktop {
                 }
             }
         };
-        let prefix = nul(&self.compat_prefix);
+        // Pins and settings saved before 2026-12-23 name programs below /programs; the tree has no such folder now.
         let inside = |p: &[u8]| -> Option<alloc::string::String> {
-            let rest = p.strip_prefix(prefix).filter(|r| !prefix.is_empty() && (r.is_empty() || r[0] == b'/'))?;
-            Some(core::str::from_utf8(if rest.is_empty() { b"/" } else { rest }).ok()?.into())
+            let p = core::str::from_utf8(p).ok()?;
+            Some(p.strip_prefix("/programs").filter(|r| r.starts_with('/')).unwrap_or(p).into())
         };
         let (Some(inner), Some(arg)) = (inside(&prog), file.map_or(Some(None), |f| inside(f).map(Some))) else {
-            let mut where_: alloc::vec::Vec<u8> = b"Programs run from ".to_vec();
-            where_.extend_from_slice(if prefix.is_empty() { b"the Programs volume" } else { prefix });
-            fail(self, &[&where_, b": copy ", name, b" there"]);
+            fail(self, &[b"The name of ", name, b" is not valid text"]);
             return;
         };
         let mut cmd = openwith::command(op, &inner);
@@ -961,19 +957,15 @@ impl Desktop {
         crate::inventory::init(&mut self.inv);
         crate::inventory::defaults(&mut self.inv);
         self.seed_palette();
-        let prefix = nul(&self.compat_prefix);
-        if !prefix.is_empty() {
-            let prefix = alloc::string::String::from_utf8_lossy(prefix).into_owned();
-            let mut buf = alloc::vec![0u8; 64 << 10];
-            let list = alloc::ffi::CString::new(alloc::format!("{prefix}/{}", crate::pkgd::APPS_LIST)).unwrap_or_default();
-            // SAFETY: buf is writable for its length; the path is NUL-terminated.
-            let n = unsafe { crate::backend::be_fs_read(&self.be, list.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                crate::inventory::parse(&mut self.inv, &buf[..n as usize]);
-            }
-            for menu in ["home/.wine/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs", "home/.wine/drive_c/users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"] {
-                self.add_shortcuts(&alloc::format!("{prefix}/{menu}"), 2);
-            }
+        let mut buf = alloc::vec![0u8; 64 << 10];
+        let list = alloc::ffi::CString::new(alloc::format!("/{}", crate::pkgd::APPS_LIST)).unwrap_or_default();
+        // SAFETY: buf is writable for its length; the path is NUL-terminated.
+        let n = unsafe { crate::backend::be_fs_read(&self.be, list.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            crate::inventory::parse(&mut self.inv, &buf[..n as usize]);
+        }
+        for menu in ["/home/.wine/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs", "/home/.wine/drive_c/users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"] {
+            self.add_shortcuts(menu, 2);
         }
         self.refresh_pins();
     }
@@ -1060,72 +1052,26 @@ impl Desktop {
         }
     }
 
-    /// The in-memory backend filled with demo volumes and files until the real services exist; processes and
-    /// network connections come only from real snapshots a host provides (nothing is invented here).
+    /// The backend on the system's file tree ([`set_system_vfs`]). Without one (host tests and tools) it is a RAM tree
+    /// with the standard files. Processes and network connections come only from real snapshots a host provides.
     fn seed_backend(&mut self) {
-        let mut m = Box::new(MemBackend::new());
-        m.add_volume("/", "LoOS (System)", "btrfs", 500 << 30, 320 << 30, false);
-        m.add_volume("/boot/efi", "EFI System", "vfat", 300 << 20, 296 << 20, false);
-        for (p, dir, sz, t) in [
-            ("/home", true, 0, 1_700_000_000),
-            ("/home/user", true, 0, 1_700_000_100),
-            ("/home/user/Documents", true, 0, 1_700_000_200),
-            ("/home/user/Documents/report.txt", false, 2048, 1_700_001_000),
-            ("/home/user/Documents/notes.md", false, 512, 1_700_002_000),
-            ("/home/user/Music", true, 0, 1_700_000_300),
-            ("/home/user/Music/song.ogg", false, 4 << 20, 1_700_003_000),
-            ("/home/user/Pictures", true, 0, 1_700_000_350),
-            ("/home/user/README.txt", false, 1337, 1_700_009_999),
-            ("/home/user/.config", true, 0, 1_700_000_400),
-            ("/home/user/.config/loos-store", true, 0, 1_700_000_400),
-            ("/home/user/Web", true, 0, 1_700_000_500),
-            ("/home/user/Desktop", true, 0, 1_700_000_600),
-            ("/home/user/Desktop/Projects", true, 0, 1_700_000_600),
-            ("/home/user/Desktop/Welcome.txt", false, 1337, 1_700_009_999),
-            ("/etc", true, 0, 1_700_000_000),
-            ("/etc/loos.conf", false, 220, 1_700_000_000),
+        // SAFETY: single-threaded shell; see `set_system_vfs`.
+        let (vfs, fstype) = unsafe { (*core::ptr::addr_of!(SYSTEM_VFS)).clone() }.unwrap_or_else(|| {
+            let mut fs = loos_vfs::RamFs::new();
+            standard_files(&mut fs);
+            (loos_vfs::Vfs::with_root(fs), "ram")
+        });
+        let mut m = Box::new(MemBackend::with_vfs(vfs));
+        m.add_volume("/", "LoOS (System)", fstype, 0, 0, false);
+        #[cfg(test)]
+        for (p, dir, sz) in [
+            ("/home/user/Documents/report.txt", false, 2048),
+            ("/home/user/Documents/notes.md", false, 512),
+            ("/home/user/Music/song.ogg", false, 4 << 20),
+            ("/home/user/Desktop/Projects", true, 0),
         ] {
-            m.add_node(p, dir, sz, t, 0);
+            m.add_node(p, dir, sz, 1_700_001_000, 0);
         }
-        // The rest of the system partition, so the whole tree is browsable like on Linux (and Windows: /Windows, /Program Files,
-        // /Users are what the Windows layer sees as C:\). Sizes of the real boot files are approximate.
-        let t = 1_700_000_000;
-        for p in [
-            "/bin", "/sbin", "/lib", "/lib64", "/usr", "/usr/bin", "/usr/lib", "/usr/share", "/usr/share/fonts", "/var", "/var/log", "/var/tmp",
-            "/var/lib", "/opt", "/srv", "/mnt", "/media", "/root", "/tmp", "/run", "/dev", "/proc", "/sys", "/boot", "/boot/efi",
-            "/boot/efi/EFI", "/boot/efi/EFI/BOOT", "/boot/efi/LOOS", "/etc/ssl", "/etc/ssl/certs", "/etc/apt", "/var/lib/loos-pkg", "/Windows", "/Windows/System32",
-            "/Windows/Fonts", "/Program Files", "/Program Files/LoOS", "/ProgramData", "/Users", "/Users/Public",
-        ] {
-            m.add_node(p, true, 0, t, 0);
-        }
-        for (p, sz) in [
-            ("/boot/efi/EFI/BOOT/BOOTX64.EFI", 40_000),
-            ("/boot/efi/LOOS/KERNEL.ELF", 8_700_000),
-            ("/boot/efi/LOOS/BOOT.CFG", 90),
-            ("/boot/efi/LOOS/CONFIG.BIN", 300),
-            ("/etc/hostname", 12),
-            ("/etc/os-release", 120),
-            ("/etc/ssl/certs/roots.bin", 128_002),
-            ("/var/log/boot.log", 4096),
-            ("/bin/lbox", 9_832),
-            ("/Windows/System32/cmd.exe", 60_000),
-            ("/Windows/System32/notepad.exe", 60_000),
-            ("/Windows/System32/ws2_32.dll", 0),
-            ("/Program Files/LoOS/README.txt", 80),
-        ] {
-            m.add_node(p, false, sz, t, 0);
-        }
-        m.put_file("/etc/hostname", b"loos\n");
-        m.put_file("/etc/os-release", b"NAME=\"LoOS\"\nID=loos\nPRETTY_NAME=\"LoOS\"\nHOME_URL=\"\"\n");
-        // Package sources are explicit. `main`, `restricted` and `multiverse` fit the current
-        // transport; add `universe` only with a transport that can stream ~19 MiB indexes.
-        m.put_file("/etc/apt/sources.list", b"# LoOS package sources. HTTPS only; local HTTP mirrors are allowed.\ndeb https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse\n");
-        m.put_file("/Program Files/LoOS/README.txt", b"Windows programs installed here are run by the LoOS Windows layer.\n");
-        m.put_file("/home/user/README.txt", README.as_bytes());
-        m.put_file("/home/user/Desktop/Welcome.txt", README.as_bytes());
-        m.put_file("/home/user/Web/index.html", WEB_INDEX.as_bytes());
-        m.put_file("/home/user/Web/guide.html", WEB_GUIDE.as_bytes());
-        m.put_file("/home/user/Web/privacy.html", WEB_PRIVACY.as_bytes());
         for a in ["loos-notepad.exe", "calc.exe", "loos-browser.exe"] {
             m.add_app(a);
         }
@@ -2325,21 +2271,40 @@ pub extern "C" fn desktop_instance() -> *mut Desktop {
     unsafe { core::ptr::addr_of_mut!(INSTANCE) as *mut Desktop }
 }
 
-/// Mount the compat runtime's file system (Linux root with Wine's C: drive and macOS /Applications) at `prefix`
-/// in Files; double-clicked programs below it start in that runtime.
-#[no_mangle]
-pub unsafe extern "C" fn desktop_mount_compat(d: *mut Desktop, prefix: *const c_char, label: *const c_char, be: *const ShellBackend, total: u64, avail: u64) -> bool {
-    let (d, pre) = (unsafe { &mut *d }, unsafe { c_bytes(prefix) });
-    let (Some(be), Some(mem)) = (unsafe { be.as_ref() }, d.mem.as_mut()) else { return false };
-    let label = core::str::from_utf8(unsafe { c_bytes(label) }).unwrap_or("Programs");
-    if pre.len() >= d.compat_prefix.len() || !mem.mount(core::str::from_utf8(pre).unwrap_or("/programs"), label, "compat", total, avail, *be) {
-        return false;
-    }
-    d.compat_prefix = [0; 32];
-    d.compat_prefix[..pre.len()].copy_from_slice(pre);
-    crate::filemgr::refresh(&mut d.files);
-    true
+static mut SYSTEM_VFS: Option<(loos_vfs::Vfs, &'static str)> = None;
+
+/// The file tree and its type for every desktop started from here on. Call before `desktop_init`.
+pub fn set_system_vfs(vfs: loos_vfs::Vfs, fstype: &'static str) {
+    // SAFETY: called from the kernel's single-threaded start-up.
+    unsafe { *core::ptr::addr_of_mut!(SYSTEM_VFS) = Some((vfs, fstype)) };
 }
+
+/// Adds the folders and files every system starts with, where `fs` does not have them.
+pub fn standard_files(fs: &mut loos_vfs::RamFs) {
+    use loos_vfs::FileSystem;
+    for d in ["Documents", "Downloads", "Music", "Pictures", "Desktop", "Web", ".config/loos-store"] {
+        let p = alloc::format!("/home/user/{d}");
+        if fs.stat(&p).is_err() {
+            fs.add_dir(&p);
+        }
+    }
+    for (p, text) in [
+        ("/etc/hostname", "loos\n"),
+        ("/etc/os-release", "NAME=\"LoOS\"\nID=loos\nPRETTY_NAME=\"LoOS\"\nHOME_URL=\"\"\n"),
+        // `main`, `restricted` and `multiverse` fit the current transport; `universe` has a ~19 MiB index.
+        ("/etc/apt/sources.list", "# LoOS package sources. HTTPS only; local HTTP mirrors are allowed.\ndeb https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse\n"),
+        ("/home/user/README.txt", README),
+        ("/home/user/Desktop/Welcome.txt", README),
+        ("/home/user/Web/index.html", WEB_INDEX),
+        ("/home/user/Web/guide.html", WEB_GUIDE),
+        ("/home/user/Web/privacy.html", WEB_PRIVACY),
+    ] {
+        if fs.stat(p).is_err() {
+            fs.add_file(p, text.as_bytes(), 0o644);
+        }
+    }
+}
+
 /// Open `path` as a double-click in Files would (tests and `loos.open=`).
 #[no_mangle]
 pub unsafe extern "C" fn desktop_open_path(d: *mut Desktop, path: *const c_char) {
@@ -2496,13 +2461,6 @@ pub unsafe extern "C" fn desktop_set_audio(d: *mut Desktop, device: *const c_cha
         unsafe { f(a.volume, a.muted) }; // the card starts at the level the user left
     }
     d.poll_tray();
-}
-/// Sets the real size of the installed system partition (volume 0 in the file manager).
-#[no_mangle]
-pub unsafe extern "C" fn desktop_set_system_volume(d: *mut Desktop, total: u64, used: u64) {
-    if let Some(m) = unsafe { &mut *d }.mem.as_mut() {
-        m.set_volume_size(0, total, used);
-    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn desktop_apply_config(d: *mut Desktop, text: *const c_char) {
@@ -2849,58 +2807,44 @@ pub(crate) mod tests {
     fn double_clicked_programs_in_the_compat_volume_become_launch_requests() {
         let _g = crate::test_lock();
         let (mut d, _b) = desk(1280, 720);
-        let mut inner = alloc::boxed::Box::new(MemBackend::new());
-        inner.add_node("/home", true, 0, 1, 0);
-        let ibe = alloc::boxed::Box::leak(alloc::boxed::Box::new(inner.vtable()));
-        assert!(ibe.fs_write(c"/home/game.exe".as_ptr(), b"MZ".as_ptr() as *const c_char, 2));
+        let be = d.be;
+        assert!(be.fs_write(c"/home/game.exe".as_ptr(), b"MZ".as_ptr() as *const c_char, 2));
         let dp = &mut *d as *mut Desktop;
-        assert!(unsafe { desktop_mount_compat(dp, c"/programs".as_ptr(), c"Programs".as_ptr(), ibe, 1 << 30, 1 << 29) });
         let mut out = [0u8; 512];
         assert_eq!(unsafe { desktop_take_launch(dp, out.as_mut_ptr() as *mut c_char, 512) }, 0, "nothing yet");
-        d.open_file(b"/programs/home/game.exe");
+        d.open_file(b"/home/game.exe");
         let n = unsafe { desktop_take_launch(dp, out.as_mut_ptr() as *mut c_char, 512) } as usize;
         let text = core::str::from_utf8(&out[..n]).unwrap();
         assert!(n > 0, "status: {}", core::str::from_utf8(crate::filemgr::bytes0(&d.files.status)).unwrap());
         assert!(text.contains("/usr/bin/wine64\nstart\n/wait\n/unix\n/home/game.exe\n"), "{text}");
         assert_eq!(unsafe { desktop_take_launch(dp, out.as_mut_ptr() as *mut c_char, 512) }, 0, "taken once");
-        // outside the compat volume nothing starts (the toy volume holds no runtime)
-        let be = d.be;
-        assert!(be.fs_write(c"/home/user/x.exe".as_ptr(), b"MZ".as_ptr() as *const c_char, 2));
-        d.open_file(b"/home/user/x.exe");
-        assert!(d.launch.is_none());
         unsafe { desktop_launch_finished(dp, 0) };
-        core::mem::forget(inner);
     }
 
     #[test]
     fn documents_open_with_their_associated_app() {
         let _g = crate::test_lock();
         let (mut d, _b) = desk(1280, 720);
-        let mut inner = alloc::boxed::Box::new(MemBackend::new());
-        inner.add_node("/home", true, 0, 1, 0);
-        let ibe = alloc::boxed::Box::leak(alloc::boxed::Box::new(inner.vtable()));
-        assert!(ibe.fs_write(c"/home/kwrite".as_ptr(), b"\x7fELF\x02".as_ptr() as *const c_char, 5));
-        assert!(ibe.fs_write(c"/home/a.odt".as_ptr(), b"PK".as_ptr() as *const c_char, 2));
-        let dp = &mut *d as *mut Desktop;
-        assert!(unsafe { desktop_mount_compat(dp, c"/programs".as_ptr(), c"Programs".as_ptr(), ibe, 1 << 30, 1 << 29) });
-        // a text file goes to Notepad by default
         let be = d.be;
+        assert!(be.fs_write(c"/home/kwrite".as_ptr(), b"\x7fELF\x02".as_ptr() as *const c_char, 5));
+        assert!(be.fs_write(c"/home/a.odt".as_ptr(), b"PK".as_ptr() as *const c_char, 2));
+        let dp = &mut *d as *mut Desktop;
+        // a text file goes to Notepad by default
         assert!(be.fs_write(c"/home/user/n.txt".as_ptr(), b"hi".as_ptr() as *const c_char, 2));
         d.open_file(b"/home/user/n.txt");
         let mut out = [0u8; 512];
         let mut take = |dp| unsafe { desktop_take_launch(dp, out.as_mut_ptr() as *mut c_char, 512) as usize };
         assert!(d.aw[A_NOTEPAD].is_open() && take(dp) == 0, "status: {}", core::str::from_utf8(crate::filemgr::bytes0(&d.files.status)).unwrap());
         // an unlisted document says how to get one
-        d.open_file(b"/programs/home/a.odt");
+        d.open_file(b"/home/a.odt");
         assert_eq!(take(dp), 0);
         assert!(crate::filemgr::bytes0(&d.files.status).ends_with(b"set files.open_with)"));
         // a program handler gets the file as its argument
-        d.apply_config(b"files.open_with=odt=/programs/home/kwrite\n");
-        d.open_file(b"/programs/home/a.odt");
+        d.apply_config(b"files.open_with=odt=/programs/home/kwrite\n"); // a saved name from before
+        d.open_file(b"/home/a.odt");
         let n = take(dp);
         assert_eq!(&out[..n], b"/home/kwrite\n/home/a.odt\n");
         unsafe { desktop_launch_finished(dp, 0) };
-        core::mem::forget(inner);
     }
 
     /// Clicks the centre of the Settings control the accessibility registry names `label` (window must be on top).

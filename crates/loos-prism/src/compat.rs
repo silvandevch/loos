@@ -443,7 +443,7 @@ fn getpwent(c: &mut Call) -> Act {
     let base = SHIM_DATA + crate::libsys::D_STATIC + 0x400;
     let name = if state == 0 { b"root\0" as &[u8] } else { b"user\0" };
     let pw = if state == 0 { b"root\0" } else { b"user\0" };
-    let dir = if state == 0 { b"/root\0" } else { b"/home\0" };
+    let dir = if state == 0 { b"/root\0" as &[u8] } else { b"/home/user\0" };
     let shell = b"/bin/sh\0";
     let mut at = base + 0x200;
     let mut put = |c: &mut Call, s: &[u8]| {

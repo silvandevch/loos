@@ -48,7 +48,7 @@ fi
 python3 "$here/xkb-keymap.py" > "$stage/usr/share/loos/keymap.xkb" || rm -f "$stage/usr/share/loos/keymap.xkb"   # wl_keyboard keymap
 mkdir -p "$stage/etc" "$stage/tmp" "$stage/dev/shm" "$stage/proc" "$stage/home" "$stage/run"
 echo "loos" > "$stage/etc/hostname"
-printf 'root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home:/bin/sh\n' > "$stage/etc/passwd"
+printf 'root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n' > "$stage/etc/passwd"
 printf 'root:x:0:\nuser:x:1000:\n' > "$stage/etc/group"
 printf 'nameserver 10.0.2.3\n' > "$stage/etc/resolv.conf"
 printf '127.0.0.1 localhost\n' > "$stage/etc/hosts"

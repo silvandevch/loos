@@ -1,243 +1,186 @@
-//! The compat runtime as part of the desktop: one root file system (Linux root, Wine's C: drive in
-//! /home/.wine, macOS bundles in /Applications) that lives for the whole session, shown in Files as a volume
-//! and used by every program the user starts from there (`loos_compat_run`). What programs write stays.
+//! The system's one file tree, and the compat runtime that runs programs on it. The desktop and every Linux, Wine
+//! and macOS program share the tree ([`loos_vfs::Vfs`]):
+//!
+//! - `/`: what changed since the first boot, over the read-only boot image (the initrd module and the standard files);
+//! - `/tmp`, `/run` and the like: scratch space, empty after a restart.
+//!
 //! The kernel is single-threaded here (the desktop loop), so the state is a plain static.
 
-use crate::lin::{rootfs, say, session};
+use crate::lin::{say, session};
 use crate::persist;
-use alloc::{string::String, vec::Vec};
-use core::ffi::{c_char, c_void};
-use loos_lin::fs::{normalize, Kind, LinFs, MemFs};
-use loos_shell::backend::{FsEntry, ShellBackend, FSA_EXEC};
+use alloc::{format, string::String, vec::Vec};
+use core::ffi::c_char;
+use loos_vfs::overlay::Overlay;
+use loos_vfs::{ops, records, FileSystem, RamFs, Space, Vfs, VfsError, VolumeId, UNLINKED_DIR};
 
-static mut FS: Option<MemFs> = None;
-static mut BACKEND: ShellBackend = ShellBackend { user: core::ptr::null_mut(), funcs: [core::ptr::null_mut(); loos_shell::backend::F_COUNT] };
-
-fn fs() -> Option<&'static mut MemFs> {
-    // SAFETY: single-threaded desktop loop; no reference outlives one backend call or session.
-    unsafe { (*core::ptr::addr_of_mut!(FS)).as_mut() }
-}
-
-/// SAFETY: `p` is NUL-terminated (or null).
-unsafe fn path(p: *const c_char) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: caller contract.
-    let b = unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes();
-    Some(normalize("/", core::str::from_utf8(b).ok()?))
-}
-
-fn entry(name: &str, st: &loos_lin::fs::Stat) -> FsEntry {
-    let mut e = FsEntry::EMPTY;
-    let n = name.len().min(63);
-    e.name[..n].copy_from_slice(&name.as_bytes()[..n]);
-    e.is_dir = st.kind == Kind::Dir;
-    e.size = st.size;
-    e.mtime = st.mtime;
-    e.attrs = if st.kind == Kind::File && st.mode & 0o111 != 0 { FSA_EXEC } else { 0 };
-    e
-}
-
-/// Follow a symlink at the end of `p` (Files shows what a link points at, e.g. dosdevices/c:).
-fn stat_follow(fs: &mut MemFs, p: &str) -> Option<loos_lin::fs::Stat> {
-    let abs = loos_lin::fs::resolve(fs, "/", p, true).ok()?;
-    fs.lstat(&abs).ok()
-}
-
-unsafe extern "C" fn fs_list(_: *mut c_void, p: *const c_char, out: *mut c_void, max: i32) -> i32 {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return -1 };
-    let Ok(abs) = loos_lin::fs::resolve(fs, "/", &p, true) else { return -1 };
-    let Ok(list) = fs.list(&abs) else { return -1 };
-    // SAFETY: caller provides `max` entries.
-    let o = unsafe { core::slice::from_raw_parts_mut(out as *mut FsEntry, max.max(0) as usize) };
-    let mut n = 0;
-    for d in list {
-        if n >= o.len() {
-            break;
-        }
-        let child = if abs == "/" { alloc::format!("/{}", d.name) } else { alloc::format!("{abs}/{}", d.name) };
-        if let Some(st) = stat_follow(fs, &child) {
-            o[n] = entry(&d.name, &st);
-            n += 1;
-        }
-    }
-    n as i32
-}
-unsafe extern "C" fn fs_stat(_: *mut c_void, p: *const c_char, out: *mut FsEntry) -> bool {
-    let (Some(fs), Some(p), Some(o)) = (fs(), unsafe { path(p) }, unsafe { out.as_mut() }) else { return false };
-    let Some(st) = stat_follow(fs, &p) else { return false };
-    *o = entry(p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/"), &st);
-    true
-}
-unsafe extern "C" fn fs_mkdir(_: *mut c_void, p: *const c_char) -> bool {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return false };
-    fs.mkdir(&p, 0o755).is_ok()
-}
-unsafe extern "C" fn fs_remove(_: *mut c_void, p: *const c_char) -> bool {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return false };
-    fn rm(fs: &mut MemFs, p: &str) -> bool {
-        match fs.lstat(p) {
-            Ok(st) if st.kind == Kind::Dir => {
-                let kids: Vec<String> = fs.list(p).map(|l| l.into_iter().map(|d| alloc::format!("{p}/{}", d.name)).collect()).unwrap_or_default();
-                kids.iter().all(|k| rm(fs, k)) && fs.remove(p, true).is_ok()
-            }
-            Ok(_) => fs.remove(p, false).is_ok(),
-            Err(_) => false,
-        }
-    }
-    p != "/" && rm(fs, &p)
-}
-unsafe extern "C" fn fs_rename(_: *mut c_void, a: *const c_char, b: *const c_char) -> bool {
-    let (Some(fs), Some(a), Some(b)) = (fs(), unsafe { path(a) }, unsafe { path(b) }) else { return false };
-    fs.lstat(&b).is_err() && fs.rename(&a, &b).is_ok()
-}
-unsafe extern "C" fn fs_copy(_: *mut c_void, a: *const c_char, b: *const c_char) -> bool {
-    let (Some(fs), Some(a), Some(b)) = (fs(), unsafe { path(a) }, unsafe { path(b) }) else { return false };
-    fn cp(fs: &mut MemFs, a: &str, b: &str) -> bool {
-        let Ok(st) = fs.lstat(a) else { return false };
-        match st.kind {
-            Kind::Dir => {
-                if fs.mkdir(b, st.mode).is_err() {
-                    return false;
-                }
-                let kids: Vec<String> = fs.list(a).map(|l| l.into_iter().map(|d| d.name).collect()).unwrap_or_default();
-                kids.iter().all(|k| cp(fs, &alloc::format!("{a}/{k}"), &alloc::format!("{b}/{k}")))
-            }
-            Kind::Symlink => fs.readlink(a).is_ok_and(|t| fs.symlink(&t, b).is_ok()),
-            _ => {
-                let data = fs.file(a).map(|d| d.to_vec()).unwrap_or_default();
-                fs.create(b, st.mode).is_ok() && fs.write(b, 0, &data).is_ok()
-            }
-        }
-    }
-    (b != a && !b.starts_with(&alloc::format!("{a}/"))) && fs.lstat(&b).is_err() && cp(fs, &a, &b)
-}
-unsafe extern "C" fn fs_read(_: *mut c_void, p: *const c_char, out: *mut c_char, cap: usize) -> i64 {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return -1 };
-    let Ok(abs) = loos_lin::fs::resolve(fs, "/", &p, true) else { return -1 };
-    // SAFETY: caller provides `cap` bytes.
-    let buf = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, cap) };
-    fs.read(&abs, 0, buf).map_or(-1, |n| n as i64)
-}
-unsafe extern "C" fn fs_write(_: *mut c_void, p: *const c_char, data: *const c_char, n: usize) -> bool {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return false };
-    // SAFETY: caller provides `n` bytes.
-    let d = if n == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(data as *const u8, n) } };
-    if fs.lstat(&p).is_err() && fs.create(&p, 0o644).is_err() {
-        return false;
-    }
-    fs.truncate(&p, 0).is_ok() && fs.write(&p, 0, d).is_ok()
-}
-unsafe extern "C" fn fs_symlink(_: *mut c_void, target: *const c_char, p: *const c_char) -> bool {
-    let (Some(fs), Some(t), Some(p)) = (fs(), unsafe { path(target) }, unsafe { path(p) }) else { return false };
-    if fs.lstat(&p).is_ok_and(|st| st.kind != Kind::Dir) {
-        let _ = fs.remove(&p, false);
-    }
-    fs.symlink(&t, &p).is_ok()
-}
-unsafe extern "C" fn fs_set_exec(_: *mut c_void, p: *const c_char, on: bool) -> bool {
-    let (Some(fs), Some(p)) = (fs(), unsafe { path(p) }) else { return false };
-    let Ok(abs) = loos_lin::fs::resolve(fs, "/", &p, true) else { return false };
-    let Ok(st) = fs.lstat(&abs) else { return false };
-    if st.kind != Kind::File {
-        return false;
-    }
-    // like `chmod +x`: everyone who may read it may run it
-    let mode = if on { st.mode | (st.mode & 0o444) >> 2 } else { st.mode & !0o111 };
-    fs.chmod(&abs, mode).is_ok()
-}
-
-/// The file system generation the disk holds.
+static mut TREE: Option<Vfs> = None;
+/// A program is running: snapshots wait until it ends.
+static mut BUSY: bool = false;
+/// The generation of the changes the disk holds.
 static mut SAVED: u64 = 0;
 
-/// Puts what was installed before the last restart back over the boot image.
-fn restore(fs: &mut MemFs) {
+const SCRATCH: [&str; 5] = ["/tmp", "/run", "/dev/shm", "/var/tmp", "/var/cache"];
+
+extern "C" {
+    fn kalloc_total() -> u64;
+    fn kalloc_free() -> u64;
+    fn rtc_unix() -> u64;
+}
+
+/// Files that live in memory can use all of it.
+fn memory() -> Space {
+    // SAFETY: plain C accessors.
+    unsafe { Space { total: kalloc_total(), free: kalloc_free() } }
+}
+
+/// The boot image: standard folders and files under what the module holds.
+fn image(tar: &'static [u8]) -> RamFs {
+    // Inode numbers of the layers and mounts must differ: programs tell files apart by them.
+    let mut fs = RamFs::with_first_inode(1 << 40);
+    for d in ["/bin", "/usr/bin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/home/user"] {
+        fs.add_dir(d);
+    }
+    let files = fs.load_tar_static(tar);
+    loos_shell::desktop::standard_files(&mut fs);
+    // macOS programs expect the standard ~/Library folders.
+    for d in ["/home/user/Library/Preferences", "/home/user/Library/Application Support", "/home/user/Library/Caches", "/run/user/1000"].iter().chain(&SCRATCH) {
+        if fs.stat(d).is_err() {
+            fs.add_dir(d);
+        }
+    }
+    // Programs had their home in /home until 2026-12-23; Wine prefixes link to these.
+    for d in ["Documents", "Downloads", "Desktop", "Music", "Pictures", "Library"] {
+        if fs.stat(&format!("/home/{d}")).is_err() {
+            fs.add_symlink(&format!("/home/{d}"), &format!("user/{d}"));
+        }
+    }
+    say("lin: rootfs ");
+    crate::lin::dec(files as u64);
+    say(" entries\n");
+    fs
+}
+
+/// Where a path of an old snapshot goes: programs' files in /home moved to /home/user.
+fn moved(path: &str) -> String {
+    let keep = [".wine", ".local", "snap", "user"];
+    match path.strip_prefix("/home/") {
+        Some(rest) if !keep.contains(&rest.split('/').next().unwrap_or("")) => format!("/home/user/{rest}"),
+        _ => path.into(),
+    }
+}
+
+/// Puts what was changed before the last restart back over the boot image.
+fn restore(root: &mut Overlay<RamFs, RamFs>) {
     say(match persist::load() {
         Ok(None) => return,
-        Ok(Some(data)) => match fs.import(Vec::leak(data)) {
-            Some(_) => "persist: installed apps restored\n",
-            None => "persist: the saved apps could not be read\n",
+        Ok(Some(data)) => match records::import(root, &data, &moved) {
+            Ok(_) => "persist: files restored\n",
+            Err(_) => "persist: the saved files could not all be restored\n",
         },
-        Err(persist::Error::Memory) => "persist: not enough memory to restore installed apps\n",
-        Err(_) => "persist: the saved apps could not be read\n",
+        Err(persist::Error::Memory) => "persist: not enough memory to restore files\n",
+        Err(_) => "persist: the saved files could not be read\n",
     });
 }
 
-/// Writes installed apps and their data to the apps partition when they changed. Cheap otherwise.
-#[no_mangle]
-pub extern "C" fn loos_compat_save() {
-    let Some(fs) = fs() else { return };
-    // SAFETY: single-threaded kernel; see `fs()`.
-    if fs.generation() == unsafe { SAVED } {
-        return;
+/// Writes the changes to the apps partition when there are new ones. Cheap otherwise.
+fn save(upper: &mut RamFs) -> Result<(), VfsError> {
+    // SAFETY: single-threaded; see the module text.
+    if unsafe { BUSY || SAVED == upper.generation() } {
+        return Ok(());
     }
-    // Without an apps partition nothing is kept; either way this generation is dealt with.
+    // Without an apps partition nothing is kept; either way these changes are dealt with.
     // SAFETY: as above.
-    unsafe { SAVED = fs.generation() };
-    say(match persist::save(fs.export_len(), |out| fs.export(out)) {
-        Ok(()) => "persist: installed apps saved\n",
-        Err(persist::Error::Missing) => return,
+    unsafe { SAVED = upper.generation() };
+    let len = records::export_len(upper);
+    say(match persist::save(len, |out| records::export(upper, out)) {
+        Ok(()) => "persist: files saved\n",
+        Err(persist::Error::Missing) => return Ok(()),
         Err(persist::Error::TooSmall) => "persist: the apps partition is too small; changes are NOT saved\n",
         Err(_) => "persist: writing the apps partition failed\n",
     });
+    Ok(())
 }
 
-/// Build the compat file system from the boot module (once) and return the desktop backend for it, or null
-/// when there is no runtime.
+/// Builds the tree from the boot module (empty without one).
+fn build(tar: &'static [u8]) -> Vfs {
+    let mut lower = image(tar);
+    let mut next = 2u64;
+    let scratch = SCRATCH.map(|d| {
+        next += 1;
+        (d, lower.split_off(d, next << 40))
+    });
+    let mut upper = RamFs::new();
+    upper.set_memory(memory);
+    let mut root = Overlay::new(lower, upper);
+    // SAFETY: CMOS clock as Unix seconds.
+    root.set_now(unsafe { rtc_unix() });
+    restore(&mut root);
+    // SAFETY: single-threaded start-up.
+    unsafe { SAVED = root.upper().generation() };
+    let vfs = Vfs::with_root(root.on_flush(save));
+    for (i, (dir, mut fs)) in scratch.into_iter().enumerate() {
+        fs.set_memory(memory);
+        let id = VolumeId::new([1 + i as u8; 16]);
+        let mut m = vfs.manager();
+        if m.register_volume(id, fs).and_then(|()| m.mount(id, dir, &[], false)).is_err() {
+            say("vfs: a scratch directory could not be mounted\n");
+        }
+    }
+    vfs
+}
+
+/// The tree, built on first use.
+pub(crate) fn tree(tar: &'static [u8]) -> Vfs {
+    // SAFETY: single-threaded; see the module text.
+    unsafe { (*core::ptr::addr_of_mut!(TREE)).get_or_insert_with(|| build(tar)) }.clone()
+}
+
+/// Builds the tree and gives it to the desktop. Call before `desktop_init`; `initrd` may be null (no programs then).
 #[no_mangle]
-pub unsafe extern "C" fn loos_compat_init(initrd: *const u8, len: usize) -> *const ShellBackend {
-    if initrd.is_null() || len == 0 {
-        return core::ptr::null();
-    }
+pub unsafe extern "C" fn loos_files_init(initrd: *const u8, len: usize) {
     // SAFETY: the boot module is never freed.
-    let tar = unsafe { core::slice::from_raw_parts::<'static, u8>(initrd, len) };
-    // SAFETY: single-threaded init; see `fs()`.
-    unsafe {
-        if (*core::ptr::addr_of!(FS)).is_none() {
-            let mut fs = rootfs(tar);
-            restore(&mut fs);
-            SAVED = fs.generation();
-            FS = Some(fs);
-        }
-        let b = &mut *core::ptr::addr_of_mut!(BACKEND);
-        use loos_shell::backend::*;
-        macro_rules! fp {
-            ($f:expr) => {
-                $f as *const () as *mut c_void
-            };
-        }
-        b.funcs[F_FS_LIST] = fp!(fs_list);
-        b.funcs[F_FS_STAT] = fp!(fs_stat);
-        b.funcs[F_FS_MKDIR] = fp!(fs_mkdir);
-        b.funcs[F_FS_REMOVE] = fp!(fs_remove);
-        b.funcs[F_FS_RENAME] = fp!(fs_rename);
-        b.funcs[F_FS_COPY] = fp!(fs_copy);
-        b.funcs[F_FS_READ] = fp!(fs_read);
-        b.funcs[F_FS_WRITE] = fp!(fs_write);
-        b.funcs[F_FS_SET_EXEC] = fp!(fs_set_exec);
-        b.funcs[F_FS_SYMLINK] = fp!(fs_symlink);
-        b as *const ShellBackend
+    let tar = if initrd.is_null() { &[][..] } else { unsafe { core::slice::from_raw_parts::<'static, u8>(initrd, len) } };
+    loos_shell::desktop::set_system_vfs(tree(tar), "ram");
+}
+
+/// Once a second and before power-off: tells the tree the time and makes changes durable.
+#[no_mangle]
+pub extern "C" fn loos_compat_save() {
+    let mut t = tree(&[]);
+    // SAFETY: CMOS clock as Unix seconds.
+    t.set_now(unsafe { rtc_unix() });
+    if t.flush().is_err() {
+        say("vfs: changes could not be written to the disk\n");
     }
 }
 
-/// Run a program the desktop asked for (`desktop_take_launch` text: one command entry per line) on the
-/// compat file system, full screen, until it exits. Returns its wait status (negative: could not start).
+/// Run a program the desktop asked for (`desktop_take_launch` text: one command entry per line), full screen, until
+/// it exits. Returns its wait status (negative: could not start).
 #[no_mangle]
 pub unsafe extern "C" fn loos_compat_run(cmd: *const c_char, back: *mut u32, width: i32, height: i32) -> i32 {
     // SAFETY: cmd is NUL-terminated.
     let text = unsafe { core::ffi::CStr::from_ptr(cmd) }.to_string_lossy().into_owned();
     let argv: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(String::from).collect();
-    // SAFETY: single-threaded; the file system is moved into the session and back.
-    let Some(fs) = (unsafe { (*core::ptr::addr_of_mut!(FS)).take() }) else {
-        say("compat: no runtime (boot without the initrd module)\n");
-        return -1;
-    };
     say("compat: starting ");
-    say(argv.iter().rev().next().map_or("", |s| s.as_str()));
+    say(argv.last().map_or("", |s| s.as_str()));
     say("\n");
-    let (st, fs) = session(fs, argv, back, width, height);
+    let mut t = tree(&[]);
+    // SAFETY: single-threaded; see the module text.
+    unsafe { BUSY = true };
+    let st = session(t.clone(), argv, back, width, height);
     // SAFETY: as above.
-    unsafe { FS = Some(fs) };
+    unsafe { BUSY = false };
+    // Files deleted while the program had them open.
+    for d in core::iter::once("").chain(SCRATCH) {
+        let _ = ops::remove_tree(&mut t, &format!("{d}/{UNLINKED_DIR}"));
+    }
     st
+}
+
+/// Boot tests (`loos.files=`): see [`loos_shell::backend_mem::file_script`].
+#[no_mangle]
+pub unsafe extern "C" fn loos_files_test(d: *mut loos_shell::desktop::Desktop, script: *const c_char) {
+    // SAFETY: the kernel's desktop object and a NUL-terminated command line.
+    let (be, script) = unsafe { ((*d).be, core::ffi::CStr::from_ptr(script)) };
+    loos_shell::backend_mem::file_script(&be, script.to_str().unwrap_or("").split(' ').next().unwrap_or(""), &mut say);
 }

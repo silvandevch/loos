@@ -717,13 +717,13 @@ pub extern "C" fn loos_gpu_add_us(us: u64) {
 
 /// The compat session's `LinSystem` while a program runs. Published by `lin::session` for the
 /// duration of the run and cleared before it returns; only the BSP touches it (APs never snapshot).
-struct ActiveSys(UnsafeCell<Option<*mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>>>);
+struct ActiveSys(UnsafeCell<Option<*mut loos_lin::sys::LinSystem<loos_vfs::Vfs>>>);
 // SAFETY: BSP-only publication protocol described above.
 unsafe impl Sync for ActiveSys {}
 static ACTIVE_SYS: ActiveSys = ActiveSys(UnsafeCell::new(None));
 
 /// Publishes the running session's process table for Task Manager snapshots.
-pub(crate) fn publish_sys(p: *mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>) {
+pub(crate) fn publish_sys(p: *mut loos_lin::sys::LinSystem<loos_vfs::Vfs>) {
     // SAFETY: BSP-only; cleared before the session returns (see `clear_sys`).
     unsafe { *ACTIVE_SYS.0.get() = Some(p) };
 }
@@ -735,13 +735,13 @@ pub(crate) fn clear_sys() {
 }
 
 /// The active compat session's process table, if a program is running.
-pub(crate) fn active_sys() -> Option<&'static loos_lin::sys::LinSystem<loos_lin::fs::MemFs>> {
+pub(crate) fn active_sys() -> Option<&'static loos_lin::sys::LinSystem<loos_vfs::Vfs>> {
     // SAFETY: BSP-only; the pointer is cleared before the owning session drops the table.
     unsafe { (*ACTIVE_SYS.0.get()).map(|p| &*p) }
 }
 
 /// Mutable access for terminating a session process; BSP-only, like `active_sys`.
-pub(crate) fn active_sys_mut() -> Option<&'static mut loos_lin::sys::LinSystem<loos_lin::fs::MemFs>> {
+pub(crate) fn active_sys_mut() -> Option<&'static mut loos_lin::sys::LinSystem<loos_vfs::Vfs>> {
     // SAFETY: BSP-only and single-threaded at the call site.
     unsafe { (*ACTIVE_SYS.0.get()).map(|p| &mut *p) }
 }
