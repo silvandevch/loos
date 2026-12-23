@@ -63,6 +63,8 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal --no-self-update
           rustup target add x86_64-unknown-none --toolchain 1.97.1
+      - name: Make repository scripts executable
+        run: chmod +x boot/*.sh boot/bios/*.sh boot/uefi/*.sh boot/iso/*.sh tools/*.sh scripts/*.sh tests/boot/*.sh 2>/dev/null || true
       - name: Configure
         env:
           CC: ${{ matrix.compiler }}
@@ -104,6 +106,8 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal --no-self-update
           rustup target add x86_64-unknown-none --toolchain 1.97.1
+      - name: Make repository scripts executable
+        run: chmod +x boot/*.sh boot/bios/*.sh boot/uefi/*.sh boot/iso/*.sh tools/*.sh scripts/*.sh tests/boot/*.sh 2>/dev/null || true
       - name: Locate OVMF firmware
         run: |
           fw=/usr/share/edk2/ovmf/OVMF_CODE.fd
