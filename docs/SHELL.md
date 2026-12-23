@@ -1,9 +1,8 @@
 # LoOS shell (`crates/loos-shell`, 100% Rust)
 
 The whole desktop is Rust (`#![no_std]` + `alloc`), no OS calls: the caller owns the framebuffer and feeds input events,
-so the same code runs in the kernel host (`src/kernel/boot/shellhost.c`, through the small C ABI in `shellabi.h` /
-`shellgfx.h`) and in host tests (`cargo +1.97.1 test -p loos-shell`). Palette comes from `branding/brand.h`.
-The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone; only the two kernel-side ABI headers remain.
+so the same code runs in the kernel module `gui` (`crates/modules/gui`) and in host tests (`cargo +1.97.1 test -p loos-shell`). Palette comes from `branding/brand.h`.
+The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone.
 
 ## Layers
 
@@ -83,7 +82,7 @@ Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920
 
 `installer.rs` is the setup wizard (welcome, appearance, disk, account, privacy, review, progress) with strict validation (RFC 1123 host
 names, `[a-z][a-z0-9_-]*` user names, password policy) and private defaults (network blocked, updates off). It talks to a
-`shell_inst_backend`; the kernel's backend (`crates/kffi/src/install.rs`) installs a BIOS (MBR) or UEFI (GPT + FAT32 ESP) layout to any
+`shell_inst_backend`; the kernel's backend (`crates/modules/installer`) installs a BIOS (MBR) or UEFI (GPT + FAT32 ESP) layout to any
 ATA/AHCI/NVMe disk, formats the data partition as btrfs, stores the account as a salted PBKDF2 hash
 (iterations calibrated to ~0.3 s on the machine) in the config area, and verifies everything by reading it back.
 The mode and accent picked under *appearance* are written as `ui.base` / `ui.accent_hex` in the machine configuration.
@@ -126,7 +125,7 @@ subset and a development-only QEMU web bridge).
 
 File manager: Alt+P or the Preview button toggles a preview pane (`fmpane.rs`): picture thumbnail, first lines of text files, type, size and date. Tabs (up to 8): Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab switch, the + button, the x on a tab, and "Open in new tab" on a folder's right-click menu. Alt+Left/Right/Up, Ctrl+L / Alt+D / F4 address bar, Ctrl+F / Ctrl+E / F3 filter, Esc clears the filter then the selection, type-ahead (type a name; the same letter again cycles), Ctrl+Shift+N new folder, Ctrl+Shift+C or the menu's Copy path, Show hidden files and Invert selection (Ctrl+I) in the background menu, Alt+Enter the details pane, the keyboard's Back/Forward keys, and the Menu key or Shift+F10 for the item menu.
 
-Keyboard (PS/2 `src/kernel/boot/ps2.c`, and evdev for Linux apps): media keys (volume, mute, play/pause, next/previous,
+Keyboard (`crates/kffi/src/input.rs`, fed by the modules `ps2` and `usb`, and evdev for Linux apps): media keys (volume, mute, play/pause, next/previous,
 stop), Print Screen (screenshot), Search, My Computer (Files), Calculator, Home (Browser), Power/Sleep (power menu),
 Insert, Menu, Pause, the whole keypad with Num Lock, Caps Lock and Scroll Lock with their LEDs. Ctrl+Alt+Delete opens Task Manager; Caps Lock and Num Lock show their state above the taskbar. Shortcuts bound in
 `keys.*` win over the fixed hardware-key actions.

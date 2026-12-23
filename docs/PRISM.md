@@ -23,7 +23,7 @@ scheduler, signals and windows. The code is in `crates/loos-prism`.
 
 ## How it fits in
 
-- The kernel's Linux boot path (`crates/kffi/src/lin.rs`) hands any Mach-O file or `.app` given
+- The kernel's Linux boot path (`crates/modules/linux/src/session.rs`) hands any Mach-O file or `.app` given
   as `loos.lin=` to `Prism::spawn`.
 - Imports from `/usr/lib/*` and `/System/Library/*` bind to 16-byte stubs at `0x7000_0000_0000`
   (`mov r10, rcx; mov eax, 0x4C50_0000+i; syscall; ret`). Intel code runs natively in ring 3 and

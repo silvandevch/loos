@@ -10,6 +10,8 @@
 #include <stdint.h>
 
 #define LOOS_BOOT_MAGIC     0x544f4f42534f4f4cull      /* "LOOSBOOT" little endian */
+/* Kernels up to 0.1.3 start only with exactly this version and size of struct loos_bootinfo, and an update leaves any
+ * mix of old and new loader and kernel on a machine: the block stays as it is, additions go behind it with a flag. */
 #define LOOS_BOOT_VERSION   2u
 
 /* Memory types. 1..5 are the ACPI/E820 numbers; the rest are loader-defined. */
@@ -32,11 +34,13 @@ struct loos_mem_entry {
 
 #define LOOS_BOOT_FLAG_UEFI    (1u << 0)
 #define LOOS_BOOT_FLAG_KASLR   (1u << 1)   /* kernel_virt was slid */
+#define LOOS_BOOT_FLAG_MORE    (1u << 2)   /* struct loos_bootinfo_more follows directly */
 
 #define LOOS_FB_BGRX  0                /* byte order B,G,R,X in memory (the common case) */
 #define LOOS_FB_RGBX  1
 
 #define LOOS_BOOT_MAX_MODULES 8
+#define LOOS_BOOT_MORE_MODULES 8
 #define LOOS_BOOT_CMDLINE     256
 
 struct loos_boot_module {
@@ -59,7 +63,13 @@ struct loos_bootinfo {
     char cmdline[LOOS_BOOT_CMDLINE];
 };
 
+/* The boot modules that did not fit. */
+struct loos_bootinfo_more {
+    uint32_t module_count, reserved;
+    struct loos_boot_module modules[LOOS_BOOT_MORE_MODULES];
+};
+
 _Static_assert(sizeof(struct loos_mem_entry) == 24, "E820-compatible entry");
 _Static_assert(sizeof(struct loos_boot_module) == 32, "module layout");
-_Static_assert(sizeof(struct loos_bootinfo) == 616, "BootInfo in crates/kffi/src/install.rs");
+_Static_assert(sizeof(struct loos_bootinfo) == 616, "BootInfo in crates/kffi/src/conf.rs");
 #endif

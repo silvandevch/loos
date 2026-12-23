@@ -21,19 +21,15 @@ fn installer_offers_no_filesystem_choice() {
 
 #[test]
 fn installer_backend_formats_only_btrfs_and_the_esp() {
-    let be = repo("src/kernel/boot/install.c");
-    assert!(be.contains("loos_btrfs_mkfs"), "the data partition must be formatted with the native btrfs formatter");
+    let be = repo("crates/modules/installer/src/lib.rs");
+    assert!(be.contains("tree::FS") && repo("crates/modules/btrfs/src/lib.rs").contains("mkfs::format"), "the data partition must be formatted by the root file system's module, which is btrfs");
     let lower = be.to_lowercase();
     for fs in ["ntfs", "ext4", "exfat", "xfs"] {
         assert!(!lower.contains(fs), "installer backend references {:?}", fs);
     }
-    // the only other filesystem it writes is the FAT32 ESP; persist_format only
-    // stamps the apps-partition marker, it does not format a filesystem
-    assert!(lower.contains("fat32_format"));
-    assert_eq!(
-        lower.matches("_format(").count() + lower.matches("_mkfs(").count(),
-        lower.matches("fat32_format(").count() + lower.matches("loos_btrfs_mkfs(").count() + lower.matches("persist_format(").count()
-    );
+    // The only other file system it makes is the FAT32 boot partition.
+    assert_eq!(be.matches("fat::format(").count(), 1);
+    assert_eq!(be.matches("::format(").count(), 1, "another formatter in the installer");
 }
 
 #[test]

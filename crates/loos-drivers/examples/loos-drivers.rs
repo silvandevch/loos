@@ -13,7 +13,7 @@
 //! runs the real download → verify → probe → swap flow against a local
 //! fixture mirror, then rolls the display back to prove that works too.
 //!
-//! On LoOS itself the identical calls happen in `crates/kffi/src/drivers.rs`
+//! On LoOS itself the identical calls happen in `crates/modules/drivers`
 //! with the shell's HTTPS transport; here a `HashMap` plays the mirror.
 
 use loos_drivers::generic::{nic_self_test, AudioDevice, DisplayDevice, LoopbackNic, OffscreenDisplay, SilentAudio};

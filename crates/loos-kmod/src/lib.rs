@@ -11,7 +11,7 @@
 //! calls host functions directly with no translation thunks.
 //!
 //! The same loader runs on the host (mmap, for tests and tooling) and in
-//! the LoOS kernel (`kalloc` + `vm_protect`, via `crates/kffi/src/sysload.rs`
+//! the LoOS kernel (`kalloc` + `vm_protect`, via `crates/modules/drivers`
 //! equivalents for modules: `loos_ko_load`).
 
 // ABI structs mirror real kernel layouts field-for-field where stable.

@@ -160,7 +160,7 @@ void loader_prepare(struct loader_env *env, struct loader_result *out)
     int rc = elf_parse(P(env->files[0].addr), env->files[0].size, KERNEL_WINDOW_SIZE, &ei);
     if (rc != ELF_OK) { out->status = LOADER_E_ELF; out->detail = rc; return; }
 
-    uint64_t bi_size = ALIGN_UP(sizeof(struct loos_bootinfo) + (uint64_t)MM_CAP * sizeof(struct loos_mem_entry), PAGE_SIZE);
+    uint64_t bi_size = ALIGN_UP(sizeof(struct loos_bootinfo) + sizeof(struct loos_bootinfo_more) + (uint64_t)MM_CAP * sizeof(struct loos_mem_entry), PAGE_SIZE);
     if (ei.span > env->scratch_size || bi_size > env->scratch_size - ei.span ||
         16 * PAGE_SIZE > env->scratch_size - ei.span - bi_size) {
         out->status = LOADER_E_MEMORY;
@@ -231,12 +231,13 @@ void loader_prepare(struct loader_env *env, struct loader_result *out)
 
     /* bootinfo */
     struct loos_bootinfo *bi = P(env->scratch_base);
-    memset(bi, 0, sizeof *bi);
+    struct loos_bootinfo_more *more = (struct loos_bootinfo_more *)(bi + 1);
+    memset(bi, 0, sizeof *bi + sizeof *more);
     bi->magic = LOOS_BOOT_MAGIC;
     bi->version = LOOS_BOOT_VERSION;
     bi->size = sizeof *bi;
-    bi->flags = ((env->flags & LOADER_ENV_UEFI) ? LOOS_BOOT_FLAG_UEFI : 0) | (kaslr ? LOOS_BOOT_FLAG_KASLR : 0);
-    struct loos_mem_entry *mmv = (struct loos_mem_entry *)((uint8_t *)bi + sizeof *bi);
+    bi->flags = ((env->flags & LOADER_ENV_UEFI) ? LOOS_BOOT_FLAG_UEFI : 0) | (kaslr ? LOOS_BOOT_FLAG_KASLR : 0) | LOOS_BOOT_FLAG_MORE;
+    struct loos_mem_entry *mmv = (struct loos_mem_entry *)(more + 1);
     memcpy(mmv, mm.e, (size_t)mm.n * sizeof *mmv);
     bi->mmap_count = mm.n;
     bi->mmap_phys = (uint64_t)(uintptr_t)mmv;
@@ -248,9 +249,8 @@ void loader_prepare(struct loader_env *env, struct loader_result *out)
     bi->fb_phys = env->fb_phys;
     bi->fb_pitch = env->fb_pitch; bi->fb_width = env->fb_width; bi->fb_height = env->fb_height;
     bi->fb_bpp = env->fb_bpp; bi->fb_format = env->fb_format;
-    bi->module_count = env->nfiles - 1;
     for (uint32_t i = 1; i < env->nfiles; i++) {
-        struct loos_boot_module *m = &bi->modules[i - 1];
+        struct loos_boot_module *m = bi->module_count < LOOS_BOOT_MAX_MODULES ? &bi->modules[bi->module_count++] : &more->modules[more->module_count++];
         memcpy(m->name, env->files[i].name, sizeof m->name);
         m->name[sizeof m->name - 1] = 0;
         m->phys = env->files[i].addr;

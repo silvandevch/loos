@@ -14,6 +14,7 @@ pub mod ioapic;
 pub mod msr;
 #[cfg(target_arch = "x86_64")]
 pub mod switch;
+pub mod user;
 
 /// Exception / interrupt vector layout shared by the IDT, the APIC and the scheduler.
 pub mod vectors {

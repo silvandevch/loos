@@ -92,7 +92,7 @@ rm -rf "$dxk_tmp"
 mkdir -p "$root/build" "$root/crates/loos-security/testdata"
 tmpkey=$(mktemp -d "$root/build/fixture-pki.XXXXXX")
 trap 'rm -rf "$tmpkey"' EXIT
-# Synthetic class driver for boot/sys_test.sh, built by the testdata example.
+# Synthetic class driver for boot/modules_test.sh, built by the testdata example.
 cargo run -q --offline --manifest-path "$root/crates/Cargo.toml" \
   -p loos-syshost --features testdata --example make_test_sys -- "$tmpkey/class_driver.sys" >/dev/null
 cp "$tmpkey/class_driver.sys" "$root/crates/loos-syshost/tests/fixtures/class_driver.sys"

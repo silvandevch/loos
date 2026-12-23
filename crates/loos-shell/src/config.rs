@@ -132,7 +132,7 @@ pub const KEYS: &[Key] = &[
     k("updates.mirror", Kind::Text(95), "", "", "Update server address. Empty: the official LoOS server. Updates must be signed either way."),
     // ---- drivers (session-only: never written back)
     Key { name: "drivers.allow_unsigned", kind: Kind::Bool, default: "0", saved: false, gui: "Devices & drivers",
-          doc: "Allow wholly unsigned kernel drivers for this boot only (test signing). UNSAFE: unsigned drivers can be malware and run with full kernel privileges; only driver developers should use it, never normal users. Resets to 0 on restart; the boot menu can enable it for one boot." },
+          doc: "Allow kernel modules and drivers without a signature until the next start. UNSAFE: they can be malware and run with full kernel privileges; only driver developers should use it, never normal users. The same as `loos signing disable`; every start requires signatures." },
     // ---- machine (installer-owned)
     Key { name: "hostname", kind: Kind::Text(63), default: "", saved: false, gui: "", doc: "Machine name, set by the installer." },
     Key { name: "display", kind: Kind::Text(31), default: "", saved: false, gui: "", doc: "Display mode, set by the installer." },

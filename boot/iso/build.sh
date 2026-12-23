@@ -23,6 +23,8 @@ bash "$root/boot/uefi/build.sh" "$out" "${modules[@]}" --cmdline "$cmdline" >/de
 stage=$out/iso-root; rm -rf "$stage"; mkdir -p "$stage/EFI/BOOT" "$stage/LOOS"
 # El Torito EFI system image: a bare FAT volume with the same layout as the ESP the firmware would see on a disk.
 efiimg=$stage/efiboot.img
+while IFS= read -r m; do payload+=("${m#*=}=$(tr a-z A-Z <<<"${m%%=*}")"); done < "$out/boot.modules"
+payload+=("$out/root.img=ROOT.BIN")
 files=("$out/kernel.elf" "$out/BOOTX64.EFI"); for m in "${payload[@]}"; do files+=("${m%=*}"); done
 kb=$(( $(stat -c %s "${files[@]}" | paste -sd+ | bc) / 1024 + 8192 ))
 truncate -s "$(( (kb + 1023) / 1024 * 1024 ))K" "$efiimg"

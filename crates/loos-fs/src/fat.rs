@@ -88,6 +88,8 @@ pub struct Fat<D: BlockDev> {
     label: String,
     now: u64,
     read_only: bool,
+    /// The FAT reaches the disk before a directory entry points at newly allocated clusters.
+    ordered: bool,
 }
 
 pub(crate) fn dos_to_unix(date: u16, time: u16) -> u64 {
@@ -233,6 +235,82 @@ fn exact_short(name: &str) -> Option<([u8; 11], u8)> {
     Some((out, nt))
 }
 
+/// Smallest volume [`format`] makes: with fewer than 65525 clusters it would not be FAT32, whatever it says.
+pub const MIN_FORMAT_BYTES: u64 = 257 << 20;
+
+/// The longest single transfer of a file's data, unless a cluster is longer. Kernel disks take no more at a time.
+const TRANSFER: usize = 64 << 10;
+
+/// Makes an empty FAT32 volume of `bytes` at byte `base`: boot sector with backup, two FATs, a root directory with the
+/// label. [`Fat::mount`] then fills it. `label` is up to 11 upper-case characters.
+pub fn format<D: BlockDev>(dev: &mut D, base: u64, bytes: u64, id: u32, label: &str) -> Result<()> {
+    const RESERVED: u32 = 32;
+    let sectors = u32::try_from(bytes / 512).map_err(|_| FsError::Unsupported)?;
+    if bytes < MIN_FORMAT_BYTES || !label.is_ascii() || label.len() > 11 {
+        return Err(FsError::Unsupported);
+    }
+    // As Microsoft's table for FAT32: 4 KiB clusters up to 8 GiB.
+    let spc = if sectors <= 1 << 24 { 8 } else if sectors <= 1 << 25 { 16 } else { 32 };
+    // The size of a FAT depends on the number of clusters and the other way round. This converges in a few rounds.
+    let clusters = |fat: u32| (sectors - RESERVED - 2 * fat) / spc;
+    let fat = (0..8).fold(1, |fat, _| ((clusters(fat) + 2) * 4).div_ceil(512));
+    let clusters = clusters(fat);
+    if clusters < 65525 {
+        return Err(FsError::Unsupported);
+    }
+    let mut name = [b' '; 11];
+    name[..label.len()].copy_from_slice(label.as_bytes());
+    let put = |b: &mut [u8], at: usize, data: &[u8]| b[at..at + data.len()].copy_from_slice(data);
+    let at = |sector: u32| base + u64::from(sector) * 512;
+
+    let zeros = vec![0; 64 << 10];
+    let data = RESERVED + 2 * fat;
+    let mut left = u64::from(data + spc) * 512;
+    while left > 0 {
+        let n = left.min(zeros.len() as u64);
+        left -= n;
+        dev.write_at(base + left, &zeros[..n as usize])?;
+    }
+    let mut first = [0; 512];
+    // Media, end of chain, and the root directory: one cluster.
+    for (i, v) in [0x0fff_fff8u32, 0x0fff_ffff, 0x0fff_ffff].into_iter().enumerate() {
+        put(&mut first, 4 * i, &v.to_le_bytes());
+    }
+    dev.write_at(at(RESERVED), &first)?;
+    dev.write_at(at(RESERVED + fat), &first)?;
+    let mut root = [0; 512];
+    put(&mut root, 0, &name);
+    root[11] = ATTR_VOLUME;
+    dev.write_at(at(data), &root)?;
+    let mut info = [0; 512];
+    for (at, v) in [(0, 0x4161_5252u32), (484, 0x6141_7272), (488, clusters - 1), (492, 3), (508, 0xaa55_0000)] {
+        put(&mut info, at, &v.to_le_bytes());
+    }
+    dev.write_at(at(1), &info)?;
+    dev.write_at(at(7), &info)?;
+    let mut b = [0; 512];
+    put(&mut b, 0, b"\xeb\x58\x90LOOS 1.0");
+    put(&mut b, 11, &512u16.to_le_bytes());
+    b[13] = spc as u8;
+    put(&mut b, 14, &(RESERVED as u16).to_le_bytes());
+    b[16] = 2;
+    b[21] = 0xf8;
+    for (at, v) in [(24, 63u16), (26, 255), (48, 1), (50, 6)] {
+        put(&mut b, at, &v.to_le_bytes()); // geometry, info sector, backup boot sector
+    }
+    for (at, v) in [(32, sectors), (36, fat), (44, 2), (67, id)] {
+        put(&mut b, at, &v.to_le_bytes());
+    }
+    b[64] = 0x80;
+    b[66] = 0x29;
+    put(&mut b, 71, &name);
+    put(&mut b, 82, b"FAT32   ");
+    put(&mut b, 510, &[0x55, 0xaa]);
+    dev.write_at(at(6), &b)?;
+    dev.write_at(at(0), &b)?; // last: until then there is no volume here
+    dev.flush()
+}
+
 impl<D: BlockDev> Fat<D> {
     /// Mounts the volume starting at byte `base` of `dev`.
     pub fn mount(mut dev: D, base: u64) -> Result<Self> {
@@ -325,6 +403,7 @@ impl<D: BlockDev> Fat<D> {
             label: String::new(),
             now: 0,
             read_only: false,
+            ordered: false,
         };
         let lbl_off = if kind == FatKind::Fat32 { 71 } else { 43 };
         fs.label = bs[lbl_off..lbl_off + 11].iter().map(|&b| b as char).collect::<String>().trim_end().into();
@@ -355,6 +434,11 @@ impl<D: BlockDev> Fat<D> {
         self.now = unix;
     }
     /// Refuses all mutation when set.
+    /// For boot volumes: a power cut may lose clusters but never leaves a file pointing at free ones.
+    pub fn set_ordered(&mut self, ordered: bool) {
+        self.ordered = ordered;
+    }
+
     pub fn set_read_only(&mut self, ro: bool) {
         self.read_only = ro;
     }
@@ -482,6 +566,14 @@ impl<D: BlockDev> Fat<D> {
     fn write_cluster(&mut self, c: u32, buf: &[u8]) -> Result<()> {
         let off = self.cluster_off(c);
         self.dev.write_at(off, buf)
+    }
+
+    /// How much of `bytes`, from the start of cluster `chain[i]`, is one transfer: whole clusters that follow each other on
+    /// the disk, up to [`TRANSFER`]. 0 if it is less than a cluster.
+    fn run_bytes(&self, chain: &[u32], i: usize, bytes: usize) -> usize {
+        let cb = self.cluster_bytes() as usize;
+        let most = (bytes / cb).min((TRANSFER / cb).max(1));
+        chain[i..].iter().zip(chain[i]..).take(most).take_while(|(c, next)| **c == *next).count() * cb
     }
 
     /// Writes the FAT (all copies) and FSInfo and flushes the device.
@@ -740,12 +832,14 @@ impl<D: BlockDev> Fat<D> {
             let ci = (pos / cb) as usize;
             let co = (pos % cb) as usize;
             let n = core::cmp::min(cb as usize - co, want - done);
-            if co == 0 && n == cb as usize {
-                self.read_cluster(chain[ci], &mut buf[done..done + n])?;
-            } else {
-                self.read_cluster(chain[ci], &mut tmp)?;
-                buf[done..done + n].copy_from_slice(&tmp[co..co + n]);
+            let run = if co == 0 { self.run_bytes(&chain, ci, want - done) } else { 0 };
+            if run != 0 {
+                self.read_cluster(chain[ci], &mut buf[done..done + run])?;
+                done += run;
+                continue;
             }
+            self.read_cluster(chain[ci], &mut tmp)?;
+            buf[done..done + n].copy_from_slice(&tmp[co..co + n]);
             done += n;
         }
         Ok(done)
@@ -1014,7 +1108,7 @@ impl<D: BlockDev> Fat<D> {
         let mut chain = self.chain(r.cluster)?;
         let need = ((end.max(r.size as u64) + cb - 1) / cb) as usize;
         let old_len = chain.len();
-        // Allocate new clusters (zeroed) as needed.
+        // Allocate new clusters as needed.
         while chain.len() < need {
             match self.alloc_one() {
                 Ok(c) => {
@@ -1042,8 +1136,11 @@ impl<D: BlockDev> Fat<D> {
             }
         }
         let zero = vec![0u8; cb as usize];
-        for &c in &chain[old_len..] {
-            self.write_cluster(c, &zero)?;
+        // Those that `data` does not fill must not show what was on the disk before.
+        for (i, &c) in chain.iter().enumerate().skip(old_len) {
+            if (i as u64) * cb < offset || (i as u64 + 1) * cb > end {
+                self.write_cluster(c, &zero)?;
+            }
         }
         // Zero the gap between the old size and `offset` within old clusters.
         let old_size = r.size as u64;
@@ -1072,17 +1169,22 @@ impl<D: BlockDev> Fat<D> {
             let ci = (pos / cb) as usize;
             let co = (pos % cb) as usize;
             let n = core::cmp::min(cb as usize - co, data.len() - done);
-            if co == 0 && n == cb as usize {
-                self.write_cluster(chain[ci], &data[done..done + n])?;
-            } else {
-                self.read_cluster(chain[ci], &mut tmp)?;
-                tmp[co..co + n].copy_from_slice(&data[done..done + n]);
-                self.write_cluster(chain[ci], &tmp)?;
+            let run = if co == 0 { self.run_bytes(&chain, ci, data.len() - done) } else { 0 };
+            if run != 0 {
+                self.write_cluster(chain[ci], &data[done..done + run])?;
+                done += run;
+                continue;
             }
+            self.read_cluster(chain[ci], &mut tmp)?;
+            tmp[co..co + n].copy_from_slice(&data[done..done + n]);
+            self.write_cluster(chain[ci], &tmp)?;
             done += n;
         }
         let new_size = core::cmp::max(r.size as u64, end) as u32;
         let first = chain.first().copied().unwrap_or(0);
+        if self.ordered && chain.len() > old_len {
+            self.sync()?;
+        }
         self.update_entry(parent, r.slot, first, new_size)
     }
 
@@ -1130,6 +1232,27 @@ impl<D: BlockDev> Fat<D> {
         self.store_dir(&d)
     }
 
+    /// Gives the file `to` the contents of the file `from`, which goes away. `to` changes in one directory write, so it
+    /// is the old file or the new one if power fails (the other's clusters are then merely lost).
+    pub fn replace(&mut self, from: &str, to: &str) -> Result<()> {
+        self.check_rw()?;
+        self.sync()?; // `from`'s chain must be on disk before anything points at it from `to`
+        let (src_parent, src) = self.entry_slot(from)?;
+        let (dst_parent, dst) = self.entry_slot(to)?;
+        if (src.attr | dst.attr) & ATTR_DIR != 0 {
+            return Err(FsError::IsDir);
+        }
+        let mut d = self.load_dir(src_parent)?;
+        for i in src.first_slot..=src.slot {
+            d.data[i * 32] = 0xe5;
+        }
+        self.store_dir(&d)?;
+        self.update_entry(dst_parent, dst.slot, src.cluster, src.size)?;
+        self.dev.flush()?;
+        self.free_chain(dst.cluster)?;
+        self.sync()
+    }
+
     /// Renames/moves within the volume (not over an existing target).
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         self.check_rw()?;
@@ -1150,6 +1273,20 @@ impl<D: BlockDev> Fat<D> {
                 }
                 c = up;
                 hops += 1;
+            }
+        }
+        // A short name in the same directory changes in place: one directory write, so never two names for one file.
+        if src_parent == dst_parent && r.first_slot == r.slot {
+            if let Some((short, nt)) = exact_short(dst_name).filter(|(s, nt)| short_to_string(s, *nt) == dst_name) {
+                let mut d = self.load_dir(src_parent)?;
+                let want = fold(dst_name);
+                if self.parse_dir(&d.data).0.iter().any(|x| x.attr & ATTR_VOLUME == 0 && (x.short == short || fold(&x.name) == want)) {
+                    return Err(FsError::Exists);
+                }
+                let e = &mut d.data[r.slot * 32..r.slot * 32 + 32];
+                e[..11].copy_from_slice(&short);
+                e[12] = nt;
+                return self.store_dir(&d);
             }
         }
         match self.add_entry(dst_parent, dst_name, r.attr, r.cluster, if r.attr & ATTR_DIR != 0 { 0 } else { r.size }) {

@@ -1,0 +1,18 @@
+[package]
+name = "loos-userland"
+description = "What the program runtimes (Linux, Windows) share on top of the kernel's ring 3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+loos-lin = { path = "../../loos-lin" }
+
+[lints]
+workspace = true

@@ -50,13 +50,14 @@
 <p class="lead">LoOS {{.Version}}, released {{.Date}}. {{.Notes}}</p>
 <a class="button primary" href="/download/{{.ISO}}">Download the ISO, {{.Size}}</a>
 <p class="fine">x86-64 with UEFI. Kernel, desktop and installer.</p>
-<details>
+{{if .Recovery}}<p><a href="/download/{{.Recovery}}">Download the recovery image</a> for when an installed LoOS no longer works. <a href="/docs/install#recovery">How to use it</a>.</p>
+{{end}}<details>
 <summary>Check your download</summary>
 <p>SHA-256 of <code>{{.ISO}}</code>:</p>
 <pre><code>{{.SHA256}}</code></pre>
 <p>Download <a href="/download/SHA256SUMS">SHA256SUMS</a>, <a href="/download/SHA256SUMS.sig">its signature</a> and <a href="/download/loos-release-key.pem">the public key</a>, then run:</p>
 <pre><code>openssl dgst -sha256 -verify loos-release-key.pem -signature SHA256SUMS.sig SHA256SUMS
-sha256sum -c SHA256SUMS</code></pre>
+sha256sum -c --ignore-missing SHA256SUMS</code></pre>
 <p>A key from the same website as the file proves little if the website was taken over, so compare it with <a href="https://github.com/silvandevch/loos/blob/master/crates/loos-update/update-key.pub">the copy in the source repository</a>. Installed systems have it built in.</p>
 </details>
 {{else}}<p class="lead">No release has been published yet.</p>{{end}}

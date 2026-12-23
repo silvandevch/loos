@@ -30,43 +30,59 @@ LoOS boots from **BIOS** or **UEFI** into the same kernel image through one shar
   the framebuffer. The loader's own image stays executable until the kernel reclaims it (`LOOS_MEM_BOOT`).
 * A single sorted, non-overlapping **memory map** (`LOOS_MEM_*`): firmware ranges plus the loader's reservations; the most
   restrictive type wins on overlap; page 0 is reserved; unused scratch is returned as usable.
-* **Modules** (initrd, boot drivers, hive, ...): up to 8 files loaded next to the kernel (type `LOOS_MEM_MODULE`), plus a
+* **Modules** (kernel modules `*.lkm`, `root`, initrd, ...): up to 16 files loaded next to the kernel (the first 8 in the
+  block that kernels from before modules know, the rest behind it) (type `LOOS_MEM_MODULE`), plus a
   **command line**, the **ACPI RSDP**, and a 32-bpp **framebuffer** (VBE on BIOS, GOP on UEFI; BGRX/RGBX reported).
 * **SMP** is the kernel's job, as on Linux/Windows: the stage-0 kernel parses the MADT and starts the other CPUs with
   INIT-SIPI-SIPI using `crates/khal/src/ap_tramp.S` and a private trampoline page table.
 
 ## Disk formats
 
-* **BIOS**: `LBA 0` stage 1 · `1..64` stage 2 · `65..66` boot table (`LOOSBTAB`, command line, up to 9 file entries) · files,
+* **BIOS**: `LBA 0` stage 1 · `1..64` stage 2 · `65..66` boot table (`LOOSBTAB`, command line, up to 17 file entries) · files,
   sector aligned. Files are read through a 32 KiB bounce buffer and copied above 1 MiB in *unreal mode*, landing at 16 MiB.
 * **UEFI**: GPT, FAT32 ESP with `\EFI\BOOT\BOOTX64.EFI`, `\LOOS\KERNEL.ELF`, modules and `\LOOS\BOOT.CFG`:
   ```
   kernel=\LOOS\KERNEL.ELF
-  module=initrd:\LOOS\INITRD.BIN
-  cmdline=console=ttyS0 quiet
+  module=btrfs.lkm:\LOOS\BTRFS.LKM
+  module=ahci.lkm:\LOOS\AHCI.LKM
+  module=root:\LOOS\ROOT.BIN
+  cmdline=console=ttyS0
   ```
+
+  A file `X.LKM` is a kernel module; the loader also passes `X.NEW` and `X.OLD` if an update left them there, and the
+  kernel takes the version built for it.
+
+## From the kernel to the desktop
+
+`kmain` is in `crates/kffi/src/start.rs`. The kernel has no drivers, file systems or desktop: it loads the modules above,
+mounts the btrfs root volume, and loads the rest from there. [`MODULES.md`](MODULES.md) describes this, and the boot options
+that change it.
+
+* An installed system's root volume is its btrfs partition, found by the UUID in `CONFIG.BIN`.
+* Live and installation media carry theirs as the boot module `root`: a btrfs volume of which only the used parts are in
+  the file (`crates/kffi/src/ramdisk.rs`). Changes to it are in memory. With `loos.data=<UUID>` a volume on a disk takes its
+  place and gets the media's modules.
 
 ## Resolution, framebuffer, boot screen
 
 * The loader picks the 32-bpp linear mode closest to the requested size: BIOS reads the VBE mode list in stage 2
   (`mkbios.py --video WxH`, default 1920x1080), UEFI walks the GOP modes (`video=WxH` in `BOOT.CFG`). Tested 800x600 to 2560x1440.
 * The framebuffer is mapped write-combining (PAT entry 4, set by the loader) when the CPU has a PAT, uncached otherwise.
-* The kernel allocates its back buffer and app surfaces from the memory map (`kalloc.c`), so any size up to 8192x8192 works.
-* The boot screen (`splash.c`) shows the wordmark and a progress bar that follows the real init steps, then cross-fades into
-  the desktop.
+* The kernel shows LoOS's name, or its log with `loos.verbose`; its console draws with a small bitmap font. The desktop module
+  then shows the boot screen with its progress bar and cross-fades into the desktop.
 
 ## Installer (BIOS and UEFI media)
 
 Boot a media image built with `--cmdline "installer"` (BIOS: `mkbios.py` adds a `bootimg` module holding the media itself;
 UEFI: the loader passes `efi`, `kernel.elf` and `boot.cfg` as modules), so the install source never depends on the boot
-medium. The kernel enumerates disks through the blkdev registry (`blk.c`: legacy ATA/PIO, AHCI, NVMe, found via `pci.c`) and
-shows the wizard. `install.rs` then installs for the firmware the media booted with:
+medium. The desktop module shows the wizard; the module `installer` (`crates/modules/installer`) installs for the firmware the
+media booted with, on any disk a storage module drives, and copies `/modules`, `/drivers` and `/system` to the new volume:
 
 * **BIOS**: MBR + stage2 + kernel/boot files cloned to the disk, partition entry for the data partition, boot table without
   `installer`, `LOOSCFG1` config + account hash at LBA 67..74.
-* **UEFI**: GPT (`diskfmt/gpt.c`), FAT32 ESP with `EFI/BOOT/BOOTX64.EFI`, `kernel.elf` and `BOOT.CFG` (`diskfmt/fat32.c`),
+* **UEFI**: GPT, FAT32 ESP with `EFI/BOOT/BOOTX64.EFI`, `KERNEL.ELF`, the boot modules and `BOOT.CFG`,
   config stored on the ESP.
-* **Both**: the data partition is formatted as btrfs (`src/fs/btrfs/mkfs.c`: single profile, 16 KiB nodes), the account is a
+* **Both**: the data partition is formatted as btrfs (`crates/loos-btrfs-ops/src/mkfs.rs`: single profile, 16 KiB nodes), the account is a
   salted PBKDF2 hash, and everything is read back and verified. The installed disk boots to the sign-in screen, then the desktop.
 
 `installer.auto=N` (with `installer.user/pass`) installs unattended. Tests: `boot.install` (BIOS) and `boot.install_uefi`

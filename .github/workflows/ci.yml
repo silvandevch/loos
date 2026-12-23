@@ -121,10 +121,11 @@ jobs:
         run: timeout 900 bash boot/bios/boot_test.sh "$RUNNER_TEMP/loos-boot-bios"
       - name: UEFI boot test
         run: timeout 900 bash boot/uefi/boot_test.sh "$RUNNER_TEMP/loos-boot-uefi"
-      - name: Signed .sys boot test
-        run: timeout 900 bash boot/sys_test.sh "$RUNNER_TEMP/loos-sys-test"
-      - name: Signed .ko boot test
-        run: timeout 900 bash boot/ko_test.sh "$RUNNER_TEMP/loos-ko-test"
+      - name: Modules, drivers and signing in QEMU
+        env:
+          QEMU_DISPLAY: none
+          BOOTTEST_WAIT: 240
+        run: timeout 1500 bash boot/modules_test.sh "$RUNNER_TEMP/loos-modules-test"
 
   qemu-boot:
     name: QEMU boot (self-hosted)

@@ -22,7 +22,7 @@ func TestSite(t *testing.T) {
 	}
 	put("secret", "nope")
 	put("updates/latest.txt", "loos-update 1\n")
-	put("download/release.json", `{"version":"9.8.7","iso":"x.iso","bytes":5000000,"notes":"<script>"}`)
+	put("download/release.json", `{"version":"9.8.7","iso":"x.iso","bytes":5000000,"notes":"<script>","recovery":"r.iso"}`)
 	put("src/README.md", "# Hi\n\n[i](docs/INSTALL.md#a) [s](src/x.c) <script>bad()</script>\n")
 
 	get := func(url string) (int, string) {
@@ -45,7 +45,7 @@ func TestSite(t *testing.T) {
 			t.Errorf("%s: leaked: %s", url, body)
 		}
 	}
-	expect("/", 200, "Download LoOS 9.8.7", "Download the ISO, 5 MB", "&lt;script&gt;", `<svg class="waves"`)
+	expect("/", 200, "Download LoOS 9.8.7", "Download the ISO, 5 MB", `href="/download/r.iso"`, "&lt;script&gt;", `<svg class="waves"`)
 	expect("/docs/", 200, `href="/docs/install#a"`, `href="`+repoURL+`src/x.c"`, `id="hi"`)
 	expect("/docs/install", 404) // listed, but not uploaded
 	expect("/docs/secret", 404)

@@ -247,7 +247,7 @@ an end-to-end QEMU run to validate its full dependency set.
 
 ### Frame presentation: what actually limited the frame rate
 
-A Linux program's window reaches the screen through `Lin::show` (`crates/kffi/src/lin.rs`), which
+A Linux program's window reaches the screen through `Lin::show` (`crates/modules/linux/src/session.rs`), which
 renders the shell's damaged rectangle into the video backbuffer and then calls `gui_present_rect`.
 Two things kept every GUI program — Wine games included — at ~8–14 fps regardless of how many CPUs
 it had:
@@ -258,7 +258,7 @@ it had:
    when the program's first window appears, as `show_console`'s contract says.
 2. `video_present` pushed every rectangle through a `loos_compositor` surface (`commit` copy in,
    `compose` copy out) although the Linux desktop is a single opaque full-screen surface. It is now
-   one masked row copy (`loos_comp_blit` in `crates/kffi/src/sys.rs`).
+   one masked row copy (in the module `linux`).
 
 The idle path also reset `last_present_us` to zero to flush a throttled frame, which defeated the
 console's own 4 Hz repaint limit and repainted the full screen ~12 times a second during Wine's
@@ -291,8 +291,8 @@ in **ring 3** on the real kernel: `write/open/read/getdents64`, `brk/mmap/munmap
 | `run_user(frame)`: loads a full register frame + FPU state, switches CR3, `iretq`; returns on SYSCALL or ring-3 exception | `usermode.S` |
 | Exceptions from ring 3 diverted before `ktrap` (no bugcheck): #PF resolved by stack growth, else SIGSEGV/SIGILL/SIGFPE/... | `trap.S`, `lin.rs` |
 | User page tables built from the model: backing pages are page-aligned (`PageBuf`), so the CPU maps the very bytes `LinSystem` reads/writes; PML4[511] (kernel image) is shared, everything else is user-only. Rebuilt when `UserMem::version` changes | `lin.rs`, `mem.rs` |
-| Run loop: round-robin over runnable threads, signals delivered before resume, virtual clock follows `time_us`, deadlock detection | `crates/kffi/src/lin.rs` |
-| Boot: `loos.lin=/bin/prog,arg1,arg2` + module `initrd=<ustar tar>` becomes the root fs (`MemFs::load_tar`) | `kmain.c` |
+| Run loop: round-robin over runnable threads, signals delivered before resume, virtual clock follows `time_us`, deadlock detection | `crates/modules/linux/src/session.rs` |
+| Boot: `loos.lin=/bin/prog,arg1,arg2` + module `initrd=<ustar tar>` becomes the root fs (`MemFs::load_tar`) | `crates/modules/linux/src/lib.rs` |
 
 Limits: user scheduling stays on the BSP (the APIC slice timer preempts code that never traps; application processors
 are brought online but parked), console is the serial port,

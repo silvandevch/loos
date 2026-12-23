@@ -127,26 +127,33 @@ pub fn rsa_sign(n: &[u8], d: &[u8], msg: &[u8]) -> Vec<u8> {
     Uint::from_be(&em).modpow(&Uint::from_be(d), &Uint::from_be(n)).to_be(k)
 }
 
-/// Sign `image` with the key `(n, d)` whose certificate chain (leaf first) is `chain`.
-pub fn sign_image(image: &[u8], chain: &[&[u8]], n: &[u8], d: &[u8], time: u64) -> Vec<u8> {
-    let digest = sha256(image);
-    let mut msg = digest.to_vec();
+/// What a signature is over: the image's digest and the signing time.
+pub fn signed_message(image: &[u8], time: u64) -> Vec<u8> {
+    let mut msg = sha256(image).to_vec();
     msg.extend_from_slice(&time.to_be_bytes());
-    let sig = rsa_sign(n, d, &msg);
-    let mut blob = digest.to_vec();
-    blob.extend_from_slice(&time.to_be_bytes());
+    msg
+}
+
+/// Appends a signature made over [`signed_message`]; `chain` is leaf first.
+pub fn attach_signature(image: &[u8], chain: &[&[u8]], time: u64, sig: &[u8]) -> Vec<u8> {
+    let mut blob = signed_message(image, time);
     blob.push(chain.len() as u8);
     for c in chain {
         blob.extend_from_slice(&(c.len() as u32).to_be_bytes());
         blob.extend_from_slice(c);
     }
     blob.extend_from_slice(&(sig.len() as u16).to_be_bytes());
-    blob.extend_from_slice(&sig);
+    blob.extend_from_slice(sig);
     let mut out = image.to_vec();
     out.extend_from_slice(&blob);
     out.extend_from_slice(&(blob.len() as u32).to_be_bytes());
     out.extend_from_slice(MAGIC);
     out
+}
+
+/// Sign `image` with the key `(n, d)` whose certificate chain (leaf first) is `chain`.
+pub fn sign_image(image: &[u8], chain: &[&[u8]], n: &[u8], d: &[u8], time: u64) -> Vec<u8> {
+    attach_signature(image, chain, time, &rsa_sign(n, d, &signed_message(image, time)))
 }
 
 /// A parsed signature trailer.
@@ -187,6 +194,11 @@ pub fn parse(signed: &[u8]) -> Result<Parsed<'_>> {
         return Err(Error::Parse);
     }
     Ok(Parsed { image, digest, time, chain, sig })
+}
+
+/// The signing time an image states. The signature covers it, so it can be believed once [`verify_pinned`] accepts it.
+pub fn claimed_time(signed: &[u8]) -> Option<u64> {
+    parse(signed).ok().map(|p| p.time)
 }
 
 /// Local revocation lists (the `dbx`): image digests and certificate fingerprints. Never fetched remotely.

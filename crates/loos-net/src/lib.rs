@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod dhcp;
+pub mod dns;
 pub mod route;
 pub mod stack;
 pub mod tcp;

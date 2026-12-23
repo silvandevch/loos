@@ -1,55 +1,49 @@
-//! Freestanding C ABI linked into the stage-0 kernel (`boot/build-kernel.sh`).
-//! Allocation goes to [`heap`], which recycles freed memory and grows from the kernel's bump `kalloc`.
+//! The LoOS kernel's Rust half, linked into the kernel image by `boot/build-kernel.sh`, and the interface loadable
+//! modules (`crates/modules/*`) are built against.
+//!
+//! The kernel is memory, processors, processes, ring 3, the module loader with its signing policy, the disk registry,
+//! the root volume's file tree, input decoding, a text console and the `loos` command. Drivers, file systems, the network,
+//! the desktop and the program runtimes are modules; see [`modules`] and docs/MODULES.md.
 // Host builds (cargo test --workspace) use std; only the kernel target supplies alloc/panic.
 #![cfg_attr(target_os = "none", no_std)]
-#![allow(clippy::missing_safety_doc)]
+#![allow(clippy::missing_safety_doc, missing_docs)]
 
 extern crate alloc;
 
+pub mod auth;
+pub mod block;
+pub mod bootmenu;
+pub mod cli;
+pub mod conf;
+pub mod console;
+pub mod dump;
+pub mod elf;
 pub mod heap;
+pub mod input;
+pub mod log;
+pub mod modules;
+pub mod pci;
 #[cfg(target_os = "none")]
 mod pmm;
-pub mod support;
-#[cfg(target_os = "none")]
-mod term;
-#[cfg(target_os = "none")]
-mod install;
-
-#[cfg(target_os = "none")]
-mod compat;
-#[cfg(target_os = "none")]
-mod persist;
-#[cfg(target_os = "none")]
-mod update;
-mod crypto;
-mod drivers;
-mod kdrivers;
-mod komodule;
-mod lin;
-mod smp;
-mod sound;
-mod sysload;
-mod sys;
-#[cfg(target_os = "none")]
-mod win;
+pub mod power;
+mod ramdisk;
+pub mod services;
+pub mod signing;
+pub mod smp;
+mod start;
+pub mod stat;
+pub mod tree;
+pub mod user;
 
 #[cfg(target_os = "none")]
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use loos_kdump::format::{Context, DumpWriter, Header, SliceSink};
-pub use loos_shell; // shell drawing core for the boot desktop
-
-/// Boot self-test for crates that are linked but have no other call site (see [`support`]).
-#[no_mangle]
-pub extern "C" fn loos_support_selftest() -> u32 {
-    support::selftest()
-}
-use loos_kernel::{dispatch, ObjectManager, SyscallArgs};
+use loos_kernel::ObjectManager;
 
 #[cfg(target_os = "none")]
 extern "C" {
     fn kalloc_high(size: u64, align: u64) -> *mut u8;
-    fn serial_puts(s: *const u8);
 }
 
 #[cfg(target_os = "none")]
@@ -137,49 +131,41 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut b = Buf([0; 384], 0);
     let _ = core::fmt::write(&mut b, format_args!("LoOS kernel: Rust panic: {info}\n"));
     let n = b.1;
-    b.0[n] = 0;
-    // SAFETY: NUL-terminated buffer.
-    unsafe { serial_puts(b.0.as_ptr()) };
+    console::open();
+    log::say(core::str::from_utf8(&b.0[..n]).unwrap_or("LoOS kernel: Rust panic
+"));
+    console::flush();
     loop {
         core::hint::spin_loop();
     }
 }
 
-/// Single-CPU boot executive; callers serialize (stage 0 runs on the BSP).
+/// Callers serialize: everything outside ring 3 runs on the boot CPU.
 struct Exec(UnsafeCell<Option<ObjectManager>>);
-// SAFETY: only touched from the BSP before the scheduler exists.
+// SAFETY: only touched from the boot CPU's main loop.
 unsafe impl Sync for Exec {}
 static EXEC: Exec = Exec(UnsafeCell::new(None));
 
-/// Creates the executive and the System process with its initial thread.
-/// Returns the System pid, or 0 on failure.
-#[no_mangle]
-pub unsafe extern "C" fn loos_kexec_init(cpus: u32) -> u64 {
+/// The executive: processes, handles and objects.
+#[allow(clippy::mut_from_ref)]
+pub fn executive() -> &'static mut Option<ObjectManager> {
     // SAFETY: see `Exec`.
-    let slot = unsafe { &mut *EXEC.0.get() };
-    let m = slot.insert(ObjectManager::with_cpus(cpus));
-    let Ok((h, pid)) = m.create_process(None) else { return 0 };
-    if m.create_thread(h).is_err() {
-        return 0;
-    }
-    pid
+    unsafe { &mut *EXEC.0.get() }
 }
 
-/// One executive syscall (see loos_kernel::SyscallNumber). Returns the status code.
-#[no_mangle]
-pub unsafe extern "C" fn loos_kexec_syscall(number: u32, args6: *const u64, value: *mut u64) -> i32 {
-    // SAFETY: see `Exec`; args6 has six entries, value writable.
-    unsafe {
-        let Some(m) = (*EXEC.0.get()).as_mut() else { return -1 };
-        let mut a = [0u64; 6];
-        if !args6.is_null() {
-            core::ptr::copy_nonoverlapping(args6, a.as_mut_ptr(), 6);
-        }
-        let r = dispatch(m, number, SyscallArgs(a));
-        if !value.is_null() {
-            *value = r.value;
-        }
-        r.status as i32
+extern "C" {
+    fn cpu_idle_us(us: u32);
+}
+/// Sleeps the boot CPU until an interrupt, at most this long.
+pub fn idle_us(us: u32) {
+    // SAFETY: halts until the APIC timer fires.
+    unsafe { cpu_idle_us(us) };
+}
+/// Waits without sleeping.
+pub fn delay_ms(ms: u32) {
+    let start = log::now_ms();
+    while log::now_ms().wrapping_sub(start) < ms {
+        core::hint::spin_loop();
     }
 }
 

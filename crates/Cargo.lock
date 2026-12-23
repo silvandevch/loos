@@ -9,6 +9,199 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "lkm-ahci"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-ata"
+version = "0.1.0"
+dependencies = [
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-bochs-vga"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-btrfs"
+version = "0.1.0"
+dependencies = [
+ "loos-btrfs-ops",
+ "loos-fs",
+ "loos-kffi",
+ "loos-vfs",
+]
+
+[[package]]
+name = "lkm-driver-compat"
+version = "0.1.0"
+dependencies = [
+ "lkm-net",
+ "loos-drivers",
+ "loos-kffi",
+ "loos-kmod",
+ "loos-security",
+ "loos-syshost",
+]
+
+[[package]]
+name = "lkm-e1000"
+version = "0.1.0"
+dependencies = [
+ "lkm-net",
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-gui"
+version = "0.1.0"
+dependencies = [
+ "lkm-net",
+ "loos-fs",
+ "loos-kffi",
+ "loos-security",
+ "loos-shell",
+ "loos-update",
+ "loos-vfs",
+]
+
+[[package]]
+name = "lkm-hda"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-hello"
+version = "0.1.0"
+dependencies = [
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-installer"
+version = "0.1.0"
+dependencies = [
+ "lkm-gui",
+ "loos-fs",
+ "loos-kffi",
+ "loos-security",
+ "loos-shell",
+ "loos-update",
+ "loos-vfs",
+]
+
+[[package]]
+name = "lkm-linux"
+version = "0.1.0"
+dependencies = [
+ "lkm-gui",
+ "lkm-net",
+ "loos-kffi",
+ "loos-lin",
+ "loos-net",
+ "loos-prism",
+ "loos-shell",
+ "loos-userland",
+ "loos-vfs",
+ "loos-vt",
+ "loos-win32k",
+]
+
+[[package]]
+name = "lkm-net"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-kffi",
+ "loos-net",
+ "loos-security",
+]
+
+[[package]]
+name = "lkm-nvme"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-ps2"
+version = "0.1.0"
+dependencies = [
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-usb"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-virtio-gpu"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-virtio-net"
+version = "0.1.0"
+dependencies = [
+ "lkm-net",
+ "loos-drivers",
+ "loos-drv",
+ "loos-kffi",
+]
+
+[[package]]
+name = "lkm-windows"
+version = "0.1.0"
+dependencies = [
+ "lkm-gui",
+ "lkm-net",
+ "loos-kernel",
+ "loos-kffi",
+ "loos-lin",
+ "loos-net",
+ "loos-security",
+ "loos-userland",
+ "loos-win32k",
+ "loos-winrt",
+]
+
+[[package]]
+name = "loos-boottest"
+version = "0.1.0"
+dependencies = [
+ "loos-security",
+]
+
+[[package]]
 name = "loos-btrfs"
 version = "0.1.0"
 
@@ -39,6 +232,14 @@ name = "loos-drivers"
 version = "0.1.0"
 dependencies = [
  "loos-security",
+]
+
+[[package]]
+name = "loos-drv"
+version = "0.1.0"
+dependencies = [
+ "loos-drivers",
+ "loos-kffi",
 ]
 
 [[package]]
@@ -91,33 +292,14 @@ version = "0.1.0"
 name = "loos-kffi"
 version = "0.1.0"
 dependencies = [
- "loos-btrfs",
- "loos-btrfs-ops",
- "loos-compositor",
- "loos-drivers",
  "loos-fs",
  "loos-kdump",
  "loos-kernel",
  "loos-khal",
  "loos-kmem",
- "loos-kmod",
- "loos-kms",
  "loos-ksync",
- "loos-lin",
- "loos-msi",
- "loos-msix",
- "loos-net",
- "loos-prism",
  "loos-security",
- "loos-shell",
- "loos-syshost",
- "loos-tasksched",
- "loos-update",
  "loos-vfs",
- "loos-vt",
- "loos-win32k",
- "loos-winget",
- "loos-winrt",
  "miniz_oxide",
 ]
 
@@ -151,9 +333,22 @@ name = "loos-lin"
 version = "0.1.0"
 dependencies = [
  "loos-fs",
+ "loos-khal",
  "loos-net",
  "loos-vfs",
  "loos-win32k",
+]
+
+[[package]]
+name = "loos-modtool"
+version = "0.1.0"
+dependencies = [
+ "loos-btrfs-ops",
+ "loos-pkgd",
+ "loos-security",
+ "loos-shell",
+ "loos-vfs",
+ "miniz_oxide",
 ]
 
 [[package]]
@@ -255,6 +450,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "loos-userland"
+version = "0.1.0"
+dependencies = [
+ "loos-kffi",
+ "loos-lin",
+]
+
+[[package]]
 name = "loos-vfs"
 version = "0.1.0"
 dependencies = [
@@ -281,6 +484,7 @@ name = "loos-winrt"
 version = "0.1.0"
 dependencies = [
  "loos-lin",
+ "loos-net",
  "loos-registry",
  "loos-security",
  "loos-shell",

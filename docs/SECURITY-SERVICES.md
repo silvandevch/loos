@@ -43,7 +43,7 @@ against an in-test server built from the same primitives (not against a third-pa
   (user, groups, privileges, elevation, integrity, session), `LogonUserW` (with lockout via `Sam::authenticate`),
   `LookupPrivilegeValueW/NameW`, `CheckTokenMembership`, `IsUserAnAdmin`. `NetUser*` is not provided. `Sam::export_to_logon` feeds `LogonUi` (same PBKDF2 iteration count).
 - Salts and the boot key come from the caller: the crate has no RNG.
-- **Boot hookup (`crates/kffi/src/win.rs`)**: `boot_accounts()` builds the database at kernel start from `krandom` entropy: random
+- **Boot hookup (`crates/modules/windows/src/lib.rs`)**: `boot_accounts()` builds the database at kernel start from `krandom` entropy: random
   machine SID and LSA boot key, the disabled built-in Administrator/Guest, and one administrator `User` with a **blank password**
   (no remote logon exists; set a real one through the SAM). PBKDF2 cost is `BOOT_ITERATIONS` (4096, lower than
   `logon::ITERATIONS`; a `LogonUi` fed from this database must be built with the same value). Every Windows process gets its own

@@ -1,5 +1,8 @@
 # Rust subsystems brought up by the boot kernel
 
+> Since 2026-12-23 each of these is a loadable module ([`MODULES.md`](MODULES.md)): the glue named below moved from `crates/kffi`
+> and `src/kernel/boot` to `crates/modules/*`. The drivers in `crates/loos-drivers` and what was proven about them are unchanged.
+
 All live in `crates/` and are linked into the kernel through `crates/kffi/src/sys.rs`; `src/kernel/boot/kmain.c`
 calls them after the executive is up and prints one serial line each.
 

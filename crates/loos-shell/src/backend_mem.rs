@@ -657,7 +657,9 @@ unsafe extern "C" fn fs_set_exec(u: *mut c_void, path: *const c_char, on: bool) 
 }
 
 /// File operations through the calls Files makes, for boot tests, separated by commas: `write:PATH:TEXT`, `mkdir:PATH`,
-/// `rm:PATH`, `mv:PATH:PATH`, `cp:PATH:PATH`, `cat:PATH`. Each result goes to `log`.
+/// `rm:PATH`, `mv:PATH:PATH`, `cp:PATH:PATH`, `cat:PATH`; and what the Store does: `install:PACKAGE` (Ubuntu),
+/// `remove:PACKAGE`, and `app:PACKAGE`, which prints its launcher when it is installed and listed in Start.
+/// Each result goes to `log`.
 pub fn file_script(be: &ShellBackend, script: &str, log: &mut dyn FnMut(&str)) {
     let c = |s: &str| alloc::ffi::CString::new(s).unwrap_or_default();
     for op in script.split(',').filter(|o| !o.is_empty()) {
@@ -666,7 +668,22 @@ pub fn file_script(be: &ShellBackend, script: &str, log: &mut dyn FnMut(&str)) {
         let (ca, cb) = (c(a), c(b));
         let mut text = alloc::vec![0u8; 256];
         let mut len = 0;
+        let mut said = String::new();
+        let store = || crate::pkgd::Pkgd::new((be as *const ShellBackend).cast());
         let ok = match what {
+            "install" | "remove" => {
+                let r = if what == "install" { store().install(a, crate::pkgd::now_unix()) } else { store().remove(a) };
+                let ok = r.is_ok();
+                said = r.unwrap_or_else(|e| e);
+                ok
+            }
+            "app" => {
+                said = store().launch(a).unwrap_or_default();
+                // SAFETY: the running desktop's Start list, only read; the shell is single-threaded.
+                let inv = unsafe { &(*crate::desktop::desktop_instance()).inv };
+                let n = (inv.n.max(0) as usize).min(inv.item.len());
+                !said.is_empty() && inv.item[..n].iter().any(|i| c_bytes(&i.target) == said.as_bytes())
+            }
             "write" => be.fs_write(ca.as_ptr(), cb.as_ptr(), b.len()),
             "mkdir" => be.fs_mkdir(ca.as_ptr()),
             "rm" => be.fs_remove(ca.as_ptr()),
@@ -678,8 +695,10 @@ pub fn file_script(be: &ShellBackend, script: &str, log: &mut dyn FnMut(&str)) {
             }
             _ => false,
         };
-        let text = String::from_utf8_lossy(&text[..len.max(0) as usize]);
-        log(&format!("files: {op} = {} {}\n", if ok { "ok" } else { "no" }, text.trim_end()));
+        if len > 0 {
+            said = String::from_utf8_lossy(&text[..len as usize]).into_owned();
+        }
+        log(&format!("files: {op} = {} {}\n", if ok { "ok" } else { "no" }, said.trim_end()));
     }
 }
 

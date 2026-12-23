@@ -1,0 +1,25 @@
+[package]
+name = "lkm-ata"
+description = "Legacy IDE disks (PIO)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_ata"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "driver"
+load = "boot"
+about = "IDE disks"
+pci = "class:010100 class:010180 class:01018a class:01018f class:010185"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+
+[lints]
+workspace = true

@@ -48,10 +48,6 @@ impl Queue {
         self.head += 1;
         Some(t)
     }
-
-    fn len(&self) -> usize {
-        self.tail - self.head
-    }
 }
 
 static QUEUES: [SpinLock<Queue>; MAX_CPU] = [const { SpinLock::new(Queue::new()) }; MAX_CPU];
@@ -133,11 +129,10 @@ fn task_cpu(cpu: u32) {
 }
 
 /// Boot self-test: put one task on every AP queue and check that all of them ran.
-#[no_mangle]
-pub extern "C" fn loos_smp_selftest(cpus: u32) -> u32 {
+pub(crate) fn selftest(cpus: u32) -> bool {
     let n = (cpus as usize).min(MAX_CPU);
     if n <= 1 {
-        return 1; // one CPU is trivially "online"
+        return true; // one CPU is trivially "online"
     }
     for c in 0..MAX_CPU {
         DONE[c].store(0, Ordering::SeqCst);
@@ -145,18 +140,18 @@ pub extern "C" fn loos_smp_selftest(cpus: u32) -> u32 {
     TOTAL.store(0, Ordering::SeqCst);
     for c in 1..n {
         if !push(c, task_cpu, c as u32) {
-            return 0;
+            return false;
         }
     }
     // SAFETY: sends a fixed IPI through the BSP's local APIC; no memory is touched.
     unsafe { smp_wake_aps() };
     for _ in 0..20_000_000 {
         if TOTAL.load(Ordering::SeqCst) as usize == n - 1 {
-            return 1;
+            return true;
         }
         core::hint::spin_loop();
     }
-    0
+    false
 }
 
 /// Number of tasks each CPU has run (for diagnostics/tests).
@@ -281,7 +276,6 @@ pub extern "C" fn smp_tlb_shootdown(from: u64, to: u64) {
 // only ever interrupted AP idle loops in ring 0.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "none")]
 mod tlbtest {
     use super::*;
     use core::alloc::Layout;
@@ -296,7 +290,7 @@ mod tlbtest {
         Err(_) => panic!(),
     };
 
-    static FRAME: AtomicPtr<crate::lin::UFrame> = AtomicPtr::new(core::ptr::null_mut());
+    static FRAME: AtomicPtr<crate::user::UFrame> = AtomicPtr::new(core::ptr::null_mut());
     static STOP: AtomicBool = AtomicBool::new(false);
     static STARTED: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -323,13 +317,13 @@ mod tlbtest {
         STARTED.store(true, Ordering::Release);
         while !STOP.load(Ordering::Acquire) {
             let v = unsafe {
-                crate::lin::wrmsr(crate::lin::MSR_FS_BASE, 0);
+                crate::user::wrmsr(crate::user::MSR_FS_BASE, 0);
                 if user_timer_ok_cpu(cpu) != 0 {
                     user_timer_arm_cpu(cpu, 4000);
                 }
-                let v = crate::lin::run_user(frame);
+                let v = crate::user::run_user(frame);
                 user_timer_stop_cpu(cpu);
-                if v == crate::lin::VEC_TICK {
+                if v == crate::user::VEC_TICK {
                     user_timer_eoi_cpu(cpu);
                 }
                 v
@@ -347,13 +341,12 @@ mod tlbtest {
     /// 1 = pass, 0 = fail. Runs on the BSP; needs an online AP (cpu 1).
     pub fn run() -> u32 {
         use alloc::boxed::Box;
-        use loos_lin::mem::{PROT_EXEC, PROT_WRITE};
+        use crate::user::{PROT_EXEC, PROT_WRITE};
 
         // Calibrate the LAPIC slice timer (timer_per_ms) — the Lin session
         // normally does this via user_init(); without it arm_cpu writes a
         // count of 1 and slice delivery degenerates.
-        // SAFETY: plain kernel init call, same as the Lin session entry.
-        unsafe { crate::lin::user_init() };
+        crate::user::init();
 
         // User code: movabs imm64 -> rcx; movabs imm64 -> rdx; jmp $ (spin).
         let code = Box::leak(Box::new([0u8; 4096]));
@@ -380,30 +373,30 @@ mod tlbtest {
         }
         // SAFETY: tables from alloc_zeroed; entry 511 shares the kernel half.
         unsafe {
-            let kernel = crate::lin::read_cr3() & 0x000f_ffff_ffff_f000;
+            let kernel = crate::user::read_cr3() & 0x000f_ffff_ffff_f000;
             *pml4.add(511) = *(kernel as *const u64).add(511);
         }
         // SAFETY: pml4 is ours; pages identity mapped.
         let mapped = unsafe {
-            crate::lin::map_page(pml4, CODE_VA, code_pa, PROT_EXEC) && crate::lin::map_page(pml4, STACK_VA, stack as u64, PROT_WRITE)
+            crate::user::map_page(pml4, CODE_VA, code_pa, PROT_EXEC) && crate::user::map_page(pml4, STACK_VA, stack as u64, PROT_WRITE)
         };
         if !mapped {
             cleanup(pml4, stack);
             return 0;
         }
-        let mut frame = crate::lin::UFrame {
+        let mut frame = crate::user::UFrame {
             gpr: [0; 16],
             vector: 0,
             error: 0,
             rip: CODE_VA,
-            cs: loos_lin::sys::USER_CS as u64,
+            cs: loos_khal::user::USER_CS as u64,
             rflags: 0x202,
             rsp: STACK_VA + 0x800,
-            ss: loos_lin::sys::USER_SS as u64,
+            ss: loos_khal::user::USER_SS as u64,
             cr3: pml4 as u64,
-            fx: *loos_lin::sys::fx_default(),
+            fx: *loos_khal::user::fx_default(),
         };
-        let frame_ptr: *mut crate::lin::UFrame = &mut frame;
+        let frame_ptr: *mut crate::user::UFrame = &mut frame;
         CHECKS.store(0, Ordering::Relaxed);
         FAILS.store(0, Ordering::Relaxed);
         STARTED.store(false, Ordering::Relaxed);
@@ -464,11 +457,9 @@ mod tlbtest {
 }
 
 /// Boot self-test entry (see the `tlbtest` module). 1 = pass.
-#[cfg(target_os = "none")]
-#[no_mangle]
-pub extern "C" fn loos_tlb_selftest(cpus: u32) -> u32 {
+pub(crate) fn tlb_selftest(cpus: u32) -> bool {
     if cpus < 2 {
-        return 1; // single CPU: shootdown is a no-op by construction
+        return true; // single CPU: shootdown is a no-op by construction
     }
-    tlbtest::run()
+    tlbtest::run() == 1
 }

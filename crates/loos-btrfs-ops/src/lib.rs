@@ -22,6 +22,7 @@ pub mod fs;
 pub mod ioctl;
 pub mod ioctl_abi;
 pub mod ioctl_fs;
+pub mod mkfs;
 pub mod qgroup;
 pub mod raid;
 pub mod rescue;

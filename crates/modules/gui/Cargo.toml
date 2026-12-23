@@ -1,0 +1,32 @@
+[package]
+name = "lkm-gui"
+description = "The LoOS desktop as a kernel module"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_gui"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "gui"
+load = "auto"
+about = "the desktop"
+# Crates that modules depending on this one use from its image instead of having their own copy.
+exports = "loos-shell loos-update"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+lkm-net = { path = "../net" }
+loos-fs = { path = "../../loos-fs" }
+loos-security = { path = "../../loos-security" }
+loos-shell = { path = "../../loos-shell" }
+loos-update = { path = "../../loos-update" }
+loos-vfs = { path = "../../loos-vfs" }
+
+[lints]
+workspace = true

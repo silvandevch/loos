@@ -43,6 +43,7 @@ var docs = []struct{ source, slug, name string }{
 	{"docs/STATUS.md", "status", "Status"},
 	{"docs/ARCHITECTURE.md", "architecture", "Architecture"},
 	{"docs/BOOT.md", "boot", "Boot"},
+	{"docs/MODULES.md", "modules", "Modules"},
 	{"docs/BUILD.md", "build", "Build"},
 	{"docs/DRIVERS.md", "drivers", "Drivers"},
 	{"docs/NET.md", "net", "Network"},
@@ -58,6 +59,8 @@ type release struct {
 	Bytes   int64  `json:"bytes"`
 	SHA256  string `json:"sha256"`
 	Date    string `json:"date"`
+	// Empty for releases from before there was a recovery image.
+	Recovery string `json:"recovery"`
 }
 
 func (r release) Size() string { return fmt.Sprintf("%.0f MB", float64(r.Bytes)/1e6) }

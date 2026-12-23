@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the UEFI boot disk: uefi.img = GPT with a FAT32 ESP holding \EFI\BOOT\BOOTX64.EFI, \LOOS\KERNEL.ELF, modules, BOOT.CFG.
+# Builds the UEFI boot disk: uefi.img = GPT with a FAT32 ESP holding \EFI\BOOT\BOOTX64.EFI, \LOOS\KERNEL.ELF, the kernel modules
+# needed to reach a root volume (\LOOS\*.LKM), the live root volume (\LOOS\ROOT.BIN), other modules and BOOT.CFG.
 #   build.sh [outdir] [--module NAME=PATH ...] [--cmdline TEXT]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); root=$here/../..
@@ -10,6 +11,8 @@ modules=(); cmdline=""
 while [ $# -gt 0 ]; do case $1 in --module) modules+=("$2"); shift 2;; --cmdline) cmdline=$2; shift 2;; *) echo "bad arg $1" >&2; exit 2;; esac; done
 cc=${CC:-clang}
 bash "$root/boot/build-kernel.sh" "$out" >/dev/null
+extra=("${modules[@]}"); mapfile -t modules < "$out/boot.modules"; modules+=("root=$out/root.img" "${extra[@]}")
+esp_name() { case $1 in *.lkm) tr a-z A-Z <<<"$1" ;; *) echo "$(tr a-z A-Z <<<"$1").BIN" ;; esac; }   # as crates/modules/installer names them
 
 find_lld() {
     [ -n "${LLD:-}" ] && { echo "$LLD"; return; }
@@ -35,12 +38,12 @@ objs=()
 for f in "$here/main.c" "$root"/boot/common/{loader,mmap,elf,paging,rt}.c; do
     o=$out/uefi_$(basename "${f%.c}").o; $cc $cflags -c "$f" -o "$o"; objs+=("$o")
 done
-$LINK /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:"$out/BOOTX64.EFI" "${objs[@]}" >/dev/null
+$LINK /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /Brepro /out:"$out/BOOTX64.EFI" "${objs[@]}" >/dev/null
 
 # ESP contents
 cfg=$out/BOOT.CFG
 { echo "kernel=\\LOOS\\KERNEL.ELF"
-  for m in "${modules[@]}"; do n=${m%%=*}; echo "module=$n:\\LOOS\\$(echo "$n" | tr a-z A-Z).BIN"; done
+  for m in "${modules[@]}"; do n=${m%%=*}; echo "module=$n:\\LOOS\\$(esp_name "$n")"; done
   [ -n "$cmdline" ] && echo "cmdline=$cmdline"; true; } > "$cfg"
 
 img=$out/uefi.img
@@ -65,6 +68,6 @@ mmd -i "$img@@$off" ::EFI ::EFI/BOOT ::LOOS
 mcopy -i "$img@@$off" "$out/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI
 mcopy -i "$img@@$off" "$out/kernel.elf" ::LOOS/KERNEL.ELF
 mcopy -i "$img@@$off" "$cfg" ::LOOS/BOOT.CFG
-for m in "${modules[@]}"; do n=${m%%=*}; p=${m#*=}; mcopy -i "$img@@$off" "$p" "::LOOS/$(echo "$n" | tr a-z A-Z).BIN"; done
+for m in "${modules[@]}"; do n=${m%%=*}; p=${m#*=}; mcopy -i "$img@@$off" "$p" "::LOOS/$(esp_name "$n")"; done
 echo "$stamp" > "$img.mods"
 echo "$img"

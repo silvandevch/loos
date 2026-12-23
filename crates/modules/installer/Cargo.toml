@@ -1,0 +1,30 @@
+[package]
+name = "lkm-installer"
+description = "Puts LoOS on a disk, and repairs installed systems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_installer"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "service"
+load = "demand"
+about = "installer and recovery"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+lkm-gui = { path = "../gui" }
+loos-fs = { path = "../../loos-fs" }
+loos-security = { path = "../../loos-security" }
+loos-shell = { path = "../../loos-shell" }
+loos-update = { path = "../../loos-update" }
+loos-vfs = { path = "../../loos-vfs" }
+
+[lints]
+workspace = true

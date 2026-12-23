@@ -30,7 +30,7 @@ Toolchain: `rust-toolchain.toml` now pins **1.97.1** (1.63 cannot build the work
 - **`src/fs/btrfs/*` (reader + writer + mkfs)**: the C code has the write path; `loos-btrfs-ops` is read/inspect/tools only, and cannot open the hand-made image from `tests/fs/btrfs/make_fixture.py` (it validates more strictly). Switch once Rust gains write + mkfs.
 - **`src/fs/diskfmt` (GPT, streaming FAT32 writer)**: no-allocation callback API used by the kernel installer; `loos-fs` has no GPT and a different (path based) FAT API.
 - **`src/kernel/boot/*.c`**: low-level boot/entry/MMIO and installer glue (assembly, paging, BIOS/UEFI handoff, framebuffer) stays C per `LANGUAGE.md` §C.2; the subsystems behind it are Rust in `crates/kffi`.
-- The boot kernel uses `loos-kffi` (executive, ksync, kdump, crypto/security, shell, drivers, net, btrfs ops, and the `.sys`/`.ko` hosts); std-dependent crates stay hosted. `boot/build-kernel.sh` no longer compiles `src/security/*.c`.
+- The boot kernel is `crates/kffi` (package `loos-kffi`), which `boot/build-kernel.sh` links with the C and assembly in `src/kernel/boot`. Drivers, btrfs, network, desktop and compatibility layers are modules in `crates/modules/*` that use it as `kernel` ([`MODULES.md`](MODULES.md)); std-dependent crates stay hosted. `boot/build-kernel.sh` no longer compiles `src/security/*.c`.
 
 ## Adding an export
 1. `#[no_mangle] pub unsafe extern "C" fn loos_…` in the right `crates/ffi/src/*.rs` (null-check, no panics on valid input, document the contract).

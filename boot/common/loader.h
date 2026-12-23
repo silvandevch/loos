@@ -11,7 +11,7 @@
 
 #define LOADER_ENV_MAGIC  0x5645444145444f4cull      /* "LOADEDEV" little endian */
 #define LOADER_ENV_VERSION 1u
-#define LOADER_MAX_FILES  (1 + LOOS_BOOT_MAX_MODULES)  /* file 0 is the kernel */
+#define LOADER_MAX_FILES  (1 + LOOS_BOOT_MAX_MODULES + LOOS_BOOT_MORE_MODULES)  /* file 0 is the kernel */
 #define LOADER_MAX_RESERVED 8
 #define LOADER_MAX_RAW_MMAP 256
 

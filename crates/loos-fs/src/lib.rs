@@ -22,6 +22,7 @@ extern crate std;
 
 pub mod exfat;
 pub mod fat;
+pub mod gpt;
 pub mod iso9660;
 pub mod ntfs;
 pub mod squashfs;

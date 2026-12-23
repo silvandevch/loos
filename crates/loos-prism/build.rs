@@ -29,7 +29,12 @@ fn main() {
 fn embed_libcxx(out: &Path) {
     println!("cargo:rerun-if-env-changed=PRISM_LIBCXX");
     let src = std::env::var_os("PRISM_LIBCXX").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/prism-libcxx/libc++.1.dylib"));
-    println!("cargo:rerun-if-changed={}", src.display());
+    // Cargo builds again every time while a file it watches is missing. So one that appears later is only noticed with
+    // `PRISM_LIBCXX`, or once this file is touched.
+    if src.exists() {
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
     let bytes = match std::fs::read(&src) {
         Ok(b) => fix_fat(b).unwrap_or_else(|e| panic!("{}: {e}", src.display())),
         Err(_) => Vec::new(),

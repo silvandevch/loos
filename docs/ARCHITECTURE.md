@@ -24,6 +24,18 @@ this is the map. If the two ever disagree, fix this doc and the spec together.
         No telemetry. No network I/O that the user didn't start.    -> OVERVIEW.md
 ```
 
+## Kernel and modules
+
+The kernel proper is memory, processors, processes, ring 3, the disk registry, the file tree, input decoding, a text console
+and the module loader. Everything above and beside it is a signed module on the btrfs root volume. See
+[MODULES.md](MODULES.md).
+
+```
+boot partition (FAT32)      kernel · btrfs · ata · ahci · nvme
+root volume (btrfs)         /drivers   ps2 usb hda e1000 virtio-net bochs-vga virtio-gpu
+                            /modules   net gui installer driver-compat linux windows
+```
+
 ## Language
 
 Every layer is **Rust by default**; C is used only where Rust is a worse fit
@@ -35,7 +47,7 @@ them, so a Rust module and a C module link seamlessly.
 
 - **Boot** — one kernel image boots via UEFI (`BOOTX64.EFI`) and legacy BIOS;
   passes a memory map + ACPI/SMBIOS table to the kernel.
-- **Kernel** — scheduler, virtual memory, IRQL discipline, syscall entry/return,
+- **Kernel** (`src/kernel/boot`, `crates/kffi`) — scheduler, virtual memory, IRQL discipline, syscall entry/return,
   timers, SMP. The syscall ABI is *ours*; a translation table maps the documented
   NT contract so compatibility shims work. (See SOURCE-POLICY for how we may
   read the original to learn that contract.)

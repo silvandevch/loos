@@ -52,19 +52,39 @@ VMware Workstation (Pro/Player) on Windows 11:
 5. When it finishes, power off, then set the CD/DVD to *Use physical drive* or untick *Connected* (otherwise the firmware boots the
    ISO again), and power on: sign in with your account.
 
-If the screen stays black, add `video=1280x720` to the `cmdline=` line in `\LOOS\BOOT.CFG` of the ISO's `efiboot.img` or tell
+The screen shows only LoOS's name while it starts. To see what it does, add `loos.verbose` to the `cmdline=` line of
+`\LOOS\BOOT.CFG`; [`MODULES.md`](MODULES.md) lists the other boot options. If the screen stays black, add `video=1280x720` to the `cmdline=` line in `\LOOS\BOOT.CFG` of the ISO's `efiboot.img` or tell
 me what the VM's serial/debug output says (VM Settings → Add → Serial Port → output to file; the kernel logs to COM1).
 
-## Recovery (`winre`, `factoryreset`)
+## Recovery
 
-A separate recovery partition holds the LoOS Recovery Environment: repair boot,
-roll back a bad update (`updateab`), restore from a btrfs snapshot
-(`btrfssnap`), or refresh/factory-reset the machine.
+A USB stick that repairs an installed (UEFI) LoOS when it no longer works, for example after power was cut at a bad
+moment. Download the recovery image from the website and write it to a stick. This **erases the stick**; put its
+device name (from `lsblk`) in place of `sdX`:
+
+```bash
+sudo dd if=loos-recovery-VERSION.iso of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+On Windows use a tool such as Rufus in DD mode. Boot the computer from the stick. The screen lists the LoOS
+installations it found, what is damaged, and these repairs:
+
+| Repair | What it does |
+| --- | --- |
+| Reinstall the boot loader | For a computer that no longer starts LoOS |
+| Reinstall LoOS from this media | The stick's kernel and desktop; the one on disk is kept as the previous version |
+| Go back to the previous version | Swaps to the kernel from before the last update or repair |
+| Download the latest version | The newest signed release; needs a wired network |
+| Reset settings to default | Accounts and files are kept |
+| Reset boot options | Drops words added to the boot command line |
+| Rebuild the boot partition | For an unreadable boot partition. Files are kept; accounts and settings are replaced by one account, `user`, with no password |
+
+The stick needs no password of yours: anyone who can boot it can do all of this.
 
 ## Updates (`updatesvc`)
 
-Settings → Updates downloads a signed release and swaps the kernel with a one-try
-rollback. See [UPDATES.md](UPDATES.md) for what is protected and what is not.
+Settings → Updates compares what is installed with the newest signed release, downloads what
+differs and tries it once, with a way back. Systems from 0.1.0 on can update to every later version. See [UPDATES.md](UPDATES.md) for what is protected and what is not.
 
 ## Reproducible media
 

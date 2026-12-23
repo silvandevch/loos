@@ -1,7 +1,7 @@
 //! Windows process runtime: loads x64 PE images into a [`loos_lin::mem::UserMem`] address space, binds
 //! their imports to tiny `syscall` stubs, and implements the kernel32/ntdll calls those stubs invoke.
 //!
-//! No host or hardware access here: the kernel (`crates/kffi/src/win.rs`) builds page tables from the
+//! No host or hardware access here: the kernel (`crates/modules/windows`) builds page tables from the
 //! address space, enters ring 3, and forwards each `syscall` to [`Process::syscall`]. Scope: console
 //! subsystem programs that import kernel32/ntdll only (no CRT DLLs, no threads, no relocations -
 //! images load at their preferred base).

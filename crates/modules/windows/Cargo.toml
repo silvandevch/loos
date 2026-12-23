@@ -1,0 +1,33 @@
+[package]
+name = "lkm-windows"
+description = "LoOS's own Windows program runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_windows"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "compat"
+load = "demand"
+about = "Windows programs without Wine (boot demos)"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+lkm-gui = { path = "../gui" }
+lkm-net = { path = "../net" }
+loos-userland = { path = "../userland" }
+loos-kernel = { path = "../../loos-kernel" }
+loos-lin = { path = "../../loos-lin" }
+loos-net = { path = "../../loos-net" }
+loos-security = { path = "../../loos-security" }
+loos-win32k = { path = "../../loos-win32k" }
+loos-winrt = { path = "../../loos-winrt" }
+
+[lints]
+workspace = true

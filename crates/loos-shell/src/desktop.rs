@@ -1,7 +1,7 @@
 //! The whole LoOS desktop as one portable object (was `src/shell/desktop.c`): compositor, window manager, taskbar,
 //! launcher and the built-in apps drawing into a caller-owned back buffer. No hardware access: the kernel feeds PS/2
 //! input and presents the back buffer; host tests feed scripted input. The `desktop_*` C entry points at the bottom are
-//! the only surface the kernel host (`src/kernel/boot/shellhost.c`) sees.
+//! the only surface the kernel host (`crates/modules/gui`) sees.
 #![allow(missing_docs, clippy::missing_safety_doc)]
 
 use crate::apphost::{AppWindow, FrameFn};
@@ -59,6 +59,7 @@ pub const POWER_OFF: i32 = 2;
 pub const MODE_NORMAL: i32 = 0;
 pub const MODE_INSTALLER: i32 = 1;
 pub const MODE_LOGIN: i32 = 2;
+pub const MODE_RECOVERY: i32 = 3;
 
 /// App slots: index into [`Desktop::aw`], [`Desktop::surf`] and [`Desktop::app`].
 pub(crate) const A_FILES: usize = 0;
@@ -86,6 +87,10 @@ pub struct InstallerHost {
 pub struct Desktop {
     pub mode: i32,
     pub installer: ShellInstaller,
+    /// See [`Desktop::set_warning`].
+    warning: Option<alloc::string::String>,
+    /// The recovery screen (recovery media only); it borrows the installer's window and backdrop.
+    pub recovery: Option<alloc::boxed::Box<crate::recovery::Recovery>>,
     pub aw_installer: AppWindow,
     /// Client surface for the installer opened from the live desktop (the boot wizard uses `surf[A_FILES]`).
     pub inst_surf: *mut u32,
@@ -209,6 +214,12 @@ unsafe extern "C" fn installer_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32)
     let Some(inst) = (unsafe { host.inst.as_mut() }) else { return };
     crate::installer::frame_mode(inst, unsafe { &mut *u }, w, h, host.live);
 }
+unsafe extern "C" fn recovery_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
+    // SAFETY: the running desktop; the window pumps from inside it, on fields nothing else holds then.
+    let Some(d) = (unsafe { (a as *mut Desktop).as_mut() }) else { return };
+    let Some(r) = d.recovery.as_deref_mut() else { return };
+    crate::recovery::frame(r, &mut d.installer, unsafe { &mut *u }, w, h);
+}
 unsafe extern "C" fn login_cb(a: *mut c_void, u: *mut UiCtx, w: i32, h: i32) {
     unsafe { crate::session::login_frame(a as *mut ShellLogin, u, w, h) }
 }
@@ -252,9 +263,25 @@ unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: 
     view.scale = c.scale_pct as i32;
     crate::popups::draw(&d.pops, &d.taskbar, c, &mut view, c.clip_logical(clip));
     crate::media::draw(&d.media, c, &mut view, c.clip_logical(clip));
+    if let Some(w) = &d.warning {
+        draw_warning(w, c, &mut view, c.clip_logical(clip));
+    }
     if d.pops.keys_open {
         crate::keysheet::draw(&d.be, c, &mut view, c.clip_logical(clip));
     }
+}
+
+/// Where [`Desktop::set_warning`]'s text is: top centre, over every window.
+fn warning_rect(text: &str, c: &Compositor) -> Rect {
+    let w = crate::text::width(&crate::font_data::regular(), 13, text.as_bytes()) + 24;
+    Rect::new((c.work_area.w - w) / 2 + c.work_area.x, c.work_area.y + 6, w, 26)
+}
+fn draw_warning(text: &str, c: &Compositor, view: &mut Fb, clip: Rect) {
+    let r = warning_rect(text, c);
+    // SAFETY: the frame buffer the compositor is drawing into.
+    let Some(mut k) = (unsafe { crate::ffi::canvas(view) }) else { return };
+    k.fill_round(clip, r, 13, 0xF0B45309);
+    crate::text::draw(&mut k, clip, r.x + 12, r.y + 5, text.as_bytes(), 0xFFFFFFFF, &crate::font_data::regular(), 13);
 }
 
 unsafe extern "C" fn on_pin(owner: u32, pin: bool, user: *mut c_void) {
@@ -734,6 +761,17 @@ impl Desktop {
         self.sync_look();
     }
 
+    /// A line that stays on top of everything until it is set to "": the system runs with a protection off.
+    pub fn set_warning(&mut self, text: &str) {
+        let old = self.warning.take();
+        if old.as_deref().unwrap_or("") != text {
+            for t in [old.as_deref().unwrap_or(""), text] {
+                self.comp.damage_logical(warning_rect(t, &self.comp));
+            }
+        }
+        self.warning = Some(text).filter(|t| !t.is_empty()).map(Into::into);
+    }
+
     pub fn tell(&mut self, title: &str, body: &str) {
         self.say(&alloc::format!("{title}: {body}"));
         if self.mode == MODE_NORMAL {
@@ -770,6 +808,7 @@ impl Desktop {
 
     fn reset(&mut self) {
         drop(self.mem.take());
+        drop(self.warning.take());
         drop(self.cfg_saved.take());
         drop(self.hosted.take());
         drop(self.running.take());
@@ -1194,6 +1233,18 @@ impl Desktop {
         let (c, px) = (&mut self.comp as *mut Compositor, self.surf[A_FILES]);
         let app = &mut self.installer_host as *mut _ as *mut c_void;
         unsafe { self.aw_installer.open(c, b"LoOS Setup", Rect::new(0, 0, w, h), WF_NOCHROME | WF_NOTASKBAR | WF_NORESIZE, 200, px, w, h, installer_cb, app) }
+    }
+
+    pub unsafe fn init_recovery(&mut self, backbuf: *mut u32, w: i32, h: i32, scale_pct: i32, alloc: AllocFn, aux: *mut c_void, be: &'static crate::recovery::RecoveryBackend) -> bool {
+        if !self.init_fullscreen(backbuf, w, h, scale_pct, alloc, aux) {
+            return false;
+        }
+        self.mode = MODE_RECOVERY;
+        self.recovery = Some(alloc::boxed::Box::new(crate::recovery::Recovery::new(be)));
+        unsafe { self.installer.stage.init(self.alloc_px(self.surf_bytes()), (w * h) as usize) };
+        let (c, px) = (&mut self.comp as *mut Compositor, self.surf[A_FILES]);
+        let app = self as *mut Desktop as *mut c_void;
+        unsafe { self.aw_installer.open(c, b"LoOS Recovery", Rect::new(0, 0, w, h), WF_NOCHROME | WF_NOTASKBAR | WF_NORESIZE, 202, px, w, h, recovery_cb, app) }
     }
 
     pub unsafe fn init_login(&mut self, backbuf: *mut u32, w: i32, h: i32, scale_pct: i32, alloc: AllocFn, aux: *mut c_void, accounts: *const c_char, iters: u32) -> bool {
@@ -2087,7 +2138,7 @@ impl Desktop {
             }
         }
         match self.mode {
-            MODE_INSTALLER => {
+            MODE_INSTALLER | MODE_RECOVERY => {
                 self.pump_installer_window();
                 return;
             }
@@ -2285,7 +2336,7 @@ const WEB_PRIVACY: &str = "<html><head><title>Privacy in this browser</title></h
 <p><a href=\"index.html\">Back</a></p>\n\
 </body></html>\n";
 
-// ---------------------------------------------------------------- C ABI (src/kernel/boot/shellabi.h)
+// ---------------------------------------------------------------- for the host (crates/modules/gui)
 static mut INSTANCE: MaybeUninit<Desktop> = MaybeUninit::zeroed();
 
 /// The single desktop object, kept in `.bss` (it is ~1 MB). All `desktop_*` calls take this pointer.
@@ -2296,6 +2347,19 @@ pub extern "C" fn desktop_instance() -> *mut Desktop {
 }
 
 static mut SYSTEM_VFS: Option<(loos_vfs::Vfs, &'static str)> = None;
+
+/// Ends the desktop: drops what it holds. It can be initialised again.
+///
+/// # Safety
+/// `d` is [`desktop_instance`], and nothing uses its surfaces afterwards.
+pub unsafe fn shutdown(d: *mut Desktop) {
+    // SAFETY: per contract.
+    let d = unsafe { &mut *d };
+    d.reset();
+    d.installer.be = core::ptr::null();
+    // SAFETY: single-threaded shell.
+    unsafe { *core::ptr::addr_of_mut!(SYSTEM_VFS) = None };
+}
 
 /// The file tree and its type for every desktop started from here on. Call before `desktop_init`.
 pub fn set_system_vfs(vfs: loos_vfs::Vfs, fstype: &'static str) {
@@ -2446,6 +2510,21 @@ pub unsafe extern "C" fn desktop_init_installer(d: *mut Desktop, backbuf: *mut u
 pub unsafe extern "C" fn desktop_installer_wants_live(d: *const Desktop) -> bool {
     let d = unsafe { &*d };
     d.mode == MODE_INSTALLER && d.installer.live_requested
+}
+#[no_mangle]
+pub unsafe extern "C" fn desktop_init_recovery(d: *mut Desktop, backbuf: *mut u32, w: i32, h: i32, scale_pct: i32, alloc: AllocFn, aux: *mut c_void, be: *const c_void) -> bool {
+    // SAFETY: `be` is the kernel's static `RecoveryBackend`.
+    let Some(be) = (unsafe { be.cast::<crate::recovery::RecoveryBackend>().as_ref() }) else { return false };
+    unsafe { (&mut *d).init_recovery(backbuf, w, h, scale_pct, alloc, aux, be) }
+}
+/// Does the repair the screen is showing as under way; the host calls this after presenting that frame.
+#[no_mangle]
+pub unsafe extern "C" fn desktop_recovery_run(d: *mut Desktop) {
+    // SAFETY: the running desktop.
+    let d = unsafe { &mut *d };
+    if !d.installer.repaint && d.recovery.as_mut().is_some_and(|r| r.run()) {
+        d.aw_installer.dirty = true;
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn desktop_init_login(d: *mut Desktop, backbuf: *mut u32, w: i32, h: i32, scale_pct: i32, alloc: AllocFn, aux: *mut c_void, accounts: *const c_char, iters: u32) -> bool {
@@ -3029,7 +3108,7 @@ pub(crate) mod tests {
         click_at(&mut d, x, y, 1010);
         assert!(unsafe { desktop_installer_wants_live(&*d) }, "Try asks the kernel host for the live desktop");
 
-        // What shellhost_run() does next: initialise the same Desktop as the normal live desktop.
+        // What the GUI module does next: initialise the same Desktop as the normal live desktop.
         assert!(d.init(back.as_mut_ptr(), w, h, 0, test_alloc, core::ptr::null_mut()));
         d.tick(1200, 9, 41);
         assert_eq!(d.mode, MODE_NORMAL);

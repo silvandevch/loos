@@ -1,6 +1,5 @@
 /* IDT, kernel traps and the bugcheck (stop) path. Crash dumps are built by the Rust kdump crate (crates/kffi). */
 #include "kernel.h"
-#include "shellgfx.h"
 #include <string.h>
 
 /* matches TrapFrame in crates/kffi */
@@ -14,12 +13,10 @@ uint64_t user_trap_stack_top(void);
 int64_t loos_kbugcheck_dump(uint8_t *out, size_t cap, uint32_t code, const uint64_t p[4], const struct ktrap_frame *f, uint64_t cr2, const uint64_t *frames, size_t n);
 
 static struct { uint16_t lo, sel; uint8_t ist, attr; uint16_t mid; uint32_t hi, zero; } __attribute__((packed)) idt[256];
-static struct video *bug_video;
 static uint8_t dump_buf[16384];
 static int in_bugcheck, test_mode;
 static struct { uint32_t r0; uint64_t rsp[3]; uint64_t r1, ist[7], r2; uint16_t r3, iomap; } __attribute__((packed)) tss;
 static uint8_t ist_stack[2][8192] __attribute__((aligned(16)));    /* IST1: #DF/#NMI/#MC, IST2: #PF (stack overflow) */
-static struct { struct blkdev *d; uint64_t lba; } area;              /* crash dump area, found at boot */
 uint64_t kbugcheck_dump_len;                         /* dump_buf holds the last dump (for a later writer) */
 const uint8_t *kbugcheck_dump_data = dump_buf;
 
@@ -54,8 +51,6 @@ void trap_load_idt(void)
     __asm__ volatile("lidt %0" : : "m"(p));
 }
 
-void bugcheck_set_video(struct video *v) { bug_video = v; }
-
 static size_t walk(uint64_t rbp, uint64_t rip, uint64_t *out, size_t max)
 {
     uint64_t lo = (uint64_t)(uintptr_t)kstack_bottom, hi = (uint64_t)(uintptr_t)kstack_top;
@@ -71,84 +66,9 @@ static size_t walk(uint64_t rbp, uint64_t rip, uint64_t *out, size_t max)
     return n;
 }
 
-static void hexs(char *o, uint64_t v) { for (int i = 15; i >= 0; i--) { o[i] = "0123456789ABCDEF"[v & 15]; v >>= 4; } o[16] = 0; }
-
-/* ---- crash dump area on disk (see kernel.h) ---- */
-static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
-static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
-static void wr32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> 8 * i); }
-static uint8_t sec[512];
-
-static int is_area(struct blkdev *d, uint64_t start)
-{
-    if (start <= DUMP_AREA_SECTORS || start >= d->sectors || d->read(d, start - DUMP_AREA_SECTORS, 1, sec)) return 0;
-    if (memcmp(sec, "LOOSDUMP-AREA", 13) || sec[16] != 1) return 0;
-    area.d = d; area.lba = start - DUMP_AREA_SECTORS;
-    return 1;
-}
-
-/* LoOS data partition from the MBR or GPT; the area is the 1 MiB before it, marked by the installer. */
-static void find_area(void)
-{
-    for (int i = 0; i < blk_count(); i++) {
-        struct blkdev *d = blk_get(i);
-        if (!d->sector_size_ok || d->read(d, 0, 1, sec) || sec[510] != 0x55 || sec[511] != 0xAA) continue;
-        uint32_t starts[4]; int gpt = sec[450] == 0xEE;
-        for (int k = 0; k < 4; k++) starts[k] = rd32(sec + 446 + 16 * k + 8);
-        if (!gpt) { for (int k = 0; k < 4; k++) if (is_area(d, starts[k])) return; continue; }
-        if (d->read(d, 1, 1, sec) || memcmp(sec, "EFI PART", 8)) continue;
-        uint64_t elba = rd64(sec + 72); uint32_t n = rd32(sec + 80), esz = rd32(sec + 84);
-        if (esz < 128 || esz > 512 || n > 128) continue;
-        for (uint32_t k = 0; k < n; k++) {
-            if (d->read(d, elba + k * esz / 512, 1, sec)) break;
-            uint64_t first = rd64(sec + (k * esz) % 512 + 32);
-            if (first && is_area(d, first)) return;
-        }
-    }
-}
-
-uint32_t bugcheck_boot_report(void)
-{
-    find_area();
-    if (!area.d) { serial_puts("crashdump: no dump area (live media)\n"); return 0; }
-    serial_puts("crashdump: area on "); serial_puts(area.d->name); serial_puts(" at "); serial_dec(area.lba); serial_puts("\n");
-    if (area.d->read(area.d, area.lba, 1, sec)) return 0;
-    uint32_t len = rd32(sec + 24), code = rd32(sec + 28);
-    if (!len) return 0;
-    char name[64]; loos_kbugcheck_name(code, name, sizeof name);
-    serial_puts("crashdump: the last session stopped with "); serial_hex(code); serial_puts(" "); serial_puts(name);
-    serial_puts(", dump "); serial_dec(len); serial_puts(" bytes kept on disk\n");
-    if (len <= sizeof dump_buf && !area.d->read(area.d, area.lba + 1, (len + 511) / 512, dump_buf)) kbugcheck_dump_len = len;
-    wr32(sec + 24, 0); area.d->write(area.d, area.lba, 1, sec);   /* report once */
-    return code;
-}
-
-/* ---- the stop screen ---- */
-static void bsod(const char *name, uint32_t code, uint64_t addr, int pct, int restarting)
-{
-    if (!bug_video) return;
-    struct video *v = bug_video;
-    shell_fb fb = { v->back, v->w, v->h, v->w, v->w >= 2560 ? 150 : 100 };
-    shell_rect s = { 0, 0, fb_lw(&fb), fb_lh(&fb) };
-    int x = s.w / 10, y = s.h / 6;
-    shell_font face = { &loos_font_regular, 120 }, big = { &loos_font_regular, 26 }, mid = { &loos_font_regular, 18 }, small = { &loos_font_regular, 14 };
-    fb_fill(&fb, s, s, 0xFF0A5BC4u);
-    fb_text_ex(&fb, s, x, y, ":(", 0xFFFFFFFFu, face);
-    fb_text_ex(&fb, s, x, y + 170, "LoOS ran into a problem and has to restart.", 0xFFFFFFFFu, big);
-    fb_text_ex(&fb, s, x, y + 206, "We're saving some error info on this computer. Nothing leaves it.", 0xFFFFFFFFu, big);
-    char line[96]; int n = 0;
-    if (restarting) { memcpy(line, "Restarting...", 14); }
-    else { if (pct >= 100) pct = 100; if (pct >= 100) line[n++] = '1'; if (pct >= 10) line[n++] = (char)('0' + pct / 10 % 10); line[n++] = (char)('0' + pct % 10); memcpy(line + n, "% complete", 11); }
-    fb_text_ex(&fb, s, x, y + 262, line, 0xFFFFFFFFu, big);
-    char h[17]; hexs(h, code);
-    memcpy(line, "Stop code: ", 11); n = 11; for (const char *c = name; *c && n < 70; c++) line[n++] = *c;
-    memcpy(line + n, " (0x", 4); n += 4; memcpy(line + n, h + 8, 8); n += 8; line[n++] = ')'; line[n] = 0;
-    fb_text_ex(&fb, s, x, y + 330, line, 0xFFFFFFFFu, mid);
-    hexs(h, addr); memcpy(line, "Faulting address: 0x", 20); memcpy(line + 20, h, 17);
-    fb_text_ex(&fb, s, x, y + 358, line, 0xFFFFFFFFu, mid);
-    fb_text_ex(&fb, s, x, y + 400, "If this keeps happening, press F8 while LoOS starts and pick Safe mode.", 0xFFDCE8F8u, small);
-    video_present(v, 0, 0, v->w, v->h);
-}
+/* crates/kffi/src: dump.rs, console.rs */
+void loos_dump_save(const uint8_t *dump, size_t len, uint32_t code, const char *name, uint64_t addr);
+void loos_stop_screen(const char *name, uint32_t code, uint64_t addr, int percent);
 
 static void reboot(void)
 {
@@ -177,25 +97,11 @@ __attribute__((noreturn)) void kbugcheck(uint32_t code, const uint64_t p[4], con
         serial_puts("    dump "); serial_dec(kbugcheck_dump_len); serial_puts(" bytes\n");
     }
     uint64_t addr = f ? f->rip : 0;
-    bsod(name, code, addr, 0, 0);
-    uint32_t len = (uint32_t)kbugcheck_dump_len, secs = (len + 511) / 512, done = 0;
-    if (area.d && len && secs < DUMP_AREA_SECTORS) {               /* data first, then the header: a torn write is never "valid" */
-        while (done < secs) {
-            uint32_t c = secs - done < 8 ? secs - done : 8;
-            if (area.d->write(area.d, area.lba + 1 + done, c, dump_buf + done * 512)) break;
-            done += c;
-            bsod(name, code, addr, (int)(done * 95 / secs), 0);
-        }
-        if (done == secs && !area.d->read(area.d, area.lba, 1, sec)) {
-            wr32(sec + 24, len); wr32(sec + 28, code);
-            if (!area.d->write(area.d, area.lba, 1, sec)) serial_puts("    dump saved to disk\n");
-        }
-    }
-    bsod(name, code, addr, 100, 0);
+    loos_dump_save(dump_buf, (size_t)kbugcheck_dump_len, code, name, addr);
     serial_puts("LoOS kernel: bugcheck\n");
     if (test_mode) { outb(0xf4, 0x13); for (;;) __asm__ volatile("hlt"); }   /* QEMU exit status 39 */
     for (uint32_t t = time_ms(); time_ms() - t < 8000; ) __asm__ volatile("pause");
-    bsod(name, code, addr, 100, 1);
+    loos_stop_screen(name, code, addr, 101);
     reboot();
     for (;;) __asm__ volatile("hlt");
 }

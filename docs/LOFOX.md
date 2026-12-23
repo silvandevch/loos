@@ -63,7 +63,7 @@ LoOS now guarantees this in the Lin compositor boundary:
 - `Server::frames_presented` fires every pending callback (`crates/loos-lin/src/wayland.rs`).
 - `LinSystem::has_wayland_frame_callbacks` lets the host tell "a callback is
   owed" from "nothing is happening", even for no-buffer commits.
-- The kernel run loop (`crates/kffi/src/lin.rs`) takes committed frames on
+- The kernel run loop (`crates/modules/linux/src/session.rs`) takes committed frames on
   the idle path too — not only after syscalls — and answers owed callbacks at
   display pace (≥8 ms apart) when the shell has nothing dirty to repaint.
 

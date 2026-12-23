@@ -1,14 +1,16 @@
 [package]
 name = "loos-kffi"
-description = "no_std C ABI for the boot kernel (x86_64-unknown-none): executive, Ps, crash dumps"
+description = "The LoOS kernel's Rust half (x86_64-unknown-none): memory, SMP, executive, module loader, signing policy, root volume, console and CLI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# `staticlib` is what boot/build-kernel.sh links into the kernel; `lib` is what loadable modules compile against
+# (crates/modules/*). Both come from one compilation, so their symbols and layouts agree.
 [lib]
 name = "loos_kffi"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "lib"]
 test = false
 doctest = false
 bench = false
@@ -17,29 +19,10 @@ bench = false
 loos-kernel = { path = "../loos-kernel" }
 loos-ksync = { path = "../ksync" }
 loos-kdump = { path = "../kdump" }
-loos-shell = { path = "../loos-shell" }
-loos-lin = { path = "../loos-lin" }
-loos-fs = { path = "../loos-fs" }
-loos-vfs = { path = "../loos-vfs" }
-loos-update = { path = "../loos-update" }
-loos-prism = { path = "../loos-prism" }
-loos-win32k = { path = "../loos-win32k" }
 loos-khal = { path = "../khal", default-features = false }
 loos-kmem = { path = "../kmem" }
-loos-btrfs = { path = "../loos-btrfs" }
-loos-btrfs-ops = { path = "../loos-btrfs-ops" }
-loos-tasksched = { path = "../tasksched" }
-loos-vt = { path = "../vt" }
-loos-winget = { path = "../winget" }
-loos-msix = { path = "../msix" }
-loos-msi = { path = "../msi" }
-loos-kms = { path = "../kms" }
-loos-drivers = { path = "../loos-drivers" }
-loos-syshost = { path = "../loos-syshost" }
-loos-kmod = { path = "../loos-kmod" }
-loos-net = { path = "../loos-net" }
-loos-compositor = { path = "../loos-compositor" }
-loos-winrt = { path = "../loos-winrt" }
+loos-fs = { path = "../loos-fs" }
+loos-vfs = { path = "../loos-vfs" }
 loos-security = { path = "../loos-security" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 

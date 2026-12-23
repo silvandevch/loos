@@ -43,7 +43,9 @@ typedef struct {
     void *InstallProtocolInterface, *ReinstallProtocolInterface, *UninstallProtocolInterface;
     EFI_STATUS (*HandleProtocol)(EFI_HANDLE, const EFI_GUID *, void **);
     void *Reserved, *RegisterProtocolNotify, *LocateHandle, *LocateDevicePath, *InstallConfigurationTable;
-    void *LoadImage, *StartImage, *Exit, *UnloadImage;
+    EFI_STATUS (*LoadImage)(uint8_t boot_policy, EFI_HANDLE parent, void *device_path, void *source, UINTN size, EFI_HANDLE *image);
+    EFI_STATUS (*StartImage)(EFI_HANDLE image, UINTN *exit_size, CHAR16 **exit_data);
+    void *Exit, *UnloadImage;
     EFI_STATUS (*ExitBootServices)(EFI_HANDLE, UINTN key);
     void *GetNextMonotonicCount;
     EFI_STATUS (*Stall)(UINTN us);

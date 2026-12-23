@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 use loos_btrfs_ops::dev::{Dev, DevError, FileDev};
+use loos_btrfs_ops::mkfs;
 use loos_btrfs_ops::rwfs::BtrfsFs;
 use loos_fs::{FileKind, FsError};
 use loos_vfs::overlay::{Overlay, UpperFs};
@@ -31,16 +32,42 @@ impl Drop for Dir {
     }
 }
 
+const ID: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+fn format(img: &Path, time: u64) {
+    let ids = [0x11, 0x22, 0x44].map(|x| ID.map(|b| b ^ x));
+    let p = mkfs::Params { label: "LoOS", fsid: ID, device: ids[0], chunk_tree: ids[1], subvolume: ids[2], time };
+    mkfs::format(&mut FileDev::open_rw(img).unwrap(), &p).unwrap();
+}
+
 /// An empty volume as the LoOS installer makes it.
 fn loos_image(dir: &Dir, mb: u64) -> PathBuf {
-    let (img, tool) = (dir.file("img"), dir.file("mkfs"));
+    let img = dir.file("img");
     blank(&img, mb * MB);
-    let fs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/fs/btrfs");
-    let path = |p: &str| fs.join(p).to_str().unwrap().to_owned();
-    must("cc", &["-D_GNU_SOURCE", "-I", &path(""), &path("tools/mkfs_main.c"), &path("mkfs.c"), "-o", tool.to_str().unwrap()]);
-    must(tool.to_str().unwrap(), &[img.to_str().unwrap(), "0123456789abcdef0123456789abcdef"]);
+    format(&img, 1_700_000_000);
     img
 }
+
+/// The formatter was C first (`src/fs/btrfs/mkfs.c`); both must make the same volume.
+#[test]
+fn formats_like_the_c_formatter() {
+    let dir = Dir::new("mkfs");
+    let fs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/fs/btrfs");
+    let path = |p: &str| fs.join(p).to_str().unwrap().to_owned();
+    let tool = dir.file("mkfs");
+    must("cc", &["-D_GNU_SOURCE", "-I", &path(""), &path("tools/mkfs_main.c"), &path("mkfs.c"), "-o", tool.to_str().unwrap()]);
+    for mb in [128, 131, 300] {
+        let (c, rust) = (dir.file("c"), dir.file("rust"));
+        blank(&c, mb * MB + 512);
+        blank(&rust, mb * MB + 512);
+        must(tool.to_str().unwrap(), &[c.to_str().unwrap(), "0123456789abcdef0123456789abcdef"]);
+        let c = std::fs::read(c).unwrap();
+        // The C tool uses the clock: the time is in the root directory's inode, the first item of the file tree.
+        let at = 0x50_0000 + 3 * 16384 - 160 + 112;
+        format(&rust, u64::from_le_bytes(c[at..at + 8].try_into().unwrap()));
+        assert!(std::fs::read(rust).unwrap() == c, "{mb} MiB");
+    }
+}
+
 fn open(img: &Path) -> BtrfsFs<FileDev> {
     let fs = BtrfsFs::open(FileDev::open_rw(img).unwrap()).unwrap();
     assert_eq!(fs.why_read_only(), None);

@@ -155,3 +155,67 @@ fn space_exhaustion_is_clean() {
     drop(fs);
     fsck(&img);
 }
+
+/// Counts what is written.
+struct Counted {
+    disk: loos_fs::MemDev,
+    writes: usize,
+}
+
+impl loos_fs::BlockDev for Counted {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> loos_fs::Result<()> {
+        self.disk.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> loos_fs::Result<()> {
+        self.writes += 1;
+        self.disk.write_at(offset, buf)
+    }
+    fn flush(&mut self) -> loos_fs::Result<()> {
+        self.disk.flush()
+    }
+    fn len(&self) -> u64 {
+        self.disk.len()
+    }
+}
+
+/// Clusters that follow each other go in one transfer, the ones of a fragmented file still end up in the right place, and
+/// a gap never shows what the disk held before.
+#[test]
+fn large_files_go_in_large_transfers() {
+    let size = loos_fs::fat::MIN_FORMAT_BYTES;
+    let mut disk = Counted { disk: loos_fs::MemDev::new(size as usize), writes: 0 };
+    loos_fs::BlockDev::write_at(&mut disk, 0, &vec![0xaa; size as usize]).unwrap();
+    loos_fs::fat::format(&mut disk, 0, size, 1, "RUNS").unwrap();
+    let mut fs = Fat::mount(disk, 0).unwrap();
+    let cb = fs.cluster_bytes() as usize;
+
+    let mut models = [Vec::new(), Vec::new()];
+    fs.write_file("/a", &[]).unwrap();
+    fs.write_file("/b", &[]).unwrap();
+    for i in 0..40 {
+        // Two files that grow in turns, by parts that do not end at a cluster: every few clusters belong to the other one.
+        for (f, model) in models.iter_mut().enumerate() {
+            let part = payload((i * 2 + f) as u64, cb * (i % 5) + 777);
+            fs.write_at(["/a", "/b"][f], model.len() as u64, &part).unwrap();
+            model.extend(part);
+        }
+    }
+    let over = payload(99, cb * 9 + 5);
+    fs.write_at("/a", 1234, &over).unwrap();
+    models[0][1234..1234 + over.len()].copy_from_slice(&over);
+    // Past the end: the gap reads as zeros, not as 0xaa.
+    let at = models[1].len() + cb * 3 + 100;
+    fs.write_at("/b", at as u64, &over).unwrap();
+    models[1].resize(at, 0);
+    models[1].extend(&over);
+    assert!(fs.read_all("/a").unwrap() == models[0] && fs.read_all("/b").unwrap() == models[1]);
+
+    fs.write_file("/big", &[]).unwrap();
+    let before = fs.into_inner();
+    let (count, big) = (before.writes, payload(5, 8 << 20));
+    let mut fs = Fat::mount(before, 0).unwrap();
+    fs.write_file("/big", &big).unwrap();
+    assert!(fs.read_all("/big").unwrap() == big);
+    let writes = fs.into_inner().writes - count;
+    assert!(writes < 128 + 80, "{writes} writes for 8 MiB");
+}

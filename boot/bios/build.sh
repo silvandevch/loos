@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the BIOS boot image: bios.img = MBR + stage 2 + boot table + kernel ELF (+ modules).
+# Builds the BIOS boot image: bios.img = MBR + stage 2 + boot table + kernel ELF + the kernel modules needed to reach a
+# root volume + the live root volume (+ other modules).
 #   build.sh [outdir] [--module NAME=PATH ...] [--cmdline TEXT]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); root=$here/../..
@@ -16,5 +17,6 @@ for f in frontend; do $cc $cflags -c "$here/$f.c" -o "$out/bios_$f.o"; done
 for f in loader mmap elf paging rt; do $cc $cflags -c "$root/boot/common/$f.c" -o "$out/bios_$f.o"; done
 ld -m elf_x86_64 -T "$here/link.ld" --oformat binary -o "$out/stage2.bin" "$out/stage2.o" "$out/bios_frontend.o" \
     "$out/bios_loader.o" "$out/bios_mmap.o" "$out/bios_elf.o" "$out/bios_paging.o" "$out/bios_rt.o"
-python3 "$root/boot/tools/mkbios.py" "$out/bios.img" "$out/mbr.bin" "$out/stage2.bin" "$out/kernel.elf" "$@"
+own=(); while IFS= read -r m; do own+=(--module "$m"); done < "$out/boot.modules"
+python3 "$root/boot/tools/mkbios.py" "$out/bios.img" "$out/mbr.bin" "$out/stage2.bin" "$out/kernel.elf" "${own[@]}" --module "root=$out/root.img" "$@"
 echo "$out/bios.img"

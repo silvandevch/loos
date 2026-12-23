@@ -36,6 +36,7 @@ pub mod frost;
 pub mod gfx;
 pub mod hosted;
 pub mod installer;
+pub mod recovery;
 pub mod inventory;
 pub mod keysheet;
 pub mod launcher;

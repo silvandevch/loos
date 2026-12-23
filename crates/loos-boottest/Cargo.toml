@@ -1,0 +1,13 @@
+[package]
+name = "loos-boottest"
+description = "Boots LoOS in QEMU and drives its console: the modular kernel's acceptance tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+loos-security = { path = "../loos-security" }
+
+[lints]
+workspace = true

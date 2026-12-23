@@ -9,7 +9,7 @@ mod=$(mktemp); head -c 40000 /dev/urandom > "$mod"
 crc=$(python3 -c "import zlib; print('0x%016x' % zlib.crc32(open('$mod','rb').read()))")
 img=$("$here/build.sh" "$out" --module initrd="$mod" --cmdline "console=ttyS0 loos.test=1") || exit 1
 log=$(mktemp)
-timeout 120 qemu-system-x86_64 ${QEMU_ACCEL:-} -display none -vga std -smp 4 -m 512M -serial "file:$log" -bios "$fw" \
+timeout 120 qemu-system-x86_64 ${QEMU_ACCEL:-} -display ${QEMU_DISPLAY:-none} -vga std -smp 4 -m 512M -serial "file:$log" -bios "$fw" \
     -drive "file=$img,format=raw,if=ide" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
 rc=$?
 for want in "LoOS kernel: entered at 0xffffffff" "boot: UEFI, KASLR on" "blob: 3145728 bytes" "module: initrd 40000 bytes, crc32 $crc" \

@@ -1,5 +1,5 @@
 /* Ring-3 bring-up: SYSCALL MSRs, per-CPU block, x87/SSE/AVX for user code (XSAVE), and the local-APIC one-shot timer
- * that preempts user threads. The run loop lives in crates/kffi (lin.rs). */
+ * that preempts user threads. The run loop lives in crates/modules/linux. */
 #include "kernel.h"
 
 extern char ucpu[], utrap_stack_end[];

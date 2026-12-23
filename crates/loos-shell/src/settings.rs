@@ -78,7 +78,7 @@ const PAGE_IDS: [&[u8]; PG_COUNT] = [b"privacy", b"firewall", b"permissions", b"
 #[no_mangle]
 pub static settings_accents: [u32; 6] = [0xFF3B_82F6, 0xFF8B_5CF6, 0xFF10_B981, 0xFFF5_9E0B, 0xFFEF_4444, 0xFFEC_4899];
 
-/// [`UpdateUi::request`]: what the Updates page asks the kernel host (`crates/kffi/src/update.rs`) to do.
+/// [`UpdateUi::request`]: what the Updates page asks the kernel host (`crates/modules/gui/src/update.rs`) to do.
 pub const UPD_CHECK: u8 = 1;
 /// Download, verify and stage the offered update.
 pub const UPD_INSTALL: u8 = 2;
@@ -522,7 +522,7 @@ fn page_devices(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         c.x,
         y,
         c.w - 8,
-        b"UNSAFE: unsigned kernel drivers can be used to give malware full control of your PC. Only driver developers should enable this, never normal users. It resets automatically on the next restart; the boot menu can enable it for one boot.",
+        b"UNSAFE: unsigned kernel drivers can be used to give malware full control of your PC. Only driver developers should enable this, never normal users. It ends with the next start: LoOS never starts with this on.",
         if allow_unsigned { t.danger } else { t.text_dim },
     ) + 12;
     if bytes0(&s.drv_summary).is_empty() {

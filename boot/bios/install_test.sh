@@ -16,7 +16,7 @@ run_case() {
     local target=$work/install_target_$name.img
     rm -f "$target"; truncate -s 2G "$target"
     local log; log=$(mktemp)
-    timeout 300 qemu-system-x86_64 $accel -display none -vga std -smp 2 -m 512M -serial "file:$log" \
+    timeout 300 qemu-system-x86_64 $accel -display ${QEMU_DISPLAY:-none} -vga std -smp 2 -m 512M -serial "file:$log" \
         -drive "file=$img,format=raw,if=ide,index=0" $target_args \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
     local rc=$?
@@ -42,10 +42,17 @@ assert "installer" not in tab[16:248].split(b"\0")[0].decode().split()
 cfg = (b"".join(sector(t, 67 + i) for i in range(8))).split(b"\0")[0].decode()
 assert cfg.startswith("LOOSCFG1\n") and "hostname=loos-test" in cfg and "\naccount tester " in cfg, cfg
 assert "correct-horse9" not in cfg, "plain password stored"
-patched = {0, 65, 66} | set(range(67, 75))
-for k in range(0, 75 + 6700):
-    if k in patched: continue
-    if sector(t, k) != sector(s, k): raise AssertionError("sector %d differs" % k)
+for k in range(1, 65):
+    assert sector(t, k) == sector(s, k), "stage 2 sector %d differs" % k
+def files(f):
+    f.seek(65 * 512); b = f.read(1024)
+    return {e[0].split(b"\0")[0]: e[1:4] for e in (struct.unpack_from("<16sQII", b, 248 + 40 * i) for i in range(struct.unpack_from("<I", b, 8)[0]))}
+def content(f, e): f.seek(e[0] * 512); return f.read(e[2])
+have, want = files(t), files(s)
+assert {b"kernel", b"btrfs.lkm", b"ata.lkm", b"ahci.lkm", b"nvme.lkm"} <= set(have) and b"root" not in have, have
+for name, e in have.items():
+    assert e[0] + e[1] <= start, (name, e, start)
+    assert name == b"config" or content(t, e) == content(s, want[name]), "%s differs" % name
 # the data partition for btrfs check
 t.seek(start * 512); open(sys.argv[3], "wb").write(t.read(min(size, 600 << 20) * 1 if False else size * 512)[:size * 512])
 print("boot area ok")
@@ -53,7 +60,7 @@ PY
     btrfs check --readonly "$out/part_$name.bin" > "$out/btrfs_$name.log" 2>&1 || { echo "[$name] btrfs check failed"; cat "$out/btrfs_$name.log"; return 1; }
     rm -f "$out/part_$name.bin"
     local log2; log2=$(mktemp)
-    timeout 120 qemu-system-x86_64 $accel -display none -vga std -smp 2 -m 512M -serial "file:$log2" $boot_args -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
+    timeout 120 qemu-system-x86_64 $accel -display ${QEMU_DISPLAY:-none} -vga std -smp 2 -m 512M -serial "file:$log2" $boot_args -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
     rc=$?
     for want in "install: media is an installed system" "login: wrong password rejected" "login: ok tester" "stage 0 done"; do
         grep -qF -- "$want" "$log2" || { echo "[$name] installed boot: missing '$want'"; cat "$log2"; return 1; }

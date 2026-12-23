@@ -3,6 +3,11 @@
 Plain-English report of what the code in this repo actually is right now: what it
 can do, what it cannot do, what is built-and-tested vs. modelled vs. not started.
 
+> **Changed since this snapshot (2026-12-23):** the kernel is modular ([`MODULES.md`](MODULES.md)). `kmain.c`, `shellhost.c`, `blk.c`,
+> `ps2.c`, `snd.c`, `install.c`, `persist.c` and `crates/kffi/src/{sys,support,compat,lin,win}.rs`, which are named as evidence
+> below, are gone or moved to `crates/modules/*`. Files are kept on the btrfs root volume ([`VFS.md`](VFS.md)), and USB
+> keyboards and mice work (`tests/boot/usb_input_qemu.py`). Statements below that say otherwise are out of date.
+
 Last updated: 2026-12-23, checked against `master` at `3e351b2` (the two later
 commits by other agents touch only `docs/VFS.md` and a `loos-btrfs-ops` test
 helper, neither cited below). File/line

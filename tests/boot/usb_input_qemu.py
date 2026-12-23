@@ -80,8 +80,8 @@ try:
     hmp("mouse_button 0")
     time.sleep(1)
     shot("3-mouse")
-    wait_for("usb: keyboard input", 5)
-    wait_for("usb: mouse input", 5)
+    wait_for("input: keyboard works", 5)
+    wait_for("input: mouse works", 5)
     assert before != after, "typing changed nothing on screen"
     print("usb input test: serial ok, look at", out + "/2-typed.png")
 finally:

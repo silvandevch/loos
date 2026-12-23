@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "bootinfo.h"
 
-/* serial.c */
+/* crates/kffi/src/log.rs: COM1 and the console */
 void serial_putc(char c);
 void serial_puts(const char *s);
 void serial_hex(uint64_t v);
@@ -19,25 +19,11 @@ static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1,%0
 static inline uint64_t rdmsr(uint32_t m) { uint32_t lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return (uint64_t)hi << 32 | lo; }
 static inline void wrmsr(uint32_t m, uint64_t v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
 
-/* bugcheck.c + trap.S. Crash dump area: DUMP_AREA_SECTORS right before the LoOS data partition;
- * sector 0 = "LOOSDUMP-AREA" header (u8 version @16, u32 sectors @20, u32 len @24, u32 code @28), dump from sector 1. */
-#define DUMP_AREA_SECTORS 2048u
-struct video;
+/* bugcheck.c + trap.S */
 void trap_init(const struct loos_bootinfo *bi);         /* IDT, TSS with IST stacks, stack guard page */
-uint32_t bugcheck_boot_report(void);                    /* stop code of a dump left by the last crash (reported once), or 0 */
-/* bootmenu.c */
-int bootmenu_run(struct video *v, struct loos_bootinfo *bi, int force, uint32_t wait_ms, uint32_t crash, int auto_pick);   /* 1 = safe mode */
-void bugcheck_set_video(struct video *v);               /* stop screen target */
 void bugcheck_selftest(const char *what);               /* loos.bugcheck=pf|ud|gp|manual */
 
-/* virtio-gpu 2D transport probe (crates/loos-drivers/src/virtio_gpu.rs) */
-int loos_gpu_virtio_probe(uint64_t mmio, uint32_t common, uint32_t notify, uint32_t notify_mult, void *dma, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
-
 /* crates/kffi (Rust, no_std) */
-uint64_t loos_kexec_init(uint32_t cpus);                /* System pid, 0 on failure */
-uint32_t loos_smp_selftest(uint32_t cpus);              /* AP worker smoke test */
-uint32_t loos_tlb_selftest(uint32_t cpus);              /* ring-3 TLB shootdown test (loos.tlbtest) */
-int loos_kexec_syscall(uint32_t number, const uint64_t args6[6], uint64_t *value);
 size_t loos_kbugcheck_name(uint32_t code, char *out, size_t cap);
 
 /* kalloc.c */
@@ -70,89 +56,6 @@ uint32_t pci_read32(const struct pci_dev *d, uint8_t off);
 void pci_write32(const struct pci_dev *d, uint8_t off, uint32_t v);
 uint64_t pci_bar(const struct pci_dev *d, int index, uint64_t *size);     /* memory BAR base (64-bit aware); size via sizing */
 void pci_enable(const struct pci_dev *d);                                 /* memory space + bus mastering */
-
-/* blk.c: every disk the kernel can talk to, regardless of controller */
-struct blkdev {                                                            /* layout known to crates/kffi/src/persist.rs */
-    char name[24], model[48];
-    uint64_t sectors;                                                      /* 512-byte sectors */
-    int sector_size_ok;                                                    /* 0 for 4Kn disks we cannot address in 512-byte units */
-    int (*read)(struct blkdev *d, uint64_t lba, uint32_t count, void *buf);
-    int (*write)(struct blkdev *d, uint64_t lba, uint32_t count, const void *buf);
-    void *drv;
-};
-int blk_init(void);                                                        /* probes ATA, AHCI, NVMe; returns the disk count */
-int blk_count(void);
-struct blkdev *blk_get(int i);
-struct blkdev *blk_add(void);                                              /* for drivers */
-int ahci_probe(void);
-
-int nvme_probe(void);
-
-/* ata.c: legacy IDE (PIO) disks */
-struct ata_dev {
-    uint16_t io, ctl; int slave, channel, index;
-    int lba48;
-    uint64_t sectors;
-    char model[41];
-};
-int ata_init(void);                                    /* returns the number of disks found */
-int ata_count(void);
-struct ata_dev *ata_dev(int i);
-int ata_read(const struct ata_dev *d, uint64_t lba, uint32_t count, void *buf);          /* 0 / -1 */
-int ata_write(const struct ata_dev *d, uint64_t lba, uint32_t count, const void *buf);
-
-/* crates/kffi/src/install.rs */
-struct shell_inst_backend;
-void install_set_bootinfo(const struct loos_bootinfo *bi);       /* modules (media image, config) come from the boot protocol */
-int install_read_settings(char *out, size_t cap);              /* the [shell] settings slot of the config area, 0 if none */
-int install_write_settings(const char *text, size_t len);      /* 0 ok; <0: live system, too large, or area not found */
-int install_read_config(char *out, size_t cap);                 /* installed-system configuration text, 0 if none */
-const struct shell_inst_backend *install_backend(void);
-int install_unattended(int disk, const char *user, const char *pass, const char *host);
-int install_is_boot_media(int disk);                          /* 1 for the running installation media's disk */
-
-/* snd.c: Intel HD Audio output (Rust driver), polled */
-int snd_probe(void);                                   /* 1 when a card with an output path is running */
-int snd_present(void);
-const char *snd_name(void);                            /* "Speakers (HD Audio 1af4:0022)" */
-void snd_poll(void);                                   /* keep the output ring filled: every frame */
-void snd_volume(int pct, int muted);
-void snd_chime(void);                                  /* the volume-change sound */
-void snd_selftest(void);                               /* loos.soundtest */
-
-/* ps2.c */
-enum { KIN_KEY = 1, KIN_MOUSE = 2 };
-struct kin { int type; uint32_t key, ch, mods; int down; int dx, dy; uint32_t buttons; };
-void ps2_init(void);
-int ps2_poll(struct kin *out);                /* one event; 0 when the controller is idle */
-int ps2_has_mouse(void);
-uint32_t ps2_last_input_ms(void);          /* time_ms() of the last byte read from the controller */
-struct kraw { int type; uint32_t key; int down; int dx, dy; uint32_t buttons; };
-int ps2_poll_raw(struct kraw *out);           /* Linux layer: evdev keycodes, raw mouse packets */
-
-/* video.c: the boot framebuffer plus a back buffer; present() copies a rectangle with the right pixel format */
-struct video {
-    volatile uint8_t *screen;
-    uint32_t pitch;
-    int w, h, rgbx;
-    uint32_t *back;                                 /* w*h 0xAARRGGBB */
-};
-int video_init(struct video *v, const struct loos_bootinfo *bi);        /* 0 on success */
-void video_present(const struct video *v, int x, int y, int w, int h);
-void video_fade(const struct video *v, const uint32_t *from, uint32_t ms);   /* cross-fade from `from` to v->back */
-
-/* shellhost.c: the LoOS shell on the boot framebuffer. test_mode renders one frame and returns. */
-int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode, int scale_pct);   /* 0 done (test), 1 ready, <0 error */
-void shellhost_power_test(const char *target);   /* loos.power=<restart|off>: Start's power action, for boot tests */
-void shellhost_loop(struct video *v);
-int shellhost_login_selftest(const char *user, const char *password);      /* exercises the stored account: wrong password refused, right one accepted */
-void shellhost_set_config(const char *text);                                                      /* machine configuration to apply to the desktop */
-int shellhost_installer(struct video *v, int scale_pct, int test_mode);                          /* 1 = user chose live mode */
-int shellhost_login(struct video *v, int scale_pct, const char *accounts_text, char *user, size_t cap, int test_mode);   /* 0 = signed in */                                                            /* never returns */
-
-/* splash.c: boot screen with a progress bar */
-void splash_start(struct video *v, int scale_pct);
-void splash_progress(int percent, const char *step);
 
 /* acpi.c */
 #define ACPI_MAX_CPUS 256
@@ -201,7 +104,7 @@ uint64_t vm_pte(uint64_t cr3, uint64_t vaddr, uint64_t *page_size);
 int vm_unmap_page(uint64_t cr3, uint64_t vaddr);
 uint64_t vm_virt_to_phys(const struct loos_bootinfo *bi, const void *p);
 
-/* user.c + usermode.S + crates/kffi/src/lin.rs: ring 3 and the Linux subsystem */
+/* user.c + usermode.S + crates/kffi/src/user.rs: ring 3 */
 void user_init(void);
 void cpu_idle_us(uint32_t us);             /* sleep the boot CPU until the APIC timer or an interrupt */
 void user_init_ap(uint32_t cpu);
@@ -210,9 +113,5 @@ int user_timer_ok_cpu(uint32_t cpu);
 void user_timer_arm(uint32_t us), user_timer_stop(void), user_timer_eoi(void);
 void user_timer_arm_cpu(uint32_t cpu, uint32_t us), user_timer_stop_cpu(uint32_t cpu), user_timer_eoi_cpu(uint32_t cpu);
 uint32_t user_xstate_features(void), user_xstate_size(void);
-void shellhost_set_compat(const uint8_t *initrd, size_t len);
-struct video;
-void shellhost_open(struct video *v, const char *path);         /* loos.open=: open a file like a double-click */   /* compat runtime for programs started from Files */
-int loos_lin_boot(const uint8_t *initrd, size_t len, const char *cmd, uint32_t *back, int32_t w, int32_t h); /* runs Linux GUI apps from the tar initrd */
 void kgdt_load(void);
 #endif

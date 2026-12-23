@@ -1,0 +1,29 @@
+[package]
+name = "lkm-net"
+description = "TCP/IP, DHCP and the HTTPS client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_net"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "service"
+load = "auto"
+about = "network stack, DHCP and HTTPS"
+# Crates that modules depending on this one use from its image instead of having their own copy.
+exports = "loos-net"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+loos-net = { path = "../../loos-net" }
+loos-security = { path = "../../loos-security" }
+loos-drivers = { path = "../../loos-drivers" }
+
+[lints]
+workspace = true

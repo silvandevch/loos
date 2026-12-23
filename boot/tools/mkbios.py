@@ -37,7 +37,6 @@ def main():
         name, path = m.split("=", 1)
         assert len(name) < 16, "module names are at most 15 characters"
         files.append((name, open(path, "rb").read()))
-    assert len(files) <= 7, "at most 6 modules"
     cmd = a.cmdline.encode()
     assert len(cmd) < 232, "command line too long"
 
@@ -56,7 +55,7 @@ def main():
     if installer:
         order.append(("bootimg", 0, end_lba, end_lba * SECT))
     order += placed[1:]
-    assert len(order) <= 9, "too many boot files"
+    assert len(order) <= 17, "too many boot files"
     for name, l, sectors, nbytes in order:
         entries.append(ENTRY.pack(name.encode(), l, sectors, nbytes, 0))
     files_count = len(order)

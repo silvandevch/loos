@@ -3,6 +3,8 @@
 #   install    UEFI install; then, on the installed disk, files are made, edited, moved and deleted through the backend of
 #              Files (loos.files=) and by a Linux program; after a restart both must see the same, correct state.
 #   desktop    files are changed through Files only, with no program running; the power is cut 3 s later.
+#   app        UEFI install; an app is installed the way the Store does it (Ubuntu's `hello`, from the real archive: needs
+#              the internet, else the case is skipped); after a restart it must be in Start and run; removed, it stays gone.
 #   kill       a Linux program writes and syncs; QEMU is killed at random times. Each time the volume must pass
 #              `btrfs check`, hold every file whole, and hold what was synced.
 #   log        the same writes, recorded by QEMU (blklogwrites) and replayed to 200 points: what was flushed plus any
@@ -11,7 +13,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
 out=${1:-$root/out/fs-persist}; [ $# -gt 0 ] && shift
-cases=${*:-install desktop kill log}
+cases=${*:-install desktop app kill log}
 fw=${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}
 [ -r "$fw" ] || { echo "OVMF not found ($fw): skipping"; exit 77; }
 for t in btrfs sgdisk mcopy python3 qemu-system-x86_64; do command -v $t >/dev/null || { echo "missing $t: skipping"; exit 77; }; done
@@ -42,8 +44,8 @@ while :; do
 done
 G
 echo base > "$out/base"
-bins=(bash cat mv rm ln mkdir sync); bash "$root/tools/lin-rootfs.sh" "$out/rootfs.tar" "${bins[@]/#//usr/bin/}" "$out/state.sh=/usr/bin/s.sh" "$out/work.sh=/usr/bin/w.sh" "$out/base=/usr/share/base" >/dev/null || fail "rootfs"
-"${CC:-cc}" -D_GNU_SOURCE -I "$root/src/fs/btrfs" "$root"/src/fs/btrfs/{tools/mkfs_main,mkfs}.c -o "$out/mkfs-loos" || fail "mkfs-loos"
+echo "deb https://archive.ubuntu.com/ubuntu noble main" > "$out/sources.list"
+bins=(bash cat mv rm ln mkdir sync); bash "$root/tools/lin-rootfs.sh" "$out/rootfs.tar" "${bins[@]/#//usr/bin/}" "$out/state.sh=/usr/bin/s.sh" "$out/work.sh=/usr/bin/w.sh" "$out/base=/usr/share/base" "$out/sources.list=/etc/apt/sources.list" ln:/usr/bin/sh=bash >/dev/null || fail "rootfs"
 media=$(bash "$root/boot/uefi/build.sh" "$out" --module "initrd=$out/rootfs.tar" --cmdline "x" 2>"$out/build.log") || { tail -20 "$out/build.log"; fail "build"; }
 
 # The kernel command line of a disk image. The loader takes at most about 240 characters.
@@ -57,14 +59,18 @@ ahci() { echo "-device ich9-ahci,id=a0 -device ide-hd,drive=data,bus=a0.0 -drive
 need() { for w in "${@:2}"; do grep -aqF -- "$w" "$1" || { grep -aE '^(install|vfs|persist|files|LIN|compat|desktop)|panic|PANIC' "$1" | tail -40; fail "$1: missing '$w'"; }; done; }
 clean() { btrfs check --check-data-csum "$1" > "$1.check" 2>&1 || { cat "$1.check"; fail "btrfs check $1"; }; }
 
-case_install() {
-    local d=$out/install; mkdir -p "$d"
-    cp --sparse=always "$media" "$d/media.img"; rm -f "$d/disk.img"; truncate -s 3G "$d/disk.img"
-    local disk; disk=$(ahci "file=$d/disk.img,format=raw,cache=unsafe")   # QEMU is not killed here
+# Installs LoOS on $1/disk.img; then `boot N` starts that disk and logs to $1/N.log. $2: the network card, if any.
+installed() {
+    d=$1; nic=${2:-}; mkdir -p "$d"
+    cp --sparse=always "$media" "$d/media.img"; rm -f "$d"/*.log "$d/disk.img"; truncate -s 3G "$d/disk.img"
+    disk=$(ahci "file=$d/disk.img,format=raw,cache=unsafe")   # QEMU is not killed here
     setcmd "$d/media.img" "console=ttyS0 installer installer.auto=1 installer.auto.bytes=$((3 << 30)) loos.test"
     timeout 200 bash -c "$(declare -f qemu); accel='$accel' fw='$fw'; qemu '$d/0.log' -drive file=$d/media.img,format=raw,if=virtio $disk"
     need "$d/0.log" "install: ok (verified)"
-    boot() { timeout 90 bash -c "$(declare -f qemu); accel='$accel' fw='$fw'; qemu '$d/$1.log' $disk"; }
+    boot() { timeout 90 bash -c "$(declare -f qemu); accel='$accel' fw='$fw'; qemu '$d/$1.log' $disk $nic"; }
+}
+case_install() {
+    installed "$out/install"
     local base="console=ttyS0 loos.test loos.settest=ui.night=0 loos.open=/usr/bin/s.sh"
     setcmd "$d/disk.img" "$base loos.files=write:/home/user/a:desk,rm:/home/user/README.txt,cat:/usr/share/base,cp:/etc/hostname:/home/user/h"
     boot 1; need "$d/1.log" "vfs: system volume mounted" "a:desk = ok" "README.txt = ok" "base = ok base" "h = ok" "LIN a: desk" "LIN README.txt: absent" "LIN /usr/share/base: base" "LIN changed" "compat: program ended, status 0"
@@ -76,6 +82,21 @@ case_install() {
     part; rm -rf "$d/files"; mkdir "$d/files"; btrfs restore -S "$d/part.img" "$d/files" >/dev/null 2>&1
     [ "$(cat "$d/files/home/user/a")" = $'desk\nand linux' ] || [ "$(cat "$d/files/home/user/a")" = "deskand linux" ] || fail "another btrfs reader sees: $(cat "$d/files/home/user/a")"
     echo "ok install: files correct after a restart, from Files, from Linux programs and for btrfs restore"
+}
+
+case_app() {
+    curl -sfI -m 15 https://archive.ubuntu.com/ubuntu/dists/noble/InRelease >/dev/null || { echo "SKIP app: archive.ubuntu.com cannot be reached"; return; }
+    installed "$out/app" "-nic user,model=e1000"
+    local base="console=ttyS0 loos.test loos.settest=ui.night=0" run=/programs/var/lib/loos-apps/hello.tty.sh
+    setcmd "$d/disk.img" "$base loos.files=app:hello,install:hello"
+    boot 1; need "$d/1.log" "vfs: system volume mounted" "app:hello = no" "install:hello = ok hello"
+    setcmd "$d/disk.img" "$base loos.files=app:hello loos.open=$run"
+    boot 2; need "$d/2.log" "app:hello = ok $run" "Hello, world!" "compat: program ended, status 0"
+    setcmd "$d/disk.img" "$base loos.files=remove:hello"
+    boot 3; need "$d/3.log" "remove:hello = ok"
+    setcmd "$d/disk.img" "$base loos.files=app:hello,cat:/usr/bin/hello"
+    boot 4; need "$d/4.log" "vfs: system volume mounted" "app:hello = no" "cat:/usr/bin/hello = no"
+    echo "ok app: an app from the Store is in Start and runs after a restart; removed, it stays gone"
 }
 
 # Every file whole; the newest at least $3.
@@ -96,7 +117,7 @@ def whole(img, synced):
         return top
 if __name__ == "__main__": print(whole(sys.argv[1], int(sys.argv[2])))
 P
-volume() { rm -f "$1"; truncate -s 1G "$1"; "$out/mkfs-loos" "$1" $uuid || fail "format"; }
+volume() { rm -f "$1"; truncate -s 1G "$1"; bash "$root/boot/modtool.sh" mkfs "$1" $uuid || fail "format"; }
 
 case_desktop() {
     local d=$out/desktop n k pid; mkdir -p "$d"; cp --sparse=always "$media" "$d/boot.img"; volume "$d/data.img"

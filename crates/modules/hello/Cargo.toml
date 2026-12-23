@@ -1,0 +1,26 @@
+[package]
+name = "lkm-hello"
+description = "Sample kernel module: the smallest one that does something"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_hello"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "service"
+load = "auto"
+about = "sample module"
+# Not part of the system: it is built, but neither signed nor put on the volume.
+sample = "true"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+
+[lints]
+workspace = true

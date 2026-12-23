@@ -1,0 +1,27 @@
+[package]
+name = "lkm-hda"
+description = "Intel HD Audio output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "lkm_hda"
+test = false
+doctest = false
+
+# The module's manifest (docs/MODULES.md); crates/loos-modtool adds name, version and abi.
+[package.metadata.module]
+kind = "driver"
+load = "device"
+about = "HD Audio sound"
+pci = "class:040300"
+
+[dependencies]
+kernel = { package = "loos-kffi", path = "../../kffi" }
+loos-drv = { path = "../drv" }
+loos-drivers = { path = "../../loos-drivers" }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ksync", "kmem", "khal", "loos-kernel", "loos-registry", "loos-drivers", "loos-security", "loos-btrfs", "loos-btrfs-ops", "loos-fs", "loos-vfs", "kdump", "tasksched", "vt", "dpkg", "winget", "timesvc", "msix", "pkgstate", "msi", "kms", "ffi", "kffi", "loos-shell", "loos-net", "loos-compositor", "loos-winrt", "loos-win32k", "loos-lin", "loos-prism", "loos-store", "loos-pkgd", "loos-syshost", "loos-kmod", "loos-update"]
+members = ["ksync", "kmem", "khal", "loos-kernel", "loos-registry", "loos-drivers", "loos-security", "loos-btrfs", "loos-btrfs-ops", "loos-fs", "loos-vfs", "kdump", "tasksched", "vt", "dpkg", "winget", "timesvc", "msix", "pkgstate", "msi", "kms", "ffi", "kffi", "loos-shell", "loos-net", "loos-compositor", "loos-winrt", "loos-win32k", "loos-lin", "loos-prism", "loos-store", "loos-pkgd", "loos-syshost", "loos-kmod", "loos-update", "loos-modtool", "modules/btrfs", "modules/ata", "modules/ahci", "modules/nvme", "modules/ps2", "modules/usb", "modules/hda", "modules/net", "modules/e1000", "modules/virtio-net", "modules/bochs-vga", "modules/virtio-gpu", "modules/drv", "modules/gui", "modules/installer", "modules/drivers", "modules/linux", "modules/windows", "modules/userland", "modules/hello", "loos-boottest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,3 +19,8 @@ lto = true
 # RSA/bignum math in tests and tools is unusably slow at opt-level 0.
 [profile.dev.package.loos-security]
 opt-level = 3
+
+# The kernel and its modules are linked separately, so they cannot be optimised as one program.
+[profile.kernel]
+inherits = "release"
+lto = false

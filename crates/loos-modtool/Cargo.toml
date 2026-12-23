@@ -1,0 +1,18 @@
+[package]
+name = "loos-modtool"
+description = "Build tool: links and signs the kernel's loadable modules and packs the volume they are installed from"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+loos-btrfs-ops = { path = "../loos-btrfs-ops", features = ["std"] }
+loos-pkgd = { path = "../loos-pkgd" }
+loos-security = { path = "../loos-security" }
+loos-shell = { path = "../loos-shell" }
+loos-vfs = { path = "../loos-vfs" }
+
+[lints]
+workspace = true

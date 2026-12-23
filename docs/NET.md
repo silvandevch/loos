@@ -20,5 +20,6 @@ Tests: `cargo test -p loos-net` — loopback TCP echo (v4+v6, 300 kB), two hosts
 with ARP/NDP, 1-in-7 frame loss transfer, routing, ICMP/UDP.
 
 ## Kernel integration
-`crates/kffi/src/sys.rs` runs `loos_net_selftest` at boot (loopback ICMP echo, UDP, TCP echo); `kmain.c` prints
-`net: ok`. NIC glue (e1000/virtio-net poll loop feeding `Stack::rx`/`pop_tx`) is the next step.
+The module `net` (`crates/modules/net`) owns the stack: polling, DHCP, web requests and sockets for the compatibility layers.
+The NIC drivers `e1000` and `virtio-net` register with it and pull it in as a dependency. When the last NIC goes, its
+connections end; `net` can then be unloaded. `net.hard_off` keeps it from sending anything from the start on.

@@ -77,7 +77,7 @@ stage2:
     movl %eax, (BOOTDATA + 8)           /* bootdata.nfiles */
     testl %eax, %eax
     jz bad_table
-    cmpl $9, %eax
+    cmpl $17, %eax                      /* LOADER_MAX_FILES */
     ja bad_table
 
     /* ---- VBE: pick the 32-bpp linear-framebuffer mode whose pixel count is closest to the requested size ---- */

@@ -20,6 +20,14 @@ pub trait Host {
     fn processes(&self) -> String;
 }
 
+static mut SYSTEM: Option<fn(&str) -> String> = None;
+
+/// Sets what runs the system's own command (`loos ...`); it returns what to print.
+pub fn set_system_command(f: Option<fn(&str) -> String>) {
+    // SAFETY: single-threaded shell.
+    unsafe { *core::ptr::addr_of_mut!(SYSTEM) = f };
+}
+
 /// Terminal state: scrollback, input line, history, working directory.
 pub struct Term {
     /// Output lines.
@@ -69,6 +77,7 @@ CD -      the previous folder  CP/MV     copy / move or rename (also COPY, MOVE,
 GREP/FIND search lines (-i -v -n)  SORT/UNIQ  order / drop repeated lines (SORT -r)
 HEAD/TAIL first / last lines (-n 5)  TREE/DU   folder tree / folder size
 SET       variables ($NAME or %NAME%)  ALIAS/UNALIAS  short names for commands
+LOOS      modules, drivers, signing (LOOS HELP)
 CALC      do a sum (CALC 2^10)  SEQ      count (SEQ 1 5)  !N  run history entry N
 Chain with ;  pipe with | (DIR | GREP txt)  append with >>  HISTORY -C clears history
 Paths: /home/user or C:\\Users\\user
@@ -383,6 +392,11 @@ impl Term {
         match lower.as_str() {
             "" => {}
             "help" | "?" => self.print(HELP),
+            "loos" => {
+                // SAFETY: single-threaded shell.
+                let out = unsafe { *core::ptr::addr_of!(SYSTEM) }.map(|f| f(line));
+                self.print(&out.unwrap_or_else(|| "There is no system here to manage.".into()));
+            }
             "cls" | "clear" => self.out.clear(),
             "ver" => self.print("LoOS [Version 0.1] - LoCmd"),
             "whoami" => self.print("loos\\user"),

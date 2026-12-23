@@ -137,7 +137,7 @@ static void *read_own_file(EFI_LOADED_IMAGE_PROTOCOL *li, uint64_t *size_out)
 /* ---- BOOT.CFG ---- */
 struct cfg_module { char name[16]; char path[128]; };
 static char cfg_kernel[128];
-static struct cfg_module cfg_modules[LOOS_BOOT_MAX_MODULES];
+static struct cfg_module cfg_modules[LADER_MAX - 1];
 static uint32_t cfg_nmodules;
 
 static void cfg_parse(char *text, uint64_t len)
@@ -154,7 +154,7 @@ static void cfg_parse(char *text, uint64_t len)
         if (!memcmp(line, "kernel=", 7)) {
             size_t n = strlen(line + 7);
             if (n < sizeof cfg_kernel) memcpy(cfg_kernel, line + 7, n + 1);
-        } else if (!memcmp(line, "module=", 7) && cfg_nmodules < LOOS_BOOT_MAX_MODULES) {
+        } else if (!memcmp(line, "module=", 7) && cfg_nmodules < LADER_MAX - 1) {
             char *colon = line + 7;
             while (*colon && *colon != ':') colon++;
             if (*colon != ':' || colon - (line + 7) >= 16 || strlen(colon + 1) >= sizeof cfg_modules[0].path) continue;
@@ -177,6 +177,37 @@ static int take_trial(void)
     EFI_FILE_PROTOCOL *f;
     if (EFI_ERROR(root->Open(root, &f, widen("\\LOOS\\TRY", w, 16), EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) return 0;
     return f->Delete(f) == 0;                                  /* cannot remove it: stay on the installed kernel */
+}
+
+/* What the installed loader passes to \LOOS\LOADER.NEW when it starts it for its one try (TRY is already gone). */
+static const CHAR16 TRIAL_OPTION[] = L"loos-trial";
+
+static int is_trial_loader(const EFI_LOADED_IMAGE_PROTOCOL *li)
+{
+    return li->LoadOptions && li->LoadOptionsSize == sizeof TRIAL_OPTION && !memcmp(li->LoadOptions, TRIAL_OPTION, sizeof TRIAL_OPTION);
+}
+
+/* Starts a staged loader, which then boots the staged kernel. Returns only if there is none or it could not be started. */
+static void try_new_loader(EFI_HANDLE image, const EFI_LOADED_IMAGE_PROTOCOL *li)
+{
+    static const EFI_GUID gli = EFI_LOADED_IMAGE_GUID;
+    uint64_t size;
+    void *code = read_file("\\LOOS\\LOADER.NEW", &size);
+    EFI_HANDLE next;
+    EFI_LOADED_IMAGE_PROTOCOL *nli;
+    if (!code || EFI_ERROR(BS->LoadImage(0, image, 0, code, size, &next))) return;
+    if (EFI_ERROR(BS->HandleProtocol(next, &gli, (void **)&nli))) return;
+    nli->DeviceHandle = li->DeviceHandle;                      /* loaded from memory: tell it which volume it is on */
+    nli->LoadOptions = (void *)TRIAL_OPTION;
+    nli->LoadOptionsSize = sizeof TRIAL_OPTION;
+    BS->StartImage(next, 0, 0);
+}
+
+static int has_word(const char *word)                         /* on the command line, on its own */
+{
+    size_t n = strlen(word);
+    for (const char *p = env.cmdline; *p; p++) if ((p == env.cmdline || p[-1] == ' ') && !memcmp(p, word, n) && (p[n] == 0 || p[n] == ' ')) return 1;
+    return 0;
 }
 
 static void add_cmdline(const char *word)
@@ -256,7 +287,6 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 {
     ST = st; BS = st->BootServices;
     BS->SetWatchdogTimer(0, 0, 0, 0);
-    out("LoOS UEFI loader\n");
 
     static const EFI_GUID gli = EFI_LOADED_IMAGE_GUID, gfs = EFI_SIMPLE_FS_GUID;
     EFI_LOADED_IMAGE_PROTOCOL *li;
@@ -278,7 +308,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     if (!cfg_kernel[0]) die("BOOT.CFG has no kernel= line");
 
     uint64_t ksize;
-    int trial = take_trial();
+    int new_loader = is_trial_loader(li);
+    int trial = new_loader || take_trial();
+    if (trial && !new_loader) try_new_loader(image, li);
     void *kernel = trial ? read_file("\\LOOS\\KERNEL.NEW", &ksize) : 0;
     if (!kernel) { trial = 0; kernel = read_file(cfg_kernel, &ksize); }
     if (!kernel) kernel = read_file("\\LOOS\\KERNEL.OLD", &ksize);   /* power failed while an update was made permanent */
@@ -287,21 +319,32 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     env.files[0].addr = (uint64_t)(uintptr_t)kernel; env.files[0].size = ksize;
     env.nfiles = 1;
     uint64_t total = ksize;
-    for (uint32_t i = 0; i < cfg_nmodules; i++) {
-        uint64_t sz;
-        void *m = read_file(cfg_modules[i].path, &sz);
-        if (!m) die("cannot read a boot module");
-        struct loader_file *f = &env.files[env.nfiles++];
-        memcpy(f->name, cfg_modules[i].name, sizeof f->name);
-        f->addr = (uint64_t)(uintptr_t)m; f->size = sz;
-        total += sz;
+    /* Kernel modules last: a kernel from before them (KERNEL.OLD) sees only the first few files, and needs the others. */
+    for (uint32_t k = 0; k < 2 * cfg_nmodules; k++) {
+        uint32_t i = k % cfg_nmodules;
+        /* A kernel module goes with the one kernel it was built for. An update leaves the new and the previous version
+         * beside it (.NEW, .OLD): pass all of them, the kernel takes the one that fits, whichever kernel this is. */
+        static const char *const variants[] = { "", "NEW", "OLD" };
+        size_t n = strlen(cfg_modules[i].path), l = strlen(cfg_modules[i].name);
+        int lkm = n > 4 && l > 4 && !memcmp(cfg_modules[i].path + n - 4, ".LKM", 4) && !memcmp(cfg_modules[i].name + l - 4, ".lkm", 4), found = 0;
+        if (lkm != (k >= cfg_nmodules)) continue;
+        for (int v = 0; v < (lkm ? 3 : 1); v++) {
+            uint64_t sz;
+            if (v) { memcpy(cfg_modules[i].path + n - 3, variants[v], 3); memcpy(cfg_modules[i].name + l - 3, v == 1 ? "new" : "old", 3); }
+            void *m = read_file(cfg_modules[i].path, &sz);
+            if (!m) continue;
+            if (env.nfiles >= LADER_MAX) die("too many boot modules");
+            struct loader_file *f = &env.files[env.nfiles++];
+            memcpy(f->name, cfg_modules[i].name, sizeof f->name);
+            f->addr = (uint64_t)(uintptr_t)m; f->size = sz;
+            total += sz; found = 1;
+        }
+        if (!found) die("cannot read a boot module");
     }
 
-    /* installer media: hand the installer the files it has to copy onto the target disk (the kernel has no file system driver),
-     * and tell it which partition we booted from so it never offers that disk as a target */
-    int installer = 0;
-    for (const char *p = env.cmdline; *p; p++) if ((p == env.cmdline || p[-1] == ' ') && !memcmp(p, "installer", 9) && (p[9] == 0 || p[9] == ' ')) installer = 1;
-    if (installer) {
+    /* installer and recovery media: hand over the files they copy onto the target disk (the kernel has no file system
+     * driver), and tell which partition we booted from so that disk is never offered as a target */
+    if (has_word("installer") || has_word("recovery")) {
         uint64_t esz, kz;
         void *efi = read_own_file(li, &esz), *k2 = read_file(cfg_kernel, &kz);
         if (!efi || !k2) die("cannot read the files the installer needs");
@@ -338,6 +381,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     }
 
     add_cmdline("loos.ab=1");                                  /* this loader can try updates */
+    add_cmdline("loos.chain=1");                               /* ... and new loaders */
+    if (trial && new_loader) add_cmdline("loos.newloader=1");
     if (trial) add_cmdline("loos.trial=1");
 
     /* scratch arena below 4 GiB (CR3 must be 32-bit addressable for AP startup): bootinfo + page tables + kernel image */
@@ -353,7 +398,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     env.nreserved = 1;
     env.rsdp_phys = find_rsdp();
     setup_gop();
-    out("LoOS UEFI loader: leaving boot services\n");
+    if (has_word("loos.verbose")) out("LoOS UEFI loader: leaving boot services\n");      /* else only errors are shown */
 
     /* final memory map -> exit boot services (retry: any allocation changes the map key) */
     UINTN msize = 0, key, dsize; uint32_t dver;

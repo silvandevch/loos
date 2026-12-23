@@ -94,7 +94,7 @@ wm.tiling=1
 | `updates.enabled` | bool (0/1) | `0` | Updates | Check for updates after sign-in (opt-in). |
 | `updates.offline` | bool (0/1) | `0` | config only | Never contact the update server. |
 | `updates.mirror` | text ≤95 bytes | `(empty)` | config only | Update server address. Empty: the official LoOS server. Updates must be signed either way. |
-| `drivers.allow_unsigned` | bool (0/1) | `0` | Devices & drivers | Allow wholly unsigned kernel drivers for this boot only (test signing). UNSAFE: unsigned drivers can be malware and run with full kernel privileges; only driver developers should use it, never normal users. Resets to 0 on restart; the boot menu can enable it for one boot. Not written back by the shell. |
+| `drivers.allow_unsigned` | bool (0/1) | `0` | Devices & drivers | Allow kernel modules and drivers without a signature until the next start. UNSAFE: they can be malware and run with full kernel privileges; only driver developers should use it, never normal users. The same as `loos signing disable`; every start requires signatures. Not written back by the shell. |
 | `hostname` | text ≤63 bytes | `(empty)` | config only | Machine name, set by the installer. Not written back by the shell. |
 | `display` | text ≤31 bytes | `(empty)` | config only | Display mode, set by the installer. Not written back by the shell. |
 

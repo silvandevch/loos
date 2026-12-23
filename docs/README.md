@@ -13,6 +13,7 @@ no accounts, no phone-home. Runs Windows applications. Native filesystem is
 |---|---|---|
 | 1 | [OVERVIEW.md](OVERVIEW.md) | What LoOS is, what we're building, principles. |
 | 2 | [ARCHITECTURE.md](ARCHITECTURE.md) | The layers: boot → kernel → Win32 → UI. |
+| 2a | [MODULES.md](MODULES.md) | The kernel and its loadable, signed modules: the `loos` command, boot options, writing a module. |
 | 2b | [SMP.md](SMP.md) | Per-CPU bring-up, AP run queues, IPIs, and the path to Linux threads on all cores. |
 | 3 | [LAYOUT.md](LAYOUT.md) | Where every file lives on disk (and how to stay low-space). |
 | 4 | [BUILD.md](BUILD.md) | How to build, step by step (Wine **and** Windows VM). |

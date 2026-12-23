@@ -22,7 +22,7 @@ DXVK create their worker threads and those threads actually run in parallel.
 | IPI vector `0x21` | `usermode.S` `kipi_stub`, `smp_wake_aps()` | all-excluding-self fixed IPI, EOI via the per-CPU block |
 | Per-CPU run queues | `crates/kffi/src/smp.rs` | 32 fixed tasks per CPU, no allocation |
 | AP scheduler | `crates/kffi/src/smp.rs` `loos_ap_main` | drains the queue; idles with `pause` |
-| Boot proof | `kmain.c` `loos_smp_selftest` | one task per AP, checks all ran |
+| Boot proof | `crates/kffi/src/smp.rs` | one task per AP, checks all ran |
 
 Enable it in a test run with `QEMU_SMP=4` (the scripts default to 1):
 
@@ -43,7 +43,7 @@ smp: workers ok
 
 ## Stage 2: Linux threads on the APs
 
-- `lin_ap_worker` (`crates/kffi/src/lin.rs`) requests a thread, runs `run_user`, and submits the
+- `lin_ap_worker` (`crates/modules/linux/src/session.rs`) requests a thread, runs `run_user`, and submits the
   resulting `UFrame` back to the BSP. FS/GS, CR3, the vDSO time page and the per-CPU slice timer
   travel with the mailbox.
 - `Lin::service_aps` runs on the BSP at the top of the session loop. It picks a runnable main-process
