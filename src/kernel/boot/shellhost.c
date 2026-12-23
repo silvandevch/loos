@@ -102,6 +102,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
     time_init();
     if (g_accounts_text) desktop_apply_config(DESK, g_accounts_text);
     { static char slot[2048]; if (install_read_settings(slot, sizeof slot) > 0) { serial_puts("config: settings slot:\n"); serial_puts(slot); desktop_apply_config(DESK, slot); } }   /* the user's [shell] settings win */
+    desktop_apply_config(DESK, "drivers.allow_unsigned=0\n");   /* session-only: resets every boot unless bootmenu/cmdline enables it below */
     save_settings();                                  /* records the boot baseline: nothing applied so far is rewritten */
     { const char *t = 0; for (const char *q = bi->cmdline; *q; q++) if ((q == bi->cmdline || q[-1] == ' ') && !strncmp(q, "loos.settest=", 13)) { t = q + 13; break; }
       if (t) {   /* boot test: change one setting as Settings would, then save */
@@ -114,6 +115,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
         if (!strncmp(p, "loos.look=", 10)) { for (p += 10; *p && *p != ' ' && n < 31; p++) id[n++] = *p; id[n] = 0; desktop_apply_look(DESK, id); p--; }
         else if (!strncmp(p, "loos.night=", 11)) { char cfg[32] = "ui.night="; int k = 9; for (p += 11; *p >= '0' && *p <= '9' && k < 30; p++) cfg[k++] = *p; cfg[k] = 0; desktop_apply_config(DESK, cfg); p--; }
         else if (!strncmp(p, "loos.files=", 11)) loos_files_test(DESK, p + 11);   /* boot test: what Files would do */
+        else if (!strncmp(p, "loos.allow_unsigned=", 20)) { if (p[20] == '1') desktop_apply_config(DESK, "drivers.allow_unsigned=1\n"); }   /* boot menu test signing: show the toggle on, still not saved */
     }
     settle(v);
     report(v, "desktop");

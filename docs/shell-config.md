@@ -94,6 +94,7 @@ wm.tiling=1
 | `updates.enabled` | bool (0/1) | `0` | Updates | Check for updates (opt-in). |
 | `updates.offline` | bool (0/1) | `0` | Updates | Only take updates from local media. |
 | `updates.mirror` | text ≤95 bytes | `(empty)` | Updates | Update mirror address. Empty: none (no address is built in). |
+| `drivers.allow_unsigned` | bool (0/1) | `0` | Devices & drivers | Allow wholly unsigned kernel drivers for this boot only (test signing). UNSAFE: unsigned drivers can be malware and run with full kernel privileges; only driver developers should use it, never normal users. Resets to 0 on restart; the boot menu can enable it for one boot. Not written back by the shell. |
 | `hostname` | text ≤63 bytes | `(empty)` | config only | Machine name, set by the installer. Not written back by the shell. |
 | `display` | text ≤31 bytes | `(empty)` | config only | Display mode, set by the installer. Not written back by the shell. |
 

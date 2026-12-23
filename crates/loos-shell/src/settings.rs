@@ -463,6 +463,19 @@ fn page_devices(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Devices & drivers");
     let mut y = c.y + 44;
+    let mut allow_unsigned = crate::config::boolean(be(s), "drivers.allow_unsigned");
+    if ui::toggle(u, Rect::new(c.x, y, c.w - 8, 28), b"Allow unsigned drivers (test signing)", &mut allow_unsigned) {
+        crate::config::set(be(s), "drivers.allow_unsigned", if allow_unsigned { "1" } else { "0" });
+    }
+    y += 32;
+    y += ui::paragraph(
+        u,
+        c.x,
+        y,
+        c.w - 8,
+        b"UNSAFE: unsigned kernel drivers can be used to give malware full control of your PC. Only driver developers should enable this, never normal users. It resets automatically on the next restart; the boot menu can enable it for one boot.",
+        if allow_unsigned { t.danger } else { t.text_dim },
+    ) + 12;
     if bytes0(&s.drv_summary).is_empty() {
         y += ui::paragraph(u, c.x, y, c.w - 8, b"Every device starts on a driver LoOS ships. Where a real vendor driver exists, this page downloads, verifies and tests it for you -- and keeps the working driver if anything fails.", t.text_dim) + 12;
     } else {

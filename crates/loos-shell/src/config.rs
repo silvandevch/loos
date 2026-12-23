@@ -130,6 +130,9 @@ pub const KEYS: &[Key] = &[
     k("updates.enabled", Kind::Bool, "0", "Updates", "Check for updates (opt-in)."),
     k("updates.offline", Kind::Bool, "0", "Updates", "Only take updates from local media."),
     k("updates.mirror", Kind::Text(95), "", "Updates", "Update mirror address. Empty: none (no address is built in)."),
+    // ---- drivers (session-only: never written back)
+    Key { name: "drivers.allow_unsigned", kind: Kind::Bool, default: "0", saved: false, gui: "Devices & drivers",
+          doc: "Allow wholly unsigned kernel drivers for this boot only (test signing). UNSAFE: unsigned drivers can be malware and run with full kernel privileges; only driver developers should use it, never normal users. Resets to 0 on restart; the boot menu can enable it for one boot." },
     // ---- machine (installer-owned)
     Key { name: "hostname", kind: Kind::Text(63), default: "", saved: false, gui: "", doc: "Machine name, set by the installer." },
     Key { name: "display", kind: Kind::Text(31), default: "", saved: false, gui: "", doc: "Display mode, set by the installer." },
@@ -370,6 +373,23 @@ mod tests {
         assert_eq!(get(&be, "hostname"), "box");
         assert_eq!(int(&be, "ui.scale"), 0, "absent keys read their default");
         drop(m);
+    }
+
+    #[test]
+    fn driver_test_signing_key_is_session_only() {
+        let mut be = MemBackend::new();
+        let mut view = be.vtable();
+        config_set_for_test(&mut view, "drivers.allow_unsigned", "1");
+        assert_eq!(get(&view, "drivers.allow_unsigned"), "1");
+        let saved = save_text(&view);
+        let text = core::str::from_utf8(&saved).unwrap();
+        assert!(!text.contains("drivers.allow_unsigned"), "unsigned-driver switch must not persist across restart");
+        config_set_for_test(&mut view, "drivers.allow_unsigned", "0");
+        assert_eq!(get(&view, "drivers.allow_unsigned"), "0");
+    }
+
+    fn config_set_for_test(be: &mut crate::backend::ShellBackend, key: &str, value: &str) {
+        be.cfg_set(&nul(key), &nul(value));
     }
 
     #[test]
