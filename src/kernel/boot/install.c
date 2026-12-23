@@ -204,6 +204,31 @@ static int config_location(uint64_t *lba)
     return found;
 }
 
+/* 32 hex digits at p; 0 when they are not */
+static int parse_uuid(const char *p, uint8_t id[16])
+{
+    for (int i = 0; i < 32; i++) {
+        int v = p[i] >= '0' && p[i] <= '9' ? p[i] - '0' : p[i] >= 'a' && p[i] <= 'f' ? p[i] - 'a' + 10 : -1;
+        if (v < 0) return 0;
+        id[i / 2] = (uint8_t)(i & 1 ? id[i / 2] | v : v << 4);
+    }
+    return 1;
+}
+
+int install_volume(uint8_t id[16], int *disk)
+{
+    static char text[SLOT_OFF + 1];
+    uint64_t lba;
+    *disk = -1;
+    for (const char *p = g_bi ? g_bi->cmdline : ""; *p; p++)
+        if ((p == g_bi->cmdline || p[-1] == ' ') && !strncmp(p, "loos.data=", 10)) return parse_uuid(p + 10, id) ? 2 : 0;
+    if (!install_read_config(text, sizeof text)) return 0;
+    *disk = config_location(&lba);
+    for (const char *p = text; *p && strncmp(p, "[accounts]", 10); p++)
+        if (p[0] == '\n' && !strncmp(p + 1, "data.uuid=", 10)) return parse_uuid(p + 11, id) ? 2 : 0;
+    return 1;
+}
+
 int install_write_settings(const char *text, size_t len)
 {
     const struct loos_boot_module *m = find_module("config");
@@ -261,14 +286,10 @@ static struct {
     struct fat32 fat; uint32_t *fat_table; uint32_t dir_efi_boot, dir_loos;
     struct esp_file files[MAX_FILES]; int nfiles, file_i;
     char cfgtext[2048];
-    uint8_t guid_disk[16], guid_esp[16], guid_data[16], guid_apps[16];
-    uint64_t apps_first, apps_sectors;                   /* the installed-apps partition; 0 sectors: none */
+    uint8_t guid_disk[16], guid_esp[16], guid_data[16], fsid[16];
     uint64_t esp_first, esp_sectors, data_first, data_last;
     uint8_t chunk[CHUNK * 512], check[CHUNK * 512];
 } S;
-
-/* A quarter of the disk for installed apps, at its end. */
-static uint64_t apps_share(uint64_t disk) { return disk < APPS_MIN_DISK ? 0 : (disk / 4 > APPS_MAX ? APPS_MAX : disk / 4) & ~2047ull; }
 
 static int wcb(void *o, uint64_t off, const void *d, size_t n)
 {
@@ -303,10 +324,6 @@ static void bios_patch(uint64_t lba, uint32_t count, uint8_t *buf)
             memset(p + 446, 0, 64);
             p[446] = 0x00; p[447] = 0xfe; p[448] = 0xff; p[449] = 0xff; p[450] = 0x83; p[451] = 0xfe; p[452] = 0xff; p[453] = 0xff;
             put32(p + 454, (uint32_t)S.part_start); put32(p + 458, (uint32_t)S.part_sectors);
-            if (S.apps_sectors) {
-                p[466] = PERSIST_MBR_TYPE;
-                put32(p + 470, (uint32_t)S.apps_first); put32(p + 474, (uint32_t)S.apps_sectors);
-            }
             p[510] = 0x55; p[511] = 0xaa;
         } else if (s >= TABLE_LBA && s < TABLE_LBA + TABLE_SECTORS) memcpy(p, S.table + (s - TABLE_LBA) * 512, 512);
         else if (s >= CONFIG_LBA && s < CONFIG_LBA + CONFIG_SECTORS) memcpy(p, S.config + (s - CONFIG_LBA) * 512, 512);
@@ -399,10 +416,6 @@ static bool be_begin(void *u, const inst_config *cfg, char *err, size_t cap)
         if (S.part_start + (LOOS_BTRFS_MIN_DEVICE_BYTES / 512) > S.disk_sectors || S.part_start > 0xffffffffull) { snprintf(err, cap, "The disk is too small for LoOS."); return false; }
         S.part_sectors = S.disk_sectors - S.part_start;
         if (S.part_sectors > 0xffffffffull) S.part_sectors = 0xffffffffull;
-        S.apps_sectors = apps_share(S.disk_sectors);
-        S.apps_first = S.part_start + S.part_sectors - S.apps_sectors;
-        if (S.apps_first + S.apps_sectors > 0xffffffffull) S.apps_sectors = 0;   /* MBR addresses end at 2 TiB */
-        S.part_sectors -= S.apps_sectors;
         S.data_first = S.part_start; S.data_last = S.part_start + S.part_sectors - 1;
     } else {
         const struct loos_boot_module *k = find_module("kernel.elf"), *efi = find_module("efi"), *cfgm = find_module("boot.cfg");
@@ -429,15 +442,10 @@ static bool be_begin(void *u, const inst_config *cfg, char *err, size_t cap)
         if (S.esp_first > UINT64_MAX - S.esp_sectors - 4095) { snprintf(err, cap, "The boot files are too large."); return false; }
         S.data_first = (S.esp_first + S.esp_sectors + 2048 + 2047) & ~2047ull;   /* >= 1 MiB gap: crash dump area */
         S.data_last = gpt_last_usable_lba(S.disk_sectors);
-        S.apps_sectors = apps_share(S.disk_sectors);
-        if (S.apps_sectors) {
-            S.apps_first = (S.data_last + 1 - S.apps_sectors) & ~2047ull;
-            S.data_last = S.apps_first - 1;
-            new_uuid(S.guid_apps);
-        }
         if (S.data_last <= S.data_first || (S.data_last - S.data_first + 1) * 512 < LOOS_BTRFS_MIN_DEVICE_BYTES) { snprintf(err, cap, "The disk is too small for LoOS."); return false; }
         new_uuid(S.guid_disk); new_uuid(S.guid_esp); new_uuid(S.guid_data);
     }
+    new_uuid(S.fsid);
     S.phase = PH_ACCOUNT;
     return true;
 }
@@ -461,9 +469,10 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         db.random = rng;
         if (!account_create(&db, S.cfg.username, S.cfg.display, S.cfg.password, NULL, true)) return fail(err, ecap, "Cannot create the account.");
         memset(S.cfg.password, 0, sizeof S.cfg.password);   /* the plain password is gone from here on */
-        char *c = (char *)S.config;
-        int n = snprintf(c, sizeof S.config, "LOOSCFG1\nhostname=%s\ndisplay=%s\nnet.hard_off=%d\nupdates.enabled=%d\nui.base=%s\nui.accent_hex=%s\n[accounts]\n",
-                         S.cfg.hostname, S.cfg.display, S.cfg.net_blocked ? 1 : 0, S.cfg.updates ? 1 : 0,
+        char *c = (char *)S.config, id[33];
+        for (int i = 0; i < 16; i++) snprintf(id + 2 * i, 3, "%02x", S.fsid[i]);
+        int n = snprintf(c, sizeof S.config, "LOOSCFG1\ndata.uuid=%s\nhostname=%s\ndisplay=%s\nnet.hard_off=%d\nupdates.enabled=%d\nui.base=%s\nui.accent_hex=%s\n[accounts]\n",
+                         id, S.cfg.hostname, S.cfg.display, S.cfg.net_blocked ? 1 : 0, S.cfg.updates ? 1 : 0,
                          S.cfg.theme_light ? "latte" : "mocha", S.cfg.accent_hex);
         if (n < 0 || (size_t)n >= sizeof S.config) return fail(err, ecap, "Configuration too large.");
         if (!accounts_save(&db, c + n, sizeof S.config - (size_t)n)) return fail(err, ecap, "Cannot store the account.");
@@ -495,17 +504,13 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         return 0;
     }
     case PH_GPT: {
-        struct gpt_part parts[3];
+        struct gpt_part parts[2];
         memset(parts, 0, sizeof parts);
         memcpy(parts[0].type_guid, GPT_TYPE_ESP, 16); memcpy(parts[0].unique_guid, S.guid_esp, 16);
         parts[0].first_lba = S.esp_first; parts[0].last_lba = S.esp_first + S.esp_sectors - 1; strcpy(parts[0].name, "EFI System");
         memcpy(parts[1].type_guid, GPT_TYPE_LINUX_DATA, 16); memcpy(parts[1].unique_guid, S.guid_data, 16);
         parts[1].first_lba = S.data_first; parts[1].last_lba = S.data_last; strcpy(parts[1].name, "LoOS data");
-        if (S.apps_sectors) {
-            memcpy(parts[2].type_guid, PERSIST_GPT_TYPE, 16); memcpy(parts[2].unique_guid, S.guid_apps, 16);
-            parts[2].first_lba = S.apps_first; parts[2].last_lba = S.apps_first + S.apps_sectors - 1; strcpy(parts[2].name, "LoOS apps");
-        }
-        if (gpt_write(S.disk_sectors, S.guid_disk, parts, S.apps_sectors ? 3 : 2, 0, wcb, 0)) return fail(err, ecap, "Cannot write the partition table.");
+        if (gpt_write(S.disk_sectors, S.guid_disk, parts, 2, 0, wcb, 0)) return fail(err, ecap, "Cannot write the partition table.");
         S.phase = PH_ESP_FORMAT; *percent = 14; snprintf(msg, mcap, "Creating the boot partition");
         return 0;
     }
@@ -542,12 +547,11 @@ static int be_step(void *u, int *percent, char *msg, size_t mcap, char *err, siz
         struct loos_btrfs_mkfs_params p;
         memset(&p, 0, sizeof p);
         p.device_bytes = (S.data_last - S.data_first + 1) * 512; p.label = "LoOS"; p.unix_time = rtc_unix();
-        new_uuid(p.fsid); new_uuid(p.dev_uuid); new_uuid(p.chunk_tree_uuid); new_uuid(p.subvol_uuid);
+        memcpy(p.fsid, S.fsid, 16); new_uuid(p.dev_uuid); new_uuid(p.chunk_tree_uuid); new_uuid(p.subvol_uuid);
         if (loos_btrfs_mkfs(&p, btrfs_wcb, 0)) return fail(err, ecap, "Cannot format the data partition.");
         uint8_t mark[512] = "LOOSDUMP-AREA";                  /* the 1 MiB before the data partition holds crash dumps */
         mark[16] = 1; put32(mark + 20, DUMP_AREA_SECTORS);
         if (wcb(0, (S.data_first - DUMP_AREA_SECTORS) * 512, mark, sizeof mark)) return fail(err, ecap, "Cannot write the crash dump area.");
-        if (S.apps_sectors && persist_format(dst, S.apps_first, S.apps_sectors)) return fail(err, ecap, "Cannot prepare the apps partition.");
         S.pos = 0; S.vstage = 0; S.phase = PH_VERIFY; *percent = 72; snprintf(msg, mcap, "Verifying the installation");
         return 0;
     }

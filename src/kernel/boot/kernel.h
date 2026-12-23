@@ -86,10 +86,6 @@ struct blkdev *blk_get(int i);
 struct blkdev *blk_add(void);                                              /* for drivers */
 int ahci_probe(void);
 
-/* crates/kffi/src/persist.rs: installed apps on their own partition (or a whole disk that starts with the magic) */
-extern const uint8_t PERSIST_GPT_TYPE[16];
-#define PERSIST_MBR_TYPE 0xda
-int persist_format(struct blkdev *d, uint64_t first, uint64_t sectors);   /* 0 / -1 */
 int nvme_probe(void);
 
 /* ata.c: legacy IDE (PIO) disks */
@@ -111,6 +107,9 @@ void install_set_bootinfo(const struct loos_bootinfo *bi);       /* modules (med
 int install_read_settings(char *out, size_t cap);              /* the [shell] settings slot of the config area, 0 if none */
 int install_write_settings(const char *text, size_t len);      /* 0 ok; <0: live system, too large, or area not found */
 int install_read_config(char *out, size_t cap);                 /* installed-system configuration text, 0 if none */
+/* The volume that holds this system's files. 2: `id` is its btrfs UUID (loos.data= or the installer's configuration);
+ * 1: installed before that was recorded; 0: a live system. `disk` is the disk with the configuration, or -1. */
+int install_volume(uint8_t id[16], int *disk);
 const struct shell_inst_backend *install_backend(void);
 int install_unattended(int disk, const char *user, const char *pass, const char *host);
 int install_is_boot_media(int disk);                          /* 1 for the running installation media's disk */
