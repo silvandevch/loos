@@ -54,16 +54,12 @@ pub fn payload(seed: u64, len: usize) -> Vec<u8> {
 pub fn mkfs_btrfs(img: &std::path::Path, mb: u64, rootdir: Option<&std::path::Path>, extra: &[&str]) {
     blank(img, mb << 20);
     let mut args: Vec<String> = vec!["-q".into(), "-f".into()];
-    let mut skip_value = false;
-    for e in extra {
-        // Compression is a mount/property setting, not a mkfs.btrfs option
-        // in current btrfs-progs.  Older callers passed this pair through.
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if *e == "--compress" || *e == "--inode-flags" {
-            skip_value = true;
+    // Options that came with newer btrfs-progs are dropped (with their value) only where mkfs lacks them.
+    let help = run("mkfs.btrfs", &["--help"]).1;
+    let mut it = extra.iter();
+    while let Some(e) = it.next() {
+        if (*e == "--compress" || *e == "--inode-flags") && !help.contains(*e) {
+            it.next();
             continue;
         }
         args.push((*e).into());
