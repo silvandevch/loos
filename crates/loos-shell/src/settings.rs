@@ -29,8 +29,11 @@ const MEM_MAX_APPS: usize = 32;
 const MEM_MAX_RULES: usize = 64;
 const MEM_DRIVERS: usize = 16;
 const RES_COUNT: i32 = 5;
-const FW_ALLOW: i32 = 1;
-const FW_DENY: i32 = 2;
+/// Honesty labels for the pages whose stored rules nothing enforces yet
+/// (see docs/SETTINGS-AUDIT.md). Kept as constants so the tests pin the wording.
+pub(crate) const FW_NOTICE: &[u8] = b"Not enforced yet: firewall rules are stored only. They do not allow or block any connection.";
+pub(crate) const PERM_NOTICE: &[u8] = b"Not enforced yet: app grants are stored only. They do not allow or deny access to the camera, microphone, files, notifications or location.";
+pub(crate) const UPDATES_NOTICE: &[u8] = b"Not enforced yet: LoOS has no update service. It never contacts a mirror and there is nothing to check against, so any stored updates.* values are ignored.";
 const NET_IDLE: i32 = 0;
 const NET_ACTIVE: i32 = 1;
 const NET_BLOCKED: i32 = 2;
@@ -141,14 +144,6 @@ pub(crate) fn num_str(out: &mut [u8], mut v: u32) -> usize {
     for i in (0..n).rev() { out[n - 1 - i] = tmp[i]; }
     n
 }
-fn line2(a: &[u8], n: u32, b: &[u8], out: &mut [u8; 96]) -> usize {
-    let mut k = 0;
-    for &c in a { out[k] = c; k += 1; }
-    k += num_str(&mut out[k..], n);
-    for &c in b { out[k] = c; k += 1; }
-    k
-}
-
 pub fn page_by_id(id: &[u8]) -> Option<i32> {
     if !id.starts_with(b"settings:") {
         return None;
@@ -282,14 +277,15 @@ unsafe extern "C" fn row_conn(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user
     for &x in bytes0(&c.remote) { rem[k] = x; k += 1; }
     rem[k] = b':'; k += 1;
     k += num_str(&mut rem[k..], c.port as u32);
-    let a = be(s).fw_check(c.proc.as_ptr() as *const c_char);
     let th = unsafe { *u.theme };
     let tc = th.text;
     ui::label(u, row.x + 8, row.y + 4, bytes0(&c.proc), tc);
     ui::label(u, row.x + 150, row.y + 4, bytes0(&rem[..k]), tc);
     ui::label(u, row.x + 340, row.y + 4, bytes0(&c.proto), th.text_dim);
     ui::label(u, row.x + 390, row.y + 4, bytes0(&c.state), th.text_dim);
-    ui::label_right(u, row.x + row.w - 8, row.y + 4, if a == FW_ALLOW { b"allowed" } else if a == FW_DENY { b"blocked" } else { b"ask" }, if a == FW_DENY { th.danger } else { th.text_dim });
+    // Stored firewall rules are not enforced (see FW_NOTICE), so never show a stored
+    // verdict as if it decided this connection.
+    ui::label_right(u, row.x + row.w - 8, row.y + 4, b"not enforced", th.text_dim);
 }
 
 unsafe extern "C" fn row_app(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user: *mut c_void) {
@@ -323,7 +319,6 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let be = be(s);
     let mut rules = [FwRule::EMPTY; MEM_MAX_RULES];
     let nr = be.fw_list(rules.as_mut_ptr(), MEM_MAX_RULES as i32).max(0).min(MEM_MAX_RULES as i32);
-    let blocked = rules[..nr as usize].iter().filter(|r| r.action == FW_DENY).count();
     let mut grants = 0u32;
     for a in 0..s.napps as usize {
         for r in 0..RES_COUNT {
@@ -335,16 +330,13 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let across = (c.w - 8 - 2 * gap) / 3 >= 124;
     let tw = if across { ((c.w - 8 - 2 * gap) / 3).min(220) } else { (c.w - 8).min(360) };
     let at = |i: i32| if across { Rect::new(c.x + i * (tw + gap), y, tw, 80) } else { Rect::new(c.x, y + i * (48 + 8), tw, 48) };
-    let mut line = [0u8; 96];
     let mut num = [0u8; 16];
     let k = num_str(&mut num, s.nconns.max(0) as u32);
     ui::stat(u, at(0), &num[..k], b"Connections");
     let k = num_str(&mut num, nr as u32);
-    let n = line2(b"Firewall rules, ", blocked as u32, b" blocking", &mut line);
-    let cap: &[u8] = if blocked == 0 { b"Firewall rules" } else { &line[..n] };
-    ui::stat(u, at(1), &num[..k], cap);
+    ui::stat(u, at(1), &num[..k], b"Firewall rules (not enforced)");
     let k = num_str(&mut num, grants);
-    ui::stat(u, at(2), &num[..k], b"App grants");
+    ui::stat(u, at(2), &num[..k], b"App grants (not enforced)");
     let row_w = if across { 3 * tw + 2 * gap } else { tw };
     y = at(2).y + at(2).h - 80;
     y += 80 + 28;
@@ -370,12 +362,15 @@ fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         be.net_off_set(off);
         changed(s);
     }
-    ui::label(u, c.x, c.y + 80, b"Process", t.text_dim);
-    ui::label(u, c.x + 150, c.y + 80, b"Remote", t.text_dim);
-    ui::label(u, c.x + 340, c.y + 80, b"Proto", t.text_dim);
-    ui::label(u, c.x + 390, c.y + 80, b"State", t.text_dim);
+    // The page stays (quick settings and search link here, and the network switch
+    // above is separate), but it must not imply its rules do anything.
+    let hy = c.y + 74 + ui::paragraph(u, c.x, c.y + 74, c.w - 8, FW_NOTICE, t.text_dim) + 6;
+    ui::label(u, c.x, hy, b"Process", t.text_dim);
+    ui::label(u, c.x + 150, hy, b"Remote", t.text_dim);
+    ui::label(u, c.x + 340, hy, b"Proto", t.text_dim);
+    ui::label(u, c.x + 390, hy, b"State", t.text_dim);
     s.nconns = be.net_query(s.conns.as_mut_ptr(), 32).max(0).min(32);
-    let lr = Rect::new(c.x, c.y + 100, c.w, 220);
+    let lr = Rect::new(c.x, hy + 20, c.w, ((c.y + 320) - (hy + 20)).max(60));
     ui::list(u, lr, b"conns", s.nconns, 24, Some(row_conn), s as *mut ShellSettings as *mut c_void, &mut s.conn_sel, &mut s.conn_scroll);
     if s.nconns == 0 {
         ui::label(u, lr.x + 12, lr.y + 12, b"No open connections.", t.text_dim);
@@ -389,21 +384,9 @@ fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         for &c in bytes0(&proc_) { hd[n] = c; n += 1; }
         hd[n] = b':'; n += 1;
         ui::label(u, c.x, y + 6, bytes0(&hd[..n]), t.text);
-        let cur = be.fw_check(proc_.as_ptr() as *const c_char);
-        if ui::button(u, Rect::new(c.x + 240, y, 90, 28), b"Allow") && cur != FW_ALLOW {
-            be.fw_set(proc_.as_ptr() as *const c_char, FW_ALLOW);
-            changed(s);
-        }
-        if ui::button(u, Rect::new(c.x + 336, y, 90, 28), b"Block") && cur != FW_DENY {
-            be.fw_set(proc_.as_ptr() as *const c_char, FW_DENY);
-            changed(s);
-        }
-        if ui::button(u, Rect::new(c.x + 432, y, 90, 28), b"Ask") {
-            be.fw_set(proc_.as_ptr() as *const c_char, 0);
-            changed(s);
-        }
+        ui::label(u, c.x + 240, y + 6, b"Stored rules are not enforced yet.", t.text_dim);
     } else {
-        ui::label(u, c.x, y + 6, b"Select a connection to allow or block its process.", t.text_dim);
+        ui::label(u, c.x, y + 6, b"Select a connection to see its (stored, not enforced) rule.", t.text_dim);
     }
 }
 
@@ -412,9 +395,12 @@ const RES_NAMES: [&[u8]; 5] = [b"Camera\0", b"Microphone\0", b"Files\0", b"Notif
 fn page_permissions(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"App permissions");
+    // The page stays (search links here), but grants below are read-only stored
+    // values: nothing enforces them yet, so there are no toggles to flip.
+    let ly = c.y + 28 + ui::paragraph(u, c.x, c.y + 28, c.w - 8, PERM_NOTICE, t.text_dim) + 10;
     let be = be(s);
     s.napps = be.perm_apps(s.apps.as_mut_ptr() as *mut u8, MEM_MAX_APPS as i32).max(0).min(MEM_MAX_APPS as i32);
-    let lr = Rect::new(c.x, c.y + 50, 240, 280);
+    let lr = Rect::new(c.x, ly, 240, ((c.y + 330) - ly).max(60));
     ui::list(u, lr, b"perm_apps", s.napps, 26, Some(row_app), s as *mut ShellSettings as *mut c_void, &mut s.app_sel, &mut s.app_scroll);
     if s.napps == 0 {
         ui::label(u, lr.x + 10, lr.y + 10, b"No apps registered.", t.text_dim);
@@ -422,46 +408,32 @@ fn page_permissions(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     if s.app_sel >= 0 && s.app_sel < s.napps {
         let app = s.apps[s.app_sel as usize];
         let x = c.x + 270;
-        let mut y = c.y + 56;
+        let mut y = ly + 6;
         ui::label(u, x, y, bytes0(&app), t.text);
         y += 32;
         for r in 0..RES_COUNT {
-            let mut v = be.perm_get(app.as_ptr() as *const c_char, r);
-            if ui::toggle(u, Rect::new(x, y, 300, 28), RES_NAMES[r as usize], &mut v) {
-                be.perm_set(bytes0(&app), r, v);
-                changed(s);
-            }
+            let granted = be.perm_get(app.as_ptr() as *const c_char, r);
+            let mut buf = [0u8; 64];
+            let name = bytes0(RES_NAMES[r as usize]);
+            let n = name.len().min(buf.len() - 16);
+            buf[..n].copy_from_slice(&name[..n]);
+            let suffix: &[u8] = if granted { b": granted" } else { b": not granted" };
+            buf[n..n + suffix.len()].copy_from_slice(suffix);
+            ui::label(u, x, y, bytes0(&buf[..n + suffix.len()]), t.text_dim);
             y += 36;
         }
-        ui::label(u, x, y + 8, b"Apps start with nothing granted.", t.text_dim);
+        ui::label(u, x, y + 8, b"Stored only: not enforced yet.", t.text_dim);
     }
 }
 
-fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
+fn page_updates(_s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Updates");
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 50, 420, 28), b"Check for updates (opt-in)", "updates.enabled");
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 90, 420, 28), b"Offline mode (never contact a mirror)", "updates.offline");
-    ui::label(u, c.x, c.y + 136, b"Update mirror (self-hostable):", t.text);
-    if ui::textfield(u, Rect::new(c.x, c.y + 160, 420, 30), &mut s.mirror, &mut s.mirror_caret, b"https://mirror.example/loos") {
-        let mirror = s.mirror;
-        be(s).cfg_set(b"updates.mirror\0", bytes0(&mirror));
-        changed(s);
-    }
-    ui::label(u, c.x, c.y + 204, b"Press Enter to save. The default mirror is empty: no address is built in.", t.text_dim);
-    let b = be(s);
-    let en = crate::config::boolean(b, "updates.enabled");
-    let off = crate::config::boolean(b, "updates.offline");
-    let st: &[u8] = if !en {
-        b"Status: updates are off."
-    } else if off {
-        b"Status: offline mode, no checks."
-    } else if s.mirror[0] != 0 {
-        b"Status: will check your mirror when you press Check."
-    } else {
-        b"Status: set a mirror first."
-    };
-    ui::label(u, c.x, c.y + 240, st, t.text);
+    // There is no updater to configure: the "Check for updates" toggle and the
+    // mirror field that used to be here had no consumer (docs/SETTINGS-AUDIT.md),
+    // so they are gone. The page stays because search links to settings:updates.
+    let sy = c.y + 50 + ui::paragraph(u, c.x, c.y + 50, c.w - 8, UPDATES_NOTICE, t.text_dim) + 16;
+    ui::label(u, c.x, sy, b"Status: updates are not implemented.", t.text);
 }
 
 fn drivers_fix_and_refresh(s: &mut ShellSettings) {
@@ -588,9 +560,10 @@ fn page_access(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         crate::backend::cfg_set_int(be(s), b"ui.scale\0", if large { 150 } else { 100 });
         changed(s);
     }
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 170, 420, 28), b"Sticky keys", "access.sticky_keys");
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 210, 420, 28), b"Screen reader bridge (UI Automation)", "access.uia");
-    ui::label(u, c.x, c.y + 256, b"Full keyboard navigation is always on. Ctrl+Space opens the command palette.", t.text_dim);
+    // No sticky-keys or screen-reader toggles: access.sticky_keys / access.uia have
+    // no consumer (docs/SETTINGS-AUDIT.md), so offering them here would claim a
+    // feature that does not exist. The keys stay in the schema, stored only.
+    ui::label(u, c.x, c.y + 178, b"Full keyboard navigation is always on. Ctrl+Space opens the command palette.", t.text_dim);
 }
 
 /// Puts `path` in the Personalize picture field.
@@ -868,7 +841,9 @@ fn page_accounts(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
     ui::label(u, c.x, c.y + 48, b"Local accounts only. There is no cloud account and no PIN sync.", t.text_dim);
     ui::list(u, Rect::new(c.x, c.y + 76, 280, 130), b"accounts", n as i32, 26, Some(row_text), names.as_mut_ptr() as *mut c_void, &mut s.account_sel, &mut s.account_scroll);
-    cfg_toggle(s, u, Rect::new(c.x, c.y + 224, 420, 28), b"Sign in automatically", "login.auto");
+    // No auto-login toggle: the login.auto config key has no consumer
+    // (docs/SETTINGS-AUDIT.md), so offering it here would claim a feature that
+    // does not exist. The key stays in the schema, stored only.
 }
 
 pub fn frame(s: &mut ShellSettings, u: &mut UiCtx, w: i32, h: i32) {
@@ -990,6 +965,19 @@ mod tests {
         assert_eq!(page_by_id(b"settings:devices"), Some(PG_DEVICES));
         assert_eq!(page_by_id(b"settings:nope"), None);
         assert_eq!(page_by_id(b"privacy"), None);
+    }
+
+    #[test]
+    fn unenforced_pages_keep_their_ids_and_say_so() {
+        // quick.rs links "Network" to settings:firewall and inventory.rs search
+        // links to all three, so the pages stay reachable; they must say plainly
+        // that nothing enforces their stored rules (docs/SETTINGS-AUDIT.md).
+        assert_eq!(page_by_id(b"settings:firewall"), Some(PG_NETWORK));
+        assert_eq!(page_by_id(b"settings:permissions"), Some(PG_PERMISSIONS));
+        assert_eq!(page_by_id(b"settings:updates"), Some(PG_UPDATES));
+        for notice in [FW_NOTICE, PERM_NOTICE, UPDATES_NOTICE] {
+            assert!(notice.starts_with(b"Not enforced yet"), "{notice:?}");
+        }
     }
 
     unsafe extern "C" fn no_cfg(_u: *mut c_void, _k: *const c_char, _o: *mut c_char, _c: usize) -> bool {
