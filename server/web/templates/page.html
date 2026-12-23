@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<meta name="theme-color" content="#11111b">
+<link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+<a class="brand" href="/"><img src="/static/mark.svg" alt="" width="34" height="34">loos</a>
+<nav aria-label="Site"><a href="/#download">Download</a><a href="/docs/">Docs</a><a href="https://github.com/silvandevch/loos">GitHub</a></nav>
+</header>
+{{if .Doc}}<div class="docs">
+<nav aria-label="Documentation">{{range .Menu}}<a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Name}}</a>{{end}}</nav>
+<main><article>{{.Doc}}</article></main>
+</div>{{else}}<main>{{template "home" .}}</main>{{end}}
+<footer>
+<p>LoOS is in early alpha. This website uses no scripts, no cookies and no tracking.</p>
+<p>The desktop's look is inspired by <a href="https://caffyne.org/">Caffyne</a>. <a href="/static/fonts/LICENSE-Inter.txt">Inter</a> and <a href="/static/fonts/LICENSE-AdwaitaMono.txt">Adwaita Mono</a> are used under the SIL Open Font License.</p>
+</footer>
+</body>
+</html>

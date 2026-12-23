@@ -557,7 +557,7 @@ impl ShellBackend {
     pub(crate) fn fw_check(&self, proc_: *const c_char) -> i32 {
         match self.func::<FwCheck>(F_FW_CHECK) { Some(f) => unsafe { f(self.user, proc_) }, None => 0 }
     }
-    pub(crate) fn net_off_get(&self) -> bool {
+    pub fn net_off_get(&self) -> bool {
         match self.func::<BoolGet>(F_NET_OFF_GET) { Some(f) => unsafe { f(self.user) }, None => false }
     }
     pub(crate) fn net_off_set(&self, off: bool) {

@@ -33,7 +33,6 @@ const RES_COUNT: i32 = 5;
 /// (see docs/SETTINGS-AUDIT.md). Kept as constants so the tests pin the wording.
 pub(crate) const FW_NOTICE: &[u8] = b"Not enforced yet: firewall rules are stored only. They do not allow or block any connection.";
 pub(crate) const PERM_NOTICE: &[u8] = b"Not enforced yet: app grants are stored only. They do not allow or deny access to the camera, microphone, files, notifications or location.";
-pub(crate) const UPDATES_NOTICE: &[u8] = b"Not enforced yet: LoOS has no update service. It never contacts a mirror and there is nothing to check against, so any stored updates.* values are ignored.";
 const NET_IDLE: i32 = 0;
 const NET_ACTIVE: i32 = 1;
 const NET_BLOCKED: i32 = 2;
@@ -79,6 +78,29 @@ const PAGE_IDS: [&[u8]; PG_COUNT] = [b"privacy", b"firewall", b"permissions", b"
 #[no_mangle]
 pub static settings_accents: [u32; 6] = [0xFF3B_82F6, 0xFF8B_5CF6, 0xFF10_B981, 0xFFF5_9E0B, 0xFFEF_4444, 0xFFEC_4899];
 
+/// [`UpdateUi::request`]: what the Updates page asks the kernel host (`crates/kffi/src/update.rs`) to do.
+pub const UPD_CHECK: u8 = 1;
+/// Download, verify and stage the offered update.
+pub const UPD_INSTALL: u8 = 2;
+/// Restart into the staged update.
+pub const UPD_RESTART: u8 = 3;
+
+/// The Updates page's state: the request, and what the host reported back.
+#[repr(C)]
+pub struct UpdateUi {
+    pub request: u8,
+    /// A newer version can be installed.
+    pub offer: bool,
+    /// An update is waiting for a restart.
+    pub staged: bool,
+    pub status: [u8; 160],
+}
+impl UpdateUi {
+    pub fn say(&mut self, msg: &str) {
+        put(&mut self.status, msg.as_bytes());
+    }
+}
+
 #[repr(C)]
 pub struct ShellSettings {
     pub be: *const ShellBackend,
@@ -120,6 +142,7 @@ pub struct ShellSettings {
     pub drv_scroll: i32,
     pub drv_summary: [u8; 160],
     pub drv_msg: [u8; 128],
+    pub update: UpdateUi,
 }
 
 pub(crate) fn bytes0(a: &[u8]) -> &[u8] {
@@ -222,6 +245,7 @@ pub fn init(s: &mut ShellSettings, b: *const ShellBackend, c: *mut crate::compos
     s.drv_scroll = 0;
     s.drv_summary = [0; 160];
     s.drv_msg = [0; 128];
+    s.update = UpdateUi { request: 0, offer: false, staged: false, status: [0; 160] };
     let b = be(s);
     show_wall_path(s, crate::config::get(b, "ui.wallpaper_image").as_bytes());
     if !b.cfg_get(b"updates.mirror\0", &mut s.mirror) { s.mirror[0] = 0; }
@@ -426,14 +450,39 @@ fn page_permissions(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
 }
 
-fn page_updates(_s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
+fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"Updates");
-    // There is no updater to configure: the "Check for updates" toggle and the
-    // mirror field that used to be here had no consumer (docs/SETTINGS-AUDIT.md),
-    // so they are gone. The page stays because search links to settings:updates.
-    let sy = c.y + 50 + ui::paragraph(u, c.x, c.y + 50, c.w - 8, UPDATES_NOTICE, t.text_dim) + 16;
-    ui::label(u, c.x, sy, b"Status: updates are not implemented.", t.text);
+    let mut line = [0u8; 64];
+    let head = b"Installed version: LoOS ";
+    line[..head.len()].copy_from_slice(head);
+    let v = loos_update::VERSION.as_bytes();
+    let n = v.len().min(line.len() - head.len() - 1);
+    line[head.len()..head.len() + n].copy_from_slice(&v[..n]);
+    ui::label(u, c.x, c.y + 50, &line, t.text);
+    let y = c.y + 80 + ui::paragraph(u, c.x, c.y + 80, c.w - 8, b"Updates are signed. LoOS only installs one signed with the release key, and goes back to this version if the new one does not start.", t.text_dim) + 16;
+    cfg_toggle(s, u, Rect::new(c.x, y, (c.w - 8).min(420), 28), b"Check automatically after sign-in", "updates.enabled");
+    let mut y = y + 48;
+    if s.update.staged {
+        if ui::button_accent(u, Rect::new(c.x, y, 220, 32), b"Restart to update") {
+            s.update.request = UPD_RESTART;
+        }
+    } else {
+        if ui::button(u, Rect::new(c.x, y, 200, 32), b"Check for updates") {
+            s.update.request = UPD_CHECK;
+            s.update.say("Checking...");
+        }
+        if s.update.offer {
+            // beside the first button, or under it in a narrow window
+            let (x, by) = if c.w >= 440 { (c.x + 212, y) } else { (c.x, y + 40) };
+            if ui::button_accent(u, Rect::new(x, by, 220, 32), b"Download and install") {
+                s.update.request = UPD_INSTALL;
+                s.update.say("Downloading and verifying. This can take a while...");
+            }
+            y = by;
+        }
+    }
+    ui::paragraph(u, c.x, y + 48, c.w - 8, bytes0(&s.update.status), t.text);
 }
 
 fn drivers_fix_and_refresh(s: &mut ShellSettings) {
@@ -952,7 +1001,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 11968); // + boot_scale, p_wall, drv_rows (no C code uses this struct any more)
+        assert_eq!(size_of::<ShellSettings>(), 12136); // + boot_scale, p_wall, drv_rows (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);
@@ -988,7 +1037,7 @@ mod tests {
         assert_eq!(page_by_id(b"settings:firewall"), Some(PG_NETWORK));
         assert_eq!(page_by_id(b"settings:permissions"), Some(PG_PERMISSIONS));
         assert_eq!(page_by_id(b"settings:updates"), Some(PG_UPDATES));
-        for notice in [FW_NOTICE, PERM_NOTICE, UPDATES_NOTICE] {
+        for notice in [FW_NOTICE, PERM_NOTICE] {
             assert!(notice.starts_with(b"Not enforced yet"), "{notice:?}");
         }
     }

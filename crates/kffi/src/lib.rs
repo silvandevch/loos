@@ -19,6 +19,8 @@ mod install;
 mod compat;
 #[cfg(target_os = "none")]
 mod persist;
+#[cfg(target_os = "none")]
+mod update;
 mod crypto;
 mod drivers;
 mod kdrivers;

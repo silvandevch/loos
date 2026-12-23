@@ -111,8 +111,10 @@ is dropped (**unverified**: marker counts depend on the search pattern). Three
   the `loos.gui=`/`loos.win=` boot parameters (`kmain.c:343,359`).
 - **Run several compat programs at once.** "One compat program at a time: a
   second program … waits until the first exits" (`DEFERRED.md`).
-- **Update itself.** There is no updater: `updates.enabled`/`updates.offline`/
-  `updates.mirror` have no consumer (`docs/SETTINGS-AUDIT.md`).
+- **Update anything but the kernel, or update a BIOS install.** UEFI installs
+  update the kernel (desktop included) from a signed release
+  ([`UPDATES.md`](UPDATES.md)); the loader and the compat payloads change only
+  by reinstalling.
 - **Enforce firewall rules or app permissions.** Both are stored tables in the
   RAM backend (`backend_mem.rs` `fw_*`/`perm_*` at lines 462–526) with no
   enforcement caller; `src/net/fw.c` is not in `boot/build-kernel.sh`

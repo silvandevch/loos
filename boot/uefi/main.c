@@ -169,6 +169,24 @@ static void cfg_parse(char *text, uint64_t len)
     }
 }
 
+/* A staged OS update (crates/loos-update) gets one try: \LOOS\TRY is removed before \LOOS\KERNEL.NEW runs, so a kernel
+ * that does not get far enough to make itself permanent is not booted again. */
+static int take_trial(void)
+{
+    CHAR16 w[16];
+    EFI_FILE_PROTOCOL *f;
+    if (EFI_ERROR(root->Open(root, &f, widen("\\LOOS\\TRY", w, 16), EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) return 0;
+    return f->Delete(f) == 0;                                  /* cannot remove it: stay on the installed kernel */
+}
+
+static void add_cmdline(const char *word)
+{
+    size_t cl = strlen(env.cmdline), n = strlen(word);
+    if (cl + n + 2 > sizeof env.cmdline) return;
+    env.cmdline[cl] = ' ';
+    memcpy(env.cmdline + cl + 1, word, n + 1);
+}
+
 /* ---- graphics ---- */
 /* "video=WxH" from the command line (default 1920x1080) */
 static void wanted_video(uint32_t *w, uint32_t *h)
@@ -260,7 +278,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     if (!cfg_kernel[0]) die("BOOT.CFG has no kernel= line");
 
     uint64_t ksize;
-    void *kernel = read_file(cfg_kernel, &ksize);
+    int trial = take_trial();
+    void *kernel = trial ? read_file("\\LOOS\\KERNEL.NEW", &ksize) : 0;
+    if (!kernel) { trial = 0; kernel = read_file(cfg_kernel, &ksize); }
+    if (!kernel) kernel = read_file("\\LOOS\\KERNEL.OLD", &ksize);   /* power failed while an update was made permanent */
     if (!kernel) die("cannot read the kernel image");
     memcpy(env.files[0].name, "kernel", 7);
     env.files[0].addr = (uint64_t)(uintptr_t)kernel; env.files[0].size = ksize;
@@ -315,6 +336,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
             if (cl + 15 + n < sizeof env.cmdline) { memcpy(env.cmdline + cl, " loos.espguid=", 14); memcpy(env.cmdline + cl + 14, t, (size_t)n + 1); }
         }
     }
+
+    add_cmdline("loos.ab=1");                                  /* this loader can try updates */
+    if (trial) add_cmdline("loos.trial=1");
 
     /* scratch arena below 4 GiB (CR3 must be 32-bit addressable for AP startup): bootinfo + page tables + kernel image */
     uint64_t scratch = 3 * ksize + (16ull << 20);

@@ -10,6 +10,11 @@ because concurrent edits shift lines.
 
 ## Inert items found and fixed in Settings (Task 1)
 
+Later change: LoOS now has an updater ([`UPDATES.md`](UPDATES.md)). The Updates
+page is live again and `updates.enabled`, `updates.offline` and `updates.mirror`
+are read by `crates/kffi/src/update.rs`, so the two Updates entries below describe
+the state before it.
+
 Each item below was confirmed by searching the whole repository (`rg` over the
 tree, excluding `target/` and vendored crates) before changing the UI.
 

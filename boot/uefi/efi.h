@@ -90,7 +90,7 @@ typedef struct EFI_FILE_PROTOCOL {
     uint64_t Revision;
     EFI_STATUS (*Open)(struct EFI_FILE_PROTOCOL *, struct EFI_FILE_PROTOCOL **, const CHAR16 *name, uint64_t mode, uint64_t attrs);
     EFI_STATUS (*Close)(struct EFI_FILE_PROTOCOL *);
-    void *Delete;
+    EFI_STATUS (*Delete)(struct EFI_FILE_PROTOCOL *);        /* also closes; non-zero: the file is still there */
     EFI_STATUS (*Read)(struct EFI_FILE_PROTOCOL *, UINTN *size, void *buf);
     void *Write;
     EFI_STATUS (*GetPosition)(struct EFI_FILE_PROTOCOL *, uint64_t *);
@@ -98,6 +98,7 @@ typedef struct EFI_FILE_PROTOCOL {
     void *GetInfo, *SetInfo, *Flush;
 } EFI_FILE_PROTOCOL;
 #define EFI_FILE_MODE_READ 1ull
+#define EFI_FILE_MODE_WRITE 2ull
 
 typedef struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     uint64_t Revision;

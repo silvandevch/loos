@@ -36,6 +36,7 @@ fn now_ms() -> u64 {
 
 fn pump() {
     loos_net_poll(now_ms());
+    crate::update::breathe();
 }
 
 fn random<const N: usize>() -> [u8; N] {

@@ -8,6 +8,10 @@
 extern void loos_install_kernel_ps(shell_desktop *d);
 /* Settings → Devices & drivers: boot-scan reports + one-click fix (crates/kffi drivers.rs). */
 extern void loos_install_drivers_backend(shell_desktop *d);
+/* Settings → Updates: check, install and confirm OS updates (crates/kffi update.rs). */
+extern void loos_update_init(const char *cmdline);
+extern int32_t loos_update_run(shell_desktop *d);             /* does what the page asked (may block); 1: restart now */
+extern void loos_update_background(shell_desktop *d, uint32_t desktop_ms);
 /* Measured busy/present spans for PID 1's CPU and display percentages (microseconds). */
 extern void loos_kernel_cpu_add_us(uint64_t us);
 extern void loos_gpu_add_us(uint64_t us);
@@ -33,6 +37,22 @@ static void feed_inputs(void)
 }
 
 static void snd_volume_cb(int volume, bool muted) { snd_volume(volume, muted); }
+
+/* Called from inside the updater's blocking download and disk write (crates/kffi/src/update.rs): keeps the pointer and
+ * the screen alive. Only motion is delivered; a click or key here could start a second request inside the first. */
+static struct video *g_loop_video;
+
+void shellhost_breathe(void)
+{
+    static uint32_t last;
+    if (!g_loop_video || time_ms() - last < 30) return;
+    snd_poll();
+    struct kin e;
+    for (int n = 0; n < 48 && ps2_poll(&e); n++) if (e.type == KIN_MOUSE) desktop_pointer(DESK, e.dx, e.dy, 0);
+    shell_rect r = desktop_render(DESK);
+    if (r.w > 0) video_present(g_loop_video, r.x, r.y, r.w, r.h);
+    last = time_ms();   /* 30 ms of download between frames, however long a frame took */
+}
 
 /* one frame of the main loop: sound, input, apps, repaint of what changed */
 static void host_frame(struct video *v, uint32_t *last_clock, int *h, int *m)
@@ -99,6 +119,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
     if (!desktop_init(DESK, v->back, v->w, v->h, scale_pct, host_alloc, 0)) return -1;
     loos_install_kernel_ps(DESK);                          /* processes + sockets: real kernel snapshot, nothing invented */
     loos_install_drivers_backend(DESK);                    /* Devices & drivers: the boot scan's reports, nothing invented */
+    loos_update_init(bi->cmdline);
     time_init();
     if (g_accounts_text) desktop_apply_config(DESK, g_accounts_text);
     { static char slot[2048]; if (install_read_settings(slot, sizeof slot) > 0) { serial_puts("config: settings slot:\n"); serial_puts(slot); desktop_apply_config(DESK, slot); } }   /* the user's [shell] settings win */
@@ -176,15 +197,18 @@ void shellhost_power_test(const char *target)
 void shellhost_loop(struct video *v)
 {
     ps2_init();
+    g_loop_video = v;
     serial_puts("desktop: running ("); serial_puts(ps2_has_mouse() ? "mouse+keyboard" : "keyboard only"); serial_puts(")\n");
     uint32_t last_clock = 0;
     int h = 0, m = 0, s = 0;
     rtc_time(&h, &m, &s);
-    uint32_t last_save = time_ms();
+    uint32_t last_save = time_ms(), started = last_save;
     for (;;) {
         uint64_t t0 = time_us();   /* everything but the idle pause below is kernel (PID 1) CPU */
         host_frame(v, &last_clock, &h, &m); run_launch(v); loos_net_poll(time_ms());
         power(desktop_take_power(DESK));
+        if (loos_update_run(DESK)) power(1);                 /* after host_frame, so "Checking..." is already on screen */
+        loos_update_background(DESK, time_ms() - started);
         if (time_ms() - last_save >= 1000) { last_save = time_ms(); save_settings(); loos_compat_save(); }   /* at most one write a second */
         loos_kernel_cpu_add_us(time_us() - t0);
         host_idle();

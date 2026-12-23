@@ -1,0 +1,70 @@
+{{define "home"}}
+<section class="hero">
+<div class="sky">{{.Lines}}</div>
+<h1><span>Local only,</span> right down to the kernel</h1>
+<p>A desktop operating system with its own Rust kernel, built to contain no telemetry. Small enough to understand, pretty enough to stay in.</p>
+<div class="actions">
+{{with .Release}}<a class="button primary" href="/download/{{.ISO}}">Download LoOS {{.Version}}</a>{{else}}<a class="button primary" href="#download">Download</a>{{end}}
+<a class="button" href="https://github.com/silvandevch/loos">View on GitHub</a>
+</div>
+</section>
+<img class="shot" src="/static/img/desktop.webp" alt="The LoOS desktop: flowing lines behind a clock, a calendar and a media card, with the bar along the bottom" width="1920" height="1080">
+
+<section class="features" aria-labelledby="f">
+<h2 id="f">A desktop with its own ideas</h2>
+<p class="lead">Not a theme on top of something else. The kernel, the window system and every pixel of the shell are LoOS.</p>
+<div class="bento">
+<article class="card wide">
+<div><h3>One key, everything</h3><p>The dash fills the screen with your apps and live applets: clock, calendar, media, processor and memory.</p></div>
+<img src="/static/img/dash.webp" alt="The dash: tiles for the calculator, terminal, notepad, task manager and browser beside clock and media applets" width="1600" height="900" loading="lazy">
+</article>
+<article class="card">
+<h3>Nine looks, one click</h3>
+<p>Classic panel, floating dock, tiler, paper, midnight and more. Each one stays editable afterwards.</p>
+<img src="/static/img/looks.webp" alt="The Looks page in Settings, listing desktop styles with previews" width="778" height="626" loading="lazy">
+</article>
+<article class="card">
+<h3>Updates you can trust</h3>
+<p>Each release is signed on a machine the server never touches. If a new version does not start, the next power-on brings back the old one.</p>
+<img src="/static/img/updates.webp" alt="The Updates page in Settings after an update to version 0.1.1" width="778" height="340" loading="lazy">
+</article>
+<article class="card wide flip">
+<div><h3>Just start typing</h3><p>Press <kbd>Ctrl</kbd> <kbd>Space</kbd> and type a few letters to reach any app or settings page without touching the mouse.</p></div>
+<img src="/static/img/search.webp" alt="Searching for “se” shows Settings, Privacy, Updates and other matches" width="1420" height="560" loading="lazy">
+</article>
+<article class="card plain">
+<h3>Quiet by default</h3>
+<p>No accounts to sign up for and nothing to opt out of. LoOS looks for updates when you ask it to, or once after sign-in if you turn that on.</p>
+</article>
+<article class="card plain">
+<h3>Windows, Linux and macOS programs</h3>
+<p>Compatibility layers for all three are in the source tree, early and incomplete. They are not on the download image; <a href="/docs/build">build them yourself</a>.</p>
+</article>
+</div>
+</section>
+
+<section class="download" id="download" aria-labelledby="d">
+<div class="sky">{{.Lines}}</div>
+<h2 id="d">Try it in a virtual machine</h2>
+{{with .Release}}
+<p class="lead">LoOS {{.Version}}, released {{.Date}}. {{.Notes}}</p>
+<a class="button primary" href="/download/{{.ISO}}">Download the ISO, {{.Size}}</a>
+<p class="fine">x86-64 with UEFI. Kernel, desktop and installer.</p>
+<details>
+<summary>Check your download</summary>
+<p>SHA-256 of <code>{{.ISO}}</code>:</p>
+<pre><code>{{.SHA256}}</code></pre>
+<p>Download <a href="/download/SHA256SUMS">SHA256SUMS</a>, <a href="/download/SHA256SUMS.sig">its signature</a> and <a href="/download/loos-release-key.pem">the public key</a>, then run:</p>
+<pre><code>openssl dgst -sha256 -verify loos-release-key.pem -signature SHA256SUMS.sig SHA256SUMS
+sha256sum -c SHA256SUMS</code></pre>
+<p>A key from the same website as the file proves little if the website was taken over, so compare it with <a href="https://github.com/silvandevch/loos/blob/master/crates/loos-update/update-key.pub">the copy in the source repository</a>. Installed systems have it built in.</p>
+</details>
+{{else}}<p class="lead">No release has been published yet.</p>{{end}}
+<p class="warn"><strong>It is early.</strong> Files you create may not survive a restart, so keep nothing you care about in it. <a href="/docs/status">What works and what does not</a>.</p>
+<ol class="steps">
+<li><h3>Make a machine</h3><p>64-bit, UEFI firmware, Secure Boot off, 2 GB of memory, a SATA or NVMe disk of 4 GB or more, and an Intel e1000 network card.</p></li>
+<li><h3>Boot the ISO</h3><p>Choose <em>Try LoOS</em> to look around, or <em>Install LoOS</em>, which erases the disk you pick.</p></li>
+<li><h3>Stay current</h3><p>New versions show up in <em>Settings, Updates</em>. <a href="/docs/install">Full instructions</a>.</p></li>
+</ol>
+</section>
+{{end}}

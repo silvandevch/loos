@@ -708,8 +708,6 @@ pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
                 set_msg(l, b"Login name: a-z, 0-9, - and _ only.");
             } else if bytes0(&l.su_pw) != bytes0(&l.su_pw2) {
                 set_msg(l, b"The passwords do not match.");
-            } else if bytes0(&l.su_pw).len() < 4 && l.su_pw[0] != 0 {
-                set_msg(l, b"Use at least 4 characters, or leave it empty.");
             } else if create(db, bytes0(&l.su_name), bytes0(&l.su_disp), bytes0(&l.su_pw), core::ptr::null(), true) {
                 l.msg[0] = 0;
                 l.su_pw = [0; ACC_PW_MAX];
@@ -718,7 +716,10 @@ pub fn login_frame_core(l: &mut ShellLogin, u: &mut UiCtx, w: i32, h: i32) {
                 set_msg(l, b"Could not create the account.");
             }
         }
-        ui::label(u, x, card.y + 294, bytes0(&l.msg), t.danger);
+        match crate::installer::password_warning(&l.su_pw) {
+            Some(w) if l.msg[0] == 0 => ui::label(u, x, card.y + 294, w.as_bytes(), t.warning),
+            _ => ui::label(u, x, card.y + 294, bytes0(&l.msg), t.danger),
+        }
         return;
     }
 

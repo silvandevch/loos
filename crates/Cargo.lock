@@ -112,6 +112,7 @@ dependencies = [
  "loos-shell",
  "loos-syshost",
  "loos-tasksched",
+ "loos-update",
  "loos-vfs",
  "loos-vt",
  "loos-win32k",
@@ -219,6 +220,7 @@ dependencies = [
  "loos-pkgstate",
  "loos-security",
  "loos-store",
+ "loos-update",
  "loos-vfs",
  "miniz_oxide",
 ]
@@ -243,6 +245,14 @@ version = "0.1.0"
 [[package]]
 name = "loos-timesvc"
 version = "0.1.0"
+
+[[package]]
+name = "loos-update"
+version = "0.1.0"
+dependencies = [
+ "loos-fs",
+ "loos-security",
+]
 
 [[package]]
 name = "loos-vfs"

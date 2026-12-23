@@ -63,10 +63,8 @@ roll back a bad update (`updateab`), restore from a btrfs snapshot
 
 ## Updates (`updatesvc`)
 
-Post-install, LoOS updates itself over the air: signed, delta, and
-**atomic/rollback** (snapshot or A/B) so a failed update reverts cleanly — no
-telemetry in the update channel. The `LoOS Update` app (`updateui`) is the
-Windows-Update-style front end.
+Settings → Updates downloads a signed release and swaps the kernel with a one-try
+rollback. See [UPDATES.md](UPDATES.md) for what is protected and what is not.
 
 ## Reproducible media
 

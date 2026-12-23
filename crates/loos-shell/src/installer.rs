@@ -128,24 +128,22 @@ pub fn valid_hostname(s: &[u8]) -> bool {
     s.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// What stops the step: only a mistyped repeat. An empty or weak password is allowed (see [`password_warning`]).
 pub fn password_problem(pw: &[u8], pw2: &[u8]) -> Option<&'static [u8]> {
+    (bytes0(pw) != bytes0(pw2)).then_some(b"The passwords do not match.".as_slice())
+}
+
+/// The risk in this password, to show while it is chosen.
+pub fn password_warning(pw: &[u8]) -> Option<&'static str> {
     let pw = bytes0(pw);
-    if pw.len() < 8 {
-        return Some(b"Use at least 8 characters.");
+    let classes = [pw.iter().any(u8::is_ascii_alphabetic), pw.iter().any(u8::is_ascii_digit), pw.iter().any(|c| !c.is_ascii_alphanumeric())];
+    if pw.is_empty() {
+        Some("No password: anyone can get into this account. Easy to hack.")
+    } else if pw.len() < 8 || classes.iter().filter(|&&c| c).count() < 2 {
+        Some("Weak password: it can be hacked easily.")
+    } else {
+        None
     }
-    if pw != bytes0(pw2) {
-        return Some(b"The passwords do not match.");
-    }
-    let (mut digit, mut alpha, mut other) = (false, false, false);
-    for &c in pw {
-        if c.is_ascii_digit() { digit = true; }
-        else if (c | 32).is_ascii_lowercase() { alpha = true; }
-        else { other = true; }
-    }
-    if (digit as u8 + alpha as u8 + other as u8) < 2 {
-        return Some(b"Mix letters with digits or symbols.");
-    }
-    None
 }
 
 pub fn suggest_username(display: &[u8]) -> [u8; 32] {
@@ -538,29 +536,17 @@ fn account(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Pa
     let bad_host = (in_.host[0] != 0 && !valid_hostname(&in_.host)).then_some("Letters, digits, -");
     enter |= field(u, g, t, p.x(), y0 + step, half, "Computer name", &mut in_.host, &mut in_.c_host, b"loos-pc", false, bad_host);
     if !eq(&hb, &in_.host) { in_.host_edited = true; }
-    enter |= field(u, g, t, p.x(), y0 + 2 * step, half, "Password", &mut in_.pw, &mut in_.c_pw, b"At least 8 characters", true, None);
+    enter |= field(u, g, t, p.x(), y0 + 2 * step, half, "Password", &mut in_.pw, &mut in_.c_pw, b"Optional", true, None);
     enter |= field(u, g, t, x2, y0 + 2 * step, half, "Confirm password", &mut in_.pw2, &mut in_.c_pw2, b"Repeat the password", true, None);
 
-    let pw = bytes0(&in_.pw);
-    let classes = [pw.iter().any(u8::is_ascii_alphabetic), pw.iter().any(u8::is_ascii_digit), pw.iter().any(|c| !c.is_ascii_alphanumeric())];
-    let checks = [
-        ("8+ characters", pw.len() >= 8),
-        ("Letters with digits or symbols", classes.iter().filter(|&&c| c).count() >= 2),
-        ("Passwords match", !pw.is_empty() && pw == bytes0(&in_.pw2)),
-    ];
     let cy = y0 + 2 * step + 60;
-    let mut x = p.x();
-    for (label, ok) in checks {
-        let c = if ok { t.success } else { t.text_dim };
-        if ok {
-            g.icon(Rect::new(x, cy, 14, 14), Icon::Check, c);
-        } else {
-            g.round(Rect::new(x + 4, cy + 4, 6, 6), 3, c);
-        }
-        let done = if ok { b"met".as_slice() } else { b"not met" };
-        ui::a11y_register(u, 0, ui::A11Y_LABEL, label.as_bytes(), done, Rect::new(x, cy, 14, 14), ok, false);
-        g.text(x + 19, cy, label, c, Face::Body, 13);
-        x += width(Face::Body, 13, label) + 38;
+    let note = if password_problem(&in_.pw, &in_.pw2).is_some() {
+        Some(("Repeat the password to continue.", t.text_dim))
+    } else {
+        password_warning(&in_.pw).map(|w| (w, t.warning))
+    };
+    if let Some((text, color)) = note {
+        stage::say(u, g, p.x(), cy, text, color, Face::Body, 13);
     }
 
     let ready = account_ok(in_);
@@ -593,7 +579,7 @@ fn privacy(in_: &mut ShellInstaller, u: &mut UiCtx, g: &mut G, t: &Theme, p: &Pa
     let y = p.top();
     let h = ((p.foot() - y - 24) / 2).min(96);
     choice(u, g, t, Rect::new(p.x(), y, p.w(), h), Icon::NetworkOff, "Keep the network off", "Turn it on from the bar whenever you want.", &mut in_.net_blocked);
-    choice(u, g, t, Rect::new(p.x(), y + h + 12, p.w(), h), Icon::Reset, "Check for updates", "Off by default. They come from a mirror you choose.", &mut in_.updates);
+    choice(u, g, t, Rect::new(p.x(), y + h + 12, p.w(), h), Icon::Reset, "Check for updates", "Off by default. From the LoOS server, signed.", &mut in_.updates);
     let (back, next) = footer(u, g, t, p, true, true);
     if back { in_.page = IP_ACCOUNT; }
     if next { in_.page = IP_REVIEW; }
@@ -840,10 +826,11 @@ mod tests {
         assert!(valid_hostname(b"loos-pc"));
         assert!(!valid_hostname(b"-pc"));
         assert!(!valid_hostname(b"pc-"));
-        assert_eq!(password_problem(b"short", b"short"), Some(&b"Use at least 8 characters."[..]));
         assert_eq!(password_problem(b"longenough1", b"other"), Some(&b"The passwords do not match."[..]));
-        assert_eq!(password_problem(b"aaaaaaaa", b"aaaaaaaa"), Some(&b"Mix letters with digits or symbols."[..]));
-        assert!(password_problem(b"longenough1", b"longenough1").is_none());
+        for weak in [&b""[..], b"abc", b"aaaaaaaa"] {
+            assert!(password_problem(weak, weak).is_none() && password_warning(weak).is_some());
+        }
+        assert!(password_warning(b"longenough1").is_none());
     }
 
     #[test]

@@ -127,9 +127,9 @@ pub const KEYS: &[Key] = &[
     k("login.auto", Kind::Bool, "0", "Accounts", "Sign in automatically (stored only: not acted on yet, see DEFERRED.md)."),
     // ---- privacy and updates
     k("net.hard_off", Kind::Bool, "0", "Privacy, taskbar network switch", "Hard network switch: 1 blocks all traffic."),
-    k("updates.enabled", Kind::Bool, "0", "Updates", "Check for updates (opt-in)."),
-    k("updates.offline", Kind::Bool, "0", "Updates", "Only take updates from local media."),
-    k("updates.mirror", Kind::Text(95), "", "Updates", "Update mirror address. Empty: none (no address is built in)."),
+    k("updates.enabled", Kind::Bool, "0", "Updates", "Check for updates after sign-in (opt-in)."),
+    k("updates.offline", Kind::Bool, "0", "", "Never contact the update server."),
+    k("updates.mirror", Kind::Text(95), "", "", "Update server address. Empty: the official LoOS server. Updates must be signed either way."),
     // ---- drivers (session-only: never written back)
     Key { name: "drivers.allow_unsigned", kind: Kind::Bool, default: "0", saved: false, gui: "Devices & drivers",
           doc: "Allow wholly unsigned kernel drivers for this boot only (test signing). UNSAFE: unsigned drivers can be malware and run with full kernel privileges; only driver developers should use it, never normal users. Resets to 0 on restart; the boot menu can enable it for one boot." },
