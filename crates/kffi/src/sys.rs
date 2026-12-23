@@ -12,6 +12,7 @@ use core::cell::UnsafeCell;
 use loos_drivers::e1000::E1000;
 use loos_drivers::gpu::{BochsVga, Gpu};
 use loos_drivers::hw::{DmaArena, Mmio, Nic};
+use loos_drivers::DriverError;
 use loos_drivers::storage::BlockDev;
 use loos_drivers::xhci::{HidEvent, Kind, Xhci};
 use loos_drivers::virtio_gpu::{Layout as GpuLayout, VirtioGpu};
@@ -334,9 +335,92 @@ pub unsafe extern "C" fn loos_comp_blit(back: *const u32, bw: i32, bh: i32, x: i
 #[path = "webnet.rs"]
 mod webnet;
 
+// ---------------------------------------------------------------- the hard network switch (net.hard_off)
+
+/// What the configuration said at boot, before there is a desktop to ask.
+static BOOT_OFF: AtomicBool = AtomicBool::new(false);
+type SwitchGet = unsafe extern "C" fn(*mut core::ffi::c_void) -> bool;
+/// The running desktop's view of the switch, so the taskbar and Settings take effect at once.
+static SWITCH: Global<(SwitchGet, *mut core::ffi::c_void)> = Global::new();
+
+/// True while the hard switch is on. [`Gate`] asks for every frame.
+pub(crate) fn net_off() -> bool {
+    match SWITCH.get() {
+        // SAFETY: the pair comes from the live desktop's backend table.
+        Some((get, user)) => unsafe { get(*user) },
+        None => BOOT_OFF.load(Ordering::Relaxed),
+    }
+}
+
+/// Applies the `net.hard_off=` lines of one configuration text, as `loos_shell::config::load` would read them.
+/// The kernel calls this for the machine configuration and then the settings slot, before any NIC is attached.
+///
+/// # Safety
+/// `text` is NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn loos_net_boot_policy(text: *const u8) {
+    let mut n = 0;
+    // SAFETY: per contract.
+    while unsafe { *text.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: n bytes before the NUL.
+    let text = unsafe { core::slice::from_raw_parts(text, n) };
+    let mut shell = true;
+    for line in text.split(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.first() == Some(&b'[') {
+            shell = line == b"[shell]";
+        } else if shell {
+            match line {
+                b"net.hard_off=1" => BOOT_OFF.store(true, Ordering::Relaxed),
+                b"net.hard_off=0" => BOOT_OFF.store(false, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 1 while the hard switch is on.
+#[no_mangle]
+pub extern "C" fn loos_net_blocked() -> i32 {
+    i32::from(net_off())
+}
+
+/// The one door to the wire. Everything that leaves or enters the machine (DHCP, ARP, DNS, sockets, the
+/// fetcher) passes through here, so with the switch on no frame does.
+struct Gate<N: Nic>(N);
+
+impl<N: Nic> Nic for Gate<N> {
+    fn mac(&self) -> [u8; 6] {
+        self.0.mac()
+    }
+    fn link_up(&mut self) -> bool {
+        self.0.link_up()
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), DriverError> {
+        if net_off() {
+            return Ok(()); // dropped, like an unplugged cable
+        }
+        self.0.send(frame)
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if net_off() {
+            // Empty the ring so old frames are not delivered when the switch goes back off.
+            for _ in 0..64 {
+                if self.0.recv(buf).is_none() {
+                    break;
+                }
+            }
+            return None;
+        }
+        self.0.recv(buf)
+    }
+}
+
 struct NetState {
     stack: Stack,
-    nic: E1000<RawMmio, RawDma>,
+    nic: Gate<E1000<RawMmio, RawDma>>,
     iface: usize,
     dhcp: Option<loos_net::dhcp::Dhcp>,
     /// Address, prefix, gateway and DNS server in use; `ip == 0` until configured.
@@ -448,7 +532,7 @@ pub unsafe extern "C" fn loos_net_attach_e1000(mmio: u64, dma_virt: *mut u8, dma
     let mac = nic.mac();
     let iface = stack.add_iface(mac, &[]);
     let xid = u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x4c6f_4f53;
-    let mut st = NetState { stack, nic, iface, dhcp: None, cfg: NetConfig::default(), since: None, tx: 0, rx: 0, link: false };
+    let mut st = NetState { stack, nic: Gate(nic), iface, dhcp: None, cfg: NetConfig::default(), since: None, tx: 0, rx: 0, link: false };
     if ip != 0 {
         st.apply(ip.to_be_bytes(), 24, gw.to_be_bytes(), [10, 0, 2, 3]);
     } else {
@@ -476,6 +560,7 @@ pub unsafe extern "C" fn loos_net_config(out: *mut u32) -> i32 {
 pub extern "C" fn loos_net_poll(now_ms: u64) {
     let Some(n) = NET.get() else { return };
     n.stack.poll(now_ms);
+    let off = net_off(); // DHCP waits: its retries and lease timers must not run against a closed gate
     if n.dhcp.is_some() && n.since.is_none() {
         n.since = Some(now_ms);
     }
@@ -489,7 +574,7 @@ pub extern "C" fn loos_net_poll(now_ms: u64) {
         }
         n.stack.rx(1, &buf[..len]);
     }
-    if let Some(d) = n.dhcp.as_mut() {
+    if let Some(d) = n.dhcp.as_mut().filter(|_| !off) {
         if let Some(f) = d.poll(now_ms) {
             n.tx += u32::from(n.nic.send(&f).is_ok());
         }
@@ -742,7 +827,7 @@ extern "C" {
 
 // ---------------------------------------------------------------- taskmanager measurement
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Cumulative kernel/shell CPU time (PID 1): desktop-loop busy time plus compat-session kernel segments.
 static KERNEL_CPU_NS: AtomicU64 = AtomicU64::new(0);
@@ -1096,6 +1181,11 @@ pub extern "C" fn loos_ps_selftest() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn loos_install_kernel_ps(d: *mut loos_shell::desktop::Desktop) {
     let Some(d) = (unsafe { d.as_mut() }) else { return };
+    let get = d.be.funcs[loos_shell::backend::F_NET_OFF_GET];
+    if !get.is_null() {
+        // SAFETY: slot F_NET_OFF_GET holds a `bool (*)(void *user)` per the ShellBackend contract.
+        *SWITCH.get() = Some((unsafe { core::mem::transmute::<*mut core::ffi::c_void, SwitchGet>(get) }, d.be.user));
+    }
     let fp = |f: *const ()| f as *mut core::ffi::c_void;
     d.be.funcs[loos_shell::backend::F_PS_SNAPSHOT] = fp(loos_ps_snapshot as *const ());
     d.be.funcs[loos_shell::backend::F_NET_QUERY] = fp(loos_net_query as *const ());

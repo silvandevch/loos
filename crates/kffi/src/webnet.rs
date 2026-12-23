@@ -36,6 +36,7 @@ fn now_ms() -> u64 {
 
 fn pump() {
     loos_net_poll(now_ms());
+    crate::update::breathe();
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -388,6 +389,18 @@ fn deflate_stored(d: &[u8]) -> Vec<u8> {
 ///
 /// # Safety
 /// `url` is NUL-terminated; `out`/`final_url` are writable for their stated capacities; the length pointers are valid.
+const SWITCHED_OFF: &str = "The network is switched off. Turn it on from the bar or in Settings, Privacy.";
+
+/// -1 (failed, with the reason) when the hard switch is on: 0 would send the browser to the COM2 development
+/// bridge, which is a way onto the network too.
+fn refused() -> bool {
+    let off = net_off();
+    if off {
+        *LAST_ERROR.get() = Some(SWITCHED_OFF.to_string());
+    }
+    off
+}
+
 fn net_ready() -> Result<(), String> {
     let msg = match NET.get().as_ref() {
         None => {
@@ -413,6 +426,9 @@ fn net_ready() -> Result<(), String> {
 
 #[no_mangle]
 pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, raw_len: *mut usize, final_url: *mut u8, final_cap: usize) -> i32 {
+    if refused() {
+        return -1;
+    }
     if net_ready().is_err() {
         return 0;
     }
@@ -458,6 +474,9 @@ pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize
 /// `url` is NUL-terminated; `out`/`final_url` are writable for their stated capacities; length pointers are valid.
 #[no_mangle]
 pub unsafe extern "C" fn loos_net_fetch_raw(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, final_url: *mut u8, final_cap: usize, headers: *const u8, max_body: usize) -> i32 {
+    if refused() {
+        return -1;
+    }
     if net_ready().is_err() {
         return 0;
     }

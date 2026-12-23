@@ -38,6 +38,8 @@ extern uint32_t loos_ps_selftest(void);
 extern int32_t loos_xhci_probe(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t *out);
 extern int32_t loos_net_attach_e1000(uint64_t mmio, void *dma_virt, uint64_t dma_phys, uint64_t dma_len, uint32_t ip, uint32_t gw);
 extern void loos_net_poll(uint64_t now_ms);
+extern void loos_net_boot_policy(const char *config);
+extern int32_t loos_net_blocked(void);
 extern int32_t loos_net_ping(uint32_t ip, uint16_t seq, int32_t send, uint64_t now_ms);
 extern uint32_t loos_gpu_probe(uint64_t mmio);
 #define XHCI_ARENA 0x40000u
@@ -162,6 +164,7 @@ static void net_gpu_probe(void)
             memset(dma, 0, E1000_ARENA);
             if (loos_net_attach_e1000(bar, dma, (uint64_t)(uintptr_t)dma, E1000_ARENA, 0, 0) < 0) { serial_puts("net: e1000 init failed\n"); kfree(dma); continue; }
             uint32_t cfg[4] = { 0 };
+            if (loos_net_blocked()) continue;                                 /* attached but silent until switched on */
             for (uint32_t t0 = time_ms(); !loos_net_config(cfg) && time_ms() - t0 < 6000;) loos_net_poll(time_ms());   /* DHCP; the main loops keep polling */
             if (!cfg[0]) { serial_puts("net: e1000 up, waiting for DHCP\n"); continue; }
             serial_puts("net: e1000 "); net_ip(cfg[0]); serial_puts("/"); serial_dec(cfg[1]); serial_puts(", gateway "); net_ip(cfg[2]); serial_puts(", dns "); net_ip(cfg[3]);
@@ -263,6 +266,10 @@ void kmain(const struct loos_bootinfo *bi)
     int test_mode = cmdline_get(bi, "loos.test") != 0;
     int safe_mode = cmdline_get(bi, "safemode") != 0;           /* one CPU, no splash, 100% scale */
     install_set_bootinfo(bi);
+    { static char c[4096];                                       /* net.hard_off holds from here, before any NIC exists */
+      if (install_read_config(c, sizeof c) > 0) loos_net_boot_policy(c);
+      if (install_read_settings(c, sizeof c) > 0) loos_net_boot_policy(c);   /* the user's later choice wins */
+      if (loos_net_blocked()) serial_puts("net: switched off (net.hard_off=1)\n"); }
     int ndisks = blk_init();
     snd_probe();
     usb_probe();                                                 /* before the boot menu, so a USB keyboard works there too */
