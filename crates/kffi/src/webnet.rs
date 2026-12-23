@@ -409,13 +409,13 @@ fn net_ready() -> Result<(), String> {
             let n = unsafe { net_nic_summary(b.as_mut_ptr(), b.len()) };
             let ids = core::str::from_utf8(&b[..n]).unwrap_or("");
             if ids.is_empty() {
-                "No network adapter was found. Add one to the virtual machine, type e1000.".to_string()
+                "No network adapter was found. Add one to the virtual machine: virtio-net or e1000.".to_string()
             } else {
-                format!("None of the network adapters here is supported (found PCI {ids}). LoOS supports Intel e1000 and e1000e (8086:100e, 100f, 10d3).")
+                format!("None of the network adapters here is supported (found PCI {ids}). LoOS supports virtio-net and Intel e1000 and e1000e (8086:100e, 100f, 10d3).")
             }
         }
         Some(n) if n.cfg.ip == 0 => format!(
-            "The e1000 adapter is present but DHCP has not answered (link {}, {} frames sent, {} received). Check that the VM network is NAT or bridged and connected.",
+            "The network adapter is present but DHCP has not answered (link {}, {} frames sent, {} received). Check that the VM network is NAT or bridged and connected.",
             if n.link { "up" } else { "down" }, n.tx, n.rx
         ),
         Some(_) => return Ok(()),

@@ -44,6 +44,8 @@ extern int32_t loos_net_ping(uint32_t ip, uint16_t seq, int32_t send, uint64_t n
 extern uint32_t loos_gpu_probe(uint64_t mmio);
 #define XHCI_ARENA 0x40000u
 #define E1000_ARENA 0x11000u
+#define VIRTIO_NET_ARENA 0x24000u                /* two queues of 8 KiB of ring + 32 buffers of 2 KiB */
+extern int32_t loos_net_attach_virtio(uint64_t mmio, uint32_t common, uint32_t notify, uint32_t notify_mult, uint32_t device, void *dma_virt, uint64_t dma_phys, uint64_t dma_len);
 static void report_selftest(const char *name, uint32_t got, uint32_t want)
 {
     serial_puts(name); serial_puts(got == want ? ": ok (" : ": FAILED (");
@@ -111,8 +113,8 @@ size_t net_nic_summary(char *out, size_t cap)
     out[o] = 0;
     return o;
 }
-/* virtio-gpu modern PCI capabilities: common cfg (1) and notify cfg (2) offsets inside their BAR. */
-static int virtio_gpu_caps(const struct pci_dev *d, int *bar, uint32_t *common, uint32_t *notify, uint32_t *mult)
+/* virtio modern PCI capabilities: common cfg (1), notify cfg (2) and device cfg (4) offsets inside their BAR. */
+static int virtio_caps(const struct pci_dev *d, int *bar, uint32_t *common, uint32_t *notify, uint32_t *mult, uint32_t *device)
 {
     uint8_t p = (uint8_t)pci_read32(d, 0x34);
     int have_c = 0, have_n = 0;
@@ -124,10 +126,27 @@ static int virtio_gpu_caps(const struct pci_dev *d, int *bar, uint32_t *common, 
             uint32_t off = (pci_read32(d, p + 8));
             if (type == 1) { *bar = b; *common = off; have_c = 1; }
             else if (type == 2) { *notify = off; *mult = len >= 20 ? pci_read32(d, p + 16) : 0; have_n = 1; }
+            else if (type == 4 && device) *device = off;
         }
         p = next;
     }
     return have_c && have_n;
+}
+
+/* DHCP and a gateway ping for the NIC just attached; the main loops keep polling afterwards. */
+static void net_bring_up(const char *name)
+{
+    uint32_t cfg[4] = { 0 };
+    if (loos_net_blocked()) return;                                   /* attached but silent until switched on */
+    for (uint32_t t0 = time_ms(); !loos_net_config(cfg) && time_ms() - t0 < 6000;) loos_net_poll(time_ms());   /* DHCP; the main loops keep polling */
+    if (!cfg[0]) { serial_puts("net: "); serial_puts(name); serial_puts(" up, waiting for DHCP\n"); return; }
+    serial_puts("net: "); serial_puts(name); serial_puts(" "); net_ip(cfg[0]); serial_puts("/"); serial_dec(cfg[1]); serial_puts(", gateway "); net_ip(cfg[2]); serial_puts(", dns "); net_ip(cfg[3]);
+    int ok = 0;
+    for (uint32_t t0 = time_ms(), last = t0 - 1000; cfg[2] && !ok && time_ms() - t0 < 4000;) {   /* link may take a moment: re-ask */
+        if (time_ms() - last >= 500) { last = time_ms(); loos_net_ping(cfg[2], 1, 1, time_ms()); }
+        loos_net_poll(time_ms()); ok = loos_net_ping(cfg[2], 1, 0, time_ms());
+    }
+    serial_puts(", ping gateway "); serial_puts(ok == 1 ? "reply\n" : "NO REPLY\n");
 }
 
 static void net_gpu_probe(void)
@@ -136,9 +155,10 @@ static void net_gpu_probe(void)
     int n = pci_scan(devs, 64);
     for (int i = 0; i < n; i++) {
         uint64_t size = 0, bar;
+        uint32_t cfg[4];
         if (devs[i].class_code == 0x03 && devs[i].vendor == 0x1af4 && (devs[i].device == 0x1050 || devs[i].device == 0x1040 || devs[i].device == 0x1110)) {
             int b = 0; uint32_t c = 0, no = 0, mul = 0;
-            if (!virtio_gpu_caps(&devs[i], &b, &c, &no, &mul)) continue;
+            if (!virtio_caps(&devs[i], &b, &c, &no, &mul, 0)) continue;
             bar = pci_bar(&devs[i], b, &size);
             if (!bar || !size || vm_map_mmio(bar, size) < 0) continue;
             pci_enable(&devs[i]);
@@ -155,25 +175,28 @@ static void net_gpu_probe(void)
             if (!bar || vm_map_mmio(bar, size ? size : 0x1000) < 0) continue;
             serial_puts("gpu: bochs vga, modes "); serial_dec(loos_gpu_probe(bar)); serial_puts("\n");
         }
-        if (devs[i].class_code == 0x02 && devs[i].vendor == 0x8086 && (devs[i].device == 0x100e || devs[i].device == 0x100f || devs[i].device == 0x10d3)) {   /* QEMU 82540EM, VMware 82545EM, e1000e 82574L */
-            bar = pci_bar(&devs[i], 0, &size);
-            if (!bar || !size || vm_map_mmio(bar, size) < 0) continue;
-            pci_enable(&devs[i]);
-            void *dma = kalloc(E1000_ARENA, 4096);
-            if (!dma) continue;
-            memset(dma, 0, E1000_ARENA);
-            if (loos_net_attach_e1000(bar, dma, (uint64_t)(uintptr_t)dma, E1000_ARENA, 0, 0) < 0) { serial_puts("net: e1000 init failed\n"); kfree(dma); continue; }
-            uint32_t cfg[4] = { 0 };
-            if (loos_net_blocked()) continue;                                 /* attached but silent until switched on */
-            for (uint32_t t0 = time_ms(); !loos_net_config(cfg) && time_ms() - t0 < 6000;) loos_net_poll(time_ms());   /* DHCP; the main loops keep polling */
-            if (!cfg[0]) { serial_puts("net: e1000 up, waiting for DHCP\n"); continue; }
-            serial_puts("net: e1000 "); net_ip(cfg[0]); serial_puts("/"); serial_dec(cfg[1]); serial_puts(", gateway "); net_ip(cfg[2]); serial_puts(", dns "); net_ip(cfg[3]);
-            int ok = 0;
-            for (uint32_t t0 = time_ms(), last = t0 - 1000; cfg[2] && !ok && time_ms() - t0 < 4000;) {   /* link may take a moment: re-ask */
-                if (time_ms() - last >= 500) { last = time_ms(); loos_net_ping(cfg[2], 1, 1, time_ms()); }
-                loos_net_poll(time_ms()); ok = loos_net_ping(cfg[2], 1, 0, time_ms());
+        if (devs[i].class_code == 0x02 && loos_net_config(cfg) < 0) {       /* one interface: the first NIC that works */
+            if (devs[i].vendor == 0x8086 && (devs[i].device == 0x100e || devs[i].device == 0x100f || devs[i].device == 0x10d3)) {   /* QEMU 82540EM, VMware 82545EM, e1000e 82574L */
+                bar = pci_bar(&devs[i], 0, &size);
+                if (!bar || !size || vm_map_mmio(bar, size) < 0) continue;
+                pci_enable(&devs[i]);
+                void *dma = kalloc(E1000_ARENA, 4096);
+                if (!dma) continue;
+                memset(dma, 0, E1000_ARENA);
+                if (loos_net_attach_e1000(bar, dma, (uint64_t)(uintptr_t)dma, E1000_ARENA, 0, 0) < 0) { serial_puts("net: e1000 init failed\n"); kfree(dma); continue; }
+                net_bring_up("e1000");
+            } else if (devs[i].vendor == 0x1af4 && (devs[i].device == 0x1000 || devs[i].device == 0x1041)) {   /* virtio-net, transitional or modern */
+                int b = 0; uint32_t c = 0, no = 0, mul = 0, dev = 0;
+                if (!virtio_caps(&devs[i], &b, &c, &no, &mul, &dev) || !dev) continue;
+                bar = pci_bar(&devs[i], b, &size);
+                if (!bar || !size || vm_map_mmio(bar, size) < 0) continue;
+                pci_enable(&devs[i]);
+                void *dma = kalloc(VIRTIO_NET_ARENA, 4096);
+                if (!dma) continue;
+                memset(dma, 0, VIRTIO_NET_ARENA);
+                if (loos_net_attach_virtio(bar, c, no, mul, dev, dma, (uint64_t)(uintptr_t)dma, VIRTIO_NET_ARENA) < 0) { serial_puts("net: virtio-net init failed\n"); kfree(dma); continue; }
+                net_bring_up("virtio-net");
             }
-            serial_puts(", ping gateway "); serial_puts(ok == 1 ? "reply\n" : "NO REPLY\n");
         }
     }
 }

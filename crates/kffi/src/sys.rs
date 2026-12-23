@@ -2,6 +2,7 @@
 //! bridge, TCP/IP stack, and the xHCI/NVMe/AHCI drivers over real MMIO and DMA memory.
 //! Each `*_selftest` returns a bitmask (one bit per check, all ones = pass) which `kmain` prints.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,6 +17,7 @@ use loos_drivers::DriverError;
 use loos_drivers::storage::BlockDev;
 use loos_drivers::xhci::{HidEvent, Kind, Xhci};
 use loos_drivers::virtio_gpu::{Layout as GpuLayout, VirtioGpu};
+use loos_drivers::virtio_net::{self, VirtioNet};
 use loos_kernel::smss::{Launcher, Outcome, SmConfig, Smss};
 use loos_kernel::ProcessId;
 use loos_net::stack::Stack;
@@ -389,9 +391,9 @@ pub extern "C" fn loos_net_blocked() -> i32 {
 
 /// The one door to the wire. Everything that leaves or enters the machine (DHCP, ARP, DNS, sockets, the
 /// fetcher) passes through here, so with the switch on no frame does.
-struct Gate<N: Nic>(N);
+struct Gate(Box<dyn Nic>);
 
-impl<N: Nic> Nic for Gate<N> {
+impl Nic for Gate {
     fn mac(&self) -> [u8; 6] {
         self.0.mac()
     }
@@ -420,7 +422,7 @@ impl<N: Nic> Nic for Gate<N> {
 
 struct NetState {
     stack: Stack,
-    nic: Gate<E1000<RawMmio, RawDma>>,
+    nic: Gate,
     iface: usize,
     dhcp: Option<loos_net::dhcp::Dhcp>,
     /// Address, prefix, gateway and DNS server in use; `ip == 0` until configured.
@@ -528,6 +530,26 @@ pub unsafe extern "C" fn loos_gpu_virtio_probe(mmio: u64, common: u32, notify: u
 pub unsafe extern "C" fn loos_net_attach_e1000(mmio: u64, dma_virt: *mut u8, dma_phys: u64, dma_len: u64, ip: u32, gw: u32) -> i32 {
     let dma = RawDma { virt: dma_virt, phys: dma_phys, len: dma_len as usize };
     let Ok(nic) = E1000::new(RawMmio(mmio as *mut u8), dma) else { return -1 };
+    attach(Box::new(nic), ip, gw);
+    0
+}
+
+/// Brings up a virtio-net device (virtio 1.x, `VIRTIO_NET`) and wires it to the TCP/IP stack as
+/// [`loos_net_attach_e1000`] does. `common`, `notify` and `device` are capability offsets inside the BAR at `mmio`.
+///
+/// # Safety
+/// `mmio` is the mapped BAR holding all three; the arena has `loos_drivers::virtio_net::ARENA_BYTES` zeroed bytes,
+/// 4 KiB aligned, and stays valid forever if this succeeds.
+#[no_mangle]
+pub unsafe extern "C" fn loos_net_attach_virtio(mmio: u64, common: u32, notify: u32, notify_mult: u32, device: u32, dma_virt: *mut u8, dma_phys: u64, dma_len: u64) -> i32 {
+    let lay = virtio_net::Layout { common: common as usize, notify: notify as usize, notify_mult, device: device as usize };
+    let dma = RawDma { virt: dma_virt, phys: dma_phys, len: dma_len as usize };
+    let Ok(nic) = VirtioNet::new(RawMmio(mmio as *mut u8), dma, lay) else { return -1 };
+    attach(Box::new(nic), 0, 0);
+    0
+}
+
+fn attach(nic: Box<dyn Nic>, ip: u32, gw: u32) {
     let mut stack = Stack::new();
     let mac = nic.mac();
     let iface = stack.add_iface(mac, &[]);
@@ -539,7 +561,6 @@ pub unsafe extern "C" fn loos_net_attach_e1000(mmio: u64, dma_virt: *mut u8, dma
         st.dhcp = Some(loos_net::dhcp::Dhcp::new(mac, xid));
     }
     *NET.get() = Some(st);
-    0
 }
 
 /// Current configuration as `[ip, prefix, gateway, dns]` (host-order addresses); `ip == 0` while DHCP is still working.
