@@ -426,14 +426,19 @@ impl Compositor {
         let y1 = ((r.y + r.h) * 100 + sc - 1) / sc;
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
-    pub fn damage_logical(&mut self, r: Rect) {
+    /// Device-space damage rect for a logical rect (used by overlay-only damage too).
+    pub fn logical_damage_rect(&self, r: Rect) -> Rect {
         let sc = self.scale();
-        self.damage.add(Rect::new(
+        Rect::new(
             r.x * sc / 100 - 1,
             r.y * sc / 100 - 1,
             (r.w * sc + 99) / 100 + 3,
             (r.h * sc + 99) / 100 + 3,
-        ));
+        )
+    }
+    pub fn damage_logical(&mut self, r: Rect) {
+        let d = self.logical_damage_rect(r);
+        self.damage.add(d);
     }
     pub fn damage_all(&mut self) {
         self.damage.add(Rect::new(0, 0, self.screen_w, self.screen_h));
@@ -1207,17 +1212,34 @@ impl Compositor {
     }
 
     pub fn render(&mut self, fb: *mut Fb) {
+        let empty = Damage { r: [Rect::new(0, 0, 0, 0); crate::draw::DAMAGE_MAX], n: 0 };
+        self.render_with_overlay(fb, &empty);
+    }
+
+    /// Repaint normal damage (scene + overlays), plus overlay-only damage such as an
+    /// opening context menu whose background pixels are already valid in the back buffer.
+    pub fn render_with_overlay(&mut self, fb: *mut Fb, overlay: &Damage) {
         let d = self.damage;
         self.damage.n = 0;
+        let mut all = d;
+        for i in 0..overlay.n as usize {
+            all.add(overlay.r[i]);
+        }
         for i in 0..d.n as usize {
-            paint(self, fb, d.r[i]);
+            paint_scene_split(self, fb, d.r[i]);
+        }
+        for i in 0..all.n as usize {
+            paint_overlays(self, fb, all.r[i]);
+        }
+        for i in 0..d.n as usize {
+            draw_cursor(self, fb, d.r[i]);
         }
     }
 
     pub fn render_full(&mut self, fb: *mut Fb) {
         self.damage.n = 0;
         let all = Rect::new(0, 0, self.screen_w, self.screen_h);
-        paint(self, fb, all);
+        paint_full(self, fb, all);
     }
 }
 
@@ -1675,10 +1697,11 @@ fn window_hides(c: &Compositor, w: &Window, clip: Rect) -> bool {
         && clip.y + clip.h <= inside.y + inside.h
 }
 
-fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
+fn paint_scene(c: &mut Compositor, fb: *mut Fb, clip: Rect, dash: bool, hz: Zone, hz_win: i32) {
+    if clip.is_empty() {
+        return;
+    }
     let mut start = 0;
-    // the open dash covers everything but the wallpaper it is made from
-    let dash = crate::taskbar::dash_covers(c);
     if !c.no_cull && !dash {
         for i in (0..c.nwin as usize).rev() {
             if let Some(w) = c.get(c.order[i]) {
@@ -1698,7 +1721,6 @@ fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
             unsafe { f(c as *mut Compositor, fb, clip, c.backdrop.user) };
         }
     }
-    let (hz, hz_win) = c.hit_test(c.mouse_x, c.mouse_y);
     for i in if dash { c.nwin as usize } else { start }..c.nwin as usize {
         let Some(w) = c.get(c.order[i]) else { continue };
         if !c.is_shown(w) {
@@ -1710,12 +1732,51 @@ fn paint(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         let hover = if w.id == hz_win { hz } else { zone::NONE };
         draw_window(c, fb, clip, w, hover);
     }
+}
+
+fn paint_scene_split(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
+    let dash = crate::taskbar::dash_covers(c);
+    let (hz, hz_win) = c.hit_test(c.mouse_x, c.mouse_y);
+    let menu = if dash { None } else { crate::taskbar::opaque_menu_rect(c) };
+    if let Some(mr) = menu {
+        // The menu overlay paints an opaque rounded card after windows/backdrop. Its middle
+        // horizontal band (between the rounded top/bottom corners) is fully opaque: skip
+        // repainting that band and paint the strips above, below and beside it.
+        const MENU_RAD: i32 = 8;
+        let safe = Rect::new(mr.x, mr.y + MENU_RAD, mr.w, mr.h - 2 * MENU_RAD).intersect(clip);
+        if safe.w > 0 && safe.h > 0 {
+            let (cx1, cy1) = (clip.x + clip.w, clip.y + clip.h);
+            let regions = [
+                Rect::new(clip.x, clip.y, clip.w, safe.y - clip.y),
+                Rect::new(clip.x, safe.y + safe.h, clip.w, cy1 - (safe.y + safe.h)),
+                Rect::new(clip.x, safe.y, safe.x - clip.x, safe.h),
+                Rect::new(safe.x + safe.w, safe.y, cx1 - (safe.x + safe.w), safe.h),
+            ];
+            for r in regions {
+                paint_scene(c, fb, r, dash, hz, hz_win);
+            }
+        } else {
+            paint_scene(c, fb, clip, dash, hz, hz_win);
+        }
+    } else {
+        paint_scene(c, fb, clip, dash, hz, hz_win);
+    }
+}
+
+fn paint_overlays(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
     for i in 0..4 {
         if let Some(f) = c.overlay[i].func {
             // SAFETY: overlay callbacks are host-installed and valid for the compositor's lifetime.
             unsafe { f(c as *mut Compositor, fb, clip, c.overlay[i].user) };
         }
     }
+}
+
+fn paint_full(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
+    let dash = crate::taskbar::dash_covers(c);
+    let (hz, hz_win) = c.hit_test(c.mouse_x, c.mouse_y);
+    paint_scene(c, fb, clip, dash, hz, hz_win);
+    paint_overlays(c, fb, clip);
     draw_cursor(c, fb, clip);
 }
 

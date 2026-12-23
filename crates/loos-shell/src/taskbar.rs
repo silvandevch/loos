@@ -1413,6 +1413,17 @@ pub unsafe extern "C" fn taskbar_start_rect(c: *const Compositor) -> Rect {
     unsafe { c.as_ref() }.map_or(Rect::new(0, 0, 0, 0), start_rect)
 }
 #[no_mangle]
+/// The opaque card of the open context menu, if any: pixels inside this rect (apart
+/// from its rounded corners) are hidden until the menu overlay draws over them.
+pub fn opaque_menu_rect(c: &Compositor) -> Option<Rect> {
+    if c.taskbar.is_null() {
+        return None;
+    }
+    // SAFETY: `taskbar` points at the live taskbar installed by taskbar_init.
+    let t = unsafe { &*(c.taskbar as *const ShellTaskbar) };
+    t.menu.open.then(|| crate::menu::rect(&t.menu))
+}
+
 pub unsafe extern "C" fn taskbar_draw(t: *const ShellTaskbar, c: *const Compositor, fb: *mut Fb, clip: Rect) {
     if let (Some(t), Some(c)) = (unsafe { t.as_ref() }, unsafe { c.as_ref() }) {
         draw(t, c, fb, clip);

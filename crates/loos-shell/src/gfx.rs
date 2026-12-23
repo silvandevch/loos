@@ -62,11 +62,13 @@ fn seg2(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> i64 {
     let (ex, ey) = if l2 == 0 { (px, py) } else { (px - dx * t / l2, py - dy * t / l2) };
     ex * ex + ey * ey
 }
+#[inline(always)]
 fn sq(v: i32) -> i64 {
     v as i64 * v as i64
 }
 /// Coverage of a point whose squared distance from a centre is `d2` by the band `r` +- `half`: the root is only taken
 /// on its two edges, which few pixels lie on.
+#[inline(always)]
 fn band(d2: i64, r: i32, half: i32) -> u32 {
     let (lo, hi) = (r - half, r + half);
     if d2 >= sq(hi + 8) || (lo > 8 && d2 <= sq(lo - 8)) {
@@ -497,6 +499,7 @@ impl<'a> G<'a> {
 }
 
 /// Coverage of a pixel whose centre is `d` (1/16 px) outside an edge.
+#[inline(always)]
 fn cover(d: i32) -> u32 {
     (8 - d).clamp(0, 16) as u32 * 255 / 16
 }

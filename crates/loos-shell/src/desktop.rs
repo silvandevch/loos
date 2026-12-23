@@ -133,6 +133,9 @@ pub struct Desktop {
     /// The `[shell]` text last handed to the host by [`Desktop::take_config`]. Boxed so all-zero is `None`
     /// (guaranteed for `Option<Box<_>>`; a zeroed `Option<Vec<_>>` is not `None`: Vec keeps its niche in the capacity).
     pub cfg_saved: Option<Box<alloc::vec::Vec<u8>>>,
+    /// Overlay-only damage (an opening/moving context menu): draws overlays over already
+    /// valid back-buffer pixels without repainting the scene beneath.
+    pub overlay_damage: crate::draw::Damage,
     /// Desktop icons ([`crate::deskicons`]).
     pub icons: crate::deskicons::DeskIcons,
     /// When the tray next asks the backend for audio and battery.
@@ -240,30 +243,7 @@ fn paint_backdrop_region(c: &Compositor, d: &Desktop, fb: *mut Fb, region: Rect)
 
 unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
     let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
-    let lc = c.clip_logical(clip);
-    // An open context menu paints an opaque rounded card (radius 8) over its interior. Do not
-    // repaint the widgets and icons that it hides; leave a margin for the rounded corners/AA.
-    let covered = if d.taskbar.menu.open {
-        let r = crate::menu::rect(&d.taskbar.menu);
-        let skip = Rect::new(r.x + 10, r.y + 10, r.w - 20, r.h - 20).intersect(lc);
-        (skip.w > 0 && skip.h > 0).then_some(skip)
-    } else {
-        None
-    };
-    let Some(skip) = covered else {
-        paint_backdrop_region(c, d, fb, lc);
-        return;
-    };
-    let (lc_x1, lc_y1) = (lc.x + lc.w, lc.y + lc.h);
-    let regions = [
-        Rect::new(lc.x, lc.y, lc.w, skip.y - lc.y),
-        Rect::new(lc.x, skip.y + skip.h, lc.w, lc_y1 - (skip.y + skip.h)),
-        Rect::new(lc.x, skip.y, skip.x - lc.x, skip.h),
-        Rect::new(skip.x + skip.w, skip.y, lc_x1 - (skip.x + skip.w), skip.h),
-    ];
-    for r in regions {
-        paint_backdrop_region(c, d, fb, r);
-    }
+    paint_backdrop_region(c, d, fb, c.clip_logical(clip));
 }
 
 unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
@@ -1090,8 +1070,9 @@ impl Desktop {
             standard_files(&mut fs);
             (loos_vfs::Vfs::with_root(fs), "ram")
         });
+        let read_only = loos_vfs::FileSystem::is_read_only(&vfs);
         let mut m = Box::new(MemBackend::with_vfs(vfs));
-        m.add_volume("/", "LoOS (System)", fstype, 0, 0, false);
+        m.add_volume("/", "LoOS (System)", fstype, 0, 0, read_only);
         #[cfg(test)]
         for (p, dir, sz) in [
             ("/home/user/Documents/report.txt", false, 2048),
@@ -1489,7 +1470,10 @@ impl Desktop {
         if let Some(o) = old {
             self.comp.damage_logical(crate::menu::grown(o));
         }
-        self.comp.damage_logical(crate::menu::grown(new));
+        // Opening over an unchanged desktop only adds the overlay: the back buffer under
+        // the menu's shadow is already the right background.
+        let d = self.comp.logical_damage_rect(crate::menu::grown(new));
+        self.overlay_damage.add(d);
     }
 
     fn screen(&self) -> Rect {
@@ -2184,11 +2168,20 @@ impl Desktop {
 
     /// Repaints what changed into the back buffer; returns the dirty rectangle (device px), empty if nothing changed.
     pub fn render(&mut self) -> Rect {
-        if self.comp.damage.n == 0 {
+        let has_scene = self.comp.damage.n > 0;
+        let has_overlay = self.overlay_damage.n > 0;
+        if !has_scene && !has_overlay {
             return Rect::new(0, 0, 0, 0);
         }
-        let r = self.comp.damage.bounds();
-        self.comp.render(&mut self.fb);
+        let r = if has_scene && has_overlay {
+            self.comp.damage.bounds().union(self.overlay_damage.bounds())
+        } else if has_scene {
+            self.comp.damage.bounds()
+        } else {
+            self.overlay_damage.bounds()
+        };
+        self.comp.render_with_overlay(&mut self.fb, &self.overlay_damage);
+        self.overlay_damage.n = 0;
         let r = clip_to_fb(r, &self.fb);
         crate::look::night_tint(&mut self.fb, r, self.night);
         crate::look::dim(&mut self.fb, r, self.taskbar.brightness);
@@ -2196,6 +2189,8 @@ impl Desktop {
     }
     pub fn render_all(&mut self) {
         self.comp.render_full(&mut self.fb);
+        self.comp.damage.n = 0;
+        self.overlay_damage.n = 0;
         let all = Rect::new(0, 0, self.fb.w, self.fb.h);
         crate::look::night_tint(&mut self.fb, all, self.night);
         crate::look::dim(&mut self.fb, all, self.taskbar.brightness);

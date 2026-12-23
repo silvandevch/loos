@@ -445,10 +445,25 @@ impl GlyphCache {
     }
 }
 
+#[cfg(not(test))]
 static mut CACHE: GlyphCache = GlyphCache::new();
 
-/// The process-wide glyph cache.
+#[cfg(test)]
+std::thread_local! {
+    // Host tests run in parallel threads; give each test thread its own glyph cache so
+    // concurrent rendering cannot corrupt the shared pool/slots.
+    static TEST_CACHE: core::cell::UnsafeCell<GlyphCache> = const { core::cell::UnsafeCell::new(GlyphCache::new()) };
+}
+
+/// The process-wide glyph cache (per test thread under `cargo test`).
 pub(crate) fn cache() -> &'static mut GlyphCache {
+    #[cfg(test)]
+    {
+        let p = TEST_CACHE.with(|c| c.get());
+        // SAFETY: the cache lives for the thread and is only borrowed from that thread.
+        unsafe { &mut *p }
+    }
+    #[cfg(not(test))]
     // SAFETY: the shell is single-threaded (C used the same static pool/slots), and no caller
     // holds a cache borrow across another call that could flush it.
     unsafe { &mut *core::ptr::addr_of_mut!(CACHE) }

@@ -15,6 +15,7 @@ pub struct Frost {
     pub key: u32,
 }
 
+#[inline(always)]
 fn lerp(a: u32, b: u32, t: u32) -> u32 {
     let rb = ((a & 0x00FF_00FF) * (256 - t) + (b & 0x00FF_00FF) * t) >> 8 & 0x00FF_00FF;
     let g = ((a & 0x0000_FF00) * (256 - t) + (b & 0x0000_FF00) * t) >> 8 & 0x0000_FF00;
@@ -97,30 +98,72 @@ impl Frost {
         let d = cv.drect(r);
         let v = d.intersect(cv.clip_dev(clip));
         let rad = cv.dv(rad).min(d.w / 2).min(d.h / 2);
+        if v.is_empty() || self.w <= 0 || self.h <= 0 {
+            return;
+        }
         // sample positions in 1/256 of a cell, centred on the blocks
         let at = |v: i32, n: i32| {
             let q = (v * 256 + 128) / STEP - 128;
             let q = q.clamp(0, (n - 1) * 256);
             ((q >> 8) as usize, ((q >> 8) + 1).min(n - 1) as usize, (q & 255) as u32)
         };
-        let mut cells = Vec::with_capacity(self.w as usize);
+        let w = self.w as usize;
+        // Only the frosted cells under this clip are needed.
+        let cmin = at(v.x, self.w).0;
+        let cmax = at(v.x + v.w - 1, self.w).1;
+        let mut cells = Vec::with_capacity(cmax - cmin + 1);
+        let paint_full = |row: &mut [u32], x: i32, cells: &[u32]| {
+            let (x0, x1, tx) = at(x, self.w);
+            row[x as usize] = lerp(cells[x0 - cmin], cells[x1 - cmin], tx);
+        };
         for y in v.y..v.y + v.h {
             let (y0, y1, ty) = at(y, self.h);
             let corner = rad > 0 && (y < d.y + rad || y >= d.y + d.h - rad);
-            let w = self.w as usize;
-            // this row's cells, tinted; between them only one step of interpolation is left per pixel
+            // this row's visible cells, tinted; between them only one interpolation is left per pixel
             cells.clear();
-            cells.extend((0..w).map(|i| blend(lerp(self.px[y0 * w + i], self.px[y1 * w + i], ty), c)));
+            cells.extend((cmin..=cmax).map(|i| blend(lerp(self.px[y0 * w + i], self.px[y1 * w + i], ty), c)));
             let row = cv.row(y);
-            for x in v.x..v.x + v.w {
-                let cov = if corner && (x < d.x + rad || x >= d.x + d.w - rad) { crate::draw::rr_cov(d, rad, x, y) as u32 } else { 255 };
-                if cov == 0 {
-                    continue;
+            let x_end = v.x + v.w;
+            let (full_l, full_r) = if corner {
+                ((d.x + rad).max(v.x), (d.x + d.w - rad).min(x_end))
+            } else {
+                (v.x, x_end)
+            };
+            if full_r <= full_l {
+                for x in v.x..x_end {
+                    let cov = if corner && (x < d.x + rad || x >= d.x + d.w - rad) { crate::draw::rr_cov(d, rad, x, y) as u32 } else { 255 };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (x0, x1, tx) = at(x, self.w);
+                    let p = lerp(cells[x0 - cmin], cells[x1 - cmin], tx);
+                    let q = &mut row[x as usize];
+                    *q = if cov == 255 { p } else { blend(*q, (p & 0x00FF_FFFF) | cov << 24) };
                 }
-                let (x0, x1, tx) = at(x, self.w);
-                let p = lerp(cells[x0], cells[x1], tx);
-                let q = &mut row[x as usize];
-                *q = if cov == 255 { p } else { blend(*q, (p & 0x00FF_FFFF) | cov << 24) };
+            } else {
+                for x in v.x..full_l {
+                    let cov = if corner { crate::draw::rr_cov(d, rad, x, y) as u32 } else { 255 };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (x0, x1, tx) = at(x, self.w);
+                    let p = lerp(cells[x0 - cmin], cells[x1 - cmin], tx);
+                    let q = &mut row[x as usize];
+                    *q = if cov == 255 { p } else { blend(*q, (p & 0x00FF_FFFF) | cov << 24) };
+                }
+                for x in full_l..full_r {
+                    paint_full(row, x, &cells);
+                }
+                for x in full_r..x_end {
+                    let cov = if corner { crate::draw::rr_cov(d, rad, x, y) as u32 } else { 255 };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (x0, x1, tx) = at(x, self.w);
+                    let p = lerp(cells[x0 - cmin], cells[x1 - cmin], tx);
+                    let q = &mut row[x as usize];
+                    *q = if cov == 255 { p } else { blend(*q, (p & 0x00FF_FFFF) | cov << 24) };
+                }
             }
         }
     }

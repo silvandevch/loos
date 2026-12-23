@@ -107,12 +107,14 @@ impl Theme {
     }
 }
 
+#[inline(always)]
 fn div255(v: u32) -> u32 {
     let v = v + 128;
     (v + (v >> 8)) >> 8
 }
 
 /// Src-over: `s` carries alpha.
+#[inline(always)]
 pub fn blend(d: u32, s: u32) -> u32 {
     let a = s >> 24;
     match a {
@@ -127,12 +129,14 @@ pub fn blend(d: u32, s: u32) -> u32 {
 }
 
 /// Opaque mix: `t` 0 -> a, 256 -> b.
+#[inline(always)]
 pub fn mix(a: u32, b: u32, t: i32) -> u32 {
     let t = t.clamp(0, 256) as u32;
     let ch = |sh: u32| (((a >> sh) & 255) * (256 - t) + ((b >> sh) & 255) * t) >> 8;
     0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
+#[inline(always)]
 pub(crate) fn isqrt(mut v: u32) -> u32 {
     let (mut r, mut b) = (0u32, 1u32 << 30);
     while b > v {
@@ -196,6 +200,7 @@ fn shape_interior_span(r: Rect, rad: i32, y: i32) -> Option<(i32, i32)> {
 }
 
 /// 0..255 coverage of rounded rect `r` (device px, radius `rad`) at pixel (px, py).
+#[inline(always)]
 pub(crate) fn rr_cov(r: Rect, rad: i32, px: i32, py: i32) -> i32 {
     if px < r.x || py < r.y || px >= r.x + r.w || py >= r.y + r.h {
         return 0;
@@ -260,6 +265,7 @@ impl Canvas<'_> {
     pub(crate) fn clip_dev(&self, clip: Rect) -> Rect {
         Rect::new(0, 0, self.w, self.h).intersect(self.drect(clip))
     }
+    #[inline(always)]
     pub(crate) fn row(&mut self, y: i32) -> &mut [u32] {
         let s = (y * self.stride) as usize;
         &mut self.px[s..s + self.w as usize]
@@ -424,6 +430,8 @@ impl Canvas<'_> {
         let (hx, hy) = (bx.w * 8, bx.h * 8);
         let (ccx, ccy) = (bx.x * 16 + hx, bx.y * 16 + hy);
         let a0 = (c >> 24) as i64;
+        let reach = b * 16;
+        let denom = (b as i64 * 16) * (b as i64 * 16);
         for y in area.y..area.y + area.h {
             // The shadow is only visible outside the rounded rect; skip the long interior span.
             let (skip_l, skip_r) = if y >= d.y && y < d.y + d.h {
@@ -432,6 +440,9 @@ impl Canvas<'_> {
             } else {
                 (0, 0)
             };
+            let qy = ((y << 4) + 8 - ccy).abs() - (hy - rd * 16);
+            let my = qy.max(0);
+            let row = self.row(y);
             let mut x = area.x;
             let x_end = area.x + area.w;
             while x < x_end {
@@ -439,9 +450,8 @@ impl Canvas<'_> {
                     x = skip_r;
                     continue;
                 }
-                let qx = (x * 16 + 8 - ccx).abs() - (hx - rd * 16);
-                let qy = (y * 16 + 8 - ccy).abs() - (hy - rd * 16);
-                let (mx, my) = (qx.max(0), qy.max(0));
+                let qx = ((x << 4) + 8 - ccx).abs() - (hx - rd * 16);
+                let mx = qx.max(0);
                 let mut dist = if mx == 0 && my == 0 {
                     0
                 } else if mx == 0 || my == 0 {
@@ -449,15 +459,15 @@ impl Canvas<'_> {
                 } else {
                     isqrt((mx * mx + my * my) as u32) as i32 - rd * 16
                 };
-                if dist >= b * 16 || rr_cov(d, rd, x, y) > 200 {
+                if dist >= reach || (x >= d.x && x < d.x + d.w && y >= d.y && y < d.y + d.h && rr_cov(d, rd, x, y) > 200) {
                     x += 1;
                     continue;
                 }
                 dist = dist.max(0);
-                let t = (b * 16 - dist) as i64;
-                let a = (a0 * t * t / ((b as i64 * 16) * (b as i64 * 16))) as u32;
+                let t = (reach - dist) as i64;
+                let a = (a0 * t * t / denom) as u32;
                 if a != 0 {
-                    let p = &mut self.row(y)[x as usize];
+                    let p = &mut row[x as usize];
                     *p = blend(*p, (c & 0x00FF_FFFF) | a << 24);
                 }
                 x += 1;
