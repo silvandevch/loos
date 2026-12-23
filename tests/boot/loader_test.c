@@ -162,6 +162,10 @@ static void make_env(const uint8_t *kernel, size_t ksize, const char *cmdline)
 {
     memset(&env, 0, sizeof env);
     uint64_t base = (uint64_t)(uintptr_t)arena;
+    size_t kslot = (ksize + 4095u) & ~(size_t)4095u;
+    size_t initrd_off = kslot;
+    size_t scratch_off = (initrd_off + 40000u + 4095u) & ~(size_t)4095u;
+    if (scratch_off + (48u << 20) > ARENA) { printf("kernel too large for test arena\n"); exit(2); }
     raw[0] = (struct loos_mem_entry){ 0, 0x9fc00, 1, 1 };
     raw[1] = (struct loos_mem_entry){ 0xf0000, 0x10000, 2, 1 };
     raw[2] = (struct loos_mem_entry){ base, ARENA, 1, 1 };
@@ -173,11 +177,11 @@ static void make_env(const uint8_t *kernel, size_t ksize, const char *cmdline)
     memcpy(arena, kernel, ksize);
     memcpy(env.files[0].name, "kernel", 7);
     env.files[0].addr = base; env.files[0].size = ksize;
-    memset(arena + (8u << 20), 0x5a, 40000);
+    memset(arena + initrd_off, 0x5a, 40000);
     memcpy(env.files[1].name, "initrd", 7);
-    env.files[1].addr = base + (8u << 20); env.files[1].size = 40000;
+    env.files[1].addr = base + initrd_off; env.files[1].size = 40000;
     env.nfiles = 2;
-    env.scratch_base = base + (16u << 20); env.scratch_size = 48u << 20;
+    env.scratch_base = base + scratch_off; env.scratch_size = 48u << 20;
     env.image = (struct loader_range){ 0x7e00, 0x20000 };
     env.reserved[0] = (struct loader_range){ 0x30000, 0x8000 }; env.nreserved = 1;
     env.fb_phys = 0xfd000000; env.fb_pitch = 4096; env.fb_width = 1024; env.fb_height = 768; env.fb_bpp = 32;

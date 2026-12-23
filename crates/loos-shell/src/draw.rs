@@ -150,6 +150,51 @@ pub(crate) fn isqrt(mut v: u32) -> u32 {
     r
 }
 
+/// Horizontal pixel range `[x0, x1)` where a rounded rect (device px, radius `rad`) may
+/// have non-zero coverage on row `y`. Conservative bounds; pixels outside are guaranteed empty.
+fn shape_row_extent(r: Rect, rad: i32, y: i32) -> Option<(i32, i32)> {
+    if y < r.y || y >= r.y + r.h || r.w <= 0 || r.h <= 0 {
+        return None;
+    }
+    if rad <= 0 || (y >= r.y + rad && y < r.y + r.h - rad) {
+        return Some((r.x, r.x + r.w));
+    }
+    let cy = if y < r.y + rad { r.y + rad } else { r.y + r.h - rad };
+    let dy = ((y as i64) * 16 + 8) - (cy as i64) * 16;
+    let rad16 = (rad as i64) * 16 + 8;
+    if dy.abs() >= rad16 {
+        return None;
+    }
+    let dx = isqrt((rad16 * rad16 - dy * dy) as u32) as i64;
+    let cl = (r.x + rad) as i64 * 16;
+    let cr = (r.x + r.w - rad) as i64 * 16;
+    let x0 = (cl - dx - 8).div_euclid(16) as i32;
+    let x1 = (cr + dx - 8).div_euclid(16) as i32 + 1;
+    Some((x0, x1))
+}
+
+/// Horizontal pixel range `[x0, x1)` where `rr_cov(r, rad, x, y)` is guaranteed 255.
+fn shape_interior_span(r: Rect, rad: i32, y: i32) -> Option<(i32, i32)> {
+    if y < r.y || y >= r.y + r.h || r.w <= 0 || r.h <= 0 {
+        return None;
+    }
+    if rad <= 0 || (y >= r.y + rad && y < r.y + r.h - rad) {
+        return Some((r.x, r.x + r.w));
+    }
+    let cy = if y < r.y + rad { r.y + rad } else { r.y + r.h - rad };
+    let dy = ((y as i64) * 16 + 8) - (cy as i64) * 16;
+    let rad16 = (rad as i64) * 16 - 8;
+    if rad16 <= 0 || dy.abs() > rad16 {
+        return None;
+    }
+    let dx = isqrt((rad16 * rad16 - dy * dy) as u32) as i64;
+    let cl = (r.x + rad) as i64 * 16;
+    let cr = (r.x + r.w - rad) as i64 * 16;
+    let x0 = (cl - dx - 8).div_euclid(16) as i32;
+    let x1 = (cr + dx - 8).div_euclid(16) as i32 + 1;
+    if x1 <= x0 { None } else { Some((x0, x1)) }
+}
+
 /// 0..255 coverage of rounded rect `r` (device px, radius `rad`) at pixel (px, py).
 pub(crate) fn rr_cov(r: Rect, rad: i32, px: i32, py: i32) -> i32 {
     if px < r.x || py < r.y || px >= r.x + r.w || py >= r.y + r.h {
@@ -280,17 +325,44 @@ impl Canvas<'_> {
         }
         let v = r.intersect(cd);
         let a0 = c >> 24;
+        // Rows in the vertical middle (or the central columns of every row) are fully covered.
+        let mid_l = r.x + rad;
+        let mid_r = r.x + r.w - rad;
         for y in v.y..v.y + v.h {
             let corner_row = y < r.y + rad || y >= r.y + r.h - rad;
             let row = self.row(y);
-            for x in v.x..v.x + v.w {
-                let cov = if corner_row && (x < r.x + rad || x >= r.x + r.w - rad) { rr_cov(r, rad, x, y) } else { 255 };
-                if cov == 0 {
-                    continue;
+            let (full_l, full_r) = if corner_row {
+                (mid_l.max(v.x), mid_r.min(v.x + v.w))
+            } else {
+                (v.x, v.x + v.w)
+            };
+            let mut span = |x0: i32, x1: i32| {
+                if x1 <= x0 {
+                    return;
                 }
-                let a = if cov == 255 { a0 } else { a0 * cov as u32 / 255 };
-                let p = &mut row[x as usize];
-                *p = if a == 255 { c | 0xFF00_0000 } else { blend(*p, (c & 0x00FF_FFFF) | a << 24) };
+                let s = &mut row[x0 as usize..x1 as usize];
+                if a0 == 255 {
+                    s.fill(c | 0xFF00_0000);
+                } else {
+                    for p in s {
+                        *p = blend(*p, c);
+                    }
+                }
+            };
+            if full_r > full_l {
+                span(v.x, full_l);
+                span(full_l, full_r);
+                span(full_r, v.x + v.w);
+            } else {
+                for x in v.x..v.x + v.w {
+                    let cov = if corner_row { rr_cov(r, rad, x, y) } else { 255 };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = if cov == 255 { a0 } else { a0 * cov as u32 / 255 };
+                    let p = &mut row[x as usize];
+                    *p = if a == 255 { c | 0xFF00_0000 } else { blend(*p, (c & 0x00FF_FFFF) | a << 24) };
+                }
             }
         }
     }
@@ -314,13 +386,21 @@ impl Canvas<'_> {
         let v = d.intersect(cd);
         let a0 = c >> 24;
         for y in v.y..v.y + v.h {
-            let band_y = y < d.y + t + ro || y >= d.y + d.h - t - ro;
             let row = self.row(y);
-            let mut x = v.x;
-            while x < v.x + v.w {
-                if !band_y && x >= d.x + t + ro && x < d.x + d.w - t - ro {
-                    x = d.x + d.w - t - ro;                                   /* skip the hollow middle */
-                    continue;
+            let Some((ox0, ox1)) = shape_row_extent(d, ro, y) else { continue };
+            let x0 = ox0.max(v.x);
+            let x1 = ox1.min(v.x + v.w);
+            if x1 <= x0 {
+                continue;
+            }
+            let inner_safe = if inner.w > 0 && inner.h > 0 { shape_interior_span(inner, ri, y) } else { None };
+            let mut x = x0;
+            while x < x1 {
+                if let Some((sl, sr)) = inner_safe {
+                    if x >= sl && x < sr {
+                        x = sr;
+                        continue;
+                    }
                 }
                 let ci = if inner.w > 0 && inner.h > 0 { rr_cov(inner, ri, x, y) } else { 0 };
                 let cov = rr_cov(d, ro, x, y) - ci;
@@ -345,7 +425,20 @@ impl Canvas<'_> {
         let (ccx, ccy) = (bx.x * 16 + hx, bx.y * 16 + hy);
         let a0 = (c >> 24) as i64;
         for y in area.y..area.y + area.h {
-            for x in area.x..area.x + area.w {
+            // The shadow is only visible outside the rounded rect; skip the long interior span.
+            let (skip_l, skip_r) = if y >= d.y && y < d.y + d.h {
+                let corner = y < d.y + rd || y >= d.y + d.h - rd;
+                (if corner { d.x + rd } else { d.x }, if corner { d.x + d.w - rd } else { d.x + d.w })
+            } else {
+                (0, 0)
+            };
+            let mut x = area.x;
+            let x_end = area.x + area.w;
+            while x < x_end {
+                if skip_r > skip_l && x >= skip_l && x < skip_r {
+                    x = skip_r;
+                    continue;
+                }
                 let qx = (x * 16 + 8 - ccx).abs() - (hx - rd * 16);
                 let qy = (y * 16 + 8 - ccy).abs() - (hy - rd * 16);
                 let (mx, my) = (qx.max(0), qy.max(0));
@@ -357,16 +450,17 @@ impl Canvas<'_> {
                     isqrt((mx * mx + my * my) as u32) as i32 - rd * 16
                 };
                 if dist >= b * 16 || rr_cov(d, rd, x, y) > 200 {
+                    x += 1;
                     continue;
                 }
                 dist = dist.max(0);
                 let t = (b * 16 - dist) as i64;
                 let a = (a0 * t * t / ((b as i64 * 16) * (b as i64 * 16))) as u32;
-                if a == 0 {
-                    continue;
+                if a != 0 {
+                    let p = &mut self.row(y)[x as usize];
+                    *p = blend(*p, (c & 0x00FF_FFFF) | a << 24);
                 }
-                let p = &mut self.row(y)[x as usize];
-                *p = blend(*p, (c & 0x00FF_FFFF) | a << 24);
+                x += 1;
             }
         }
     }

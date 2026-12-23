@@ -27,9 +27,13 @@ fn installer_backend_formats_only_btrfs_and_the_esp() {
     for fs in ["ntfs", "ext4", "exfat", "xfs"] {
         assert!(!lower.contains(fs), "installer backend references {:?}", fs);
     }
-    // the only other filesystem it writes is the FAT32 ESP
+    // the only other filesystem it writes is the FAT32 ESP; persist_format only
+    // stamps the apps-partition marker, it does not format a filesystem
     assert!(lower.contains("fat32_format"));
-    assert_eq!(lower.matches("_format(").count() + lower.matches("_mkfs(").count(), lower.matches("fat32_format(").count() + lower.matches("loos_btrfs_mkfs(").count());
+    assert_eq!(
+        lower.matches("_format(").count() + lower.matches("_mkfs(").count(),
+        lower.matches("fat32_format(").count() + lower.matches("loos_btrfs_mkfs(").count() + lower.matches("persist_format(").count()
+    );
 }
 
 #[test]

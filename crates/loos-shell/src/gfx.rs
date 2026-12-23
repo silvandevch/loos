@@ -420,11 +420,56 @@ impl<'a> G<'a> {
         let th = (thick * self.cv().sc() * 16 / 100).max(16);
         let rad = d.w.min(d.h) * 8 - th / 2 - 8;
         let whole = Arc::new(c, rad, 0, 3600);
-        self.shade(r, track, |x, y| whole.cov((x, y), th / 2));
+        self.shade_ring(r, track, &whole, th / 2);
         let a = pct10.clamp(0, 1000) * 36 / 10;
         if a > 0 {
             let part = Arc::new(c, rad, 0, a);
-            self.shade(r, on, |x, y| part.cov((x, y), th / 2));
+            self.shade_ring(r, on, &part, th / 2);
+        }
+    }
+    /// Like `shade`, but only visits the annulus where an arc can have non-zero coverage.
+    fn shade_ring(&mut self, r: Rect, color: u32, arc: &Arc, half: i32) {
+        let mut cv = self.cv();
+        let v = cv.drect(r).intersect(cv.clip_dev(self.clip));
+        let a0 = color >> 24;
+        let (cx, cy) = arc.c;
+        let (rad, lo) = (arc.r, arc.r - half);
+        let hi = rad + half + 8;
+        let hi2 = sq(hi);
+        let safe_lo = if lo > 8 { lo - 8 } else { 0 };
+        let lo2 = sq(safe_lo);
+        for y in v.y..v.y + v.h {
+            let y16 = y * 16 + 8;
+            let dy = y16 - cy;
+            let dy2 = sq(dy);
+            if dy2 >= hi2 {
+                continue;
+            }
+            let dx = isqrt64(hi2 - dy2) as i32;
+            let x0 = ((cx - dx - 8).div_euclid(16) as i32).max(v.x);
+            let x1 = ((cx + dx - 8).div_euclid(16) as i32 + 1).min(v.x + v.w);
+            if x1 <= x0 {
+                continue;
+            }
+            let inner = if safe_lo > 0 && dy2 < lo2 { isqrt64(lo2 - dy2) as i32 } else { -1 };
+            let (ix0, ix1) = if inner >= 0 {
+                (((cx - inner - 8).div_euclid(16) as i32), ((cx + inner - 8).div_euclid(16) as i32 + 1))
+            } else {
+                (1, 0)
+            };
+            let row = cv.row(y);
+            let mut x = x0;
+            while x < x1 {
+                if x >= ix0 && x < ix1 {
+                    x = ix1;
+                    continue;
+                }
+                let a = arc.cov((x * 16 + 8, y16), half) * a0 / 255;
+                if a != 0 {
+                    row[x as usize] = blend(row[x as usize], alpha(color, a));
+                }
+                x += 1;
+            }
         }
     }
     /// A slider: the filled part, a round knob with a gap on both sides, and the rest.

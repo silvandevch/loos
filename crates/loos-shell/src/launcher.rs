@@ -448,16 +448,27 @@ pub fn key(l: &mut ShellLauncher, key: u32, mods: u32) -> bool {
             if n == 0 {
                 return true;
             }
-            let mut step = if key == KEY_UP { -1 } else { 1 };
             if l.nq == 0 && (key == KEY_DOWN || key == KEY_UP) {
-                step *= GRID_COLS as i32;
+                let cols = GRID_COLS as i32;
+                let rows = (n + cols - 1) / cols;
+                let row = l.sel / cols;
+                let col = l.sel % cols;
+                let next_row = if key == KEY_DOWN {
+                    if row + 1 < rows { row + 1 } else { 0 }
+                } else if row > 0 {
+                    row - 1
+                } else {
+                    rows - 1
+                };
+                let row_start = next_row * cols;
+                let row_len = (n - row_start).min(cols);
+                l.sel = row_start + col.min(row_len - 1);
+                return true;
             }
             if l.nq != 0 && (key == KEY_LEFT || key == KEY_RIGHT) {
                 return true;
             }
-            if key == KEY_LEFT {
-                step = -1;
-            }
+            let step = if key == KEY_UP || key == KEY_LEFT { -1 } else { 1 };
             l.sel = ((l.sel + step) % n + n) % n;
         }
         KEY_ENTER => launch_selected(l),
@@ -869,7 +880,9 @@ mod tests {
     #[test]
     fn keyboard_navigation_wraps() {
         let (inv, l) = setup();
-        // Seven apps means the pinned grid has a second row, so Up must wrap into it.
+        // The built-in seven apps plus Extra make eight: the pinned grid has a second row (6 + 2),
+        // so Up from the first tile must wrap to the same column in that row (index 6).
+        assert_eq!(crate::launcher::grid_count(l), 7);
         assert!(crate::inventory::add(inv, b"Extra", b"extra.exe", b"", crate::inventory::ITEM_APP));
         open(l);
         assert_eq!(l.sel, 0);
@@ -877,6 +890,14 @@ mod tests {
         assert_eq!(l.sel, 1);
         key(l, KEY_LEFT, 0);
         assert_eq!(l.sel, 0);
+        key(l, KEY_UP, 0);
+        assert_eq!(l.sel, 6);
+        key(l, KEY_RIGHT, 0);
+        assert_eq!(l.sel, 7, "the short second row wraps Right to its next/only neighbour");
+        key(l, KEY_DOWN, 0);
+        assert_eq!(l.sel, 1, "Down returns to the same column of the first row");
+        key(l, KEY_UP, 0);
+        assert_eq!(l.sel, 7);
         key(l, KEY_UP, 0);
         assert_eq!(l.sel, 1);
         key(l, KEY_ENTER, 0);

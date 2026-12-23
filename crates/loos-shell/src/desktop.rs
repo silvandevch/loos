@@ -226,15 +226,44 @@ unsafe extern "C" fn on_quick(action: i32, value: u32, user: *mut c_void) {
     }
 }
 /// The compositor's backdrop layer: desktop icons over the wallpaper, in logical px.
-unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
-    let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
+fn paint_backdrop_region(c: &Compositor, d: &Desktop, fb: *mut Fb, region: Rect) {
+    if region.is_empty() {
+        return;
+    }
     let mut view = unsafe { *fb };
     view.scale = c.scale_pct as i32;
-    let lc = c.clip_logical(clip);
-    if let Some(mut g) = crate::gfx::G::new(c, &mut view, lc) {
+    if let Some(mut g) = crate::gfx::G::new(c, &mut view, region) {
         crate::applets::draw_widgets(&mut g, c, &d.taskbar);
     }
-    crate::deskicons::draw(&d.icons, c, &mut view, lc);
+    crate::deskicons::draw(&d.icons, c, &mut view, region);
+}
+
+unsafe extern "C" fn icons_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {
+    let (Some(c), Some(d)) = (unsafe { c.as_ref() }, unsafe { (user as *const Desktop).as_ref() }) else { return };
+    let lc = c.clip_logical(clip);
+    // An open context menu paints an opaque rounded card (radius 8) over its interior. Do not
+    // repaint the widgets and icons that it hides; leave a margin for the rounded corners/AA.
+    let covered = if d.taskbar.menu.open {
+        let r = crate::menu::rect(&d.taskbar.menu);
+        let skip = Rect::new(r.x + 10, r.y + 10, r.w - 20, r.h - 20).intersect(lc);
+        (skip.w > 0 && skip.h > 0).then_some(skip)
+    } else {
+        None
+    };
+    let Some(skip) = covered else {
+        paint_backdrop_region(c, d, fb, lc);
+        return;
+    };
+    let (lc_x1, lc_y1) = (lc.x + lc.w, lc.y + lc.h);
+    let regions = [
+        Rect::new(lc.x, lc.y, lc.w, skip.y - lc.y),
+        Rect::new(lc.x, skip.y + skip.h, lc.w, lc_y1 - (skip.y + skip.h)),
+        Rect::new(lc.x, skip.y, skip.x - lc.x, skip.h),
+        Rect::new(skip.x + skip.w, skip.y, lc_x1 - (skip.x + skip.w), skip.h),
+    ];
+    for r in regions {
+        paint_backdrop_region(c, d, fb, r);
+    }
 }
 
 unsafe extern "C" fn pops_cb(c: *mut Compositor, fb: *mut Fb, clip: Rect, user: *mut c_void) {

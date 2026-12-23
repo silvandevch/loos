@@ -393,6 +393,8 @@ archive: NSKeyedArchiver (
     P(3,-4),
     P(3,-4)
 ) same=1 2001-01-01 00:01:00 +0000 t1+t2 __NSCFString 5 https://example.com/a ok refused=1/4864
+charset: trim=[hi there] parts=a|b||c digit=3 mem=111 enc=a%20b&c=%C3%BC
+scanner: ok=1 key=[width ] w=42 r=-15 word=color col=65280 name=Zoë bad=0 rest=rest end=1
 *** Terminating app due to uncaught exception 'Custom', reason: 'bye 3'
 libc++abi: terminating due to uncaught exception of type NSException
 ";
