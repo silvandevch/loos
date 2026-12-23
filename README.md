@@ -6,10 +6,28 @@ vibecoded, because nobody builds a whole OS from scratch without AI. Models used
 DeepSeek V4.1 Flash.**
 
 **LoOS** (**Lo**cal **O**nly OS) is a Rust-first, privacy-first operating system
-with **zero telemetry** that runs Windows, Linux, and macOS programs, uses
-**btrfs** natively, ships **native winget + apt** package management, and boots
-usable on any machine thanks to always-present generic drivers plus a
-compatibility layer for real Windows `.sys` and Linux `.ko` drivers.
+designed to contain no telemetry code (**unverified**: no audit of every
+network path was done for this README). It has compatibility layers for Linux
+ELF programs (`loos.lin=`, `src/kernel/boot/kmain.c`), Windows PE programs
+(natively via the `loos.gui=`/`loos.win=` boot parameters in the same file, or
+through Wine from the desktop when the ISO is built with `LOOS_WINE=1`, see
+`boot/compat-modules.sh`), and macOS Mach-O programs through Prism
+(`crates/loos-prism`, early). The installer formats the data partition with
+btrfs (`loos_btrfs_mkfs` in `src/kernel/boot/install.c`), but the running
+kernel does not mount it: desktop files live in a RAM backend
+(`crates/loos-shell/src/backend_mem.rs`) and compat files in a RAM `MemFs`
+(`crates/kffi/src/compat.rs`), except installed apps, which `persist.c`
+snapshots across restarts (`src/kernel/boot/persist.c`). Package clients for
+apt and winget live in `crates/loos-pkgd` and `crates/winget` (live-archive
+behaviour: **unverified** here). It is recorded booting under QEMU on BIOS and
+UEFI in `docs/AUDIT-2026-12-22.md` §0.1 (not re-run for this README:
+**unverified** here beyond that record; loaders in `boot/bios`, `boot/uefi`);
+booting on real hardware is **unverified**, and
+input in the running kernel is PS/2 only (see Status snapshot). Windows
+`.sys` and Linux `.ko` drivers can be loaded at boot (`loos.sys=`/`loos.ko=`
+in `kmain.c`); the signature gate accepts self-signed and unsigned images
+(`loos_signature_ok` in `crates/loos-kmod/src/load.rs`, `verify_signature_only`
+in `crates/loos-security/src/codesign.rs`).
 
 > **Start with [`docs/README.md`](docs/README.md).** Code-use policy (read the
 > original source freely; write your own; don't 1:1 copy unless unavoidable;
@@ -17,12 +35,21 @@ compatibility layer for real Windows `.sys` and Linux `.ko` drivers.
 
 ## Status snapshot
 
-A real kernel boots in QEMU (BIOS and UEFI), with a desktop shell, framebuffer
-display, PS/2 + USB input, and networking. On top of that run three
-compatibility layers: **Win32** (PE apps like LoCalc/LoNotepad through a native
-ntdll/kernelbase/kernel32), **Lin** (Linux ELF binaries), and **Prism** (macOS
-Mach-O apps, in progress). The driver system is unusually complete for an alpha
-OS — see [Drivers](#drivers) below.
+A real kernel is recorded booting in QEMU (BIOS and UEFI: `boot/bios`,
+`boot/uefi`, `boot/build-kernel.sh`; QEMU record in `docs/AUDIT-2026-12-22.md`
+§0.1, not re-run here), with a desktop shell (`crates/loos-shell`), framebuffer
+display, PS/2 input only, and wired e1000 networking (three PCI IDs in
+`net_gpu_probe`, `src/kernel/boot/kmain.c`). USB input does **not** work in the
+running kernel: the xHCI controller is probed at boot for a log line and the
+driver object is dropped (`loos_xhci_probe` in `crates/kffi/src/sys.rs` creates
+an `Xhci`, enumerates, and returns counts; nothing calls `Xhci::poll_input` in
+the kernel, its only callers are host tests in `crates/loos-drivers/tests/usb.rs`).
+On top of that sit three compatibility layers: **Win32** (PE apps like
+LoCalc/LoNotepad — natively only via the `loos.gui=`/`loos.win=` boot
+parameters or through Wine with `LOOS_WINE=1`, see `boot/compat-modules.sh`),
+**Lin** (Linux ELF binaries via `loos.lin=`), and **Prism** (macOS Mach-O apps,
+in progress, `crates/loos-prism`). See [Drivers](#drivers) below for what the
+driver stack does and does not reach in the running kernel.
 
 ## Quick start
 
@@ -36,7 +63,7 @@ OS — see [Drivers](#drivers) below.
 ### Run the desktop from a kernel build
 
 ```bash
-bash boot/build-kernel.sh /tmp/opencode/loos-boot   # -> kernel.elf
+bash boot/build-kernel.sh build/loos-boot   # -> kernel.elf
 ./loos qemu bios                                    # or: uefi
 ```
 
@@ -54,12 +81,12 @@ bash boot/iso/iso_test.sh
 ```
 
 No display? Every boot test can run headless — they log to a serial file and
-print `PASS`/`FAIL` (see [Tests](#tests)).
+report success in script-specific ways (see [Tests](#tests)).
 
 ## The ISO
 
 ```bash
-./loos install-iso        # = boot/iso/build.sh -> out/boot/loos.iso (~50 MB)
+./loos install-iso        # = boot/iso/build.sh -> out/boot/loos.iso (size varies with the compat payload; no fixed figure is claimed — check with `ls -lh out/boot/loos.iso`)
 ./loos iso                # remake the bootable ISO
 ```
 
@@ -84,8 +111,8 @@ See [`docs/INSTALL.md`](docs/INSTALL.md) for installer/recovery/OTA details and
 | Parameter | Effect |
 |---|---|
 | `installer` | Interactive install wizard with Try / Install choices (the ISO default) |
-| `loos.sys=<boot module>` | Load a Windows `.sys` driver image in-kernel at boot (signature-checked) |
-| `loos.ko=<boot module>` | Load a Linux `.ko` module in-kernel at boot (signature-checked) |
+| `loos.sys=<boot module>` | Load a Windows `.sys` driver image in-kernel at boot (a LOOSSIG1 trailer that fails its self-consistency check is refused; unsigned images pass — `loos_signature_ok`, `crates/loos-kmod/src/load.rs`) |
+| `loos.ko=<boot module>` | Load a Linux `.ko` module in-kernel at boot (same gate as `loos.sys=`) |
 | `loos.lin=<path>` | Run a Linux program/app bundle via the Lin layer at boot |
 | `loos.net=1` | Bring networking up (DHCP) before the program starts |
 
@@ -157,37 +184,51 @@ bash boot/lin_test.sh              # Linux ELF smoke test
 bash boot/prism_test.sh            # macOS Mach-O smoke test
 ```
 
-Every `boot/*_test.sh` boots QEMU headless, watches the serial log, and
-prints `PASS`/`FAIL`. Real-compiler driver fixtures (MinGW `.sys`, clang
-`.ko`) are regenerated with `bash tools/build_driver_fixtures.sh`.
+The `boot/*_test.sh` scripts boot QEMU headless and check the serial log; how
+each reports success varies (`boot/sys_test.sh` prints `PASS`/`FAIL`,
+`boot/iso/iso_test.sh` prints `iso ok`). Real-compiler driver fixtures (MinGW
+`.sys`, clang `.ko`) are regenerated with
+`bash tools/build_driver_fixtures.sh`.
 
 ## Drivers
 
-Every machine boots usable before any download — exact beats generic, generic
-beats nothing ([`docs/DRIVERS.md`](docs/DRIVERS.md)):
+The driver model is library code in `crates/loos-drivers`; what the running
+kernel actually attaches is narrower ([`docs/DRIVERS.md`](docs/DRIVERS.md)):
 
 - **Generic defaults** (`loos-basic-display`, `loos-silent-audio`,
-  `loos-loopback-net`, `loos-generic-input`): firmware-framebuffer display
-  with dirty-rect presents and a software cursor, a never-failing silent
-  audio sink with real mixing/volume/peak metering, loopback networking,
-  PS/2 keyboard (incl. keypad/NumLock) + mouse and USB HID into one bounded
-  input queue. The OS binds to class interfaces (`DisplayDevice`,
-  `AudioDevice`, `hw::Nic`), so swapping generic → vendor changes no call site.
-- **Shipped hardware drivers**: e1000, virtio-net/gpu, Intel HDA, Bochs VGA,
-  NVMe, AHCI, USB xHCI, PS/2.
+  `loos-loopback-net`, `loos-generic-input`) exist in the driver model
+  (`crates/loos-drivers/src/generic.rs`, `crates/loos-drivers/src/compat.rs`): a firmware-framebuffer
+  display, a silent audio sink, loopback networking, and PS/2 + USB-HID events
+  into one bounded input queue **in the library**. In the running kernel only
+  the PS/2 half reaches the desktop: `ps2.c` is in `boot/build-kernel.sh`,
+  while the xHCI probe result is dropped (`loos_xhci_probe` in
+  `crates/kffi/src/sys.rs`); USB HID input in the kernel is **not wired up**.
+- **Attached by the running kernel** (`src/kernel/boot/kmain.c` `net_gpu_probe`
+  and `usb_probe`, `src/kernel/boot/blk.c`): e1000 networking (three PCI IDs),
+  a virtio-gpu probe, a Bochs VGA probe, AHCI and NVMe storage probes, and the
+  xHCI probe above. virtio-net exists as a driver
+  (`crates/loos-drivers/src/virtio_net.rs`) but no attach call for it appears
+  in `kmain.c`. Intel HDA output exists in the kernel (`snd.c` in
+  `boot/build-kernel.sh`); whether it works on real hardware is **unverified**.
 - **Windows `.sys` compatibility** (`loos-syshost`): PE loader + NT/WDM host
   (PnP, resource lists, interrupts, MMIO), NDIS 5.1 and 6.x miniports, DXGK
-  display-basic, and KMDF at the real 1.15 table indexes — proven against
-  MinGW-built fixtures, and loadable in-kernel via `loos.sys=`.
+  display-basic, and KMDF at the real 1.15 table indexes. Fixtures are built
+  by this project (`tools/build_driver_fixtures.sh`); whether vendor `.sys`
+  drivers load in the kernel is **unverified** (host/QEMU test scripts exist:
+  `boot/sys_test.sh`).
 - **Linux `.ko` compatibility** (`loos-kmod`): ELF loader with PLT thunks +
-  a Linux kernel-API host (PCI/net/DMA/IRQ/**MSI**, misc/char drivers,
-  **module parameters**) — proven against clang-built fixtures, and loadable
-  in-kernel via `loos.ko=`.
-- **One-click downloads**: the driver manager scans devices in plain
-  English, downloads over HTTPS, verifies size + SHA-256 + LoOS signature,
-  probes the hardware, and rolls back automatically on failure. A
-  **signed driver catalog** (one LOOSSIG1 signature over the whole index)
-  is how mirrors publish what to download.
+  a Linux kernel-API host (PCI/net/DMA/IRQ/MSI, misc/char drivers, module
+  parameters), loadable in-kernel via `loos.ko=`. Fixtures are built by this
+  project; vendor `.ko` modules in the kernel are **unverified**
+  (`boot/ko_test.sh`).
+- **Driver downloads**: the manager (`crates/loos-drivers/src/manager.rs`)
+  fetches a signed catalog (LOOSSIG1, `crates/loos-drivers/src/catalog.rs`)
+  and checks size + SHA-256. Its default address is
+  `https://drivers.loos.os` (`crates/kffi/src/drivers.rs`); whether that
+  address serves anything is **unverified**. The one-click path in the kernel
+  sets `allow_unverified: true` (`crates/kffi/src/drivers.rs`), so a missing
+  or self-signed signature does not stop it. Automatic rollback on failure is
+  **unverified**.
 
 ## Layout
 
@@ -217,11 +258,13 @@ LoOS/
 
 ## LoOS Switch (installer + migration GUI)
 
-`migrationapp/` is a Rust GUI app for **Windows 10/11** and **Linux** that
-writes the verified LoOS installer payload to a USB/dedicated disk, stages a
-non-destructive UEFI setup loader, and copies user folders into a hashed,
-resumable migration bundle. It is offline by construction and has zero
-telemetry. See [`migrationapp/README.md`](migrationapp/README.md).
+`migrationapp/` is a Rust GUI app for **Windows 10/11** and **Linux** (`migrationapp/README.md`,
+`migrationapp/scripts/build-linux.sh`, `migrationapp/scripts/package-linux.sh` exist).
+Its README describes writing the installer payload to a USB/dedicated disk,
+staging a non-destructive UEFI setup loader, and copying user folders into a
+hashed, resumable migration bundle, offline with zero telemetry. That
+behaviour is **unverified** here (not run or audited for this README) and is
+the app's own claim in its README.
 
 ```bash
 cd migrationapp
@@ -245,7 +288,8 @@ loos.lin=/Applications/Hello.app
 Add `loos.net=1` to bring the network up (DHCP) first. LoOS ships no Apple
 binaries; copy test binaries from your own Mac
 (`PRISM_MAC=user@host boot/prism_macos_test.sh`). The goal is for almost
-every macOS app to run as if LoOS were macOS. Progress by stage:
+every macOS app to run as if LoOS were macOS. Progress by stage (the project's
+own tracking; **unverified** here — not run for this README):
 
 | Stage | Scope | Status |
 |---|---|---|
@@ -265,7 +309,7 @@ Apple ID or iCloud, FairPlay DRM, or App Store receipt validation.
 Documented in [`docs/`](docs/README.md). The short version:
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — boot → kernel → Win32 → UI,
-  btrfs native, privacy-first.
+  privacy-first (btrfs runtime mounting is not wired up; see Status snapshot).
 - [`docs/BUILD.md`](docs/BUILD.md) + [`docs/TOOLS.md`](docs/TOOLS.md) — build
   the whole thing, toolchain by toolchain.
 - [`docs/BOOT.md`](docs/BOOT.md) — BIOS/UEFI boot, boot parameters, images.
@@ -280,11 +324,11 @@ Documented in [`docs/`](docs/README.md). The short version:
   LoOS API (`loos.h` SDK) and its documentation standard.
 - [`docs/TOOLCHAINS.md`](docs/TOOLCHAINS.md) — gcc/g++/clang/rust targets + LoOS libc.
 - [`docs/PRISM.md`](docs/PRISM.md) — macOS applications (Mach-O, dyld, ObjC, Foundation).
-- [`docs/PYTHON.md`](docs/PYTHON.md) — **native Python** on LoOS.
+- [`docs/PYTHON.md`](docs/PYTHON.md) — native Python on LoOS (**unverified** here).
 - [`docs/BROWSER.md`](docs/BROWSER.md) — **LoOS Browser** (local-first, live
   pages in QEMU) and the staged Firefox/Gecko port plan.
-- [`docs/VULKAN.md`](docs/VULKAN.md) — Vulkan 1.4 on LoOS (native software
-  device + host/Wine path), next to OpenGL.
+- [`docs/VULKAN.md`](docs/VULKAN.md) — Vulkan on LoOS (status **unverified**
+  here), next to OpenGL.
 - [`docs/BRANDING.md`](docs/BRANDING.md) + [`docs/COMPAT-APPS.md`](docs/COMPAT-APPS.md)
   — LoOS identity and the workflow for decompiled, rebranded apps.
 - [`docs/SOURCE-POLICY.md`](docs/SOURCE-POLICY.md) — code-use rules.
