@@ -1,5 +1,5 @@
 //! The contents of an [`crate::appsnap`] snapshot: a stream of records that says how the tree differs from the boot image.
-use crate::{ops, FileSystem, RamFs, VfsError};
+use crate::{ops, FileSystem, VfsError};
 use alloc::string::String;
 use loos_fs::{FileKind, FsError};
 
@@ -8,47 +8,8 @@ const HEAD: usize = 25;
 const FILE: u8 = 1;
 const DIR: u8 = 2;
 const LINK: u8 = 3;
-/// A name deleted from the boot image. Snapshots made before 2026-12-23 have none of these.
+/// A name deleted from the boot image. Most snapshots have none of these.
 const DELETED: u8 = 4;
-
-type Out<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
-
-fn record(out: Out, kind: u8, mode: u32, mtime: u64, path: &str, data: &[u8]) -> bool {
-    let mut h = [0u8; HEAD];
-    h[0] = kind;
-    h[1..5].copy_from_slice(&mode.to_le_bytes());
-    h[5..13].copy_from_slice(&mtime.to_le_bytes());
-    h[13..17].copy_from_slice(&(path.len() as u32).to_le_bytes());
-    h[17..25].copy_from_slice(&(data.len() as u64).to_le_bytes());
-    out(&h) && out(path.as_bytes()) && out(data)
-}
-
-/// Writes the upper layer of an overlay; stops and returns false when `out` does.
-pub fn export(fs: &mut RamFs, out: Out) -> bool {
-    use crate::overlay::UpperFs;
-    let opaque: alloc::vec::Vec<String> = fs.entries().filter(|(_, e, _)| e.kind == FileKind::Dir).map(|(p, ..)| p.into()).collect();
-    let opaque: alloc::vec::Vec<String> = opaque.into_iter().filter(|p| fs.is_opaque(p) == Ok(true)).collect();
-    // A directory that hides the lower one is a deletion followed by a new directory.
-    fs.whiteout_paths().chain(opaque.iter().map(String::as_str)).all(|p| record(out, DELETED, 0, 0, p, &[]))
-        && fs.entries().all(|(p, e, data)| {
-            let kind = match e.kind {
-                FileKind::File => FILE,
-                FileKind::Dir => DIR,
-                FileKind::Symlink => LINK,
-            };
-            record(out, kind, e.mode, e.mtime, p, data)
-        })
-}
-
-/// Length of what [`export`] writes.
-pub fn export_len(fs: &mut RamFs) -> u64 {
-    let mut n = 0;
-    export(fs, &mut |b| {
-        n += b.len() as u64;
-        true
-    });
-    n
-}
 
 fn apply(fs: &mut dyn FileSystem, kind: u8, path: &str, body: &[u8]) -> Result<(), VfsError> {
     let old = match fs.stat(path) {

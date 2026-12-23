@@ -71,16 +71,6 @@ fn random_operations_match_a_plain_tree() {
             assert_eq!(a.is_ok(), b.is_ok(), "seed {seed} step {step} op {op} {p} {q}: {a:?} {b:?}");
             assert_eq!(dump(&mut plain), dump(&mut over), "seed {seed} step {step} op {op} {p} {q}");
         }
-        // The upper layer alone says how the tree differs from the image.
-        let mut stream = Vec::new();
-        assert!(records::export(over.upper(), &mut |b| {
-            stream.extend_from_slice(b);
-            true
-        }));
-        assert_eq!(stream.len() as u64, records::export_len(over.upper()));
-        let mut again = Overlay::new(image(), RamFs::new());
-        records::import(&mut again, &stream, &|p| p.into()).unwrap();
-        assert_eq!(dump(&mut plain), dump(&mut again), "seed {seed}: restored");
     }
 }
 
@@ -95,6 +85,29 @@ fn layers_keep_apart_what_must_not_mix() {
     assert!(o.stat("/c/x").unwrap().id < 1 << 40, "copied up");
     assert!(o.stat("/top").unwrap().id >= 1 << 40, "untouched");
     assert_eq!(o.remove("/", true), Err(VfsError::Busy));
+}
+
+#[test]
+fn an_old_snapshot_is_applied() {
+    let record = |kind: u8, path: &str, data: &str| {
+        let mut r = vec![kind];
+        r.extend_from_slice(&0o600u32.to_le_bytes());
+        r.extend_from_slice(&77u64.to_le_bytes());
+        r.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        r.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        r.extend_from_slice(path.as_bytes());
+        r.extend_from_slice(data.as_bytes());
+        r
+    };
+    let stream = [record(1, "/a/x", "new"), record(2, "/old", ""), record(1, "/old/deep/f", "f"), record(3, "/a/b", "x"), record(4, "/top", "")].concat();
+    let mut fs = Overlay::new(image(), RamFs::new());
+    assert_eq!(records::import(&mut fs, &stream, &|p| p.replace("/old", "/moved")), Ok(5));
+    let all = dump(&mut fs).join("\n");
+    for want in ["/a/x File 600 None new", "/moved/deep/f File 600 None f", "/a/b Symlink 777 Some(\"x\")", "/c/x File 640 None cx"] {
+        assert!(all.contains(want), "{want} in {all}");
+    }
+    assert!(!all.contains("/top") && !all.contains("/old") && !all.contains("/a/b/y"));
+    assert_eq!(fs.stat("/a/x").unwrap().mtime, 77);
 }
 
 #[test]

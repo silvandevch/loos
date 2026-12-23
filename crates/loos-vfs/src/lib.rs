@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod appsnap;
 pub mod ops;
 pub mod overlay;
+pub mod parts;
 mod ramfs;
 pub mod records;
 pub mod squashfs;

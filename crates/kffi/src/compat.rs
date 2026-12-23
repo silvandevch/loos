@@ -1,7 +1,8 @@
 //! The system's one file tree, and the compat runtime that runs programs on it. The desktop and every Linux, Wine
 //! and macOS program share the tree ([`loos_vfs::Vfs`]):
 //!
-//! - `/`: what changed since the first boot, over the read-only boot image (the initrd module and the standard files);
+//! - `/`: what changed since the first boot, on the system's btrfs volume (in memory on a live system), over the read-only
+//!   boot image (the initrd module and the standard files);
 //! - `/tmp`, `/run` and the like: scratch space, empty after a restart.
 //!
 //! The kernel is single-threaded here (the desktop loop), so the state is a plain static.
@@ -10,14 +11,12 @@ use crate::lin::{say, session};
 use crate::persist;
 use alloc::{format, string::String, vec::Vec};
 use core::ffi::c_char;
-use loos_vfs::overlay::Overlay;
-use loos_vfs::{ops, records, FileSystem, RamFs, Space, Vfs, VfsError, VolumeId, UNLINKED_DIR};
+use loos_vfs::overlay::{Overlay, UpperFs};
+use loos_vfs::{ops, records, FileSystem, RamFs, Space, Vfs, VolumeId, UNLINKED_DIR};
 
 static mut TREE: Option<Vfs> = None;
-/// A program is running: snapshots wait until it ends.
-static mut BUSY: bool = false;
-/// The generation of the changes the disk holds.
-static mut SAVED: u64 = 0;
+/// The tree's changes go to the system volume.
+static mut ON_DISK: bool = false;
 
 const SCRATCH: [&str; 5] = ["/tmp", "/run", "/dev/shm", "/var/tmp", "/var/cache"];
 
@@ -69,36 +68,13 @@ fn moved(path: &str) -> String {
     }
 }
 
-/// Puts what was changed before the last restart back over the boot image.
-fn restore(root: &mut Overlay<RamFs, RamFs>) {
-    say(match persist::load() {
-        Ok(None) => return,
-        Ok(Some(data)) => match records::import(root, &data, &moved) {
-            Ok(_) => "persist: files restored\n",
-            Err(_) => "persist: the saved files could not all be restored\n",
-        },
-        Err(persist::Error::Memory) => "persist: not enough memory to restore files\n",
-        Err(_) => "persist: the saved files could not be read\n",
+/// Moves the files an older system kept in its apps partition onto the volume, once.
+fn move_old_files(root: &mut dyn FileSystem) {
+    persist::move_snapshot(|data| {
+        let done = records::import(root, data, &moved).and_then(|_| root.flush());
+        say(if done.is_ok() { "persist: files moved to the system volume\n" } else { "persist: the old files could NOT all be moved; trying again at the next start\n" });
+        done.is_ok()
     });
-}
-
-/// Writes the changes to the apps partition when there are new ones. Cheap otherwise.
-fn save(upper: &mut RamFs) -> Result<(), VfsError> {
-    // SAFETY: single-threaded; see the module text.
-    if unsafe { BUSY || SAVED == upper.generation() } {
-        return Ok(());
-    }
-    // Without an apps partition nothing is kept; either way these changes are dealt with.
-    // SAFETY: as above.
-    unsafe { SAVED = upper.generation() };
-    let len = records::export_len(upper);
-    say(match persist::save(len, |out| records::export(upper, out)) {
-        Ok(()) => "persist: files saved\n",
-        Err(persist::Error::Missing) => return Ok(()),
-        Err(persist::Error::TooSmall) => "persist: the apps partition is too small; changes are NOT saved\n",
-        Err(_) => "persist: writing the apps partition failed\n",
-    });
-    Ok(())
 }
 
 /// Builds the tree from the boot module (empty without one).
@@ -109,24 +85,41 @@ fn build(tar: &'static [u8]) -> Vfs {
         next += 1;
         (d, lower.split_off(d, next << 40))
     });
-    let mut upper = RamFs::new();
-    upper.set_memory(memory);
-    let mut root = Overlay::new(lower, upper);
-    // SAFETY: CMOS clock as Unix seconds.
-    root.set_now(unsafe { rtc_unix() });
-    restore(&mut root);
-    // SAFETY: single-threaded start-up.
-    unsafe { SAVED = root.upper().generation() };
-    let vfs = Vfs::with_root(root.on_flush(save));
+    let root = match persist::volume() {
+        Some(disk) => {
+            // SAFETY: single-threaded start-up.
+            unsafe { ON_DISK = true };
+            let writable = !disk.is_read_only();
+            join(lower, disk, |root| {
+                if writable {
+                    let _ = ops::remove_tree(root, &format!("/{UNLINKED_DIR}")); // from a power cut
+                    move_old_files(root);
+                }
+            })
+        }
+        None => {
+            let mut upper = RamFs::new();
+            upper.set_memory(memory);
+            join(lower, upper, |_| ())
+        }
+    };
     for (i, (dir, mut fs)) in scratch.into_iter().enumerate() {
         fs.set_memory(memory);
         let id = VolumeId::new([1 + i as u8; 16]);
-        let mut m = vfs.manager();
+        let mut m = root.manager();
         if m.register_volume(id, fs).and_then(|()| m.mount(id, dir, &[], false)).is_err() {
             say("vfs: a scratch directory could not be mounted\n");
         }
     }
-    vfs
+    root
+}
+
+fn join<U: UpperFs + 'static>(lower: RamFs, upper: U, prepare: impl FnOnce(&mut dyn FileSystem)) -> Vfs {
+    let mut root = Overlay::new(lower, upper);
+    // SAFETY: CMOS clock as Unix seconds.
+    root.set_now(unsafe { rtc_unix() });
+    prepare(&mut root);
+    Vfs::with_root(root)
 }
 
 /// The tree, built on first use.
@@ -140,10 +133,13 @@ pub(crate) fn tree(tar: &'static [u8]) -> Vfs {
 pub unsafe extern "C" fn loos_files_init(initrd: *const u8, len: usize) {
     // SAFETY: the boot module is never freed.
     let tar = if initrd.is_null() { &[][..] } else { unsafe { core::slice::from_raw_parts::<'static, u8>(initrd, len) } };
-    loos_shell::desktop::set_system_vfs(tree(tar), "ram");
+    let t = tree(tar);
+    // SAFETY: set by `build`, single-threaded.
+    let fstype = if unsafe { ON_DISK } { "btrfs" } else { "ram" };
+    loos_shell::desktop::set_system_vfs(t, fstype);
 }
 
-/// Once a second and before power-off: tells the tree the time and makes changes durable.
+/// Once a second (also while a program runs), after a program and before power-off: tells the tree the time and makes changes durable.
 #[no_mangle]
 pub extern "C" fn loos_compat_save() {
     let mut t = tree(&[]);
@@ -165,11 +161,7 @@ pub unsafe extern "C" fn loos_compat_run(cmd: *const c_char, back: *mut u32, wid
     say(argv.last().map_or("", |s| s.as_str()));
     say("\n");
     let mut t = tree(&[]);
-    // SAFETY: single-threaded; see the module text.
-    unsafe { BUSY = true };
     let st = session(t.clone(), argv, back, width, height);
-    // SAFETY: as above.
-    unsafe { BUSY = false };
     // Files deleted while the program had them open.
     for d in core::iter::once("").chain(SCRATCH) {
         let _ = ops::remove_tree(&mut t, &format!("{d}/{UNLINKED_DIR}"));

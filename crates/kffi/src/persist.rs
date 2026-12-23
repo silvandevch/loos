@@ -1,8 +1,15 @@
-//! Installed apps across restarts: the kernel's disks behind [`loos_vfs::appsnap`], which owns the format.
+//! The disks behind the file tree: finds this system's btrfs volume, and the snapshots older systems kept.
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
+use loos_btrfs_ops::dev::{Dev, DevError};
+use loos_btrfs_ops::rwfs::BtrfsFs;
+use loos_btrfs_ops::volume::Super;
 use loos_fs::{BlockDev, FsError};
-use loos_vfs::appsnap::{self, AppSnap, BeginError};
+use loos_vfs::appsnap::AppSnap;
+use loos_vfs::parts;
+
+use crate::lin::say;
 
 /// `struct blkdev` in `src/kernel/boot/kernel.h`.
 #[repr(C)]
@@ -19,10 +26,12 @@ pub struct BlkDev {
 extern "C" {
     fn blk_count() -> c_int;
     fn blk_get(i: c_int) -> *mut BlkDev;
+    fn install_volume(id: *mut u8, disk: *mut c_int) -> c_int;
 }
 
 /// A registered disk. The registry never frees one.
-pub(crate) struct Disk(pub(crate) *mut BlkDev);
+#[derive(Clone, Copy)]
+pub(crate) struct Disk(*mut BlkDev);
 
 /// First sector and sector count of a transfer, which must be whole sectors.
 fn span(offset: u64, len: usize) -> loos_fs::Result<(u64, u32)> {
@@ -53,58 +62,123 @@ impl BlockDev for Disk {
     }
 }
 
-/// The partition type the installer writes (`kernel.h`).
-#[no_mangle]
-pub static PERSIST_GPT_TYPE: [u8; 16] = appsnap::GPT_TYPE;
-
-/// Installer: prepares an empty apps partition. 0 ok, -1 failed.
-#[no_mangle]
-pub unsafe extern "C" fn persist_format(d: *mut BlkDev, first: u64, sectors: u64) -> c_int {
-    if appsnap::format(&mut Disk(d), first, sectors) { 0 } else { -1 }
+/// A partition, or a whole disk.
+pub(crate) struct Part {
+    disk: Disk,
+    start: u64,
+    len: u64,
 }
 
-static mut REGION: Option<AppSnap<Disk>> = None;
-
-/// The apps region of the first disk that has one, looked for until it is found.
-fn region() -> Option<&'static mut AppSnap<Disk>> {
-    // SAFETY: single-threaded desktop loop, as the rest of the compat state; no reference outlives one call below.
-    let r = unsafe { &mut *core::ptr::addr_of_mut!(REGION) };
-    if r.is_none() {
-        // SAFETY: plain C accessors; the pointers are valid for good.
-        *r = unsafe { (0..blk_count()).map(|i| blk_get(i)).filter(|d| !d.is_null() && (**d).sector_size_ok != 0) }.find_map(|d| AppSnap::find(Disk(d)).ok());
+impl Part {
+    fn at(&self, offset: u64, len: usize) -> Result<u64, DevError> {
+        offset.checked_add(len as u64).filter(|end| *end <= self.len).ok_or(DevError::Io)?;
+        Ok(self.start + offset)
     }
-    r.as_mut()
 }
 
-/// Why [`load`] or [`save`] did not work.
-pub enum Error {
-    /// No disk has an apps region.
-    Missing,
-    /// The snapshot does not fit the region.
-    TooSmall,
-    /// Not enough memory.
-    Memory,
-    /// The disk failed.
-    Io,
+impl Dev for Part {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), DevError> {
+        let at = self.at(offset, buf.len())?;
+        self.disk.read_at(at, buf).map_err(|_| DevError::Io)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+        let at = self.at(offset, buf.len())?;
+        self.disk.write_at(at, buf).map_err(|_| DevError::Io)
+    }
+    fn flush(&mut self) -> Result<(), DevError> {
+        self.disk.flush().map_err(|_| DevError::Io)
+    }
+    fn len(&self) -> u64 {
+        self.len
+    }
 }
 
-/// The newest intact snapshot, if there is one.
-pub fn load() -> Result<Option<Vec<u8>>, Error> {
-    let Some(r) = region() else { return Ok(None) };
-    let Some(len) = r.verify(&mut || crate::lin::say("persist: a damaged snapshot was skipped\n")) else { return Ok(None) };
-    let len = usize::try_from(len).map_err(|_| Error::Memory)?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len).map_err(|_| Error::Memory)?;
-    buf.resize(len, 0);
-    if r.load(&mut buf) { Ok(Some(buf)) } else { Err(Error::Io) }
+fn disks() -> impl Iterator<Item = (c_int, Disk)> {
+    // SAFETY: plain C accessors; the pointers are valid for good.
+    unsafe { (0..blk_count()).map(|i| (i, blk_get(i))).filter(|(_, d)| !d.is_null() && (**d).sector_size_ok != 0) }.map(|(i, d)| (i, Disk(d)))
 }
 
-/// Writes a snapshot of `len` bytes; `fill` passes them to its argument and stops when that returns false.
-pub fn save(len: u64, fill: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> Result<(), Error> {
-    let r = region().ok_or(Error::Missing)?;
-    r.begin(len).map_err(|e| match e {
-        BeginError::Size => Error::TooSmall,
-        BeginError::Io => Error::Io,
-    })?;
-    if fill(&mut |b| r.push(b)) && r.commit() { Ok(()) } else { Err(Error::Io) }
+/// The superblock of a btrfs volume there, from the first intact copy.
+fn superblock(p: &mut Part) -> Option<Super> {
+    let mut raw = vec![0; 4096];
+    [64 << 10, 64 << 20, 256 << 30].into_iter().find_map(|at| p.read_at(at, &mut raw).ok().and_then(|()| Super::parse(&raw, at).ok()))
+}
+
+/// What `install_volume` says: how the volume is known, its UUID, and the disk this system starts from (or -1).
+fn installed() -> (c_int, [u8; 16], c_int) {
+    let (mut id, mut home) = ([0u8; 16], -1);
+    // SAFETY: both point to what the function fills in.
+    let known = unsafe { install_volume(id.as_mut_ptr(), &mut home) };
+    (known, id, home)
+}
+
+/// This system's volume. Never another one: a disk may hold another Linux. Says what is wrong if an installed
+/// system has none that can be used.
+pub(crate) fn volume() -> Option<BtrfsFs<Part>> {
+    let (known, id, home) = installed();
+    if known == 0 {
+        return None;
+    }
+    let mut found = Vec::new();
+    for (i, mut disk) in disks() {
+        let whole = Part { disk, start: 0, len: disk.len() };
+        let parts = parts::list(&mut disk).into_iter().map(|p| Part { disk, start: p.first * 512, len: p.sectors * 512 });
+        for mut p in core::iter::once(whole).chain(parts) {
+            // A system installed before the UUID was recorded has its volume on the disk it starts from.
+            let ours = |s: &Super| if known == 2 { s.fsid == id } else { i == home && s.label == "LoOS" };
+            if superblock(&mut p).is_some_and(|s| ours(&s)) {
+                found.push((i, p));
+            }
+        }
+    }
+    if found.len() > 1 {
+        found.retain(|(i, _)| *i == home); // a copy of the disk is attached
+    }
+    let r = match (found.pop(), found.is_empty()) {
+        (Some((_, p)), true) => BtrfsFs::open(p).map_err(|_| "it cannot be read"),
+        (Some(_), false) => Err("there is more than one"),
+        (None, _) => Err("it was not found"),
+    };
+    match r {
+        Ok(fs) => {
+            if let Some(why) = fs.why_read_only() {
+                say(&alloc::format!("vfs: the system volume is READ-ONLY: {why}\n"));
+            } else {
+                say(&alloc::format!("vfs: system volume mounted, commit {}\n", fs.generation()));
+            }
+            Some(fs)
+        }
+        Err(why) => {
+            say(&alloc::format!("vfs: no system volume ({why}); changes will be lost at power-off\n"));
+            None
+        }
+    }
+}
+
+/// Passes the newest intact snapshot of an older system to `take`, and marks it as moved when that says so. An installed
+/// system kept it on the disk it starts from; one on another disk belongs to another system.
+pub(crate) fn move_snapshot(take: impl FnOnce(&[u8]) -> bool) {
+    let home = installed().2;
+    let Some(mut r) = disks().filter(|(i, _)| home < 0 || *i == home).find_map(|(_, d)| AppSnap::find(d).ok()) else { return };
+    let mut damaged = false;
+    let len = r.verify(&mut || {
+        damaged = true;
+        say("persist: a damaged snapshot was skipped\n");
+    });
+    if len.is_none() && damaged {
+        return say("persist: no snapshot on the old apps partition is intact; it is left as it is\n");
+    }
+    let mut data = Vec::new();
+    if let Some(len) = len {
+        if usize::try_from(len).is_err() || data.try_reserve_exact(len as usize).is_err() {
+            return say("persist: not enough memory to move the files of the old apps partition\n");
+        }
+        data.resize(len as usize, 0);
+        if !r.load(&mut data) {
+            return say("persist: the old apps partition could not be read\n");
+        }
+    }
+    if take(&data) && !r.retire() {
+        say("persist: the old apps partition could not be marked as moved\n");
+    }
 }

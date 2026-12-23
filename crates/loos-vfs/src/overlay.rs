@@ -38,7 +38,6 @@ impl Found {
 pub struct Overlay<L, U> {
     lower: L,
     upper: U,
-    on_flush: Option<fn(&mut U) -> Result<()>>,
 }
 
 fn optional<T>(r: Result<T>) -> Result<Option<T>> {
@@ -61,12 +60,7 @@ fn child(dir: &str, name: &str) -> String {
 impl<L: FileSystem, U: UpperFs> Overlay<L, U> {
     /// Joins two layers.
     pub fn new(lower: L, upper: U) -> Self {
-        Self { lower, upper, on_flush: None }
-    }
-    /// Has `save` store the upper layer when the volume is flushed, for one that is not on a disk itself.
-    pub fn on_flush(mut self, save: fn(&mut U) -> Result<()>) -> Self {
-        self.on_flush = Some(save);
-        self
+        Self { lower, upper }
     }
     /// The writable layer.
     pub fn upper(&mut self) -> &mut U {
@@ -296,7 +290,6 @@ impl<L: FileSystem, U: UpperFs> FileSystem for Overlay<L, U> {
         self.upper.space()
     }
     fn flush(&mut self) -> Result<()> {
-        self.on_flush.map_or(Ok(()), |save| save(&mut self.upper))?;
         self.upper.flush()
     }
     fn is_read_only(&self) -> bool {

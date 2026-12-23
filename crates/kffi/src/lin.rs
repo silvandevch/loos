@@ -505,6 +505,8 @@ struct Lin {
     /// Heartbeat: when the run started, when the last status line went out, syscalls so far.
     started_us: u64,
     beat_us: u64,
+    /// When changed files were last written to the disk.
+    saved_us: u64,
     syscalls: u64,
     /// Syscalls in the current heartbeat window, by (thread, number).
     hot: BTreeMap<(Pid, u64), u32>,
@@ -1377,6 +1379,11 @@ impl Lin {
             }
             let t_io = rdtsc();
             self.lprof[1] += t_io.wrapping_sub(t_adv);
+            if now.saturating_sub(self.saved_us) >= 1_000_000 {
+                crate::compat::loos_compat_save();
+                // SAFETY: monotonic clock. Read again: a slow disk must not take all the time.
+                self.saved_us = unsafe { time_us() };
+            }
             if now.saturating_sub(self.beat_us) >= 10_000_000 {
                 self.beat_us = now;
                 self.heartbeat(now);
@@ -1821,7 +1828,7 @@ pub(crate) fn session(fs: Vfs, mut argv: Vec<String>, back: *mut u32, width: i32
         let wa = d.comp.work_area;
         lin_set_work_area(&mut sys, wa.w, wa.h);
     }
-    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, term: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
+    let mut lin = Lin { sys, prism, pml4: BTreeMap::new(), last: 0, desk: desk.clone(), shell, wayland_windows: BTreeMap::new(), next_virtual: 0, clock_us: 0, hm: (0, 0), clip_gen: loos_shell::clipboard::generation().wrapping_sub(1), back, screen: (screen_w, screen_h), dirty: true, last_present_us: 0, input: !back.is_null(), mods: 0, caps: false, show_console: !from_desktop, started_us: unsafe { time_us() }, beat_us: unsafe { time_us() }, saved_us: unsafe { time_us() }, syscalls: 0, hot: BTreeMap::new(), prof: [0; 6], present_cycles: 0, present_n: 0, render_cycles: 0, blit_cycles: 0, frame_gap_cycles: 0, frame_gap_n: 0, last_frame_tsc: 0, sys_cycles: BTreeMap::new(), frames_shown: 0, presents: 0, input_stats: [0; 4], preemptions: 0, rebuilds: 0, tsc_mult: 1 << 32, lprof: [0; 4], key_at: None, ap_tids: [None; MAX_AP], ap_last: 0, main_status: None, term: None, ap_enabled: false, ap_fills: 0, ap_traps: 0, tsc_clock: 0, main_pid: 0 };
     // The Task Manager (running on this same BSP through the desktop) reads live counters from here.
     crate::sys::publish_sys(&mut lin.sys as *mut _);
     if lin.input {

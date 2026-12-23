@@ -33,25 +33,12 @@ impl Drop for Dir {
 
 /// An empty volume as the LoOS installer makes it.
 fn loos_image(dir: &Dir, mb: u64) -> PathBuf {
-    let (img, tool, src) = (dir.file("img"), dir.file("mkfs"), dir.file("mkfs.c"));
+    let (img, tool) = (dir.file("img"), dir.file("mkfs"));
     blank(&img, mb * MB);
     let fs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/fs/btrfs");
-    std::fs::write(
-        &src,
-        r#"#include "btrfs.h"
-#include <stdio.h>
-#include <stdlib.h>
-static int put(void *f, uint64_t at, const void *d, size_t n) { return fseek(f, (long)at, SEEK_SET) || fwrite(d, 1, n, f) != n; }
-int main(int c, char **v) {
-    struct loos_btrfs_mkfs_params p = { .device_bytes = strtoull(v[2], 0, 0), .label = "LoOS", .unix_time = 1700000000 };
-    for (int i = 0; i < 16; i++) { p.fsid[i] = i + 1; p.dev_uuid[i] = 64 + i; p.chunk_tree_uuid[i] = 128 + i; p.subvol_uuid[i] = 192 + i; }
-    FILE *f = fopen(v[1], "r+b");
-    return c != 3 || !f || loos_btrfs_mkfs(&p, put, f) || fclose(f);
-}"#,
-    )
-    .unwrap();
-    must("cc", &["-I", fs.to_str().unwrap(), src.to_str().unwrap(), fs.join("mkfs.c").to_str().unwrap(), "-o", tool.to_str().unwrap()]);
-    must(tool.to_str().unwrap(), &[img.to_str().unwrap(), &(mb * MB).to_string()]);
+    let path = |p: &str| fs.join(p).to_str().unwrap().to_owned();
+    must("cc", &["-D_GNU_SOURCE", "-I", &path(""), &path("tools/mkfs_main.c"), &path("mkfs.c"), "-o", tool.to_str().unwrap()]);
+    must(tool.to_str().unwrap(), &[img.to_str().unwrap(), "0123456789abcdef0123456789abcdef"]);
     img
 }
 fn open(img: &Path) -> BtrfsFs<FileDev> {

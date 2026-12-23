@@ -28,9 +28,8 @@ const WINDOW: u64 = 64 << 10;
 const CACHED_WINDOWS: usize = 256;
 /// Sectors of unwritten data that make a write give them space at once.
 const MAX_PAGES: usize = 8192;
-/// Changed blocks that make the next operation commit first, and those that make [`BtrfsFs::tick`] commit.
+/// Changed blocks that make the next operation commit first.
 const MAX_BLOCKS: usize = 8192;
-const MANY_BLOCKS: usize = 1024;
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
@@ -95,8 +94,6 @@ pub struct BtrfsFs<D: Dev> {
     tick: u64,
     next_ino: u64,
     now: u64,
-    /// When the oldest change that is not durable was made.
-    dirty_since: Option<u64>,
 }
 
 impl<D: Dev> BtrfsFs<D> {
@@ -105,7 +102,7 @@ impl<D: Dev> BtrfsFs<D> {
         let mut store = Store::open(dev)?;
         let last = store.floor(FS, Key::max(LAST_FREE_OBJECTID))?.map_or(FIRST_FREE_OBJECTID, |i| i.0.objectid);
         let now = store.get(FS, inode_key(FIRST_FREE_OBJECTID))?.filter(|d| d.len() >= 160).ok_or(Error::Corrupt("no root directory")).map(|d| le64(&d, 136))?;
-        Ok(BtrfsFs { store, pages: BTreeMap::new(), windows: BTreeMap::new(), tick: 0, next_ino: last + 1, now, dirty_since: None })
+        Ok(BtrfsFs { store, pages: BTreeMap::new(), windows: BTreeMap::new(), tick: 0, next_ino: last + 1, now })
     }
     /// The file system's identity.
     pub fn uuid(&self) -> [u8; 16] {
@@ -128,19 +125,12 @@ impl<D: Dev> BtrfsFs<D> {
         let id = self.store.vol.sb.dev_item.devid;
         self.store.vol.dev_mut(id)
     }
-    /// Commits what is older than a second, or much. To be called often, between operations.
-    pub fn tick(&mut self, secs: u64) -> Result<()> {
-        self.now = secs;
-        let old = self.dirty_since.is_some_and(|t| t != secs);
-        if old || self.store.changed_blocks() > MANY_BLOCKS { self.commit() } else { Ok(()) }
-    }
     /// Makes every change so far durable.
     pub fn commit(&mut self) -> Result<()> {
         if self.store.read_only.is_some() {
             return Ok(());
         }
         let r = self.write_back().and_then(|()| if self.store.is_dirty() { self.store.commit(self.now) } else { Ok(()) });
-        self.dirty_since = None;
         self.done(r)
     }
 
@@ -179,7 +169,6 @@ impl<D: Dev> BtrfsFs<D> {
             }
             self.commit()?; // what was given up becomes free
         }
-        self.dirty_since.get_or_insert(self.now);
         Ok(())
     }
 

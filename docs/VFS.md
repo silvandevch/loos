@@ -74,7 +74,8 @@ Linux / Wine / macOS ── LinFs ────────┘    /              
 - **Nobody's:** `loos-lin/src/sys.rs` (`fsync` does nothing today) and `vfs.rs`, `install.c`, `kernel.h`, `shellabi.h`,
   `boot/build-kernel.sh`, `boot/run-desktop.sh` (its `apps.img` becomes a btrfs disk), `tools/lin-rootfs.sh` (home in passwd).
 
-## Order of work
+## State (2026-12-23)
 
-1. Swapfile test. 2. Vfs, RamFs and overlay; desktop and Linux on one tree; demo data out. 3. btrfs writer with the host power-cut test.
-4. Kernel mount, import, installer. 5. QEMU tests. The system boots after each step.
+All of the above is in place. `boot/fs_persist_test.sh` runs the QEMU tests; `cargo test -p loos-btrfs-ops --test rwfs` the host ones.
+`persist.c` is now `crates/kffi/src/persist.rs`: it finds the system volume and imports the old snapshots. `loos.data=<uuid>` on the
+kernel command line names the volume of a system that is not installed (`boot/run-desktop.sh`, tests).

@@ -39,7 +39,6 @@ pub struct RamFs {
     opaque: BTreeSet<String>,
     next_ino: u64,
     now: u64,
-    generation: u64,
     memory: Option<fn() -> Space>,
 }
 
@@ -90,13 +89,12 @@ impl RamFs {
     pub fn with_first_inode(first: u64) -> Self {
         let mut ents = BTreeMap::new();
         ents.insert("/".to_string(), Ent { node: Node::Dir, mode: 0o755, ino: first, mtime: EPOCH_DEFAULT });
-        Self { ents, whiteouts: BTreeSet::new(), opaque: BTreeSet::new(), next_ino: first + 1, now: EPOCH_DEFAULT, generation: 0, memory: None }
+        Self { ents, whiteouts: BTreeSet::new(), opaque: BTreeSet::new(), next_ino: first + 1, now: EPOCH_DEFAULT, memory: None }
     }
     fn insert(&mut self, p: &str, node: Node, mode: u32) {
         let ino = self.next_ino;
         self.next_ino += 1;
         self.ents.insert(p.to_string(), Ent { node, mode, ino, mtime: self.now });
-        self.generation += 1;
     }
     fn add(&mut self, p: &str, node: Node, mode: u32) {
         let (mut cur, mut absent) = (parent(p), Vec::new());
@@ -113,7 +111,6 @@ impl RamFs {
         self.ents.get(p).ok_or(VfsError::Fs(FsError::NotFound))
     }
     fn change(&mut self, p: &str) -> Result<&mut Ent> {
-        self.generation += 1;
         self.ents.get_mut(p).ok_or(VfsError::Fs(FsError::NotFound))
     }
     /// A regular file about to change: stamped with the current time.
@@ -142,10 +139,6 @@ impl RamFs {
     fn has_children(&self, p: &str) -> bool {
         let pre = below(p);
         self.ents.range(pre.clone()..).find(|(k, _)| **k != pre).is_some_and(|(k, _)| k.starts_with(&pre))
-    }
-    /// Counts changes.
-    pub fn generation(&self) -> u64 {
-        self.generation
     }
     /// Says how to ask for the size of the memory the files live in.
     pub fn set_memory(&mut self, ask: fn() -> Space) {
@@ -194,21 +187,6 @@ impl RamFs {
             _ => None,
         }
     }
-    /// Everything but `/` in path order, parents first: path, entry and contents.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, Entry, &[u8])> {
-        self.ents.iter().filter(|(p, _)| *p != "/").map(|(p, e)| {
-            let data = match &e.node {
-                Node::File(d) => &d[..],
-                Node::Link(t) => t.as_bytes(),
-                Node::Dir => &[],
-            };
-            (p.as_str(), e.entry(""), data)
-        })
-    }
-    pub(crate) fn whiteout_paths(&self) -> impl Iterator<Item = &str> {
-        self.whiteouts.iter().map(String::as_str)
-    }
-
     /// Populate from a ustar archive (initrd rootfs). Returns the number of entries added.
     /// Unknown entry types are skipped; malformed headers end the archive.
     pub fn load_tar(&mut self, tar: &[u8]) -> usize {
@@ -345,7 +323,6 @@ impl FileSystem for RamFs {
         }
         self.ents.remove(path);
         self.opaque.remove(path);
-        self.generation += 1;
         Ok(())
     }
     fn symlink(&mut self, target: &str, path: &str) -> Result<()> {
@@ -379,7 +356,6 @@ impl FileSystem for RamFs {
                 set.insert(format!("{to}{}", &k[from.len()..]));
             }
         }
-        self.generation += 1;
         Ok(())
     }
     /// A snapshot copy that shares boot-image contents, so linking a large file from the initrd costs nothing.
@@ -426,7 +402,6 @@ impl UpperFs for RamFs {
         } else if !self.whiteouts.remove(path) {
             return missing();
         }
-        self.generation += 1;
         Ok(())
     }
     fn is_opaque(&mut self, dir: &str) -> Result<bool> {
@@ -435,7 +410,6 @@ impl UpperFs for RamFs {
     fn set_opaque(&mut self, dir: &str) -> Result<()> {
         self.get(dir)?;
         self.opaque.insert(dir.into());
-        self.generation += 1;
         Ok(())
     }
 }

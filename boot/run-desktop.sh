@@ -4,12 +4,18 @@
 # Keys: Super = Start, F8 during boot = startup menu, Ctrl+Alt+G releases the mouse.
 #   Extra words go to the kernel: loos.look=<id> (loos classic dock tiler paper midnight lean large glow), loos.night=<0-100>, scale=<pct>.
 #   ./loos qemu bios --look tiler   is shorthand for loos.look=tiler.
-# Env: LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
+# Env: LOOS_DATA_DISK=<size> of a new data disk (16G); LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$here/../out/boot
 mode=${1:-bios}; shift || true
 args=(); while [ $# -gt 0 ]; do case $1 in --look) args+=("loos.look=$2"); shift 2 ;; --night) args+=("loos.night=$2"); shift 2 ;; *) args+=("$1"); shift ;; esac; done
-cmdline="console=ttyS0 ${args[*]:-}"
+# Files and installed apps are kept on their own disk (made once; delete it to start clean).
+mkdir -p "$out"; data=$out/data.img; data_id=10057e570000000000000000000da7a0
+if [ ! -e "$data" ]; then
+    "${CC:-cc}" -D_GNU_SOURCE -I "$here/../src/fs/btrfs" "$here"/../src/fs/btrfs/{tools/mkfs_main,mkfs}.c -o "$out/mkfs-loos"
+    truncate -s "${LOOS_DATA_DISK:-16G}" "$data.new"; "$out/mkfs-loos" "$data.new" $data_id; mv "$data.new" "$data"
+fi
+cmdline="console=ttyS0 loos.data=$data_id ${args[*]:-}"
 # Windows, Linux and macOS compatibility file systems (boot menu entries + apps). LOOS_COMPAT=0 boots without them.
 modargs=()
 if [ "${LOOS_COMPAT:-1}" != 0 ]; then
@@ -56,12 +62,11 @@ if [ -e "$out/lofox-present" ]; then
     echo "LoOS: LoFox (Firefox/Gecko, LoOS defaults) is pre-installed — Start menu, or Files > Programs > usr/bin/lofox." >&2
 fi
 echo "LoOS: $mode boot. Super opens Start, F8 at boot opens the startup menu, Ctrl+Alt+G frees the mouse." >&2
-# Installed apps survive restarts on their own disk (made once; delete it to start clean).
-apps=$out/apps.img
-[ -e "$apps" ] || { truncate -s "${LOOS_APPS_DISK:-16G}" "$apps"; printf LOOSAPPS | dd of="$apps" conv=notrunc status=none; }
-apps_args=(-device ich9-ahci,id=ahci0 -drive "file=$apps,format=raw,if=none,id=apps" -device ide-hd,drive=apps,bus=ahci0.0)
+disk_args=(-device ich9-ahci,id=ahci0 -drive "file=$data,format=raw,if=none,id=data" -device ide-hd,drive=data,bus=ahci0.0)
+# Apps installed before 2026-12-23 are on a disk of their own; the first start moves them to the data disk.
+[ -e "$out/apps.img" ] && disk_args+=(-drive "file=$out/apps.img,format=raw,if=none,id=apps" -device ide-hd,drive=apps,bus=ahci0.1)
 qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem -vga std -display gtk -serial stdio \
-    -drive "file=$img,format=raw,if=ide" "${web_args[@]}" "${apps_args[@]}" "${audio_args[@]}" "${fw[@]}"
+    -drive "file=$img,format=raw,if=ide" "${web_args[@]}" "${disk_args[@]}" "${audio_args[@]}" "${fw[@]}"
 rc=$?
 cleanup
 exit $rc
