@@ -18,6 +18,21 @@ permissions:
   contents: read
 
 jobs:
+  rust-tests:
+    name: Rust workspace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.97.1
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          rustup target add x86_64-unknown-none --toolchain 1.97.1
+      - name: Run workspace tests (a failing test fails this job)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/ci-cargo-target
+        run: cargo +1.97.1 test --manifest-path crates/Cargo.toml --workspace --locked --offline --no-fail-fast
+
   linux-apps:
     name: Windows desktop applications (MinGW-w64)
     runs-on: ubuntu-24.04
@@ -42,6 +57,12 @@ jobs:
         compiler: [clang, gcc]
     steps:
       - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build clang lld llvm
+      - name: Install Rust 1.97.1
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          rustup target add x86_64-unknown-none --toolchain 1.97.1
       - name: Configure
         env:
           CC: ${{ matrix.compiler }}
@@ -61,6 +82,45 @@ jobs:
         run: python3 tests/privacy/privacy_lint.py
       - name: Check generated Linux syscall table
         run: python3 tests/lin/check_syscalls.py
+
+  kernel-boot:
+    name: Kernel build and QEMU boot tests (TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Hosted runners have no KVM; run emulated with explicit timeouts.
+      LOOS_KVM: off
+      QEMU_ACCEL: -accel tcg
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build/ci-kernel-target
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install kernel, boot and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang lld llvm binutils python3 qemu-system-x86_64 ovmf \
+            mtools dosfstools gdisk xorriso btrfs-progs
+      - name: Install Rust 1.97.1
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          rustup target add x86_64-unknown-none --toolchain 1.97.1
+      - name: Locate OVMF firmware
+        run: |
+          fw=/usr/share/edk2/ovmf/OVMF_CODE.fd
+          [ -r "$fw" ] || fw=/usr/share/OVMF/OVMF_CODE.fd
+          [ -r "$fw" ] || fw=$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/edk2/ovmf/OVMF_CODE*.fd 2>/dev/null | head -1 || true)
+          test -r "$fw"
+          echo "OVMF_CODE=$fw" >> "$GITHUB_ENV"
+      - name: Build kernel
+        run: timeout 1200 bash boot/build-kernel.sh "$RUNNER_TEMP/loos-kernel-build"
+      - name: BIOS boot test
+        run: timeout 900 bash boot/bios/boot_test.sh "$RUNNER_TEMP/loos-boot-bios"
+      - name: UEFI boot test
+        run: timeout 900 bash boot/uefi/boot_test.sh "$RUNNER_TEMP/loos-boot-uefi"
+      - name: Signed .sys boot test
+        run: timeout 900 bash boot/sys_test.sh "$RUNNER_TEMP/loos-sys-test"
+      - name: Signed .ko boot test
+        run: timeout 900 bash boot/ko_test.sh "$RUNNER_TEMP/loos-ko-test"
 
   qemu-boot:
     name: QEMU boot (self-hosted)
