@@ -9,15 +9,16 @@ use loos_fs::{BlockDev, FsError};
 use loos_vfs::appsnap::AppSnap;
 use loos_vfs::parts;
 
+use crate::install::{self, Volume};
 use crate::lin::say;
 
 /// `struct blkdev` in `src/kernel/boot/kernel.h`.
 #[repr(C)]
 pub struct BlkDev {
-    name: [c_char; 24],
-    model: [c_char; 48],
-    sectors: u64,
-    sector_size_ok: c_int,
+    pub(crate) name: [c_char; 24],
+    pub(crate) model: [c_char; 48],
+    pub(crate) sectors: u64,
+    pub(crate) sector_size_ok: c_int,
     read: unsafe extern "C" fn(*mut BlkDev, u64, u32, *mut c_void) -> c_int,
     write: unsafe extern "C" fn(*mut BlkDev, u64, u32, *const c_void) -> c_int,
     drv: *mut c_void,
@@ -26,12 +27,18 @@ pub struct BlkDev {
 extern "C" {
     fn blk_count() -> c_int;
     fn blk_get(i: c_int) -> *mut BlkDev;
-    fn install_volume(id: *mut u8, disk: *mut c_int) -> c_int;
 }
 
 /// A registered disk. The registry never frees one.
 #[derive(Clone, Copy)]
 pub(crate) struct Disk(*mut BlkDev);
+
+impl Disk {
+    pub(crate) fn info(&self) -> &BlkDev {
+        // SAFETY: registered disks stay; nothing writes these fields after that.
+        unsafe { &*self.0 }
+    }
+}
 
 /// First sector and sector count of a transfer, which must be whole sectors.
 fn span(offset: u64, len: usize) -> loos_fs::Result<(u64, u32)> {
@@ -57,8 +64,7 @@ impl BlockDev for Disk {
         Ok(())
     }
     fn len(&self) -> u64 {
-        // SAFETY: as above.
-        unsafe { (*self.0).sectors }.saturating_mul(512)
+        self.info().sectors.saturating_mul(512)
     }
 }
 
@@ -93,9 +99,14 @@ impl Dev for Part {
     }
 }
 
-fn disks() -> impl Iterator<Item = (c_int, Disk)> {
-    // SAFETY: plain C accessors; the pointers are valid for good.
-    unsafe { (0..blk_count()).map(|i| (i, blk_get(i))).filter(|(_, d)| !d.is_null() && (**d).sector_size_ok != 0) }.map(|(i, d)| (i, Disk(d)))
+pub(crate) fn disk(i: c_int) -> Option<Disk> {
+    // SAFETY: plain C accessors.
+    unsafe { (0..blk_count()).contains(&i).then(|| blk_get(i)) }.filter(|d| !d.is_null()).map(Disk)
+}
+
+/// The disks this kernel can use, with their numbers.
+pub(crate) fn disks() -> impl Iterator<Item = (c_int, Disk)> {
+    (0..).map_while(|i| Some((i, disk(i)?))).filter(|(_, d)| d.info().sector_size_ok != 0)
 }
 
 /// The superblock of a btrfs volume there, from the first intact copy.
@@ -104,19 +115,11 @@ fn superblock(p: &mut Part) -> Option<Super> {
     [64 << 10, 64 << 20, 256 << 30].into_iter().find_map(|at| p.read_at(at, &mut raw).ok().and_then(|()| Super::parse(&raw, at).ok()))
 }
 
-/// What `install_volume` says: how the volume is known, its UUID, and the disk this system starts from (or -1).
-fn installed() -> (c_int, [u8; 16], c_int) {
-    let (mut id, mut home) = ([0u8; 16], -1);
-    // SAFETY: both point to what the function fills in.
-    let known = unsafe { install_volume(id.as_mut_ptr(), &mut home) };
-    (known, id, home)
-}
-
 /// This system's volume. Never another one: a disk may hold another Linux. Says what is wrong if an installed
 /// system has none that can be used.
 pub(crate) fn volume() -> Option<BtrfsFs<Part>> {
-    let (known, id, home) = installed();
-    if known == 0 {
+    let (known, home) = install::volume();
+    if matches!(known, Volume::Live) {
         return None;
     }
     let mut found = Vec::new();
@@ -125,14 +128,17 @@ pub(crate) fn volume() -> Option<BtrfsFs<Part>> {
         let parts = parts::list(&mut disk).into_iter().map(|p| Part { disk, start: p.first * 512, len: p.sectors * 512 });
         for mut p in core::iter::once(whole).chain(parts) {
             // A system installed before the UUID was recorded has its volume on the disk it starts from.
-            let ours = |s: &Super| if known == 2 { s.fsid == id } else { i == home && s.label == "LoOS" };
+            let ours = |s: &Super| match known {
+                Volume::Uuid(id) => s.fsid == id,
+                _ => home == Some(i) && s.label == "LoOS",
+            };
             if superblock(&mut p).is_some_and(|s| ours(&s)) {
                 found.push((i, p));
             }
         }
     }
     if found.len() > 1 {
-        found.retain(|(i, _)| *i == home); // a copy of the disk is attached
+        found.retain(|(i, _)| home == Some(*i)); // a copy of the disk is attached
     }
     let r = match (found.pop(), found.is_empty()) {
         (Some((_, p)), true) => BtrfsFs::open(p).map_err(|_| "it cannot be read"),
@@ -158,8 +164,8 @@ pub(crate) fn volume() -> Option<BtrfsFs<Part>> {
 /// Passes the newest intact snapshot of an older system to `take`, and marks it as moved when that says so. An installed
 /// system kept it on the disk it starts from; one on another disk belongs to another system.
 pub(crate) fn move_snapshot(take: impl FnOnce(&[u8]) -> bool) {
-    let home = installed().2;
-    let Some(mut r) = disks().filter(|(i, _)| home < 0 || *i == home).find_map(|(_, d)| AppSnap::find(d).ok()) else { return };
+    let home = install::volume().1;
+    let Some(mut r) = disks().filter(|(i, _)| home.is_none_or(|h| h == *i)).find_map(|(_, d)| AppSnap::find(d).ok()) else { return };
     let mut damaged = false;
     let len = r.verify(&mut || {
         damaged = true;

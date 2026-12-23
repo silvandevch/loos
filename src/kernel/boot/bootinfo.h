@@ -61,4 +61,5 @@ struct loos_bootinfo {
 
 _Static_assert(sizeof(struct loos_mem_entry) == 24, "E820-compatible entry");
 _Static_assert(sizeof(struct loos_boot_module) == 32, "module layout");
+_Static_assert(sizeof(struct loos_bootinfo) == 616, "BootInfo in crates/kffi/src/install.rs");
 #endif

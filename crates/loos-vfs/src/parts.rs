@@ -24,13 +24,16 @@ pub struct Part {
     pub ty: Type,
 }
 
-pub(crate) fn le32(b: &[u8], at: usize) -> u32 {
+/// Little-endian number at a byte offset.
+pub fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
-pub(crate) fn le64(b: &[u8], at: usize) -> u64 {
+/// Little-endian number at a byte offset.
+pub fn le64(b: &[u8], at: usize) -> u64 {
     u64::from(le32(b, at)) | u64::from(le32(b, at + 4)) << 32
 }
-pub(crate) fn sector<D: BlockDev>(dev: &mut D, lba: u64) -> Option<[u8; 512]> {
+/// One sector.
+pub fn sector<D: BlockDev>(dev: &mut D, lba: u64) -> Option<[u8; 512]> {
     let mut b = [0u8; 512];
     dev.read_at(lba.checked_mul(SECTOR)?, &mut b).ok()?;
     Some(b)

@@ -83,7 +83,7 @@ Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920
 
 `installer.rs` is the setup wizard (welcome, appearance, disk, account, privacy, review, progress) with strict validation (RFC 1123 host
 names, `[a-z][a-z0-9_-]*` user names, password policy) and private defaults (network blocked, updates off). It talks to a
-`shell_inst_backend`; the kernel's backend (`src/kernel/boot/install.c`) installs a BIOS (MBR) or UEFI (GPT + FAT32 ESP) layout to any
+`shell_inst_backend`; the kernel's backend (`crates/kffi/src/install.rs`) installs a BIOS (MBR) or UEFI (GPT + FAT32 ESP) layout to any
 ATA/AHCI/NVMe disk, formats the data partition as btrfs, stores the account as a salted PBKDF2 hash
 (iterations calibrated to ~0.3 s on the machine) in the config area, and verifies everything by reading it back.
 The mode and accent picked under *appearance* are written as `ui.base` / `ui.accent_hex` in the machine configuration.

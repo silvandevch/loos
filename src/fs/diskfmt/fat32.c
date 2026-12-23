@@ -2,6 +2,7 @@
 #include <string.h>
 
 #define SECT 512u
+_Static_assert(sizeof(struct fat32) == 131200 || sizeof(void *) != 8, "Fat32 in crates/kffi/src/install.rs");
 
 static void p16(uint8_t *b, size_t o, uint16_t v) { b[o] = (uint8_t)v; b[o + 1] = (uint8_t)(v >> 8); }
 static void p32(uint8_t *b, size_t o, uint32_t v) { for (int i = 0; i < 4; i++) b[o + i] = (uint8_t)(v >> (8 * i)); }

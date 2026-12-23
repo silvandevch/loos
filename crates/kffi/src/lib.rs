@@ -12,6 +12,8 @@ mod pmm;
 pub mod support;
 #[cfg(target_os = "none")]
 mod term;
+#[cfg(target_os = "none")]
+mod install;
 
 #[cfg(target_os = "none")]
 mod compat;

@@ -60,7 +60,7 @@ LoOS boots from **BIOS** or **UEFI** into the same kernel image through one shar
 Boot a media image built with `--cmdline "installer"` (BIOS: `mkbios.py` adds a `bootimg` module holding the media itself;
 UEFI: the loader passes `efi`, `kernel.elf` and `boot.cfg` as modules), so the install source never depends on the boot
 medium. The kernel enumerates disks through the blkdev registry (`blk.c`: legacy ATA/PIO, AHCI, NVMe, found via `pci.c`) and
-shows the wizard. `install.c` then installs for the firmware the media booted with:
+shows the wizard. `install.rs` then installs for the firmware the media booted with:
 
 * **BIOS**: MBR + stage2 + kernel/boot files cloned to the disk, partition entry for the data partition, boot table without
   `installer`, `LOOSCFG1` config + account hash at LBA 67..74.
