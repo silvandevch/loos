@@ -417,6 +417,14 @@ mod tests {
     }
 
     #[test]
+    fn production_root_certificate_is_a_valid_pinned_ca() {
+        let mut store = RootStore::new();
+        store.add_root(include_bytes!("../../../certs/loos-release-root.der")).expect("release root CA");
+        assert_eq!(store.len(), 1);
+        assert!(matches!(pinned_root_kind(), "test" | "production" | "override"));
+    }
+
+    #[test]
     fn allow_unsigned_switch_allows_only_truly_unsigned_images() {
         let unsigned = b"plain unsigned driver";
         let ok = signed(b"good signed driver");

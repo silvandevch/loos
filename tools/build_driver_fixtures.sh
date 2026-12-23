@@ -95,6 +95,7 @@ trap 'rm -rf "$tmpkey"' EXIT
 # Synthetic class driver for boot/sys_test.sh, built by the testdata example.
 cargo run -q --offline --manifest-path "$root/crates/Cargo.toml" \
   -p loos-syshost --features testdata --example make_test_sys -- "$tmpkey/class_driver.sys" >/dev/null
+cp "$tmpkey/class_driver.sys" "$root/crates/loos-syshost/tests/fixtures/class_driver.sys"
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -subj "/CN=LoOS Test Root CA" -keyout "$tmpkey/ca-key.pem" -out "$tmpkey/ca.pem" >/dev/null 2>&1
 openssl req -newkey rsa:2048 -nodes -subj "/CN=LoOS Test Signer" \
@@ -117,6 +118,14 @@ python3 "$root/tools/sign_loos.py" \
 python3 "$root/tools/sign_loos.py" \
   "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/key.pem" \
   "$root/crates/loos-kmod/tests/fixtures/loos_test_signed.ko" "$tmpkey/cert.der" "$tmpkey/ca.der"
+# Untrusted/self-signed-chain variants used by the boot refusal tests: the leaf is
+# self-consistent, but the chain stops before the pinned root.
+python3 "$root/tools/sign_loos.py" \
+  "$tmpkey/class_driver.sys" "$tmpkey/key.pem" \
+  "$root/crates/loos-syshost/tests/fixtures/class_driver_untrusted.sys" "$tmpkey/cert.der"
+python3 "$root/tools/sign_loos.py" \
+  "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/key.pem" \
+  "$root/crates/loos-kmod/tests/fixtures/loos_test_untrusted.ko" "$tmpkey/cert.der"
 # Signed driver catalog over the signed fixtures above (loos-drivers tests).
 mkdir -p "$root/crates/loos-drivers/tests/fixtures"
 python3 "$root/tools/build_driver_catalog.py" \
