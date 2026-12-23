@@ -15,6 +15,8 @@ mod term;
 
 #[cfg(target_os = "none")]
 mod compat;
+#[cfg(target_os = "none")]
+mod persist;
 mod crypto;
 mod drivers;
 mod kdrivers;

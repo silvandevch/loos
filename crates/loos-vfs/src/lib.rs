@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod appsnap;
 pub mod squashfs;
 
 use alloc::boxed::Box;

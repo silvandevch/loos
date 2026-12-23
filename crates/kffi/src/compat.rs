@@ -4,6 +4,7 @@
 //! The kernel is single-threaded here (the desktop loop), so the state is a plain static.
 
 use crate::lin::{rootfs, say, session};
+use crate::persist;
 use alloc::{string::String, vec::Vec};
 use core::ffi::{c_char, c_void};
 use loos_lin::fs::{normalize, Kind, LinFs, MemFs};
@@ -147,35 +148,20 @@ unsafe extern "C" fn fs_set_exec(_: *mut c_void, p: *const c_char, on: bool) -> 
     fs.chmod(&abs, mode).is_ok()
 }
 
-extern "C" {
-    fn persist_size() -> u64;
-    fn persist_load(out: *mut u8, len: u64) -> i32;
-    fn persist_begin(len: u64) -> i32;
-    fn persist_push(data: *const u8, len: u64) -> i32;
-    fn persist_commit() -> i32;
-}
 /// The file system generation the disk holds.
 static mut SAVED: u64 = 0;
 
 /// Puts what was installed before the last restart back over the boot image.
 fn restore(fs: &mut MemFs) {
-    // SAFETY: plain C accessor.
-    let len = unsafe { persist_size() };
-    if len == 0 {
-        return;
-    }
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(len as usize).is_err() {
-        say("persist: not enough memory to restore installed apps\n");
-        return;
-    }
-    buf.resize(len as usize, 0u8);
-    // SAFETY: buf is writable for `len` bytes.
-    if unsafe { persist_load(buf.as_mut_ptr(), len) } != 0 || fs.import(Vec::leak(buf)).is_none() {
-        say("persist: the saved apps could not be read\n");
-    } else {
-        say("persist: installed apps restored\n");
-    }
+    say(match persist::load() {
+        Ok(None) => return,
+        Ok(Some(data)) => match fs.import(Vec::leak(data)) {
+            Some(_) => "persist: installed apps restored\n",
+            None => "persist: the saved apps could not be read\n",
+        },
+        Err(persist::Error::Memory) => "persist: not enough memory to restore installed apps\n",
+        Err(_) => "persist: the saved apps could not be read\n",
+    });
 }
 
 /// Writes installed apps and their data to the apps partition when they changed. Cheap otherwise.
@@ -189,19 +175,12 @@ pub extern "C" fn loos_compat_save() {
     // Without an apps partition nothing is kept; either way this generation is dealt with.
     // SAFETY: as above.
     unsafe { SAVED = fs.generation() };
-    // SAFETY: plain C calls; persist_push copies before returning.
-    unsafe {
-        match persist_begin(fs.export_len()) {
-            0 => {}
-            -2 => return say("persist: the apps partition is too small; changes are NOT saved\n"),
-            _ => return,
-        }
-        if fs.export(&mut |b| persist_push(b.as_ptr(), b.len() as u64) == 0) && persist_commit() == 0 {
-            say("persist: installed apps saved\n");
-        } else {
-            say("persist: writing the apps partition failed\n");
-        }
-    }
+    say(match persist::save(fs.export_len(), |out| fs.export(out)) {
+        Ok(()) => "persist: installed apps saved\n",
+        Err(persist::Error::Missing) => return,
+        Err(persist::Error::TooSmall) => "persist: the apps partition is too small; changes are NOT saved\n",
+        Err(_) => "persist: writing the apps partition failed\n",
+    });
 }
 
 /// Build the compat file system from the boot module (once) and return the desktop backend for it, or null

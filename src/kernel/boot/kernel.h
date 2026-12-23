@@ -72,7 +72,7 @@ uint64_t pci_bar(const struct pci_dev *d, int index, uint64_t *size);     /* mem
 void pci_enable(const struct pci_dev *d);                                 /* memory space + bus mastering */
 
 /* blk.c: every disk the kernel can talk to, regardless of controller */
-struct blkdev {
+struct blkdev {                                                            /* layout known to crates/kffi/src/persist.rs */
     char name[24], model[48];
     uint64_t sectors;                                                      /* 512-byte sectors */
     int sector_size_ok;                                                    /* 0 for 4Kn disks we cannot address in 512-byte units */
@@ -86,16 +86,10 @@ struct blkdev *blk_get(int i);
 struct blkdev *blk_add(void);                                              /* for drivers */
 int ahci_probe(void);
 
-/* persist.c: installed apps on their own partition (or a whole disk that starts with the magic). Two slots,
- * written alternately, so a torn write leaves the previous snapshot. */
+/* crates/kffi/src/persist.rs: installed apps on their own partition (or a whole disk that starts with the magic) */
 extern const uint8_t PERSIST_GPT_TYPE[16];
 #define PERSIST_MBR_TYPE 0xda
-int persist_format(struct blkdev *d, uint64_t first, uint64_t sectors);
-uint64_t persist_size(void);                   /* bytes in the newest snapshot; 0 none */
-int persist_load(uint8_t *out, uint64_t len);  /* 0 / -1 */
-int persist_begin(uint64_t len);               /* 0 go, -1 no apps partition, -2 too small */
-int persist_push(const uint8_t *data, uint64_t len);
-int persist_commit(void);
+int persist_format(struct blkdev *d, uint64_t first, uint64_t sectors);   /* 0 / -1 */
 int nvme_probe(void);
 
 /* ata.c: legacy IDE (PIO) disks */

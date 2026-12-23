@@ -19,6 +19,8 @@ loos-ksync = { path = "../ksync" }
 loos-kdump = { path = "../kdump" }
 loos-shell = { path = "../loos-shell" }
 loos-lin = { path = "../loos-lin" }
+loos-fs = { path = "../loos-fs" }
+loos-vfs = { path = "../loos-vfs" }
 loos-prism = { path = "../loos-prism" }
 loos-win32k = { path = "../loos-win32k" }
 loos-khal = { path = "../khal", default-features = false }
