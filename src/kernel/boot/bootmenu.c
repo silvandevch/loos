@@ -31,10 +31,11 @@ static int tar_has(const uint8_t *p, size_t len, const char *name)
     }
     return 0;
 }
-#define N_BASE 3
+#define N_BASE 4
 #define MAX_ITEMS (N_BASE + (int)(sizeof extras / sizeof extras[0]))
-static const char *items[MAX_ITEMS] = { "Start LoOS normally", "Safe mode (one CPU, basic display)", "Restart" };
-static const char *item_cmd[MAX_ITEMS];
+static const char *items[MAX_ITEMS] = { "Start LoOS normally", "Safe mode (one CPU, basic display)", "Restart",
+                                        "Allow unsigned drivers (test signing - UNSAFE)" };
+static const char *item_cmd[MAX_ITEMS] = { 0, 0, 0, "loos.allow_unsigned=1" };
 static int N_ITEMS = N_BASE;
 
 static void collect_items(const struct loos_bootinfo *bi)
@@ -73,6 +74,9 @@ static void draw(struct video *v, int sel, uint32_t crash, int secs)
     char hint[96] = "Up/Down to choose, Enter to start";
     if (secs >= 0) { size_t n = strlen(hint); memcpy(hint + n, " - automatic in  s", 19); hint[n + 16] = (char)('0' + secs % 10); }
     fb_text_ex(&fb, s, x, y + 80 + N_ITEMS * 44 + 16, hint, 0xFF9CA3AFu, small);
+    if (sel == 3)
+        fb_text_ex(&fb, s, x, y + 80 + N_ITEMS * 44 + 40,
+                   "WARNING: unsigned drivers can be malware and seize the PC. Driver developers only.", 0xFFFCA5A5u, small);
     video_present(v, 0, 0, v->w, v->h);
 }
 
@@ -120,7 +124,7 @@ chosen:
     serial_puts("bootmenu: "); serial_puts(items[sel]); serial_puts("\n");
     if (sel == 2) { outb(0x64, 0xFE); for (;;) __asm__ volatile("hlt"); }
 apply:
-    if (sel >= N_BASE) {                                     /* a demo: hand its words to the kernel through the command line */
+    if (sel != 1 && sel != 2 && item_cmd[sel]) {             /* unsigned-driver test signing or a demo: add its command-line word */
         size_t n = strlen(bi->cmdline), l = strlen(item_cmd[sel]);
         if (n + l + 2 < sizeof bi->cmdline) { bi->cmdline[n] = ' '; memcpy(bi->cmdline + n + 1, item_cmd[sel], l + 1); }
     }

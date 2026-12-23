@@ -26,6 +26,7 @@ struct State {
     devices: alloc::vec::Vec<Device>,
     pci_addrs: alloc::vec::Vec<Option<PciAddress>>,
     reports: alloc::vec::Vec<DeviceReport>,
+    desktop: *mut loos_shell::desktop::Desktop,
 }
 
 struct Slot(UnsafeCell<Option<State>>);
@@ -84,6 +85,7 @@ pub unsafe extern "C" fn loos_drivers_begin(mirror: *const u8) -> i32 {
             devices: alloc::vec::Vec::new(),
             pci_addrs: alloc::vec::Vec::new(),
             reports: alloc::vec::Vec::new(),
+            desktop: core::ptr::null_mut(),
         });
     }
     0
@@ -384,16 +386,27 @@ unsafe extern "C" fn drivers_fix(_user: *mut c_void) -> i32 {
             loader.add_pci(dev, *addr);
         }
     }
+    crate::kdrivers::sync_clock();
+    // Settings -> Devices & drivers owns `drivers.allow_unsigned`: it is
+    // session-only (not persisted), and bootmenu/`loos.allow_unsigned` can set
+    // it for the boot. Apply it to the signature gate before downloading.
+    if !st.desktop.is_null() {
+        // SAFETY: desktop lives for the whole session; pointer installed by loos_install_drivers_backend.
+        let be = unsafe { &(*st.desktop).be };
+        let mut v = [0u8; 8];
+        let on = be.cfg_get(b"drivers.allow_unsigned\0", &mut v) && (v[0] == b'1' || v[0] == b't');
+        loos_security::codesign::set_allow_unsigned(on);
+    }
     let mut transport = NetTransport;
     // Prefer the mirror's signed catalog index when it publishes one: it
-    // carries per-package size/SHA-256 (and signature metadata) that replace
-    // the built-in listings. Verification failures simply leave the built-in
-    // catalog in place instead of trusting unverified bytes.
+    // carries per-package size/SHA-256 that replace the built-in listings.
+    // Unsigned, self-signed or tampered catalogs are refused wholesale and
+    // leave the built-in catalog in place.
     let catalog_url = alloc::format!("{}/catalog.signed", st.mirror.trim_end_matches('/'));
     if let Ok(catalog) = transport.fetch(&catalog_url) {
         let _ = st.mgr.add_signed_catalog(&catalog);
     }
-    let policy = Policy { allow_unverified: true, ..Policy::default() };
+    let policy = Policy::default();
     // KernelLoader::load only succeeds after the loaded driver really
     // bound/started on the device; the class probe remains a final gate.
     let mut probe = |_info: &loos_drivers::DriverInfo| true;
@@ -404,9 +417,27 @@ unsafe extern "C" fn drivers_fix(_user: *mut c_void) -> i32 {
 
 /// Route the Settings → Devices & drivers page at this backend (same pattern
 /// as `loos_install_kernel_ps` in `sys.rs`).
+/// Set the per-boot unsigned-driver test-signing switch (bootmenu / cmdline).
+/// Resets to off at the next boot.
+#[no_mangle]
+pub extern "C" fn loos_allow_unsigned_drivers(on: i32) -> i32 {
+    let on = on != 0;
+    loos_security::codesign::set_allow_unsigned(on);
+    i32::from(on)
+}
+
+/// Query the per-boot unsigned-driver switch (0 or 1).
+#[no_mangle]
+pub extern "C" fn loos_get_allow_unsigned_drivers() -> i32 {
+    i32::from(loos_security::codesign::allow_unsigned())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn loos_install_drivers_backend(d: *mut loos_shell::desktop::Desktop) {
     let Some(d) = (unsafe { d.as_mut() }) else { return };
+    if let Some(st) = slot() {
+        st.desktop = d as *mut loos_shell::desktop::Desktop;
+    }
     let fp = |f: *const ()| f as *mut c_void;
     d.be.funcs[F_DRIVERS_QUERY] = fp(drivers_query as *const ());
     d.be.funcs[F_DRIVERS_FIX] = fp(drivers_fix as *const ());

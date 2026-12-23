@@ -58,6 +58,8 @@ extern int32_t loos_drivers_finish(void);
 extern int32_t loos_drivers_report(int32_t index, uint8_t *headline, size_t hcap, uint8_t *detail, size_t dcap, uint8_t *action, size_t acap, int32_t *status);
 extern int32_t loos_drivers_report_count(void);
 extern size_t loos_drivers_summary(uint8_t *out, size_t cap);
+/* Per-boot unsigned-driver test-signing switch (crates/kffi/src/drivers.rs). */
+extern int32_t loos_allow_unsigned_drivers(int32_t on);
 /* In-kernel .sys loading (crates/kffi/src/sysload.rs): loos.sys=<boot module> loads a Windows driver. */
 extern int32_t loos_sys_load(const uint8_t *bytes, size_t len);
 extern int32_t loos_sys_echo_test(void);
@@ -283,6 +285,9 @@ void kmain(const struct loos_bootinfo *bi)
         }
     }
 
+    /* Unsigned drivers are refused unless bootmenu/cmdline enabled test signing for this boot. */
+    if (loos_allow_unsigned_drivers(cmdline_get(bi, "loos.allow_unsigned") != 0))
+        serial_puts("drivers: UNSIGNED DRIVERS ALLOWED (test signing, UNSAFE, this boot only)\n");
     if (safe_mode) serial_puts("boot: SAFE MODE\n");
     serial_puts("boot: "); serial_puts(bi->flags & LOOS_BOOT_FLAG_UEFI ? "UEFI" : "BIOS");
     serial_puts(", KASLR "); serial_puts(bi->flags & LOOS_BOOT_FLAG_KASLR ? "on" : "off");

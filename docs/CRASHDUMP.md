@@ -22,5 +22,7 @@ Verify: `cargo +1.97.1 test -p loos-kdump` (from `crates/`).
   torn write is never treated as valid. The next boot reports it once on serial and opens the
   startup menu. Live media has no area: the dump stays in memory only.
 - Startup menu: F8/Esc during the first 0.6 s, `bootmenu` on the command line, or automatic
-  after a crash. Items: Start normally, Safe mode, Restart. `bootmenu.auto=N` answers it (tests).
+  after a crash. Items: Start normally, Safe mode, Restart, Allow unsigned
+  drivers (test signing - UNSAFE; driver developers only, current boot only:
+  adds `loos.allow_unsigned=1`). `bootmenu.auto=N` answers it (tests).
 - Tests: `boot/bios/bugcheck_test.sh` (pf, ud, gp, manual, stack), `boot/bios/crashdump_test.sh`.

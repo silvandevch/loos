@@ -325,9 +325,9 @@ pub fn parse(file: &[u8]) -> Result<SysImage, PeError> {
     }
 
     // LoOS LOOSSIG1 trailer (supersedes Authenticode info when present):
-    // digest + RSA signature cryptographically verified where possible.
+    // verified against the pinned LoOS root (unsigned images have no LoOS signature).
     if let Ok(parsed) = loos_security::codesign::parse(file) {
-        let verdict = loos_security::codesign::Policy::verify_signature_only(file);
+        let verdict = loos_security::codesign::verify_pinned(file);
         let trailer = &file[parsed.image.len()..];
         let signer = match &verdict {
             Ok(v) => v.publisher.clone(),
@@ -336,6 +336,13 @@ pub fn parse(file: &[u8]) -> Result<SysImage, PeError> {
         img.signature = Some(SysSignature { signer, cert_type: 0, blob_len: trailer.len(), verified: verdict.is_ok(), loos_format: true });
     }
     Ok(img)
+}
+
+/// True when `file` carries a LoOS signature that verifies against the pinned
+/// root. Unsigned images, self-signed chains and tampered bytes are refused
+/// unless the per-boot test-signing switch explicitly allows an unsigned image.
+pub fn loos_signature_ok(file: &[u8]) -> bool {
+    loos_security::codesign::driver_signature_ok(file)
 }
 
 /// Best-effort signer CN extraction from a PKCS#7 blob: scan for the CN OID

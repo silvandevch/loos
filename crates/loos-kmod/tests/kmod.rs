@@ -6,7 +6,7 @@ use loos_drivers::manager::{sha256_hex, DriverLoader, Error as MgrError, Manager
 use loos_drivers::{builtin_catalog, Device, DeviceId, DriverInfo, DriverKind};
 use loos_kmod::elf::{assess, parse, KoKind, KoLevel};
 use loos_kmod::host::{kernel_crcs, KNOWN_SYMBOLS};
-use loos_kmod::load::{call_cleanup, call_native_cleanup, call_native_init, load_and_init, load_and_init_params, load_native, module_params, NativeDevice};
+use loos_kmod::load::{call_cleanup, call_native_cleanup, call_native_init, load_and_init, load_and_init_params, load_native, loos_signature_ok, module_params, NativeDevice};
 use loos_kmod::testdata::{misc_driver, native_driver, pci_net_driver, pci_net_driver_crc};
 use loos_kmod::{linux_driver_info, LinuxHost};
 
@@ -364,8 +364,31 @@ fn signed_ko_verifies_and_unsigned_is_refused_by_policy() {
 }
 
 #[test]
+fn loader_signature_gate_refuses_unsigned_self_signed_and_tampered() {
+    let signed = include_bytes!("fixtures/pcinet_signed.ko");
+    let unsigned = include_bytes!("fixtures/pcinet.ko");
+    assert!(loos_signature_ok(signed), "correctly signed fixture must pass");
+    assert!(!loos_signature_ok(unsigned), "unsigned module must be refused");
+
+    let mut tampered = signed.to_vec();
+    tampered[0x200] ^= 0x55;
+    assert!(!loos_signature_ok(&tampered), "tampered module must be refused");
+
+    let self_signed = loos_security::test_signing::sign_untrusted_test_image(&pci_net_driver());
+    assert!(!loos_signature_ok(&self_signed), "self-signed/untrusted chain must be refused");
+
+    // A module signed with the host test key (pinned test root) is accepted and loads.
+    let test_signed = loos_security::test_signing::sign_test_image(&misc_driver());
+    assert!(loos_signature_ok(&test_signed));
+    let mut host = LinuxHost::new();
+    let (_loaded, status) = load_and_init(&mut host, &test_signed).expect("signed module loads");
+    assert_eq!(status, 0, "log: {:?}", host.log);
+    assert!(host.misc.iter().any(|d| d.name == "loos_test"));
+}
+
+#[test]
 fn ko_flows_through_the_driver_manager() {
-    let file = pci_net_driver();
+    let file = loos_security::test_signing::sign_test_image(&pci_net_driver());
     let (info, assessment) = linux_driver_info(&file, "loos_pci_net.ko", "https://drivers.example.test").expect("package");
     assert!(assessment.runnable(), "{}", assessment.plain);
     assert_eq!(info.kind, DriverKind::LinuxKmd);
@@ -406,10 +429,10 @@ fn ko_flows_through_the_driver_manager() {
     // Install the pci_net .ko via fix_all on a manager whose catalog has it
     // but where the builtin was removed by using a fresh catalog:
     let mut mgr4 = Manager::new(builtin_catalog().into_iter().filter(|d| d.id != "intel-e1000").collect());
-    let (pinfo, _) = linux_driver_info(&pci_net_driver(), "loos_pci_net.ko", "https://drivers.example.test").unwrap();
+    let (pinfo, _) = linux_driver_info(&mirror.0, "loos_pci_net.ko", "https://drivers.example.test").unwrap();
     mgr4.add_catalog(pinfo);
     let fix = mgr4.fix_all(&[dev.clone()], &mut mirror, &policy, &mut probe);
-    assert_eq!(fix.installed, vec!["linux-loos_pci_net"]);
+    assert_eq!(fix.installed, vec!["linux-loos_pci_net"], "lines: {:?}", fix.lines);
     assert_eq!(fix.reports[0].active.as_ref().unwrap().id, "linux-loos_pci_net");
     let _ = mgr3;
 }
@@ -457,15 +480,16 @@ fn manager_download_loads_ko_into_the_kernel_host() {
     }
 
     let file = pci_net_driver();
-    let (info, _) = linux_driver_info(&file, "loos_pci_net.ko", "https://drivers.example.test").unwrap();
+    let signed = loos_security::test_signing::sign_test_image(&file);
+    let (info, _) = linux_driver_info(&signed, "loos_pci_net.ko", "https://drivers.example.test").unwrap();
     let dev = Device::at(DeviceId::pci(0x8086, 0x100e, 0x8086, 0x1234, 0x0200_00, 0), "PCI 00:03.0");
     let mut mgr = Manager::new(builtin_catalog().into_iter().filter(|d| d.id != "intel-e1000").collect());
     mgr.add_catalog(info);
-    let mut mirror = Mirror(file);
+    let mut mirror = Mirror(signed);
     let mut loader = HostLoader::default();
     let mut probe = |_: &loos_drivers::DriverInfo| true;
     let fix = mgr.fix_all_with_loader(&[dev.clone()], &mut mirror, &Policy::default(), &mut loader, &mut probe);
-    assert_eq!(fix.installed, vec!["linux-loos_pci_net"]);
+    assert_eq!(fix.installed, vec!["linux-loos_pci_net"], "lines: {:?}", fix.lines);
     assert_eq!(loader.loads, 1);
     assert!(loader.host.as_ref().is_some_and(|h| !h.netdevs.is_empty()), "loaded image stays resident in the kernel");
     assert!(loader.host.as_mut().unwrap().net_open("ethX").is_ok());
@@ -550,7 +574,7 @@ fn manager_download_loads_native_elf_driver() {
         }
     }
 
-    let file = native_driver();
+    let file = loos_security::test_signing::sign_test_image(&native_driver());
     let manifest = format!(
         "id=native-test\nname=Native Test Driver\nclass=network\nkind=native\ntier=vendor\nbus=pci\nvendor-id=0x8086\ndevice-id=0x100e\nurl=https://drivers.example.test/native-test.elf\nsize={}\nsha256={}\n",
         file.len(),

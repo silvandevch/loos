@@ -8,7 +8,7 @@ use loos_drivers::manager::{sha256_hex, Error as MgrError, Manager, Policy, Tran
 use loos_drivers::{builtin_catalog, Device, DeviceId};
 
 const SIGNED: &[u8] = include_bytes!("fixtures/catalog.signed");
-const PCINET: &[u8] = include_bytes!("../../loos-kmod/tests/fixtures/pcinet.ko");
+const PCINET: &[u8] = include_bytes!("../../loos-kmod/tests/fixtures/pcinet_signed.ko");
 
 struct Mirror(Vec<u8>);
 impl Transport for Mirror {
@@ -63,6 +63,14 @@ fn tampered_and_unsigned_catalogs_are_refused() {
     let mut mgr = Manager::new(builtin_catalog());
     assert!(mgr.add_signed_catalog(&tampered).is_err());
     assert!(mgr.add_signed_catalog(&unsigned).is_err());
+
+    // Self-consistent signature that does not chain to a pinned root is untrusted.
+    let untrusted = loos_security::test_signing::sign_untrusted_test_image(&unsigned);
+    match verify_and_parse_catalog(&untrusted) {
+        Err(CatalogError::BadSignature(_)) => {}
+        other => panic!("expected BadSignature for an untrusted chain, got {other:?}"),
+    }
+    assert!(mgr.add_signed_catalog(&untrusted).is_err());
 }
 
 #[test]

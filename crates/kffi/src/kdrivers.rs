@@ -19,6 +19,22 @@ use loos_syshost::load::load_and_start;
 use loos_syshost::nt::{NtHost, UnicodeString};
 use loos_syshost::LoadedSys;
 
+#[cfg(target_os = "none")]
+unsafe extern "C" {
+    fn rtc_unix() -> u64;
+}
+
+/// Feed the kernel wall clock to `loos-security` before a signature or
+/// certificate-validity check (the host uses the system clock itself).
+pub(crate) fn sync_clock() {
+    #[cfg(target_os = "none")]
+    {
+        // SAFETY: RTC read helper in ktime.c, BSP-only boot/driver path.
+        let t = unsafe { rtc_unix() } as i64;
+        loos_security::codesign::set_wall_clock(t);
+    }
+}
+
 /// Hardware resources for a downloaded driver's PCI function.
 #[derive(Clone, Copy)]
 pub(crate) struct PciRuntime {
@@ -123,8 +139,9 @@ pub(crate) fn load_ko_module(
     if bytes.is_empty() {
         return Err("empty module".to_string());
     }
+    sync_clock();
     if !loos_kmod::load::loos_signature_ok(bytes) {
-        return Err("module carries an invalid LoOS signature".to_string());
+        return Err("module is unsigned or its LoOS signature does not verify against the pinned root".to_string());
     }
     let img = loos_kmod::elf::parse(bytes).map_err(|e| e.to_string())?;
     let assessment = loos_kmod::elf::assess(&img, loos_kmod::host::KNOWN_SYMBOLS, &loos_kmod::host::kernel_crcs());
@@ -199,8 +216,9 @@ pub(crate) fn load_native_module(
     if bytes.is_empty() {
         return Err("empty native driver".to_string());
     }
+    sync_clock();
     if !loos_kmod::load::loos_signature_ok(bytes) {
-        return Err("driver carries an invalid LoOS signature".to_string());
+        return Err("driver is unsigned or its LoOS signature does not verify against the pinned root".to_string());
     }
     let loaded = load_native(bytes)?;
     let _ = unload_native(key, id);
@@ -268,13 +286,7 @@ pub(crate) fn ko_echo_test() -> i32 {
 }
 
 fn load_sys_signature_ok(bytes: &[u8]) -> bool {
-    match loos_syshost::pe::parse(bytes) {
-        Ok(img) => match &img.signature {
-            Some(sig) => !sig.loos_format || sig.verified,
-            None => true,
-        },
-        Err(_) => false,
-    }
+    loos_syshost::pe::loos_signature_ok(bytes)
 }
 
 /// Load a `.sys` image into its own NT host and start the matching device
@@ -289,8 +301,9 @@ pub(crate) fn load_sys_module(
     if bytes.is_empty() {
         return Err("empty driver image".to_string());
     }
+    sync_clock();
     if !load_sys_signature_ok(bytes) {
-        return Err("driver carries an invalid LoOS signature".to_string());
+        return Err("driver is unsigned or its LoOS signature does not verify against the pinned root".to_string());
     }
     let img = loos_syshost::pe::parse(bytes).map_err(|e| format!("{e:?}"))?;
     let assessment = loos_syshost::pe::assess(&img, loos_syshost::nt::KNOWN_IMPORTS);

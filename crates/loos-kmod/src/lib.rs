@@ -78,7 +78,7 @@ pub fn linux_driver_info(ko_bytes: &[u8], file_name: &str, mirror: &str) -> Resu
             ModaliasBus::Other => {}
         }
     }
-    let (signature, signature_verified) = match loos_security::codesign::Policy::verify_signature_only(ko_bytes) {
+    let (signature, signature_verified) = match loos_security::codesign::verify_pinned(ko_bytes) {
         Ok(v) => (v.publisher, true),
         Err(_) => (String::new(), false),
     };

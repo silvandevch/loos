@@ -25,9 +25,10 @@ UEFI in `docs/AUDIT-2026-12-22.md` §0.1 (not re-run for this README:
 booting on real hardware is **unverified**, and
 input in the running kernel is PS/2 only (see Status snapshot). Windows
 `.sys` and Linux `.ko` drivers can be loaded at boot (`loos.sys=`/`loos.ko=`
-in `kmain.c`); the signature gate accepts self-signed and unsigned images
-(`loos_signature_ok` in `crates/loos-kmod/src/load.rs`, `verify_signature_only`
-in `crates/loos-security/src/codesign.rs`).
+in `kmain.c`) only when signed against the pinned LoOS root; unsigned,
+self-signed and tampered images are refused by `loos_signature_ok` /
+`codesign::verify_pinned` (the production root is
+`certs/loos-release-root.der`; test builds pin public test roots).
 
 > **Start with [`docs/README.md`](docs/README.md).** Code-use policy (read the
 > original source freely; write your own; don't 1:1 copy unless unavoidable;
@@ -111,7 +112,7 @@ See [`docs/INSTALL.md`](docs/INSTALL.md) for installer/recovery/OTA details and
 | Parameter | Effect |
 |---|---|
 | `installer` | Interactive install wizard with Try / Install choices (the ISO default) |
-| `loos.sys=<boot module>` | Load a Windows `.sys` driver image in-kernel at boot (a LOOSSIG1 trailer that fails its self-consistency check is refused; unsigned images pass — `loos_signature_ok`, `crates/loos-kmod/src/load.rs`) |
+| `loos.sys=<boot module>` | Load a Windows `.sys` driver image in-kernel at boot (must carry a LOOSSIG1 signature whose chain verifies against the pinned LoOS root; unsigned, self-signed and tampered images are refused — `loos_signature_ok`, `crates/loos-syshost/src/pe.rs`) |
 | `loos.ko=<boot module>` | Load a Linux `.ko` module in-kernel at boot (same gate as `loos.sys=`) |
 | `loos.lin=<path>` | Run a Linux program/app bundle via the Lin layer at boot |
 | `loos.net=1` | Bring networking up (DHCP) before the program starts |
@@ -222,13 +223,14 @@ kernel actually attaches is narrower ([`docs/DRIVERS.md`](docs/DRIVERS.md)):
   project; vendor `.ko` modules in the kernel are **unverified**
   (`boot/ko_test.sh`).
 - **Driver downloads**: the manager (`crates/loos-drivers/src/manager.rs`)
-  fetches a signed catalog (LOOSSIG1, `crates/loos-drivers/src/catalog.rs`)
-  and checks size + SHA-256. Its default address is
-  `https://drivers.loos.os` (`crates/kffi/src/drivers.rs`); whether that
-  address serves anything is **unverified**. The one-click path in the kernel
-  sets `allow_unverified: true` (`crates/kffi/src/drivers.rs`), so a missing
-  or self-signed signature does not stop it. Automatic rollback on failure is
-  **unverified**.
+  fetches a catalog signed against the pinned LoOS root (LOOSSIG1,
+  `crates/loos-drivers/src/catalog.rs`), checks size + SHA-256, and
+  re-verifies each downloaded driver's pinned LoOS signature before loading;
+  unsigned, self-signed and tampered catalogs/payloads are refused by default
+  (`Policy::require_signature: true`, `allow_unverified: false`,
+  `crates/kffi/src/drivers.rs`). Its default mirror address is
+  `https://drivers.loos.os`; whether that address serves anything is
+  **unverified**. Automatic rollback on failure is **unverified**.
 
 ## Layout
 

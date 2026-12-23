@@ -12,7 +12,12 @@
 #   crates/loos-syshost/tests/fixtures/kmdf.sys    (MinGW KMDF driver)
 #   crates/loos-syshost/tests/fixtures/dxgkfull.sys (MinGW KMDDOD miniport)
 #   crates/loos-syshost/tests/fixtures/dxgkmin.sys  (MinGW full WDDM miniport)
-# Requires clang and x86_64-w64-mingw32-gcc (with libntoskrnl).
+#   crates/loos-syshost/tests/fixtures/class_driver_signed.sys (boot test class driver)
+#   crates/loos-kmod/tests/fixtures/loos_test_signed.ko (boot test misc driver)
+# Requires clang and x86_64-w64-mingw32-gcc (with libntoskrnl), and openssl.
+# Signs fixtures with an ephemeral test root (CN=LoOS Test Root CA), writes
+# the public root certificate to crates/loos-security/testdata/loos-test-root.der
+# and discards the private key. Never commit a production private key.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$here/..
 clang=${CLANG:-clang}
@@ -84,7 +89,12 @@ for dxk in dxgkfull dxgkmin; do
 done
 rm -rf "$dxk_tmp"
 # LoOS-signed variants (ephemeral CA -> leaf test chain; CN is asserted).
-tmpkey=$(mktemp -d)
+mkdir -p "$root/build" "$root/crates/loos-security/testdata"
+tmpkey=$(mktemp -d "$root/build/fixture-pki.XXXXXX")
+trap 'rm -rf "$tmpkey"' EXIT
+# Synthetic class driver for boot/sys_test.sh, built by the testdata example.
+cargo run -q --offline --manifest-path "$root/crates/Cargo.toml" \
+  -p loos-syshost --features testdata --example make_test_sys -- "$tmpkey/class_driver.sys" >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -subj "/CN=LoOS Test Root CA" -keyout "$tmpkey/ca-key.pem" -out "$tmpkey/ca.pem" >/dev/null 2>&1
 openssl req -newkey rsa:2048 -nodes -subj "/CN=LoOS Test Signer" \
@@ -94,22 +104,30 @@ openssl x509 -req -in "$tmpkey/leaf.csr" -CA "$tmpkey/ca.pem" -CAkey "$tmpkey/ca
   -CAcreateserial -days 3650 -extfile "$tmpkey/ext.cnf" -out "$tmpkey/cert.pem" >/dev/null 2>&1
 openssl x509 -in "$tmpkey/cert.pem" -outform DER -out "$tmpkey/cert.der" >/dev/null 2>&1
 openssl x509 -in "$tmpkey/ca.pem" -outform DER -out "$tmpkey/ca.der" >/dev/null 2>&1
+cp "$tmpkey/ca.der" "$root/crates/loos-security/testdata/loos-test-root.der"
 python3 "$root/tools/sign_loos.py" \
   "$root/crates/loos-syshost/tests/fixtures/wdm.sys" "$tmpkey/key.pem" \
   "$root/crates/loos-syshost/tests/fixtures/wdm_signed.sys" "$tmpkey/cert.der" "$tmpkey/ca.der"
 python3 "$root/tools/sign_loos.py" \
+  "$tmpkey/class_driver.sys" "$tmpkey/key.pem" \
+  "$root/crates/loos-syshost/tests/fixtures/class_driver_signed.sys" "$tmpkey/cert.der" "$tmpkey/ca.der"
+python3 "$root/tools/sign_loos.py" \
   "$root/crates/loos-kmod/tests/fixtures/pcinet.ko" "$tmpkey/key.pem" \
   "$root/crates/loos-kmod/tests/fixtures/pcinet_signed.ko" "$tmpkey/cert.der" "$tmpkey/ca.der"
-# Signed driver catalog over the fixtures above (loos-drivers tests).
+python3 "$root/tools/sign_loos.py" \
+  "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/key.pem" \
+  "$root/crates/loos-kmod/tests/fixtures/loos_test_signed.ko" "$tmpkey/cert.der" "$tmpkey/ca.der"
+# Signed driver catalog over the signed fixtures above (loos-drivers tests).
 mkdir -p "$root/crates/loos-drivers/tests/fixtures"
 python3 "$root/tools/build_driver_catalog.py" \
   "$root/crates/loos-drivers/tests/fixtures/catalog.txt" \
-  "$root/crates/loos-kmod/tests/fixtures/pcinet.ko" \
-  "$root/crates/loos-syshost/tests/fixtures/wdm.sys"
+  "$root/crates/loos-kmod/tests/fixtures/pcinet_signed.ko" \
+  "$root/crates/loos-syshost/tests/fixtures/wdm_signed.sys"
 python3 "$root/tools/sign_loos.py" \
   "$root/crates/loos-drivers/tests/fixtures/catalog.txt" "$tmpkey/key.pem" \
   "$root/crates/loos-drivers/tests/fixtures/catalog.signed" "$tmpkey/cert.der" "$tmpkey/ca.der"
 rm -rf "$tmpkey"
+trap - EXIT
 
 echo "fixtures rebuilt:"
 ls -la "$root/crates/loos-kmod/tests/fixtures/"*.ko "$root/crates/loos-syshost/tests/fixtures/"*.sys

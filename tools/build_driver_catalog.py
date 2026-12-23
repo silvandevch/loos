@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Emit a LOOSDRV-CATALOG/1 text over the freshly built driver fixtures.
+"""Emit a LOOSDRV-CATALOG/1 text over the signed driver fixtures.
 
-Usage: build_driver_catalog.py <out.txt> <pcinet.ko> <wdm.sys>
+Usage: build_driver_catalog.py <out.txt> <pcinet_signed.ko> <wdm_signed.sys>
 
 SHA-256 of each payload is computed here so the catalog always matches
 the committed fixture bytes; tools/build_driver_fixtures.sh signs the
@@ -18,6 +18,9 @@ def sha256_hex(path: str) -> str:
 
 
 def main() -> int:
+    if len(sys.argv) != 4:
+        print(__doc__, file=sys.stderr)
+        return 2
     out_path, pcinet_ko, wdm_sys = sys.argv[1:4]
     lines = [
         "LOOSDRV-CATALOG/1",

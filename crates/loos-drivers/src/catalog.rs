@@ -10,10 +10,8 @@
 //!
 //! Signing reuses the LoOS `LOOSSIG1` codesign trailer (same trust model
 //! as `.sys`/`.ko` images): [`verify_and_parse_catalog`] requires a valid
-//! signature (image digest + RSA PKCS#1 v1.5 under the leaf certificate,
-//! [`loos_security::codesign::Policy::verify_signature_only`]) before any
-//! entry is trusted. Chain-to-root trust is the same separate policy step
-//! as for driver images.
+//! signature whose chain reaches the pinned LoOS root before any entry is
+//! trusted. Unsigned, self-signed and tampered catalogs are refused.
 
 use crate::compat::{BusKind, Capabilities, DeviceClass, DriverInfo, DriverKind, Tier};
 use alloc::format;
@@ -267,12 +265,17 @@ fn wrap_field(line: usize, e: CatalogError) -> CatalogError {
     }
 }
 
-/// Verify the LOOSSIG1 signature over a catalog and parse it. Unsigned
-/// bytes are [`CatalogError::Unsigned`]; tampered bytes are
-/// [`CatalogError::BadSignature`].
+/// Verify the LOOSSIG1 signature over a catalog against the pinned LoOS
+/// root and parse it. Unsigned bytes are [`CatalogError::Unsigned`];
+/// tampered or untrusted/self-signed bytes are [`CatalogError::BadSignature`].
 pub fn verify_and_parse_catalog(signed: &[u8]) -> Result<Vec<DriverInfo>, CatalogError> {
+    verify_and_parse_catalog_at(signed, loos_security::codesign::wall_clock())
+}
+
+/// Like [`verify_and_parse_catalog`] at an explicit verification time.
+pub fn verify_and_parse_catalog_at(signed: &[u8], now: i64) -> Result<Vec<DriverInfo>, CatalogError> {
     let parsed = loos_security::codesign::parse(signed).map_err(|_| CatalogError::Unsigned)?;
-    loos_security::codesign::Policy::verify_signature_only(signed)
+    loos_security::codesign::verify_pinned_at(signed, now)
         .map_err(|e| CatalogError::BadSignature(format!("{e:?}")))?;
     parse_catalog(parsed.image)
 }

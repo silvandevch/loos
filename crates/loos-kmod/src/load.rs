@@ -424,14 +424,13 @@ fn call_entry(addr: u64) -> i32 {
     f()
 }
 
-/// Signature gate for the kernel loader: an image carrying a LOOSSIG1
-/// trailer whose signature does not verify is refused; unsigned images
-/// pass here (policy lives in the manager / codesign::Policy).
+/// Signature gate for the kernel loader: `bytes` must carry a LOOSSIG1
+/// trailer whose chain reaches the pinned LoOS root and whose image digest
+/// matches its signature. Unsigned, self-signed (untrusted) and tampered
+/// images are all refused unless the per-boot test-signing switch explicitly
+/// allows a wholly unsigned image (see `codesign::driver_signature_ok`).
 pub fn loos_signature_ok(bytes: &[u8]) -> bool {
-    match loos_security::codesign::parse(bytes) {
-        Ok(_) => loos_security::codesign::Policy::verify_signature_only(bytes).is_ok(),
-        Err(_) => true,
-    }
+    loos_security::codesign::driver_signature_ok(bytes)
 }
 
 /// Names (prefix-stripped) of the module parameters a loaded image

@@ -14,6 +14,106 @@ use alloc::vec::Vec;
 const MAGIC: &[u8; 8] = b"LOOSSIG1";
 const DIGEST_PREFIX: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
 
+/// Public root certificate pinned for this build (see `build.rs`: release root for
+/// the kernel target, test roots for host tests, or `LOOS_ROOT_DER` override).
+const PINNED_ROOT_DER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pinned_root.der"));
+const EXTRA_TEST_ROOT_DER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pinned_root2.der"));
+const PINNED_ROOT_KIND: &str = include_str!(concat!(env!("OUT_DIR"), "/pinned_kind.txt"));
+
+/// Human-readable kind of the pinned root: `production`, `test`, or `override`.
+pub fn pinned_root_kind() -> &'static str {
+    PINNED_ROOT_KIND.trim()
+}
+
+/// The DER bytes of the primary pinned root certificate.
+pub fn pinned_root_der() -> &'static [u8] {
+    PINNED_ROOT_DER
+}
+
+static ALLOW_UNSIGNED_DRIVERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Test-signing switch: when true, a wholly unsigned driver image (no
+/// `LOOSSIG1` trailer at all) may be loaded. It never accepts a self-signed,
+/// untrusted-chain, expired or tampered signature, and it resets to false on
+/// every boot (the Settings toggle only changes the running boot's flag).
+pub fn set_allow_unsigned(on: bool) {
+    ALLOW_UNSIGNED_DRIVERS.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether unsigned driver images are currently allowed for this boot.
+pub fn allow_unsigned() -> bool {
+    ALLOW_UNSIGNED_DRIVERS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when the image carries no `LOOSSIG1` trailer at all.
+pub fn is_unsigned_image(bytes: &[u8]) -> bool {
+    bytes.len() < 8 || &bytes[bytes.len() - 8..] != MAGIC
+}
+
+/// Policy gate used by the kernel driver loaders (boot modules, downloads and
+/// catalog-installed drivers): a signature that verifies against the pinned
+/// root is always required, except that a wholly unsigned image passes only
+/// while [`allow_unsigned`] is enabled. A present but invalid/untrusted
+/// signature is refused even then.
+pub fn driver_signature_ok(bytes: &[u8]) -> bool {
+    if verify_pinned(bytes).is_ok() {
+        return true;
+    }
+    allow_unsigned() && is_unsigned_image(bytes)
+}
+
+#[cfg(target_os = "none")]
+static WALL_CLOCK: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1_800_000_000);
+
+/// Sets the wall clock used by [`verify_pinned`] in the kernel (RTC Unix seconds).
+#[cfg(target_os = "none")]
+pub fn set_wall_clock(unix_secs: i64) {
+    if unix_secs > 0 {
+        WALL_CLOCK.store(unix_secs, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Current Unix time for certificate validity checks.
+#[cfg(target_os = "none")]
+pub fn wall_clock() -> i64 {
+    WALL_CLOCK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Current Unix time for certificate validity checks (host build).
+#[cfg(not(target_os = "none"))]
+pub fn wall_clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_800_000_000)
+}
+
+/// Build a trust store from the pinned root certificate(s) of this build.
+pub fn pinned_root_store() -> RootStore {
+    let mut store = RootStore::new();
+    let _ = store.add_root(PINNED_ROOT_DER);
+    if !EXTRA_TEST_ROOT_DER.is_empty() {
+        let _ = store.add_root(EXTRA_TEST_ROOT_DER);
+    }
+    store
+}
+
+/// The enforcing policy with the pinned LoOS root(s).
+pub fn pinned_policy() -> Policy {
+    Policy::new(pinned_root_store())
+}
+
+/// Verify `signed` against the pinned root at Unix time `now`.
+pub fn verify_pinned_at(signed: &[u8], now: i64) -> Result<Verdict> {
+    pinned_policy().verify(signed, now)
+}
+
+/// Verify `signed` against the pinned root at the current wall-clock time.
+/// Unsigned, self-signed (untrusted chain), expired or tampered images fail.
+pub fn verify_pinned(signed: &[u8]) -> Result<Verdict> {
+    verify_pinned_at(signed, wall_clock())
+}
+
 /// RSASSA-PKCS1-v1_5/SHA-256 signing (build-host tool; private exponent `d`).
 pub fn rsa_sign(n: &[u8], d: &[u8], msg: &[u8]) -> Vec<u8> {
     let k = n.len();
@@ -170,26 +270,6 @@ impl Policy {
     pub fn authorize_driver(&self, signed: &[u8], now: i64) -> Result<Verdict> {
         self.verify(signed, now)
     }
-
-    /// Self-consistency only: image digest matches and the leaf signature
-    /// verifies, without chain-to-root trust. Returns the publisher CN.
-    /// (Chain trust is `Policy::verify`'s job; this answers "was this
-    /// image altered after signing, and by whom does it claim to be signed?")
-    pub fn verify_signature_only(signed: &[u8]) -> Result<Verdict> {
-        let p = parse(signed)?;
-        let digest = sha256(p.image);
-        if !ct_eq(&digest, &p.digest) {
-            return Err(Error::BadSignature);
-        }
-        let leaf = Cert::parse(p.chain[0])?;
-        if leaf.is_ca {
-            return Err(Error::Untrusted);
-        }
-        let mut msg = digest.to_vec();
-        msg.extend_from_slice(&p.time.to_be_bytes());
-        leaf.verify_pkcs1(&msg, p.sig)?;
-        Ok(Verdict { publisher: leaf.cn.unwrap_or_default(), digest, signed_at: p.time, test_signed: false })
-    }
 }
 
 /// Boot stages measured into PCR-like registers.
@@ -313,6 +393,52 @@ mod tests {
         let mut p = Policy::new(roots());
         p.revoked.certs.push(sha256(&hex(INT)));
         assert_eq!(p.verify(&s, NOW), Err(Error::Untrusted));
+    }
+
+    #[test]
+    fn pinned_root_refuses_unsigned_self_signed_and_tampered() {
+        let image = b"pinned-driver-image";
+        // Unsigned: no LOOSSIG1 trailer.
+        assert_eq!(verify_pinned_at(image, NOW), Err(Error::Parse));
+        // Self-consistent signature whose chain stops at the leaf (no pinned root).
+        let (n, d) = keys();
+        let leaf = hex(LEAF);
+        let untrusted = sign_image(image, &[&leaf], &n, &d, 1_700_000_000);
+        assert_eq!(verify_pinned_at(&untrusted, NOW), Err(Error::Untrusted));
+        // Correctly signed under the host test root.
+        let good = signed(image);
+        let v = verify_pinned_at(&good, NOW).unwrap();
+        assert_eq!(v.publisher, "fallback.local");
+        assert!(!v.test_signed, "a pinned test root is an ordinary root on test builds");
+        // Tampered image bytes.
+        let mut tampered = good.clone();
+        tampered[2] ^= 1;
+        assert_eq!(verify_pinned_at(&tampered, NOW), Err(Error::BadSignature));
+    }
+
+    #[test]
+    fn allow_unsigned_switch_allows_only_truly_unsigned_images() {
+        let unsigned = b"plain unsigned driver";
+        let ok = signed(b"good signed driver");
+        let mut tampered = ok.clone();
+        tampered[0] ^= 1;
+        let (n, d) = keys();
+        let leaf = hex(LEAF);
+        let self_signed = sign_image(b"self signed", &[leaf.as_slice()], &n, &d, 1_700_000_000);
+
+        set_allow_unsigned(false);
+        assert!(!driver_signature_ok(unsigned), "default refuses unsigned");
+        assert!(driver_signature_ok(&ok));
+        assert!(!driver_signature_ok(&tampered));
+        assert!(!driver_signature_ok(&self_signed));
+
+        set_allow_unsigned(true);
+        assert!(driver_signature_ok(unsigned), "toggle allows a wholly unsigned image");
+        assert!(driver_signature_ok(&ok));
+        assert!(!driver_signature_ok(&tampered), "tampered signature is still refused");
+        assert!(!driver_signature_ok(&self_signed), "self-signed/untrusted is still refused");
+        set_allow_unsigned(false);
+        assert!(!driver_signature_ok(unsigned), "toggle resets");
     }
 
     #[test]

@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(not(target_os = "none"))]
+extern crate std;
 
 pub mod aes;
 pub mod ecc;
@@ -19,8 +21,10 @@ pub mod sam;
 pub mod tls;
 pub mod uac;
 pub mod x509;
-#[cfg(test)]
+#[cfg(any(test, not(target_os = "none")))]
 mod testcerts;
+#[cfg(not(target_os = "none"))]
+pub mod test_signing;
 pub mod x25519;
 
 /// Errors shared across the crate.

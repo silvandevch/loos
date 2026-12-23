@@ -26,7 +26,7 @@ fn manifest(payload: &[u8]) -> DriverInfo {
 
 #[test]
 fn fresh_machine_boots_on_generics_then_upgrades() {
-    let payload = vec![0x5au8; 4096];
+    let payload = loos_security::test_signing::sign_test_image(&vec![0x5au8; 4096]);
     let mut mgr = Manager::new(builtin_catalog());
     mgr.add_catalog(manifest(&payload));
     let gpu = Device::at(DeviceId::pci(0x1002, 0x73ff, 0, 0, 0x0300_02, 0), "PCI 01:00.0");
@@ -76,7 +76,7 @@ fn generic_drivers_pass_their_class_self_tests() {
 
 #[test]
 fn mirror_tampering_is_caught_before_install() {
-    let payload = vec![1u8; 1024];
+    let payload = loos_security::test_signing::sign_test_image(&vec![1u8; 1024]);
     let mut mgr = Manager::new(builtin_catalog());
     mgr.add_catalog(manifest(&payload));
     let gpu = Device::new(DeviceId::pci(0x1002, 0x73ff, 0, 0, 0x0300_02, 0));

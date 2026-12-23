@@ -37,6 +37,7 @@ ServiceBinary = %12%\rtk64.sys
 Mfg="Realtek"
 "#;
     let (file, _us) = class_driver();
+    let file = loos_security::test_signing::sign_test_image(&file);
     let (info, assessment) = loos_syshost::inf::windows_driver_info(INF, "https://drivers.example.test", &file).expect("package");
     assert_eq!(info.kind, DriverKind::WindowsSys);
     assert_eq!(info.vendor_id, 0x10ec);
@@ -127,6 +128,7 @@ ServiceBinary = %12%\rtk64.sys
 Mfg="Realtek"
 "#;
     let (file, _) = class_driver();
+    let file = loos_security::test_signing::sign_test_image(&file);
     let (info, _) = loos_syshost::inf::windows_driver_info(INF, "https://drivers.example.test", &file).unwrap();
     assert_eq!(info.sha256, sha256_hex(&file));
     let dev = Device::at(DeviceId::pci(0x10ec, 0x8168, 0x10ec, 0x0123, 0x0200_00, 7), "PCI 03:00.0");
@@ -360,6 +362,30 @@ fn loos_signature_verifies_and_tamper_fails() {
     let sig2 = img2.signature.clone().expect("trailer still parses");
     assert!(sig2.loos_format);
     assert!(!sig2.verified, "tampered image must not verify");
+    assert!(!loos_syshost::pe::loos_signature_ok(&tampered));
+}
+
+#[test]
+fn signature_gate_refuses_unsigned_and_self_signed_and_loads_signed() {
+    let (unsigned, _) = class_driver();
+    assert!(!loos_syshost::pe::loos_signature_ok(&unsigned), "unsigned .sys must be refused");
+    let img = parse(&unsigned).unwrap();
+    assert!(img.signature.is_none());
+
+    let self_signed = loos_security::test_signing::sign_untrusted_test_image(&unsigned);
+    assert!(!loos_syshost::pe::loos_signature_ok(&self_signed), "untrusted/self-signed .sys must be refused");
+
+    let signed = loos_security::test_signing::sign_test_image(&unsigned);
+    assert!(loos_syshost::pe::loos_signature_ok(&signed));
+    let img = parse(&signed).unwrap();
+    let sig = img.signature.clone().expect("trailer parsed");
+    assert!(sig.loos_format && sig.verified);
+    assert_eq!(sig.signer, "fallback.local");
+
+    let mut host = NtHost::new();
+    let (_loaded, status) = load_and_start(&mut host, &signed).expect("signed .sys loads");
+    assert_eq!(status, 0, "log: {:?}", host.log);
+    assert!(host.device_names().contains(&"\\Device\\LoosEcho"));
 }
 
 #[test]

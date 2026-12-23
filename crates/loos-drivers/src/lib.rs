@@ -29,7 +29,7 @@ pub mod xhci;
 pub mod virtio_gpu;
 pub mod virtio_net;
 
-pub use catalog::{format_catalog, parse_catalog, sign_catalog, verify_and_parse_catalog, CatalogError};
+pub use catalog::{format_catalog, parse_catalog, sign_catalog, verify_and_parse_catalog, verify_and_parse_catalog_at, CatalogError};
 pub use compat::{builtin_catalog, vendor_catalog, BusKind, Capabilities, Device, DeviceClass, DeviceId, DriverInfo, DriverKind, Tier};
 pub use generic::{AudioDevice, DisplayDevice, InputQueue, LoopbackNic, OffscreenDisplay, SilentAudio};
 pub use manager::{DeviceReport, DriverLoader, Manager, NoopLoader, Policy, Status};

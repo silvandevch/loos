@@ -79,14 +79,15 @@ pub struct Policy {
     pub max_download_bytes: u64,
     /// Only accept `https://` download URLs. Default true.
     pub require_https: bool,
-    /// Refuse unsigned Windows `.sys` packages (Authenticode signer must be
-    /// present in the manifest/package). Default false.
+    /// Refuse downloaded kernel-driver payloads (`.sys`, `.ko`, native ELF)
+    /// unless their LOOSSIG1 signature verifies against the pinned LoOS root.
+    /// Default true.
     pub require_signature: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { allow_unverified: false, max_download_bytes: 512 * 1024 * 1024, require_https: true, require_signature: false }
+        Policy { allow_unverified: false, max_download_bytes: 512 * 1024 * 1024, require_https: true, require_signature: true }
     }
 }
 
@@ -438,10 +439,6 @@ impl Manager {
         if policy.require_https && !info.download_url.starts_with("https://") {
             return Err(Error::Policy(format!("{} is not an HTTPS URL", info.download_url)));
         }
-        if policy.require_signature && matches!(info.kind, crate::DriverKind::WindowsSys | crate::DriverKind::LinuxKmd) && !info.signature_verified {
-            self.say(format!("“{}” has no verified signature, so LoOS refused it (signature required). Nothing installed.", info.name));
-            return Err(Error::Policy(format!("{} is unsigned or its signature does not verify", info.id)));
-        }
         self.say(format!("Downloading {} for {}…", info.name, dev.friendly_name()));
         let bytes = transport.fetch(&info.download_url)?;
         Self::verify_payload(info, &bytes, policy).map_err(|e| {
@@ -452,6 +449,15 @@ impl Manager {
             });
             e
         })?;
+        if policy.require_signature && matches!(info.kind, crate::DriverKind::WindowsSys | crate::DriverKind::LinuxKmd | crate::DriverKind::DownloadedNative) {
+            if !loos_security::codesign::driver_signature_ok(&bytes) {
+                self.say(format!(
+                    "“{}” is unsigned or its LoOS signature does not reach the pinned root, so LoOS refused it. Nothing installed.",
+                    info.name
+                ));
+                return Err(Error::Policy(format!("{} is unsigned or its signature is not trusted", info.id)));
+            }
+        }
         self.say(format!("Verified {} ({}). Loading it into the kernel…", info.name, format_size(bytes.len() as u64)));
         if let Err(e) = loader.load(dev, info, &bytes) {
             self.say(format!("“{}” could not be loaded ({e}); the driver that already works stays active.", info.name));
@@ -683,6 +689,10 @@ mod tests {
         Device::at(DeviceId::pci(0x1002, 0x73ff, 0, 0, 0x0300_02, 0), "PCI 01:00.0")
     }
 
+    fn signed_payload(seed: u8, len: usize) -> Vec<u8> {
+        loos_security::test_signing::sign_test_image(&alloc::vec![seed; len])
+    }
+
     fn downloadable_amdgpu(payload: &[u8]) -> DriverInfo {
         let text = format!(
             "id=linux-amdgpu\nname=AMD Radeon (amdgpu)\nclass=display\nkind=linux-kmd\ntier=accelerated\nbus=pci\nvendor-id=0x1002\nclass-base=0x03\nclass-sub=0x00\nurl=https://drivers.example.test/amdgpu.payload\nsize={}\nsha256={}\nneeds-reboot=yes\n",
@@ -719,7 +729,7 @@ mod tests {
 
     #[test]
     fn fix_all_installs_verified_driver_and_keeps_it() {
-        let payload = alloc::vec![9u8; 2048];
+        let payload = signed_payload(9, 2048);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
@@ -736,7 +746,7 @@ mod tests {
 
     #[test]
     fn failed_probe_rolls_back_to_the_working_driver() {
-        let payload = alloc::vec![3u8; 1024];
+        let payload = signed_payload(3, 1024);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
@@ -750,7 +760,7 @@ mod tests {
 
     #[test]
     fn corrupt_and_unverified_downloads_are_refused() {
-        let payload = alloc::vec![5u8; 512];
+        let payload = signed_payload(5, 512);
         let mut mgr = Manager::new(builtin_catalog());
         let mut info = downloadable_amdgpu(&payload);
         info.sha256 = "0".repeat(64);
@@ -770,8 +780,45 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_self_signed_and_tampered_downloads_are_refused() {
+        let mut probe = |_: &DriverInfo| true;
+        // Unsigned payload with a matching manifest hash.
+        let unsigned = alloc::vec![0x4du8; 256];
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&unsigned));
+        let mut transport = FixtureTransport { payload: unsigned };
+        let err = mgr.install_best(&radeon(), &mut transport, &Policy::default(), &mut probe).unwrap_err();
+        assert!(matches!(err, Error::Policy(_)), "unsigned must be refused by default: {err:?}");
+
+        // Self-consistent signature that does not chain to a pinned root.
+        let untrusted = loos_security::test_signing::sign_untrusted_test_image(&alloc::vec![0x33u8; 256]);
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&untrusted));
+        let mut transport = FixtureTransport { payload: untrusted };
+        let err = mgr.install_best(&radeon(), &mut transport, &Policy::default(), &mut probe).unwrap_err();
+        assert!(matches!(err, Error::Policy(_)), "self-signed/untrusted must be refused: {err:?}");
+
+        // Signature trailer tampered (manifest hash matches the tampered bytes, signature does not).
+        let mut tampered = signed_payload(0x55, 256);
+        let n = tampered.len();
+        tampered[n - 40] ^= 1;
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&tampered));
+        let mut transport = FixtureTransport { payload: tampered };
+        let err = mgr.install_best(&radeon(), &mut transport, &Policy::default(), &mut probe).unwrap_err();
+        assert!(matches!(err, Error::Policy(_)), "tampered signature must be refused: {err:?}");
+
+        // Correctly signed payload installs.
+        let good = signed_payload(0x77, 256);
+        let mut mgr = Manager::new(builtin_catalog());
+        mgr.add_catalog(downloadable_amdgpu(&good));
+        let mut transport = FixtureTransport { payload: good };
+        assert!(mgr.install_best(&radeon(), &mut transport, &Policy::default(), &mut probe).is_ok());
+    }
+
+    #[test]
     fn rollback_restores_previous_driver() {
-        let payload = alloc::vec![11u8; 1024];
+        let payload = signed_payload(11, 1024);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
@@ -813,7 +860,7 @@ mod tests {
 
     #[test]
     fn fix_all_with_loader_loads_verified_payload_then_probes() {
-        let payload = alloc::vec![7u8; 4096];
+        let payload = signed_payload(7, 4096);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload: payload.clone() };
@@ -836,7 +883,7 @@ mod tests {
 
     #[test]
     fn loader_failure_keeps_generic_and_skips_probe() {
-        let payload = alloc::vec![9u8; 2048];
+        let payload = signed_payload(9, 2048);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
@@ -856,7 +903,7 @@ mod tests {
 
     #[test]
     fn probe_failure_unloads_loaded_driver() {
-        let payload = alloc::vec![3u8; 1024];
+        let payload = signed_payload(3, 1024);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
@@ -872,7 +919,7 @@ mod tests {
 
     #[test]
     fn corrupted_payload_never_reaches_loader() {
-        let payload = alloc::vec![5u8; 512];
+        let payload = signed_payload(5, 512);
         let mut mgr = Manager::new(builtin_catalog());
         let mut info = downloadable_amdgpu(&payload);
         info.sha256 = "0".repeat(64);
@@ -887,7 +934,7 @@ mod tests {
 
     #[test]
     fn rollback_with_loader_unloads_active_driver() {
-        let payload = alloc::vec![11u8; 1024];
+        let payload = signed_payload(11, 1024);
         let mut mgr = Manager::new(builtin_catalog());
         mgr.add_catalog(downloadable_amdgpu(&payload));
         let mut transport = FixtureTransport { payload };
