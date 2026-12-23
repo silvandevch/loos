@@ -265,6 +265,7 @@ void kmain(const struct loos_bootinfo *bi)
     install_set_bootinfo(bi);
     int ndisks = blk_init();
     snd_probe();
+    usb_probe();                                                 /* before the boot menu, so a USB keyboard works there too */
     if (cmdline_get(bi, "loos.soundtest")) snd_selftest();
     uint32_t crashed = bugcheck_boot_report();
     int scale = cmdline_int(cmdline_get(bi, "scale"));
@@ -422,7 +423,6 @@ void kmain(const struct loos_bootinfo *bi)
           }
           if (!found) { serial_puts("ko: module "); serial_puts(name); serial_puts(" not found\n"); }
       } }
-    usb_probe();
     net_gpu_probe();
     { const char *fu = cmdline_get(bi, "loos.fetch"); if (fu) { char url[256]; cmdline_word(fu, url, sizeof url); web_selftest(url); } }
 

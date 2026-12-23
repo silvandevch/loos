@@ -548,3 +548,22 @@ fn overlong_cdb_is_capped_not_panicking() {
     assert_eq!(&w[15..31], &[0xaa; 16]);
     assert_eq!(sync_cache10()[0], 0x35);
 }
+
+#[test]
+fn keyboard_transitions_become_set1_codes() {
+    use loos_drivers::usb::{usage_set1, KeyboardDecoder};
+    let mut k = KeyboardDecoder::default();
+    // Left shift and "a" together, then a rollover report (ignored), then everything released.
+    assert_eq!(k.transitions(&[2, 0, 4, 0, 0, 0, 0, 0]), [(0xe1, true), (4, true)]);
+    assert!(k.transitions(&[2, 0, 1, 1, 1, 1, 1, 1]).is_empty());
+    assert_eq!(k.transitions(&[0; 8]), [(0xe1, false), (4, false)]);
+    assert_eq!(usage_set1(4), Some((false, 0x1e)));
+    assert_eq!(usage_set1(29), Some((false, 0x2c))); // z
+    assert_eq!(usage_set1(39), Some((false, 0x0b))); // 0
+    assert_eq!(usage_set1(57), Some((false, 0x3a))); // Caps Lock
+    assert_eq!(usage_set1(82), Some((true, 0x48))); // Up
+    assert_eq!(usage_set1(88), Some((true, 0x1c))); // keypad Enter
+    assert_eq!(usage_set1(99), Some((false, 0x53))); // keypad .
+    assert_eq!(usage_set1(0xe3), Some((true, 0x5b))); // left Super
+    assert_eq!(usage_set1(3), None);
+}

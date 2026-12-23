@@ -2,6 +2,7 @@
 //! bridge, TCP/IP stack, and the xHCI/NVMe/AHCI drivers over real MMIO and DMA memory.
 //! Each `*_selftest` returns a bitmask (one bit per check, all ones = pass) which `kmain` prints.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr};
@@ -12,7 +13,7 @@ use loos_drivers::e1000::E1000;
 use loos_drivers::gpu::{BochsVga, Gpu};
 use loos_drivers::hw::{DmaArena, Mmio, Nic};
 use loos_drivers::storage::BlockDev;
-use loos_drivers::xhci::{Kind, Xhci};
+use loos_drivers::xhci::{HidEvent, Kind, Xhci};
 use loos_drivers::virtio_gpu::{Layout as GpuLayout, VirtioGpu};
 use loos_kernel::smss::{Launcher, Outcome, SmConfig, Smss};
 use loos_kernel::ProcessId;
@@ -181,12 +182,40 @@ impl DmaArena for RawDma {
     }
 }
 
-/// Brings up an xHCI controller and enumerates its ports. `out[0..4]` = keyboards, mice, mass-storage
-/// devices, sectors of the first mass-storage device. Returns the device count or -1 on failure.
+type XhciCtl = Xhci<RawMmio, RawDma>;
+
+/// The running controllers and the input they have produced but `ps2.c` has not yet taken.
+struct Usb {
+    ctls: Vec<XhciCtl>,
+    queue: VecDeque<UsbIn>,
+}
+static USB: Global<Usb> = Global::new();
+
+/// `struct usbin` (kernel.h): one USB input event. Keys are PS/2 set 1 codes so they share the PS/2 decoder.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UsbIn {
+    /// 1 key, 2 mouse.
+    kind: u8,
+    /// Set 1 make code (`0xE1` = Pause).
+    code: u8,
+    /// The code takes the `E0` prefix.
+    ext: u8,
+    /// Key pressed.
+    down: u8,
+    dx: i16,
+    dy: i16,
+    /// Left 1, right 2, middle 4.
+    buttons: u32,
+}
+
+/// Brings up an xHCI controller, enumerates its ports and keeps it running for [`loos_usb_poll`].
+/// `out[0..4]` = keyboards, mice, mass-storage devices, sectors of the first mass-storage device.
+/// Returns the device count or -1 on failure.
 ///
 /// # Safety
 /// `mmio` must be the mapped xHCI BAR; `dma_virt`/`dma_phys` a 4 KiB-aligned zeroed arena of `dma_len` bytes
-/// (at least `loos_drivers::xhci::ARENA_BYTES`); `out` four writable `u32`s.
+/// (at least `loos_drivers::xhci::ARENA_BYTES`) that stays valid forever if this succeeds; `out` four writable `u32`s.
 #[no_mangle]
 pub unsafe extern "C" fn loos_xhci_probe(mmio: u64, dma_virt: *mut u8, dma_phys: u64, dma_len: u64, out: *mut u32) -> i32 {
     let dma = RawDma { virt: dma_virt, phys: dma_phys, len: dma_len as usize };
@@ -212,7 +241,35 @@ pub unsafe extern "C" fn loos_xhci_probe(mmio: u64, dma_virt: *mut u8, dma_phys:
     }
     // SAFETY: caller guarantees `out` points at four u32s.
     unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), out, 4) };
+    USB.get().get_or_insert_with(|| Usb { ctls: Vec::new(), queue: VecDeque::new() }).ctls.push(x);
     devs.len() as i32
+}
+
+/// Takes one USB input event, asking the controllers when none is queued. Returns 0 when there is none.
+///
+/// # Safety
+/// `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn loos_usb_poll(out: *mut UsbIn) -> i32 {
+    let Some(u) = USB.get().as_mut() else { return 0 };
+    if u.queue.is_empty() {
+        for c in &mut u.ctls {
+            for e in c.poll_hid() {
+                match e {
+                    HidEvent::Key { usage, down } => {
+                        if let Some((ext, code)) = loos_drivers::usb::usage_set1(usage) {
+                            u.queue.push_back(UsbIn { kind: 1, code, ext: u8::from(ext), down: u8::from(down), ..UsbIn::default() });
+                        }
+                    }
+                    HidEvent::Mouse(m) => u.queue.push_back(UsbIn { kind: 2, dx: m.dx as i16, dy: m.dy as i16, buttons: u32::from(m.buttons & 7), ..UsbIn::default() }),
+                }
+            }
+        }
+    }
+    let Some(e) = u.queue.pop_front() else { return 0 };
+    // SAFETY: per contract.
+    unsafe { out.write(e) };
+    1
 }
 
 // ---------------------------------------------------------------------------------- boot-time services

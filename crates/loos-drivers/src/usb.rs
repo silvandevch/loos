@@ -176,6 +176,27 @@ pub struct KeyboardDecoder {
 }
 
 impl KeyboardDecoder {
+    /// Diffs one report into `(usage, pressed)` pairs: modifiers are usages `0xE0..=0xE7`, releases
+    /// come before presses. A rollover report (usage 1 in the key slots) changes nothing.
+    pub fn transitions(&mut self, r: &[u8]) -> Vec<(u8, bool)> {
+        let mut out = Vec::new();
+        if r.len() < 8 || r[2..8].contains(&1) {
+            return out;
+        }
+        let cur: [u8; 6] = r[2..8].try_into().unwrap();
+        for bit in 0..8 {
+            let (was, is) = (self.prev_mods >> bit & 1, r[0] >> bit & 1);
+            if was != is {
+                out.push((0xe0 + bit, is != 0));
+            }
+        }
+        out.extend(self.prev.iter().filter(|&&u| u > 3 && !cur.contains(&u)).map(|&u| (u, false)));
+        out.extend(cur.iter().filter(|&&u| u > 3 && !self.prev.contains(&u)).map(|&u| (u, true)));
+        self.prev = cur;
+        self.prev_mods = r[0];
+        out
+    }
+
     /// Decodes one report.
     pub fn decode(&mut self, r: &[u8]) -> Vec<InputEvent> {
         let mut out = Vec::new();
@@ -230,6 +251,38 @@ impl AsciiAlpha for u32 {
     fn is_ascii_alphabetic_u32(&self) -> bool {
         char::from_u32(*self).is_some_and(|c| c.is_ascii_alphabetic())
     }
+}
+
+/// The PS/2 scancode set 1 make code of a keyboard-page usage, and whether it takes the `E0` prefix.
+/// Lets USB keys run through the same decoder, modifiers and layout as PS/2. Pause (usage 72) is
+/// reported as `(false, 0xE1)`.
+pub fn usage_set1(u: u8) -> Option<(bool, u8)> {
+    /// Usages 4..=57.
+    const MAIN: [u8; 54] = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14,
+        0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c, // a..z
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, // 1..0
+        0x1c, 0x01, 0x0e, 0x0f, 0x39, 0x0c, 0x0d, 0x1a, 0x1b, 0x2b, 0x2b, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3a,
+    ];
+    /// Usages 83..=101: keypad, the extra ISO key and Menu.
+    const PAD: [u8; 19] = [0x45, 0x35, 0x37, 0x4a, 0x4e, 0x1c, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49, 0x52, 0x53, 0x56, 0x5d];
+    /// Usages 73..=82: Insert, Home, PgUp, Delete, End, PgDn, Right, Left, Down, Up.
+    const NAV: [u8; 10] = [0x52, 0x47, 0x49, 0x53, 0x4f, 0x51, 0x4d, 0x4b, 0x50, 0x48];
+    /// Usages 0xE0..=0xE7.
+    const MODS: [(bool, u8); 8] = [(false, 0x1d), (false, 0x2a), (false, 0x38), (true, 0x5b), (true, 0x1d), (false, 0x36), (true, 0x38), (true, 0x5c)];
+    Some(match u {
+        4..=57 => (false, MAIN[usize::from(u - 4)]),
+        58..=67 => (false, 0x3b + (u - 58)),
+        68 => (false, 0x57),
+        69 => (false, 0x58),
+        70 => (true, 0x37),
+        71 => (false, 0x46),
+        72 => (false, 0xe1),
+        73..=82 => (true, NAV[usize::from(u - 73)]),
+        83..=101 => (matches!(u, 84 | 88 | 101), PAD[usize::from(u - 83)]),
+        0xe0..=0xe7 => MODS[usize::from(u - 0xe0)],
+        _ => return None,
+    })
 }
 
 /// Decodes a boot-protocol mouse report: `[buttons, dx, dy, wheel?]`.

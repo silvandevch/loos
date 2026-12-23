@@ -2,7 +2,7 @@
 //! control/bulk/interrupt transfers, HID boot devices and bulk-only mass storage. Polled.
 
 use crate::hw::{DmaArena, Mmio};
-use crate::input::InputEvent;
+use crate::input::{InputEvent, MouseEvent};
 use crate::storage::*;
 use crate::usb::*;
 use crate::DriverError;
@@ -116,6 +116,20 @@ pub struct DeviceInfo {
     pub kind: Kind,
 }
 
+/// Raw input from a boot-protocol HID device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidEvent {
+    /// A keyboard-page usage (`0xE0..=0xE7` are the modifiers) changed.
+    Key {
+        /// Usage id.
+        usage: u8,
+        /// True on press.
+        down: bool,
+    },
+    /// A mouse report.
+    Mouse(MouseEvent),
+}
+
 /// The controller.
 pub struct Xhci<M: Mmio, D: DmaArena> {
     m: M,
@@ -155,6 +169,7 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         if caplen < 0x20 || caplen > 0xff || max_slots == 0 || max_slots > 255 || max_ports == 0 {
             return Err(DriverError::Protocol);
         }
+        Self::take_from_firmware(&mut m, hcc);
         let op = caplen;
         let db = m.read32(DBOFF) as usize & !3;
         let rt = m.read32(RTSOFF) as usize & !0x1f;
@@ -320,8 +335,9 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
             let speed = (sc >> 10) & 0xf;
             match self.setup_device(p + 1, speed) {
                 Ok(info) => found.push(info),
-                Err(DriverError::Protocol) => continue,
-                Err(e) => return Err(e),
+                // One broken device must not cost the user the keyboard on the next port.
+                Err(e) if found.is_empty() && self.m.read32(self.op + USBSTS) & STS_HALTED != 0 => return Err(e),
+                Err(_) => continue,
             }
         }
         Ok(found)
@@ -529,8 +545,9 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         let _ = self.queue_normal(di, dci, b, 8);
     }
 
-    /// Collects input events from every HID device and re-arms their endpoints.
-    pub fn poll_input(&mut self) -> Vec<InputEvent> {
+    /// Reads the reports the HID devices have sent and re-arms their endpoints. A failed transfer
+    /// (the device was pulled out) yields an all-zero report, so nothing stays held down.
+    fn hid_reports(&mut self) -> Vec<(usize, usize, [u8; 8])> {
         let mut out = Vec::new();
         while let Some(e) = self.next_event() {
             if self.pending.len() < 256 {
@@ -552,26 +569,79 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
                 keep.push_back(e);
                 continue;
             };
+            let mut r = [0u8; 8];
             if matches!(e.code(), 1 | 13) {
                 let residual = (e.status & 0xff_ffff) as usize;
                 let n = 8usize.saturating_sub(residual).min(8);
-                let mut r = [0u8; 8];
                 if n > 0 {
                     self.dma.read(self.hid_buf(di), &mut r[..n]);
                 }
-                match self.devs[di].kind {
-                    Kind::Keyboard => out.extend(self.devs[di].kbd.decode(&r[..n])),
-                    _ => {
-                        if let Some(ev) = decode_mouse(&r[..n]) {
-                            out.push(ev);
-                        }
-                    }
-                }
+                out.push((di, n, r));
+            } else {
+                out.push((di, 8, r));
             }
             self.arm_hid(di);
         }
         self.pending = keep;
         out
+    }
+
+    /// Collects input events from every HID device and re-arms their endpoints.
+    pub fn poll_input(&mut self) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        for (di, n, r) in self.hid_reports() {
+            match self.devs[di].kind {
+                Kind::Keyboard => out.extend(self.devs[di].kbd.decode(&r[..n])),
+                _ => {
+                    if let Some(ev) = decode_mouse(&r[..n]) {
+                        out.push(ev);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Like [`Self::poll_input`], but keys stay keyboard-page usages for a caller that owns the layout.
+    /// Use one of the two, not both: they share the decoder state.
+    pub fn poll_hid(&mut self) -> Vec<HidEvent> {
+        let mut out = Vec::new();
+        for (di, n, r) in self.hid_reports() {
+            match self.devs[di].kind {
+                Kind::Keyboard => out.extend(self.devs[di].kbd.transitions(&r[..n]).into_iter().map(|(usage, down)| HidEvent::Key { usage, down })),
+                _ => {
+                    if let Some(InputEvent::Mouse(m)) = decode_mouse(&r[..n]) {
+                        out.push(HidEvent::Mouse(m));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Takes over from firmware that emulates PS/2 through this controller (USB Legacy Support
+    /// capability, xHCI 1.1 §7.1). Without this a BIOS can keep touching the controller after reset.
+    fn take_from_firmware(m: &mut M, hcc: u32) {
+        let mut off = ((hcc >> 16) as usize) * 4;
+        for _ in 0..64 {
+            if off == 0 {
+                return;
+            }
+            let cap = m.read32(off);
+            if cap & 0xff == 1 {
+                if cap & (1 << 16) != 0 {
+                    m.write32(off, cap | (1 << 24));
+                    // Firmware that never lets go is overridden by the reset that follows.
+                    let _ = wait(|| m.read32(off) & (1 << 16) == 0);
+                }
+                // Disable the legacy SMIs; bits 31:29 are write-1-to-clear status.
+                let ctl = m.read32(off + 4);
+                m.write32(off + 4, (ctl & !0xe011) | 0xe000_0000);
+                return;
+            }
+            let next = ((cap >> 8) & 0xff) as usize * 4;
+            off = if next == 0 { 0 } else { off + next };
+        }
     }
 
     // ------------------------------------------------------------------ mass storage
