@@ -88,10 +88,14 @@ static void save_settings(void)
     serial_puts(st == 0 ? "config: settings saved\n" : st == -1 ? "config: live system, settings kept for this session\n" : "config: settings NOT saved, status "); if (st < -1) { serial_dec((uint64_t)-st); serial_puts(" (2 too large, 3 machine text too long, 4 config area not found, 5 write failed)\n"); }
 }
 
-static int system_volume(uint64_t *total, uint64_t *used);
+/* The boot module with the compat runtime (Linux layer, Wine, Prism): part of the system's file tree. */
+static const uint8_t *g_compat; static size_t g_compat_len;
+void shellhost_set_compat(const uint8_t *initrd, size_t len) { g_compat = initrd; g_compat_len = len; }
+
 int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode, int scale_pct)
 {
     desktop_set_log(DESK, host_log, 0);
+    loos_files_init(g_compat, g_compat_len);
     if (!desktop_init(DESK, v->back, v->w, v->h, scale_pct, host_alloc, 0)) return -1;
     loos_install_kernel_ps(DESK);                          /* processes + sockets: real kernel snapshot, nothing invented */
     loos_install_drivers_backend(DESK);                    /* Devices & drivers: the boot scan's reports, nothing invented */
@@ -103,13 +107,13 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
       if (t) {   /* boot test: change one setting as Settings would, then save */
         char kv[96]; int n = 0; while (t[n] && t[n] != ' ' && n < 94) { kv[n] = t[n]; n++; } kv[n++] = '\n'; kv[n] = 0;
         desktop_apply_config(DESK, kv); save_settings(); } }
-    { uint64_t total, used; if (system_volume(&total, &used)) desktop_set_system_volume(DESK, total, used); }
     if (snd_present()) desktop_set_audio(DESK, snd_name(), snd_volume_cb, snd_chime);
     for (const char *p = bi->cmdline; *p; p++) {                /* loos.look=<id> and loos.night=<0-100> (./loos qemu --look tiler) */
         if (p != bi->cmdline && p[-1] != ' ') continue;
         char id[32]; int n = 0;
         if (!strncmp(p, "loos.look=", 10)) { for (p += 10; *p && *p != ' ' && n < 31; p++) id[n++] = *p; id[n] = 0; desktop_apply_look(DESK, id); p--; }
         else if (!strncmp(p, "loos.night=", 11)) { char cfg[32] = "ui.night="; int k = 9; for (p += 11; *p >= '0' && *p <= '9' && k < 30; p++) cfg[k++] = *p; cfg[k] = 0; desktop_apply_config(DESK, cfg); p--; }
+        else if (!strncmp(p, "loos.files=", 11)) loos_files_test(DESK, p + 11);   /* boot test: what Files would do */
     }
     settle(v);
     report(v, "desktop");
@@ -118,46 +122,7 @@ int shellhost_run(const struct loos_bootinfo *bi, struct video *v, int test_mode
 
 void shellhost_set_config(const char *text) { g_accounts_text = text; }
 
-/* The installed system partition: the first GPT "Linux data" partition that carries a btrfs superblock (sizes are exact). */
-static int system_volume(uint64_t *total, uint64_t *used)
-{
-    static uint8_t sec[4096];
-    for (int d = 0; d < blk_count(); d++) {
-        struct blkdev *b = blk_get(d);
-        if (b->read(b, 1, 1, sec) != 0 || memcmp(sec, "EFI PART", 8) != 0) continue;
-        uint64_t ents = *(uint64_t *)(sec + 72); uint32_t n = *(uint32_t *)(sec + 80), sz = *(uint32_t *)(sec + 84);
-        if (sz < 128 || sz > 512 || n > 128) continue;
-        for (uint32_t i = 0; i < n; i++) {
-            uint64_t off = (uint64_t)i * sz, lba = ents + off / 512;
-            if (b->read(b, lba, 1, sec) != 0) break;
-            const uint8_t *e = sec + off % 512;
-            if (memcmp(e, GPT_TYPE_LINUX_DATA, 16) != 0) continue;
-            uint64_t first = *(const uint64_t *)(e + 32);
-            if (b->read(b, first + 128, 1, sec) != 0 || memcmp(sec + 64, "_BHRfS_M", 8) != 0) continue;   /* superblock at 64 KiB */
-            *total = *(uint64_t *)(sec + 0x70); *used = *(uint64_t *)(sec + 0x78);
-            return 1;
-        }
-    }
-    return 0;
-}
-
 extern void loos_net_poll(uint64_t now_ms);
-
-/* The compat runtime (Linux layer, Wine, Prism) as part of the desktop: its root file system is the
- * "Programs" volume in Files, and a double-clicked program there runs full screen until it exits. */
-static const uint8_t *g_compat; static size_t g_compat_len;
-void shellhost_set_compat(const uint8_t *initrd, size_t len) { g_compat = initrd; g_compat_len = len; }
-
-static int g_compat_mounted;
-static void mount_compat(void)
-{
-    if (g_compat_mounted) return;
-    g_compat_mounted = 1;
-    const shell_backend *be = loos_compat_init(g_compat, g_compat_len);
-    if (!be) { serial_puts("compat: no runtime module, programs cannot start from Files\n"); return; }
-    if (desktop_mount_compat(DESK, "/programs", "Programs (Windows, Linux, macOS)", be, (uint64_t)g_compat_len, 0))
-        serial_puts("compat: Programs volume mounted at /programs\n");
-}
 
 static void run_launch(struct video *v)
 {
@@ -175,7 +140,6 @@ static void run_launch(struct video *v)
 /* loos.open=<path>: open one file as a double-click would, once the desktop is up (boot tests, kiosks) */
 void shellhost_open(struct video *v, const char *path)
 {
-    mount_compat();
     serial_puts("desktop: opening "); serial_puts(path); serial_puts("\n");
     desktop_open_path(DESK, path);
     run_launch(v);
@@ -209,7 +173,6 @@ void shellhost_power_test(const char *target)
 
 void shellhost_loop(struct video *v)
 {
-    if (!g_compat_mounted) mount_compat();
     ps2_init();
     serial_puts("desktop: running ("); serial_puts(ps2_has_mouse() ? "mouse+keyboard" : "keyboard only"); serial_puts(")\n");
     uint32_t last_clock = 0;

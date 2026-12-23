@@ -68,7 +68,6 @@ int  desktop_login_try(shell_desktop *d, const char *user, const char *password,
 void desktop_apply_config(shell_desktop *d, const char *text);
 /* the sound card: its name for the tray, and how to set its level and play the volume-change chime */
 void desktop_set_audio(shell_desktop *d, const char *device, void (*set)(int volume, bool muted), void (*chime)(void));
-void desktop_set_system_volume(shell_desktop *d, uint64_t total, uint64_t used);   /* real size of the installed system partition */
 bool desktop_apply_look(shell_desktop *d, const char *id);   /* Looks: loos, classic, dock, tiler, paper, midnight, lean, large */
 void desktop_open_url(shell_desktop *d, const char *url);
 void desktop_pointer(shell_desktop *d, int dx, int dy, uint32_t buttons);
@@ -81,16 +80,15 @@ void desktop_render_all(shell_desktop *d);
 uint32_t desktop_theme_desktop(const shell_desktop *d);      /* wallpaper base colour: tests count pixels that differ from it */
 int  desktop_window_count(const shell_desktop *d);
 uint32_t desktop_scale_pct(const shell_desktop *d);
-/* Programs from Files: the compat runtime's file system shows as a volume; a double-click queues a start. */
-typedef struct shell_backend shell_backend;
-bool desktop_mount_compat(shell_desktop *d, const char *prefix, const char *label, const shell_backend *be, uint64_t total, uint64_t avail);
 int64_t desktop_take_config(shell_desktop *d, char *out, size_t cap);   /* changed [shell] settings text; 0 = none, -1 = too large */
 int32_t desktop_take_power(shell_desktop *d);                         /* 1 restart, 2 shut down, 0 none */
 void desktop_run_target(shell_desktop *d, const char *target);        /* a Start target, e.g. "power:off" (tests) */
 int64_t desktop_take_launch(shell_desktop *d, char *out, size_t cap);   /* command, one entry per line; 0 = none */
 void desktop_launch_finished(shell_desktop *d, int status);
 void desktop_open_path(shell_desktop *d, const char *path);            /* as a double-click in Files */
-void loos_compat_save(void);                     /* installed apps to their partition, when changed */
-const shell_backend *loos_compat_init(const uint8_t *initrd, size_t len); /* null without a runtime */
+/* The one file tree of the desktop and the programs it runs (crates/kffi/src/compat.rs) */
+void loos_files_init(const uint8_t *initrd, size_t len);   /* before desktop_init; initrd: the compat runtime, or null */
+void loos_files_test(shell_desktop *d, const char *script);  /* loos.files= (boot tests) */
+void loos_compat_save(void);                               /* changes to the disk; cheap when there are none */
 int  loos_compat_run(const char *cmd, uint32_t *back, int32_t w, int32_t h); /* full screen until it exits; wait status */
 #endif
