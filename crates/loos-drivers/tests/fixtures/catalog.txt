@@ -1,3 +1,3 @@
 LOOSDRV-CATALOG/1
-linux-pcinet|LoOS Test PCI Net (clang)|LoOS|1.0.0|network|linux-kmd|vendor|pci|0x8086|0x100e|0x80861234|0x2|0x0||0|GPL-2.0|3c82a535ddf539f21add3e35edd89cf8f4f426bd9b11a8502766e4f44f9c497d|https://drivers.example.test/pcinet.ko|Clang-built PCI NIC test driver (probe, DMA, IRQ, BAR aperture)
-windows-looswdm|LoOS Test WDM Driver|LoOS|1.0.0|other|windows-sys|vendor|platform|0x0|0x0|0x0|0xff|0xff||0|MIT|f96cad104712995daba6c9640b358b45c2f32b1ead99c964bf8686135bff07d9|https://drivers.example.test/wdm.sys|MinGW-built WDM PnP test driver (AddDevice, START_DEVICE, IOCTL)
+linux-pcinet|LoOS Test PCI Net (clang)|LoOS|1.0.0|network|linux-kmd|vendor|pci|0x8086|0x100e|0x80861234|0x2|0x0||0|GPL-2.0|6bfc9759100d48dcfce7e8d0cb15d4efbce706e4f8ec36203fb5ea50aa759878|https://drivers.example.test/pcinet.ko|Clang-built PCI NIC test driver (probe, DMA, IRQ, BAR aperture)
+windows-looswdm|LoOS Test WDM Driver|LoOS|1.0.0|other|windows-sys|vendor|platform|0x0|0x0|0x0|0xff|0xff||0|MIT|e5fbe7ed04f147a696049dba0b3d63d63aa41b10d7e772c81dbf2df31bb6ae27|https://drivers.example.test/wdm.sys|MinGW-built WDM PnP test driver (AddDevice, START_DEVICE, IOCTL)

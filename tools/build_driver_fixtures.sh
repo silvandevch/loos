@@ -118,14 +118,18 @@ python3 "$root/tools/sign_loos.py" \
 python3 "$root/tools/sign_loos.py" \
   "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/key.pem" \
   "$root/crates/loos-kmod/tests/fixtures/loos_test_signed.ko" "$tmpkey/cert.der" "$tmpkey/ca.der"
-# Untrusted/self-signed-chain variants used by the boot refusal tests: the leaf is
-# self-consistent, but the chain stops before the pinned root.
+# Untrusted/self-signed variants used by the boot refusal tests: a separate attacker
+# certificate whose key signs the image, never chaining to the pinned LoOS test root.
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -subj "/CN=LoOS Untrusted Test Signer" -keyout "$tmpkey/untrusted-key.pem" -out "$tmpkey/untrusted.pem" \
+  -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" >/dev/null 2>&1
+openssl x509 -in "$tmpkey/untrusted.pem" -outform DER -out "$tmpkey/untrusted.der" >/dev/null 2>&1
 python3 "$root/tools/sign_loos.py" \
-  "$tmpkey/class_driver.sys" "$tmpkey/key.pem" \
-  "$root/crates/loos-syshost/tests/fixtures/class_driver_untrusted.sys" "$tmpkey/cert.der"
+  "$tmpkey/class_driver.sys" "$tmpkey/untrusted-key.pem" \
+  "$root/crates/loos-syshost/tests/fixtures/class_driver_untrusted.sys" "$tmpkey/untrusted.der"
 python3 "$root/tools/sign_loos.py" \
-  "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/key.pem" \
-  "$root/crates/loos-kmod/tests/fixtures/loos_test_untrusted.ko" "$tmpkey/cert.der"
+  "$root/crates/loos-kmod/tests/fixtures/loos_test.ko" "$tmpkey/untrusted-key.pem" \
+  "$root/crates/loos-kmod/tests/fixtures/loos_test_untrusted.ko" "$tmpkey/untrusted.der"
 # Signed driver catalog over the signed fixtures above (loos-drivers tests).
 mkdir -p "$root/crates/loos-drivers/tests/fixtures"
 python3 "$root/tools/build_driver_catalog.py" \

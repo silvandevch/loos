@@ -25,10 +25,22 @@ PY
 # Test kernels pin the public test root; production builds pin certs/loos-release-root.der.
 export LOOS_ROOT_DER="$root/crates/loos-security/testdata/loos-test-root.der"
 
+make_image() { # module extra-cmdline
+    local module=$1 extra=${2:-}
+    local cmdline="console=ttyS0 loos.test=1 loos.sys=sysdrv loos.systest=1 $extra"
+    if [ -f "$out/mbr.bin" ] && [ -f "$out/stage2.bin" ] && [ -f "$out/kernel.elf" ]; then
+        python3 "$root/boot/tools/mkbios.py" "$out/bios.img" "$out/mbr.bin" "$out/stage2.bin" "$out/kernel.elf" \
+            --module sysdrv="$module" --cmdline "$cmdline" >/dev/null || return 1
+        echo "$out/bios.img"
+    else
+        bash "$here/bios/build.sh" "$out" --module sysdrv="$module" --cmdline "$cmdline"
+    fi
+}
+
 boot() { # label module log pattern [extra cmdline]
     local label=$1 module=$2 log=$3 pattern=$4 extra=${5:-}
     local img
-    img=$("$here/bios/build.sh" "$out" --module sysdrv="$module" --cmdline "console=ttyS0 loos.test=1 loos.sys=sysdrv loos.systest=1 $extra") || return 2
+    img=$(make_image "$module" "$extra") || return 2
     qemu-system-x86_64 ${QEMU_ACCEL-$(LOOS_KVM=${LOOS_KVM:-auto} "$root/scripts/qemu-accel.sh" args)} -display none -vga std -smp 1 -m ${QEMU_MEM:-2G} \
         -serial "file:$log" -drive "file=$img,format=raw,if=ide" -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 -no-reboot &
     local q=$!
