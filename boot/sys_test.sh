@@ -25,15 +25,17 @@ PY
 # Test kernels pin the public test root; production builds pin certs/loos-release-root.der.
 export LOOS_ROOT_DER="$root/crates/loos-security/testdata/loos-test-root.der"
 
+built_kernel=0
 make_image() { # module extra-cmdline
     local module=$1 extra=${2:-}
     local cmdline="console=ttyS0 loos.test=1 loos.sys=sysdrv loos.systest=1 $extra"
-    if [ -f "$out/mbr.bin" ] && [ -f "$out/stage2.bin" ] && [ -f "$out/kernel.elf" ]; then
+    if [ "$built_kernel" = 0 ]; then
+        built_kernel=1
+        bash "$here/bios/build.sh" "$out" --module sysdrv="$module" --cmdline "$cmdline"
+    else
         python3 "$root/boot/tools/mkbios.py" "$out/bios.img" "$out/mbr.bin" "$out/stage2.bin" "$out/kernel.elf" \
             --module sysdrv="$module" --cmdline "$cmdline" >/dev/null || return 1
         echo "$out/bios.img"
-    else
-        bash "$here/bios/build.sh" "$out" --module sysdrv="$module" --cmdline "$cmdline"
     fi
 }
 
