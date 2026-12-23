@@ -13,6 +13,8 @@ std = []
 
 [dependencies]
 loos-btrfs = { path = "../loos-btrfs" }
+loos-fs = { path = "../loos-fs" }
+loos-vfs = { path = "../loos-vfs" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]

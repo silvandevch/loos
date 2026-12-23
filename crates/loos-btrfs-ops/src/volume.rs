@@ -371,7 +371,7 @@ impl<D: Dev> Volume<D> {
         Ok(())
     }
 
-    fn insert_chunk(&mut self, c: ChunkMap) {
+    pub(crate) fn insert_chunk(&mut self, c: ChunkMap) {
         match self.chunks.binary_search_by(|x| x.logical.cmp(&c.logical)) {
             Ok(i) => self.chunks[i] = c,
             Err(i) => self.chunks.insert(i, c),

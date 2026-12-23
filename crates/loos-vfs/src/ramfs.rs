@@ -301,6 +301,9 @@ impl FileSystem for RamFs {
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
         let end = offset.checked_add(data.len() as u64).filter(|&e| e <= MAX_FILE).ok_or(VfsError::Fs(FsError::NoSpace))? as usize;
+        if data.is_empty() {
+            return self.read(path, 0, &mut []).map(drop); // no change, but the same errors
+        }
         let d = self.change_file(path)?;
         if d.len() < end {
             d.try_reserve(end - d.len()).map_err(|_| VfsError::Fs(FsError::NoSpace))?;

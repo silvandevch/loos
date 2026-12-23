@@ -18,6 +18,8 @@ version = "0.1.0"
 dependencies = [
  "loos-btrfs",
  "loos-btrfs-ops",
+ "loos-fs",
+ "loos-vfs",
  "miniz_oxide",
 ]
 

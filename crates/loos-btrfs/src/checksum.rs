@@ -17,15 +17,48 @@ pub enum ChecksumError {
 /// Btrfs directory hashes use this raw form with a format-defined seed.  For
 /// stored block checksums, use [`crc32c`] instead.
 pub fn crc32c_raw(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        let lo = crc ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        crc = TABLES[7][(lo & 255) as usize]
+            ^ TABLES[6][(lo >> 8 & 255) as usize]
+            ^ TABLES[5][(lo >> 16 & 255) as usize]
+            ^ TABLES[4][(lo >> 24) as usize]
+            ^ TABLES[3][w[4] as usize]
+            ^ TABLES[2][w[5] as usize]
+            ^ TABLES[1][w[6] as usize]
+            ^ TABLES[0][w[7] as usize];
+    }
+    for &byte in words.remainder() {
+        crc = crc >> 8 ^ TABLES[0][(crc as u8 ^ byte) as usize];
     }
     crc
 }
+
+/// `TABLES[k][b]`: what byte `b` contributes with `k` bytes after it.
+static TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let (mut crc, mut bit) = (b as u32, 0);
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
+            bit += 1;
+        }
+        t[0][b] = crc;
+        b += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut b = 0;
+        while b < 256 {
+            t[k][b] = t[k - 1][b] >> 8 ^ t[0][(t[k - 1][b] & 255) as usize];
+            b += 1;
+        }
+        k += 1;
+    }
+    t
+};
 
 /// Calculate the finalized CRC32C value used for Btrfs metadata blocks.
 pub fn crc32c(bytes: &[u8]) -> u32 {
