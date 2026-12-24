@@ -80,14 +80,42 @@ struct Surface {
     /// Subsurface role: parent surface and position relative to it.
     parent: Option<u32>,
     pos: (i32, i32),
-    /// Subsurfaces stacked above this surface, bottom to top.
+    /// Subsurfaces stacked above this surface, bottom to top, and whether one came, went or moved since the last frame.
     children: Vec<u32>,
+    restacked: bool,
     /// `wl_surface.enter` was sent: the surface is shown on the (single) output.
     entered: bool,
     /// `wp_viewport` (applied at commit): source rectangle in buffer pixels (x, y, w, h) and destination size.
     /// Wine's Wayland driver sizes every window through a viewport.
     view_src: Option<(u32, u32, u32, u32)>,
     view_dst: Option<(u32, u32)>,
+    /// What the client said it changed since its last commit.
+    damage: Option<Area>,
+    /// Window surfaces: what the desktop has not fetched yet, and how the window was laid out when it last did
+    /// (size, visible part).
+    dirty: Option<Area>,
+    laid: Option<((u32, u32), (u32, u32, u32, u32))>,
+}
+
+/// A rectangle: left, top, and the first column and row after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area(i32, i32, i32, i32);
+
+impl Area {
+    const ALL: Area = Area(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+    fn is_empty(self) -> bool {
+        self.0 >= self.2 || self.1 >= self.3
+    }
+    fn and(self, o: Area) -> Area {
+        Area(self.0.max(o.0), self.1.max(o.1), self.2.min(o.2), self.3.min(o.3))
+    }
+    /// The smallest one around both.
+    fn with(self, o: Option<Area>) -> Area {
+        o.map_or(self, |o| Area(self.0.min(o.0), self.1.min(o.1), self.2.max(o.2), self.3.max(o.3)))
+    }
+    fn moved(self, x: i32, y: i32) -> Area {
+        Area(self.0.saturating_add(x), self.1.saturating_add(y), self.2.saturating_add(x), self.3.saturating_add(y))
+    }
 }
 
 #[derive(Debug)]
@@ -215,11 +243,13 @@ pub struct SharedFd {
 pub struct Frame {
     /// wl_surface object id (the window key).
     pub surface: u32,
-    /// Buffer width in pixels.
+    /// The window's width in pixels.
     pub width: u32,
-    /// Buffer height in pixels.
+    /// The window's height in pixels.
     pub height: u32,
-    /// Pixels in LoOS `0xAARRGGBB` format.
+    /// What changed: x, y, width, height.
+    pub area: (u32, u32, u32, u32),
+    /// The pixels of `area` in LoOS `0xAARRGGBB` format.
     pub pixels: Vec<u32>,
     /// `xdg_toplevel.set_title`.
     pub title: Vec<u8>,
@@ -279,7 +309,6 @@ pub struct Server {
     clip_writes: Vec<(u32, Vec<u8>)>,
     next_token: u32,
     next_server_id: u32,
-    frames: Vec<Frame>,
     closed: Vec<u32>,
     /// Window surfaces whose client asked for an interactive move (`xdg_toplevel.move`).
     moves: Vec<u32>,
@@ -308,12 +337,17 @@ impl Default for Server {
 }
 
 impl Server {
+    /// Whether the desktop has something to fetch: a frame, or a window that moves, closes or wants the focus.
+    pub fn has_news(&self) -> bool {
+        !(!self.objects.values().any(|o| o.surf.as_ref().is_some_and(|s| s.dirty.is_some())) && self.closed.is_empty() && self.moves.is_empty() && self.activations.is_empty())
+    }
+
     /// A fresh connection (object 1 is `wl_display`).
     pub fn new() -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
         let globals = GLOBALS.iter().take(GLOBALS.len() - 1).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, frames: Vec::new(), closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0 }
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0 }
     }
 
     /// The globals `wl_registry.global` advertises.
@@ -406,9 +440,17 @@ impl Server {
         }
     }
 
-    /// Takes committed frames for presentation.
+    /// What changed in each window since the last call, for presentation.
     pub fn take_frames(&mut self) -> Vec<Frame> {
-        core::mem::take(&mut self.frames)
+        let roots: Vec<u32> = self.objects.iter().filter(|(_, o)| o.surf.as_ref().is_some_and(|s| s.dirty.is_some())).map(|(&k, _)| k).collect();
+        roots.into_iter().filter_map(|r| self.compose(r)).collect()
+    }
+
+    /// The desktop has nothing of the window `surface` any more: the next frame is a whole one.
+    pub fn redraw(&mut self, surface: u32) {
+        if let Some(s) = self.objects.get_mut(&surface).and_then(|o| o.surf.as_mut()) {
+            s.dirty = Some(Area::ALL);
+        }
     }
 
     /// Window surfaces whose client started an interactive move since the last call.
@@ -715,7 +757,9 @@ impl Server {
                 }
                 self.objects.get_mut(&id).unwrap().surface = Some(surface);
                 self.surf(surface).parent = Some(parent);
-                self.surf(parent).children.push(surface);
+                let s = self.surf(parent);
+                s.children.push(surface);
+                s.restacked = true;
             }
             (Subsurface, 0) => {
                 if let Some(child) = self.objects.get(&object).and_then(|o| o.surface) {
@@ -727,7 +771,11 @@ impl Server {
                 // set_position(x, y): applied with the parent's next commit (we apply it at once)
                 let (x, y) = (get_u32(p)? as i32, get_u32(p.get(4..).ok_or(Error::Malformed)?)? as i32);
                 if let Some(child) = self.objects.get(&object).and_then(|o| o.surface) {
-                    self.surf(child).pos = (x, y);
+                    let s = self.surf(child);
+                    let moved = core::mem::replace(&mut s.pos, (x, y)) != (x, y);
+                    if let Some(parent) = s.parent.filter(|_| moved) {
+                        self.surf(parent).restacked = true;
+                    }
                 }
             }
             (Subsurface, 2) | (Subsurface, 3) => {
@@ -735,7 +783,9 @@ impl Server {
                 let sibling = get_u32(p)?;
                 if let Some(child) = self.objects.get(&object).and_then(|o| o.surface) {
                     if let Some(parent) = self.objects.get(&child).and_then(|o| o.surf.as_ref()).and_then(|s| s.parent) {
-                        let kids = &mut self.surf(parent).children;
+                        let s = self.surf(parent);
+                        s.restacked = true;
+                        let kids = &mut s.children;
                         kids.retain(|&c| c != child);
                         let at = kids.iter().position(|&c| c == sibling).map_or(if op == 2 { kids.len() } else { 0 }, |i| if op == 2 { i + 1 } else { i });
                         kids.insert(at.min(kids.len()), child);
@@ -783,7 +833,14 @@ impl Server {
                 let cb = self.new_id(p, 0, Callback, object)?;
                 self.surf(object).pending_cbs.push(cb);
             }
-            (Surface, 2) | (Surface, 4) | (Surface, 5) | (Surface, 7) | (Surface, 8) | (Surface, 9) | (Surface, 10) => {}
+            // damage / damage_buffer(x, y, width, height): the same thing without a scale; see `commit` for viewports
+            (Surface, 2) | (Surface, 9) => {
+                let v = |i: usize| get_u32(p.get(i * 4..).ok_or(Error::Malformed)?).map(|x| x as i32);
+                let (x, y, w, h) = (v(0)?, v(1)?, v(2)?, v(3)?);
+                let s = self.surf(object);
+                s.damage = Some(Area(x, y, x.saturating_add(w), y.saturating_add(h)).with(s.damage));
+            }
+            (Surface, 4) | (Surface, 5) | (Surface, 7) | (Surface, 8) | (Surface, 10) => {}
             (Surface, 6) => self.commit(object)?,
             (Seat, 0) => {
                 self.new_id(p, 0, Pointer, object)?;
@@ -1102,6 +1159,7 @@ impl Server {
         let parent = self.objects.get_mut(&child).and_then(|o| o.surf.as_mut()).and_then(|s| s.parent.take());
         if let Some(pa) = parent.and_then(|pa| self.objects.get_mut(&pa)).and_then(|o| o.surf.as_mut()) {
             pa.children.retain(|&c| c != child);
+            pa.restacked = true;
         }
     }
 
@@ -1116,36 +1174,57 @@ impl Server {
         let s = self.surf(id);
         let cbs = core::mem::take(&mut s.pending_cbs);
         s.frame_cbs.extend(cbs);
-        let Some(b) = s.pending.take() else { return self.present_tree(id) };
+        let damage = s.damage.take();
+        let Some(b) = s.pending.take() else { return self.changed(id, None) };
         s.attached = if b == 0 { None } else { Some(b) };
+        let mut area = Area::ALL;
         match self.surf(id).attached {
             None => {
                 let s = self.surf(id);
                 s.pixels.clear();
                 s.size = (0, 0);
                 if s.parent.is_none() {
+                    s.dirty = None;
                     self.closed.push(id); // a window surface without a buffer is unmapped
                     return Ok(());
                 }
             }
             Some(bid) => {
                 let Some(buffer) = self.objects.get(&bid).and_then(|o| o.buffer.clone()) else { return Err(Error::InvalidState) };
-                let pixels = decode_pixels(&buffer);
+                let whole = Area(0, 0, buffer.width as i32, buffer.height as i32);
                 let s = self.surf(id);
-                (s.pixels, s.size) = apply_viewport(pixels, (buffer.width, buffer.height), s.view_src, s.view_dst);
+                let same = s.size == (buffer.width, buffer.height) && s.pixels.len() == (buffer.width * buffer.height) as usize && (s.view_src, s.view_dst) == (None, None);
+                match damage.map(|d| d.and(whole)).filter(|_| same) {
+                    // The rest of the buffer is what the last one was.
+                    Some(d) => {
+                        decode_pixels(&buffer, d, &mut s.pixels);
+                        area = d;
+                    }
+                    None => {
+                        let mut pixels = alloc::vec![0; (buffer.width * buffer.height) as usize];
+                        decode_pixels(&buffer, whole, &mut pixels);
+                        (s.pixels, s.size) = apply_viewport(pixels, (buffer.width, buffer.height), s.view_src, s.view_dst);
+                    }
+                }
                 // The pixels are copied, so the client gets the buffer back at once (as wlroots does for
                 // shm): toolkits that keep a single buffer per surface (Firefox) redraw only into a released one.
                 self.release_buffer(bid);
             }
         }
-        self.present_tree(id)
+        self.changed(id, Some(area))
     }
 
-    /// Re-compose the window containing `id` (its root surface plus all subsurfaces) into a frame.
-    fn present_tree(&mut self, id: u32) -> Result<(), Error> {
-        let mut root = id;
+    /// Something of surface `id` changed (`area`, in its own coordinates), or where its window's surfaces are: the window
+    /// it belongs to has a frame to fetch.
+    fn changed(&mut self, id: u32, area: Option<Area>) -> Result<(), Error> {
+        let (mut root, mut area) = (id, area);
         let mut guard = 0;
-        while let Some(p) = self.objects.get(&root).and_then(|o| o.surf.as_ref()).and_then(|s| s.parent) {
+        while let Some(s) = self.objects.get_mut(&root).and_then(|o| o.surf.as_mut()) {
+            if core::mem::take(&mut s.restacked) {
+                area = Some(Area::ALL);
+            }
+            let Some(p) = s.parent else { break };
+            area = area.map(|a| a.moved(s.pos.0, s.pos.1));
             root = p;
             guard += 1;
             if guard > 32 {
@@ -1153,67 +1232,69 @@ impl Server {
             }
         }
         let s = self.objects.get(&root).and_then(|o| o.surf.as_ref()).ok_or(Error::InvalidState)?;
-        let (xdg, top) = (s.xdg, s.role_top);
-        if xdg.is_none() && top.is_none() {
+        if s.xdg.is_none() && s.role_top.is_none() {
             return Ok(()); // not a window (yet)
         }
-        // The window's own buffer, or (when the client draws only into subsurfaces) a transparent
-        // canvas covering the window geometry or else its subsurfaces.
+        let Some((size, visible)) = self.layout(root) else { return Ok(()) };
+        self.enter_tree(root, 0);
+        let s = self.surf(root);
+        if s.laid != Some((size, visible)) {
+            area = Some(Area::ALL);
+        }
+        if let Some(a) = area.filter(|a| !a.is_empty()) {
+            s.dirty = Some(a.with(s.dirty));
+        }
+        Ok(())
+    }
+
+    /// Size of the window with the surface `root`, and the part of it that is shown (x, y, width, height). None while
+    /// there is nothing to show.
+    fn layout(&self, root: u32) -> Option<((u32, u32), (u32, u32, u32, u32))> {
+        let s = self.objects.get(&root)?.surf.as_ref()?;
+        let geometry = s.xdg.and_then(|x| self.objects.get(&x)).and_then(|o| o.geometry);
         // The window's own buffer, or (when the client draws only into subsurfaces) a transparent canvas covering
-        // the window geometry or else its subsurfaces. Full frames are megabytes: copied once, cropped in place.
-        let kids = s.children.clone();
-        let geometry = xdg.and_then(|x| self.objects.get(&x)).and_then(|o| o.geometry);
-        let s = self.objects.get(&root).and_then(|o| o.surf.as_ref()).unwrap();
-        let (mut width, mut height) = if s.size.0 > 0 {
-            s.size
-        } else {
-            let (w, h) = geometry.map(|g| (g.0 + g.2, g.1 + g.3)).unwrap_or_else(|| self.extent(root));
-            if w == 0 || h == 0 {
-                return Ok(());
-            }
-            (w, h)
-        };
+        // the window geometry or else its subsurfaces.
+        let (w, h) = if s.size.0 > 0 { s.size } else { geometry.map(|g| (g.0 + g.2, g.1 + g.3)).unwrap_or_else(|| self.extent(root)) };
+        if w == 0 || h == 0 {
+            return None;
+        }
         // Show only the window geometry: drop the client's shadow margin.
         let crop = geometry.and_then(|(gx, gy, gw, gh)| {
-            let (gw, gh) = (gw.min(width.saturating_sub(gx)), gh.min(height.saturating_sub(gy)));
+            let (gw, gh) = (gw.min(w.saturating_sub(gx)), gh.min(h.saturating_sub(gy)));
             (gw > 0 && gh > 0).then_some((gx, gy, gw, gh))
         });
-        let mut pixels = if s.size.0 == 0 {
-            alloc::vec![0u32; (width * height) as usize]
-        } else if kids.is_empty() && crop.is_some() {
-            // Common case (GTK, Firefox): one buffer, cropped while copying.
-            let (gx, gy, gw, gh) = crop.unwrap();
-            let mut out = Vec::with_capacity((gw * gh) as usize);
-            for y in gy..gy + gh {
-                let row = (y * width + gx) as usize;
-                out.extend_from_slice(&s.pixels[row..row + gw as usize]);
-            }
-            (width, height) = (gw, gh);
-            out
-        } else {
-            s.pixels.clone()
-        };
-        if !kids.is_empty() || s.size.0 == 0 {
-            for c in kids {
-                self.blend_into(&mut pixels, width, height, c, 0, 0, 0);
-            }
-            if let Some((gx, gy, gw, gh)) = crop {
-                for y in 0..gh {
-                    let from = ((gy + y) * width + gx) as usize;
-                    pixels.copy_within(from..from + gw as usize, (y * gw) as usize);
-                }
-                pixels.truncate((gw * gh) as usize);
-                (width, height) = (gw, gh);
+        Some(((w, h), crop.unwrap_or((0, 0, w, h))))
+    }
+
+    /// The part of window `root` that changed since the last time: its surface and all subsurfaces on top of each other.
+    fn compose(&mut self, root: u32) -> Option<Frame> {
+        let dirty = self.surf(root).dirty.take()?;
+        let layout = self.layout(root)?;
+        let (_, (gx, gy, width, height)) = layout;
+        let s = self.surf(root);
+        let dirty = if s.laid.replace(layout) == Some(layout) { dirty } else { Area::ALL };
+        let a = dirty.and(Area(gx as i32, gy as i32, (gx + width) as i32, (gy + height) as i32));
+        if a.is_empty() {
+            return None;
+        }
+        let (w, h) = ((a.2 - a.0) as u32, (a.3 - a.1) as u32);
+        let mut pixels = alloc::vec![0u32; (w * h) as usize];
+        let s = self.objects.get(&root)?.surf.as_ref()?;
+        if !s.pixels.is_empty() {
+            for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
+                let from = (a.1 as usize + y) * s.size.0 as usize + a.0 as usize;
+                row.copy_from_slice(&s.pixels[from..from + w as usize]);
             }
         }
+        for &c in &s.children {
+            self.blend_into(&mut pixels, w, h, c, -a.0, -a.1, 0);
+        }
+        let (xdg, top) = (s.xdg, s.role_top);
         let (title, app_id, toplevel, placed) = match top.and_then(|t| self.objects.get(&t)) {
             Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel, o.placed),
             None => (Vec::new(), Vec::new(), xdg.is_none(), None),
         };
-        self.enter_tree(root, 0);
-        self.frames.retain(|f| f.surface != root); // only the newest frame of a window matters
-        self.frames.push(Frame { surface: root, width, height, pixels, title, app_id, toplevel, placed });
-        Ok(())
+        Some(Frame { surface: root, width, height, area: (a.0 as u32 - gx, a.1 as u32 - gy, w, h), pixels, title, app_id, toplevel, placed })
     }
 
     /// A window is on screen: tell its surfaces (once) that they entered the output. Toolkits use
@@ -1369,17 +1450,20 @@ fn over(src: u32, dst: u32) -> u32 {
     ch(24) | ch(16) | ch(8) | ch(0)
 }
 
-/// Copy a wl_shm buffer out of its (live) pool as `0xAARRGGBB`.
-fn decode_pixels(b: &Buffer) -> Vec<u32> {
-    let mut out = Vec::with_capacity((b.width * b.height) as usize);
-    let mut row = alloc::vec![0u8; b.width as usize * 4];
+/// Copies `area` of a wl_shm buffer out of its (live) pool into `out`, which is as large as the buffer, as `0xAARRGGBB`.
+fn decode_pixels(b: &Buffer, area: Area, out: &mut [u32]) {
+    if area.is_empty() {
+        return;
+    }
+    let (x, n) = (area.0 as usize, (area.2 - area.0) as usize);
+    let mut row = alloc::vec![0u8; n * 4];
     let pool = b.pool.buf.borrow();
     let alpha = if b.format == 1 || b.format == 0x3432_5258 { 0xff00_0000 } else { 0 }; // XRGB: opaque
-    for y in 0..b.height as usize {
-        pool.read_at(b.offset + y * b.stride as usize, &mut row);
-        out.extend(row.chunks_exact(4).map(|px| u32::from_le_bytes(px.try_into().unwrap()) | alpha));
+    for y in area.1 as usize..area.3 as usize {
+        pool.read_at(b.offset + y * b.stride as usize + x * 4, &mut row);
+        let to = &mut out[y * b.width as usize + x..][..n];
+        to.iter_mut().zip(row.chunks_exact(4)).for_each(|(p, px)| *p = u32::from_le_bytes(px.try_into().unwrap()) | alpha);
     }
-    out
 }
 
 fn words(v: &[u32]) -> Vec<u8> {

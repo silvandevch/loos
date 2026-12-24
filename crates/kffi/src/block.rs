@@ -147,21 +147,21 @@ impl BlockDev for Part {
     }
 }
 
-/// A disk in transfers every controller accepts, with [`crate::services::breathe`] in between.
+/// A disk in transfers every controller accepts, with a [`crate::thread::pause`] in between.
 pub struct Chunked(pub Disk);
 
 impl BlockDev for Chunked {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> loos_fs::Result<()> {
         for (i, c) in buf.chunks_mut(64 << 10).enumerate() {
             self.0.read_at(offset + ((i as u64) << 16), c)?;
-            crate::services::breathe();
+            crate::thread::pause();
         }
         Ok(())
     }
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> loos_fs::Result<()> {
         for (i, c) in buf.chunks(64 << 10).enumerate() {
             self.0.write_at(offset + ((i as u64) << 16), c)?;
-            crate::services::breathe();
+            crate::thread::pause();
         }
         Ok(())
     }

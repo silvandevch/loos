@@ -75,6 +75,10 @@ pub struct ShellFilemgr {
     /// Preview pane shown (Alt+P) and what it last built; `None` is all-zero, so the struct still starts zeroed.
     pub pane: bool,
     pub pane_cache: Option<alloc::boxed::Box<crate::fmpane::Pane>>,
+    /// The copy, move or removal under way.
+    pub task: Option<alloc::boxed::Box<Task>>,
+    /// How many files the last one did, and failed to.
+    pub done: (u32, u32),
     /// Open tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), each its folder; the active one follows `cwd`. 0 tabs means not yet
     /// initialised and is treated as one tab on `cwd`.
     pub tabs: [[u8; FM_PATH]; FM_TABS],
@@ -657,25 +661,126 @@ pub fn rename_selected(f: &mut ShellFilemgr, name: &[u8]) -> bool {
     true
 }
 
+/// What a [`Task`] does with each of its files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Copy,
+    Duplicate,
+    Move,
+    Delete,
+}
+
+/// A copy, move or removal under way in a thread. The window stays usable; Esc ends it.
+pub struct Task {
+    op: Op,
+    /// How many files or folders worked, and how many did not.
+    job: crate::work::Job<(u32, u32)>,
+}
+
+/// The desktop's backend, for a job.
+struct Be(*const ShellBackend);
+// SAFETY: it stays as long as the desktop, which waits for its jobs, and is used in steps `inside` only.
+unsafe impl Send for Be {}
+impl Be {
+    fn get(&self) -> &ShellBackend {
+        // SAFETY: see above.
+        unsafe { &*self.0 }
+    }
+}
+
+/// Starts `op` on every (file, new name) of `todo`; the new name is not used for a removal. Where nobody lends threads it is
+/// done when this returns. False if there is nothing to do, or something else is under way.
+fn begin(f: &mut ShellFilemgr, op: Op, todo: alloc::vec::Vec<([u8; FM_PATH], [u8; FM_PATH])>) -> bool {
+    if f.task.is_some() {
+        set_status(f, b"Something is still being copied or deleted (Esc ends it)");
+        return false;
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    let be = Be(f.be);
+    let job = crate::work::start("files", false, move |c| {
+        let (mut ok, mut failed) = (0, 0);
+        for (from, to) in &todo {
+            let (from, to) = (from.as_ptr() as *const c_char, to.as_ptr() as *const c_char);
+            let done = !c.cancelled() && crate::work::inside(|| match op {
+                Op::Copy | Op::Duplicate => be.get().fs_copy(from, to),
+                Op::Move => be.get().fs_rename(from, to),
+                Op::Delete => be.get().fs_remove(from),
+            });
+            if done { ok += 1 } else { failed += 1 }
+        }
+        (ok, failed)
+    });
+    f.task = Some(alloc::boxed::Box::new(Task { op, job }));
+    poll(f);
+    true
+}
+
+/// Looks after the work under way; true if the window shows something new.
+pub fn poll(f: &mut ShellFilemgr) -> bool {
+    let Some(t) = f.task.as_deref() else { return false };
+    let (op, result, moved, stopping) = (t.op, t.job.take(), t.job.moved(), t.job.is_cancelled());
+    let mut b = [0u8; 96];
+    let mut k = 0;
+    let mut say = |s: &[u8], b: &mut [u8; 96]| for &c in s { if k < 95 { b[k] = c; k += 1; } };
+    let mut num = [0u8; 12];
+    let Some((ok, failed)) = result else {
+        say(match (stopping, op) {
+            (true, _) => &b"Stopping..."[..],
+            (_, Op::Delete) => b"Deleting... ",
+            (_, Op::Move) => b"Moving... ",
+            _ => b"Copying... ",
+        }, &mut b);
+        if !stopping && moved > 0 {
+            let n = if op == Op::Delete { moved as u32 } else { (moved >> 20) as u32 };
+            let d = fmt_num(&mut num, n);
+            say(&num[..d], &mut b);
+            say(if op == Op::Delete { b" files" } else { b" MB" }, &mut b);
+        }
+        if !stopping {
+            say(b"   (Esc ends it)", &mut b);
+        }
+        let new = bytes0(&f.status) != bytes0(&b);
+        if new {
+            put(&mut f.status, bytes0(&b));
+        }
+        return new;
+    };
+    f.task = None;
+    if op == Op::Move && ok > 0 { f.nclip = 0; }
+    refresh(f);
+    let d = fmt_num(&mut num, ok);
+    say(&num[..d], &mut b);
+    say(match op {
+        Op::Copy => &b" item(s) pasted"[..],
+        Op::Duplicate => b" item(s) duplicated",
+        Op::Move => b" item(s) moved",
+        Op::Delete => b" deleted",
+    }, &mut b);
+    if failed > 0 {
+        let d = fmt_num(&mut num, failed);
+        say(b", ", &mut b);
+        say(&num[..d], &mut b);
+        say(match (stopping, op) {
+            (true, _) => &b" not: stopped"[..],
+            (_, Op::Delete) => b" could not be deleted",
+            _ => b" failed",
+        }, &mut b);
+    }
+    put(&mut f.status, bytes0(&b));
+    f.done = (ok, failed);
+    true
+}
+
 pub fn delete_selected(f: &mut ShellFilemgr) -> bool {
-    let (mut done, mut failed) = (0, 0);
-    let be = unsafe { &*f.be };
-    for i in 0..f.n as usize {
-        if f.selected[i] == 0 { continue; }
-        let p = cstr_join(&f.cwd, &f.ent[i].name);
-        if be.fs_remove(p.as_ptr() as *const c_char) { done += 1; } else { failed += 1; }
+    let todo = (0..f.n as usize).filter(|&i| f.selected[i] != 0).map(|i| (cstr_join(&f.cwd, &f.ent[i].name), [0; FM_PATH])).collect();
+    f.done = (0, 0);
+    if !begin(f, Op::Delete, todo) {
+        return false;
     }
     f.selected = [0; FM_MAX_ENTRIES];
-    refresh(f);
-    if failed != 0 {
-        let mut b = [0u8; 96];
-        let mut k = fmt_num(&mut b, done);
-        for &c in b" deleted, " { b[k] = c; k += 1; }
-        k += fmt_num(&mut b[k..], failed);
-        for &c in b" could not be deleted" { b[k] = c; k += 1; }
-        put(&mut f.status, &b[..k]);
-    }
-    done > 0 && failed == 0
+    f.task.is_some() || f.done.0 > 0 && f.done.1 == 0
 }
 
 pub fn copy(f: &mut ShellFilemgr, cut: bool) {
@@ -751,26 +856,18 @@ pub fn copy_name(f: &ShellFilemgr) -> alloc::vec::Vec<u8> {
 
 /// Ctrl+D: copies the selected items beside themselves as "name (copy).ext". True when all were copied.
 pub fn duplicate(f: &mut ShellFilemgr) -> bool {
-    let be = unsafe { &*f.be };
     let mut names: alloc::vec::Vec<[u8; 64]> = alloc::vec::Vec::new();
     for i in 0..f.nview as usize {
         let idx = f.view[i] as usize;
         if f.selected[idx] != 0 || (i as i32 == f.cursor && selected_count(f) == 0) { names.push(f.ent[idx].name); }
     }
-    let (mut ok, total) = (0, names.len());
-    for n in &names {
-        let src = cstr_join(&f.cwd, n);
+    let todo = names.iter().map(|n| {
         let mut dest = [0u8; FM_PATH];
         unique_dest(f, bytes0(n), &mut dest);
-        if be.fs_copy(src.as_ptr() as *const c_char, dest.as_ptr() as *const c_char) { ok += 1; }
-    }
-    refresh(f);
-    let mut b = [0u8; 48];
-    let mut k = fmt_num(&mut b, ok as u32);
-    for &c in b" item(s) duplicated" { b[k] = c; k += 1; }
-    if ok != total { for &c in b", some failed" { b[k] = c; k += 1; } }
-    set_status(f, &b[..k]);
-    total > 0 && ok == total
+        (cstr_join(&f.cwd, n), dest)
+    }).collect();
+    f.done = (0, 0);
+    begin(f, Op::Duplicate, todo) && (f.task.is_some() || f.done.1 == 0)
 }
 
 /// Alt+N: makes an empty "New file.txt" (numbered when taken) and puts the cursor on it.
@@ -794,34 +891,20 @@ pub fn new_file(f: &mut ShellFilemgr) -> bool {
 }
 
 pub fn paste(f: &mut ShellFilemgr) -> bool {
-    let mut ok = 0;
-    let be = unsafe { &*f.be };
+    let mut todo = alloc::vec::Vec::new();
     for i in 0..f.nclip as usize {
         let src = f.clip[i];
         let s = bytes0(&src);
         let pos = s.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
-        let name = &s[pos..];
+        let dir = if pos > 1 { &s[..pos - 1] } else { b"/" };
+        if f.clip_cut && dir == bytes0(&f.cwd) { continue; }
         let mut dest = [0u8; FM_PATH];
-        if f.clip_cut {
-            dest = cstr_join(&f.cwd, name);
-            let mut srcdir = [0u8; FM_PATH];
-            let dpos = if pos > 0 { pos - 1 } else { 0 };
-            if dpos == 0 {
-                srcdir[0] = b'/';
-            } else {
-                srcdir[..dpos].copy_from_slice(&s[..dpos]);
-            }
-            if bytes0(&srcdir) == bytes0(&f.cwd) { continue; }
-            unique_dest(f, name, &mut dest);
-            if be.fs_rename(src.as_ptr() as *const c_char, dest.as_ptr() as *const c_char) { ok += 1; }
-        } else {
-            unique_dest(f, name, &mut dest);
-            if be.fs_copy(src.as_ptr() as *const c_char, dest.as_ptr() as *const c_char) { ok += 1; }
-        }
+        unique_dest(f, &s[pos..], &mut dest);
+        todo.push((src, dest));
     }
-    if f.clip_cut && ok != 0 { f.nclip = 0; }
-    refresh(f);
-    ok > 0
+    f.done = (0, 0);
+    let op = if f.clip_cut { Op::Move } else { Op::Copy };
+    begin(f, op, todo) && (f.task.is_some() || f.done.0 > 0)
 }
 
 // ---------------------------------------------------------------- UI
@@ -1034,6 +1117,10 @@ pub fn frame(f: &mut ShellFilemgr, u: &mut UiCtx, w: i32, h: i32) {
         }
         if ui::take_key(u, b'f' as u32, MOD_CTRL) || ui::take_key(u, b'e' as u32, MOD_CTRL) || ui::take_key(u, KEY_F1 + 2, 0) {
             u.focus = ui::textfield_id(b"Filter", Rect::new(w - fw - 8, 8, fw, 28));
+        }
+        if f.task.is_some() && ui::take_key(u, KEY_ESC, 0) {
+            if let Some(t) = &f.task { t.job.cancel(); }
+            poll(f);
         }
         if ui::take_key(u, KEY_ESC, 0) {
             // Esc: clear the filter first, then the selection

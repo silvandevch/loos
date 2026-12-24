@@ -2,7 +2,7 @@
 //! plain RAM tree in tests) is a [`LinFs`]. Generated `/proc` and device nodes belong to [`crate::sys::LinSystem`].
 
 use crate::errno::*;
-use alloc::{format, string::{String, ToString}, vec::Vec};
+use alloc::{boxed::Box, format, string::{String, ToString}, vec::Vec};
 use loos_fs::{FileKind, FsError};
 use loos_vfs::ops::{self, Step, WalkError};
 use loos_vfs::{FileSystem, VfsError};
@@ -112,6 +112,10 @@ pub trait LinFs {
     fn set_now(&mut self, _secs: i64) {}
     /// `chmod`: set the permission bits (`mode & 0o7777`). Backends without Unix modes accept and ignore it.
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64>;
+    /// Sets the modification time (Unix seconds).
+    fn set_mtime(&mut self, _path: &str, _secs: i64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
     /// `link`. Where the file system has no hard links it is a copy (enough for the create-then-link-into-place
     /// pattern of sem_open/lockfiles; later writes are not shared).
     fn link(&mut self, from: &str, to: &str) -> Result<(), i64>;
@@ -123,9 +127,45 @@ pub trait LinFs {
     fn sync(&mut self) -> Result<(), i64> {
         Ok(())
     }
+    /// [`Self::sync`] for the file system `path` is on.
+    fn sync_file(&mut self, _path: &str) -> Result<(), i64> {
+        self.sync()
+    }
+    /// Reads `path` for as long as its pages are cached, whatever else happens to the file system; None: it has to be read
+    /// all at once.
+    fn pager(&self, _path: &str) -> Option<Box<dyn Pager>> {
+        None
+    }
     /// Total and free bytes of the file system, if it knows.
     fn space(&mut self) -> Option<(u64, u64)> {
         None
+    }
+}
+
+/// Where the pages of a cached file come from.
+pub trait Pager {
+    /// Fills `buf` from `off`; what lies past the end stays as it is.
+    fn read(&mut self, off: u64, buf: &mut [u8]);
+    /// The file has another name now.
+    fn renamed(&mut self, path: &str);
+}
+
+struct FilePager {
+    fs: Box<dyn FileSystem>,
+    path: String,
+}
+impl Pager for FilePager {
+    fn read(&mut self, off: u64, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.fs.read(&self.path, off + done as u64, &mut buf[done..]) {
+                Ok(n) if n > 0 => done += n,
+                _ => return,
+            }
+        }
+    }
+    fn renamed(&mut self, path: &str) {
+        self.path = path.into();
     }
 }
 
@@ -255,6 +295,9 @@ impl<T: FileSystem> LinFs for T {
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         FileSystem::chmod(self, path, mode).map_err(errno)
     }
+    fn set_mtime(&mut self, path: &str, secs: i64) -> Result<(), i64> {
+        FileSystem::set_mtime(self, path, secs.max(0) as u64).map_err(errno)
+    }
     fn link(&mut self, from: &str, to: &str) -> Result<(), i64> {
         if self.stat(from).map_err(errno)?.kind == FileKind::Dir {
             return Err(EPERM);
@@ -270,6 +313,12 @@ impl<T: FileSystem> LinFs for T {
     }
     fn sync(&mut self) -> Result<(), i64> {
         self.flush().map_err(errno)
+    }
+    fn sync_file(&mut self, path: &str) -> Result<(), i64> {
+        self.flush_file(path).map_err(errno)
+    }
+    fn pager(&self, path: &str) -> Option<Box<dyn Pager>> {
+        Some(Box::new(FilePager { fs: self.share()?, path: path.into() }))
     }
     fn space(&mut self) -> Option<(u64, u64)> {
         FileSystem::space(self).map(|s| (s.total, s.free))

@@ -72,7 +72,8 @@ pub fn draw(c: &mut Canvas, clip: Rect, x: i32, y: i32, s: &[u8], color: u32, fo
     let mut logical_q8 = 0i64;
     let baseline = c.dv(y) as i64 + ((size as i64 * sc as i64 * 86 + 5000) / 10000);
     let a0 = color >> 24;
-    let cache = font::cache();
+    #[allow(unused_mut)]
+    let mut cache = font::cache();
     let mut pos = 0usize;
     loop {
         let cp = font::next_cp(s, &mut pos);

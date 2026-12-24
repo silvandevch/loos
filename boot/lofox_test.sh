@@ -39,6 +39,15 @@ mkdir -p "$prof"
 # user.js needs user_pref(); the defaults file uses pref().
 sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$prof/user.js"
 
+# Serve the test page over the QEMU user-network gateway (10.0.2.2 = this host):
+# real Necko navigation through the LoOS network stack, no TLS, fully offline.
+srv_pid=""
+if [ -z "$url" ]; then
+    url="http://10.0.2.2:8931/page.html"
+    python3 -m http.server 8931 --bind 0.0.0.0 --directory "$out" >"$out/http.log" 2>&1 &
+    srv_pid=$!
+fi
+
 args=$out/lofox.args
 {
     case "${STRACE:-}" in @*) printf 'strace%s\n' "$STRACE" ;; '') ;; *) printf 'strace:%s\n' "$STRACE" ;; esac
@@ -48,14 +57,6 @@ args=$out/lofox.args
 common="/usr/share/glycin-loaders /usr/libexec/glycin-loaders /etc/fonts /usr/share/fonts/adwaita-sans-fonts /usr/share/fonts/google-noto-vf /usr/share/glib-2.0/schemas /usr/share/icons/Adwaita /usr/share/icons/hicolor /usr/share/xkeyboard-config-2 /usr/share/mime /usr/bin/bash /usr/bin/sh /usr/bin/uname /usr/bin/getconf"
 rootfs="$args $page=/home/user/lofox-page.html $stage/usr/lib64/firefox=/usr/lib64/firefox $stage/usr/bin/lofox=/usr/bin/lofox $stage/usr/share/lofox=/usr/share/lofox $stage/home-user=/home/user /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0 /etc/fonts /usr/share/fonts/adwaita-sans-fonts /usr/share/fonts/google-noto-vf /usr/share/glib-2.0/schemas /usr/share/icons/Adwaita /usr/lib64/gdk-pixbuf-2.0 /usr/libexec/glycin-loaders /usr/share/glycin-loaders /usr/share/mime /usr/bin/bash /usr/bin/sh /usr/bin/mkdir /usr/share/xkeyboard-config-2 ${LIN_FILES:-}"
 
-# Serve the test page over the QEMU user-network gateway (10.0.2.2 = this host):
-# real Necko navigation through the LoOS network stack, no TLS, fully offline.
-srv_pid=""
-if [ -z "$url" ]; then
-    url="http://10.0.2.2:8931/page.html"
-    python3 -m http.server 8931 --bind 0.0.0.0 --directory "$out" >"$out/http.log" 2>&1 &
-    srv_pid=$!
-fi
 sockdir=$(mktemp -d); trap 'rm -rf "$sockdir"; [ -n "$srv_pid" ] && kill $srv_pid 2>/dev/null; true' EXIT
 mon=$sockdir/monitor.sock; log=$out/lin-dyn.log; rm -f "$log" "$out"/shot-*.ppm
 hmp() { echo "$1" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1; sleep 0.3; }
@@ -74,7 +75,7 @@ if [ "$mode" = test ]; then
     LIN_BOOT=${LIN_BOOT:-uefi} LIN_DISK_IF=${LIN_DISK_IF:-virtio} LOOS_BOOT_OUT=$out LOOS_KVM=${LOOS_KVM:-auto} \
     QEMU_MEM=${QEMU_MEM:-6G} QEMU_EXTRA="-monitor unix:$mon,server,nowait" TIMEOUT=${TIMEOUT:-420} \
     ROOTFS_BINS="$rootfs" "$here/lin_dyn_test.sh" "@$args" > "$out/build.log" 2>&1
-    kill $driver 2>/dev/null; wait 2>/dev/null
+    kill $driver 2>/dev/null; wait $driver 2>/dev/null   # not for the web server, which never ends
 else
     LIN_BOOT=${LIN_BOOT:-uefi} LIN_DISK_IF=${LIN_DISK_IF:-virtio} LOOS_BOOT_OUT=$out LOOS_KVM=${LOOS_KVM:-auto} \
     QEMU_MEM=${QEMU_MEM:-6G} QEMU_DISPLAY=${QEMU_DISPLAY:-gtk} TIMEOUT=${LOFOX_TIMEOUT:-0} \

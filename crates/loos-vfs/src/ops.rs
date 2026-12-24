@@ -101,8 +101,19 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
+/// Called after every piece of long work with how much it was (bytes copied, files removed): the caller may let others at
+/// the file system meanwhile. False ends the work with [`VfsError::Busy`].
+pub type Moved<'a> = &'a mut dyn FnMut(u64) -> bool;
+
+fn go_on(moved: &mut dyn FnMut(u64) -> bool, n: u64) -> Result<()> {
+    if moved(n) { Ok(()) } else { Err(VfsError::Busy) }
+}
+
 /// Copies one regular file to a new name; a failed copy is removed.
 pub fn copy_file(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
+    copy_file_with(fs, from, to, &mut |_| true)
+}
+fn copy_file_with(fs: &mut dyn FileSystem, from: &str, to: &str, moved: Moved<'_>) -> Result<()> {
     let e = fs.stat(from)?;
     if e.kind != FileKind::File {
         return Err(VfsError::Unsupported);
@@ -111,7 +122,7 @@ pub fn copy_file(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
         return Err(VfsError::Fs(FsError::Exists));
     }
     fs.create_file(to)?;
-    let mut buf = vec![0u8; e.size.min(1 << 20) as usize];
+    let mut buf = vec![0u8; e.size.min(256 << 10) as usize];
     let mut at = 0;
     let mut copy = || {
         while at < e.size {
@@ -121,6 +132,7 @@ pub fn copy_file(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
             }
             fs.write(to, at, &buf[..n])?;
             at += n as u64;
+            go_on(moved, n as u64)?;
         }
         fs.chmod(to, e.mode)
     };
@@ -133,6 +145,10 @@ pub fn copy_file(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
 
 /// Copies a file, link or directory with everything in it to a new name.
 pub fn copy_tree(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
+    copy_tree_with(fs, from, to, &mut |_| true)
+}
+/// As [`copy_tree`], a piece at a time.
+pub fn copy_tree_with(fs: &mut dyn FileSystem, from: &str, to: &str, moved: Moved<'_>) -> Result<()> {
     if to == from || to.starts_with(&join(from, "")) {
         return Err(VfsError::Fs(FsError::InvalidName));
     }
@@ -140,7 +156,7 @@ pub fn copy_tree(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
     while let Some((a, b)) = todo.pop() {
         let e = fs.stat(&a)?;
         match e.kind {
-            FileKind::File => copy_file(fs, &a, &b)?,
+            FileKind::File => copy_file_with(fs, &a, &b, moved)?,
             FileKind::Symlink => fs.symlink(e.target.as_deref().unwrap_or(""), &b)?,
             FileKind::Dir => {
                 fs.mkdir(&b, e.mode)?;
@@ -153,6 +169,10 @@ pub fn copy_tree(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
 
 /// Removes a file, link or directory with everything in it.
 pub fn remove_tree(fs: &mut dyn FileSystem, path: &str) -> Result<()> {
+    remove_tree_with(fs, path, &mut |_| true)
+}
+/// As [`remove_tree`], a file at a time.
+pub fn remove_tree_with(fs: &mut dyn FileSystem, path: &str, moved: Moved<'_>) -> Result<()> {
     if fs.stat(path)?.kind != FileKind::Dir {
         return fs.remove(path, false);
     }
@@ -164,6 +184,7 @@ pub fn remove_tree(fs: &mut dyn FileSystem, path: &str) -> Result<()> {
                 dirs.push(join(&d, &e.name));
             } else {
                 fs.remove(&join(&d, &e.name), false)?;
+                go_on(moved, 1)?;
             }
         }
     }
@@ -172,9 +193,13 @@ pub fn remove_tree(fs: &mut dyn FileSystem, path: &str) -> Result<()> {
 
 /// Moves a file or tree, copying when the two names are on different volumes.
 pub fn move_tree(fs: &mut dyn FileSystem, from: &str, to: &str) -> Result<()> {
+    move_tree_with(fs, from, to, &mut |_| true)
+}
+/// As [`move_tree`], a piece at a time.
+pub fn move_tree_with(fs: &mut dyn FileSystem, from: &str, to: &str, moved: Moved<'_>) -> Result<()> {
     match fs.rename(from, to) {
         Err(VfsError::CrossDevice) => {
-            if let Err(e) = copy_tree(fs, from, to) {
+            if let Err(e) = copy_tree_with(fs, from, to, moved) {
                 let _ = remove_tree(fs, to);
                 return Err(e);
             }

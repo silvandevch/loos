@@ -31,6 +31,9 @@ pub struct Video {
     pub back: *mut u32,
 }
 
+// SAFETY: it says where the buffers are; whoever draws keeps to an area of their own.
+unsafe impl Sync for Video {}
+
 impl Video {
     fn new(b: &BootInfo) -> Option<Self> {
         let [pitch, w, h, bpp, format] = b.framebuffer;
@@ -50,6 +53,13 @@ impl Video {
             return;
         }
         let n = (x1 - x0) as usize;
+        // Large areas on several processors, each some rows.
+        let pieces = (n * (y1 - y0) as usize / (64 << 10)).clamp(1, 64);
+        let at = |i: usize| y0 + ((y1 - y0) as usize * i / pieces) as i32;
+        crate::smp::parallel(pieces, &|i| self.present_rows(x0, n, at(i), at(i + 1)));
+    }
+
+    fn present_rows(&self, x0: i32, n: usize, y0: i32, y1: i32) {
         for row in y0..y1 {
             // SAFETY: the rectangle is inside both buffers, which stay mapped.
             let (src, dst) = unsafe {

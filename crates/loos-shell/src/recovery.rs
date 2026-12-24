@@ -51,19 +51,24 @@ pub struct Recovery {
     selected: usize,
     chosen: Option<usize>,
     running: bool,
+    /// The repair under way.
+    job: Option<crate::work::Job<Result<String, String>>>,
     message: String,
     failed: bool,
 }
 
 impl Recovery {
     pub fn new(be: &'static RecoveryBackend) -> Self {
-        Recovery { be, installs: (be.installs)(), selected: 0, chosen: None, running: false, message: String::new(), failed: false }
+        Recovery { be, installs: (be.installs)(), selected: 0, chosen: None, running: false, job: None, message: String::new(), failed: false }
     }
 
-    /// Does the confirmed repair, once the screen saying so is up. Returns true if something ran.
+    /// Starts the confirmed repair, once the screen saying so is up, and takes in its result. True if there is one.
     pub fn run(&mut self) -> bool {
         let Some(i) = self.chosen.filter(|_| self.running) else { return false };
-        let result = (self.be.run)(self.selected, ACTIONS[i].0);
+        let (run, which) = (self.be.run, self.selected);
+        let job = self.job.get_or_insert_with(|| crate::work::start("repair", true, move |_| crate::work::inside(|| run(which, ACTIONS[i].0))));
+        let Some(result) = job.take() else { return false };
+        self.job = None;
         self.failed = result.is_err();
         self.message = result.unwrap_or_else(|e| e);
         (self.running, self.chosen) = (false, None);

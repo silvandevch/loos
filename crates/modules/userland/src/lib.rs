@@ -1,4 +1,4 @@
-//! What the program runtimes share on top of the kernel's ring 3 ([`kernel::user`]).
+//! What the Windows runtime needs on top of the kernel's ring 3 ([`kernel::user`]).
 #![no_std]
 
 use kernel::user::{free_pml4, map_page, new_pml4};

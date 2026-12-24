@@ -34,8 +34,11 @@ impl Frost {
         self.w = (sw + STEP - 1) / STEP;
         self.h = (sh + STEP - 1) / STEP;
         self.px.clear();
-        for by in 0..self.h {
-            for bx in 0..self.w {
+        self.px.resize((self.w * self.h) as usize, 0);
+        let (w, px) = (self.w, crate::bands::Shared(self.px.as_mut_ptr()));
+        // The work is in reading the wallpaper: rows of cells as wide as that.
+        crate::bands::rows(sw * STEP, self.h, &|from, end| for by in from..end {
+            for bx in 0..w {
                 let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
                 for y in by * STEP..((by + 1) * STEP).min(sh) {
                     for x in bx * STEP..((bx + 1) * STEP).min(sw) {
@@ -54,9 +57,10 @@ impl Frost {
                     let lift = |i: usize| (f[i] + (v[i] - f[i]) * gain / 100).clamp(0, 255) as u32 * n;
                     (r, g, b) = (lift(0), lift(1), lift(2));
                 }
-                self.px.push(0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | b / n);
+                // SAFETY: one of the `w * h` cells, and this processor's.
+                unsafe { *px.at((by * w + bx) as usize) = 0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | b / n };
             }
-        }
+        });
         // three box passes each way are close to a gaussian
         let rad = (sh / STEP / 45).max(2);
         let (w, h) = (self.w, self.h);

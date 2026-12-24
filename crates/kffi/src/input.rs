@@ -295,6 +295,35 @@ pub fn poll() -> Option<Kin> {
     }
 }
 
+/// The next key or mouse event with a key in both forms: as [`poll`] gives it (`key` 0 if it has none), and its evdev code
+/// (0 for the keyboard's own fake shifts).
+pub fn poll_both() -> Option<(Kin, u32)> {
+    let i = input();
+    match i.next()? {
+        Event::Mouse { dx, dy, buttons } => Some((Kin { ty: MOUSE, dx, dy, buttons, ..Kin::default() }, 0)),
+        Event::Key { code, ext, down } => {
+            let (key, ch) = i.decode(code, ext, down).unwrap_or((0, 0));
+            let mods = u32::from(i.shift) | u32::from(i.ctrl) << 1 | u32::from(i.alt) << 2 | u32::from(i.sup) << 3;
+            Some((Kin { ty: KEY, key, ch, mods, down, ..Kin::default() }, evdev(code, ext).unwrap_or(0)))
+        }
+        Event::Scan(_) => Some((Kin { ty: KEY, ..Kin::default() }, 0)),
+    }
+}
+
+/// Whether Caps Lock is on.
+pub fn caps_lock() -> bool {
+    input().caps
+}
+
+/// The evdev code of a key; None for fake shifts and unknown keys.
+fn evdev(code: u8, ext: bool) -> Option<u32> {
+    match (code, ext) {
+        (0xe1, _) => Some(119),
+        (_, false) => Some(u32::from(code)),
+        (_, true) => EXT.iter().find(|e| e.0 == code).map(|e| u32::from(e.2)),
+    }
+}
+
 /// As [`poll`], with evdev key codes.
 pub fn poll_raw() -> Option<KRaw> {
     let i = input();
@@ -302,15 +331,7 @@ pub fn poll_raw() -> Option<KRaw> {
         match i.next()? {
             Event::Mouse { dx, dy, buttons } => return Some(KRaw { ty: MOUSE, dx, dy, buttons, ..KRaw::default() }),
             Event::Key { code, ext, down } => {
-                let key = match (code, ext) {
-                    (0xe1, _) => 119,
-                    (_, false) => u32::from(code),
-                    // Fake shifts and unknown keys make no event.
-                    (_, true) => match EXT.iter().find(|e| e.0 == code) {
-                        Some(e) => u32::from(e.2),
-                        None => continue,
-                    },
-                };
+                let Some(key) = evdev(code, ext) else { continue };
                 return Some(KRaw { ty: KEY, key, down: down.into(), ..KRaw::default() });
             }
             Event::Scan(_) => {}

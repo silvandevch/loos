@@ -4,9 +4,11 @@
 //! fetch through the native web client, read `/etc/apt/sources.list`, install into the writable
 //! compat Programs volume when it is mounted, persist ownership, and locate a runnable binary.
 
-use crate::backend::{be_fs_mkdir, be_fs_read, be_fs_remove, be_fs_write, FsEntry, ShellBackend, FSA_EXEC};
+use crate::backend::{be_fs_mkdir, be_fs_read, be_fs_remove, be_fs_write, FsEntry, ShellBackend};
+use crate::work::inside;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
 use loos_pkgd::catalog::{self, Origin};
@@ -43,7 +45,7 @@ fn cs(s: &str) -> alloc::ffi::CString {
 fn web_error() -> String {
     let mut b = [0u8; 256];
     // SAFETY: b is writable for its length.
-    let n = unsafe { loos_web_last_error(b.as_mut_ptr().cast(), b.len()) };
+    let n = inside(|| unsafe { loos_web_last_error(b.as_mut_ptr().cast(), b.len()) });
     if n == 0 {
         "the mirror did not answer (network or TLS failure)".into()
     } else {
@@ -94,7 +96,7 @@ impl Transport for WebTransport {
         let h = cs(&hs);
         // SAFETY: buffers are valid for their lengths; url/headers are NUL-terminated. This is
         // the raw package path: no browser deflate and a caller-selected body cap.
-        let ok = unsafe { loos_pkg_fetch(u.as_ptr(), out.as_mut_ptr().cast(), out.len(), &mut out_len, final_url.as_mut_ptr().cast(), final_url.len(), h.as_ptr(), max) };
+        let ok = inside(|| unsafe { loos_pkg_fetch(u.as_ptr(), out.as_mut_ptr().cast(), out.len(), &mut out_len, final_url.as_mut_ptr().cast(), final_url.len(), h.as_ptr(), max) });
         if !ok || out_len == 0 || out_len > out.len() {
             return Err(Error::Transport);
         }
@@ -105,7 +107,7 @@ impl Transport for WebTransport {
 
 /// A sink that writes package payloads through the desktop backend.
 pub struct FsSink {
-    be: *const ShellBackend,
+    be: Be,
     /// Empty for the shell root, `/programs` for the compat runtime.
     root: String,
     pub files: usize,
@@ -119,7 +121,7 @@ pub struct FsSink {
 impl FsSink {
     /// Creates a sink for a backend and install root.
     pub fn new(be: *const c_void, root: &str) -> Self {
-        Self { be: be as *const ShellBackend, root: root.trim_end_matches('/').to_string(), files: 0, skipped_symlinks: 0, paths: Vec::new(), execs: Vec::new() }
+        Self { be: Be(be as *const ShellBackend), root: root.trim_end_matches('/').to_string(), files: 0, skipped_symlinks: 0, paths: Vec::new(), execs: Vec::new() }
     }
 
     fn full(&self, rel: &str) -> String {
@@ -136,7 +138,7 @@ impl FsSink {
         self.ensure_parent(path);
         let (p, t) = (cs(&self.full(path)), cs(target));
         // SAFETY: both strings are NUL-terminated; the backend is live for this sink.
-        if unsafe { (*self.be).fs_symlink(t.as_ptr(), p.as_ptr()) } {
+        if self.be.with(|b| b.fs_symlink(t.as_ptr(), p.as_ptr())) {
             self.paths.push((path.trim_start_matches('/').to_string(), false));
         } else {
             self.skipped_symlinks += 1;
@@ -154,7 +156,7 @@ impl FsSink {
             acc.push_str(seg);
             let p = cs(&acc);
             // SAFETY: path is NUL-terminated; a false return can mean "already exists".
-            unsafe { be_fs_mkdir(self.be, p.as_ptr()) };
+            self.be.with(|b| unsafe { be_fs_mkdir(b, p.as_ptr()) });
         }
     }
 }
@@ -163,7 +165,7 @@ impl loos_fs::squashfs::Sink for FsSink {
     fn mkdir(&mut self, path: &str, mode: u16) -> loos_fs::Result<()> {
         let p = cs(&self.full(path));
         // SAFETY: NUL-terminated path; existing directories are fine.
-        unsafe { be_fs_mkdir(self.be, p.as_ptr()) };
+        self.be.with(|b| unsafe { be_fs_mkdir(b, p.as_ptr()) });
         self.files += 1;
         self.paths.push((path.trim_start_matches('/').to_string(), true));
         let _ = mode;
@@ -174,12 +176,12 @@ impl loos_fs::squashfs::Sink for FsSink {
         self.ensure_parent(path);
         let p = cs(&self.full(path));
         // SAFETY: path is NUL-terminated; data is valid for its length.
-        if !unsafe { be_fs_write(self.be, p.as_ptr(), data.as_ptr().cast(), data.len()) } {
+        if !self.be.with(|b| unsafe { be_fs_write(b, p.as_ptr(), data.as_ptr().cast(), data.len()) }) {
             return Err(loos_fs::FsError::Io);
         }
         if mode & 0o111 != 0 {
             // SAFETY: the backend copy is live for this sink; path is NUL-terminated.
-            unsafe { (*self.be).fs_set_exec(p.as_ptr(), true) };
+            self.be.with(|b| b.fs_set_exec(p.as_ptr(), true));
             if path.starts_with("usr/bin/") || path.starts_with("bin/") || path.starts_with("usr/games/") {
                 self.execs.push(path.trim_start_matches('/').to_string());
             }
@@ -199,7 +201,7 @@ impl loos_dpkg::archive::Sink for FsSink {
     fn mkdir(&mut self, path: &str, _mode: u32) -> Result<(), ()> {
         let p = cs(&self.full(path));
         // SAFETY: NUL-terminated path; existing directories are fine.
-        unsafe { be_fs_mkdir(self.be, p.as_ptr()) };
+        self.be.with(|b| unsafe { be_fs_mkdir(b, p.as_ptr()) });
         self.files += 1;
         self.paths.push((path.trim_start_matches('/').to_string(), true));
         Ok(())
@@ -209,12 +211,12 @@ impl loos_dpkg::archive::Sink for FsSink {
         self.ensure_parent(path);
         let p = cs(&self.full(path));
         // SAFETY: path is NUL-terminated; data is valid for its length.
-        if !unsafe { be_fs_write(self.be, p.as_ptr(), data.as_ptr().cast(), data.len()) } {
+        if !self.be.with(|b| unsafe { be_fs_write(b, p.as_ptr(), data.as_ptr().cast(), data.len()) }) {
             return Err(());
         }
         if mode & 0o111 != 0 {
             // SAFETY: the backend copy is live for this sink; path is NUL-terminated.
-            unsafe { (*self.be).fs_set_exec(p.as_ptr(), true) };
+            self.be.with(|b| b.fs_set_exec(p.as_ptr(), true));
             if path.starts_with("usr/bin/") || path.starts_with("bin/") || path.starts_with("usr/games/") {
                 self.execs.push(path.trim_start_matches('/').to_string());
             }
@@ -230,10 +232,24 @@ impl loos_dpkg::archive::Sink for FsSink {
     }
 }
 
-/// Package daemon state owned by the Store.
+/// The desktop's backend, used in steps of jobs too.
+#[derive(Clone, Copy)]
+struct Be(*const ShellBackend);
+// SAFETY: it stays as long as the desktop, which waits for its jobs, and is used in steps `inside` only.
+unsafe impl Send for Be {}
+impl Be {
+    /// One step with it.
+    fn with<R>(self, f: impl FnOnce(&ShellBackend) -> R) -> R {
+        // SAFETY: see above.
+        inside(|| f(unsafe { &*self.0 }))
+    }
+}
+
+/// Package daemon state owned by the Store. A job works on a copy, which then takes the place of the original.
+#[derive(Clone)]
 pub struct Pkgd {
-    be: *const ShellBackend,
-    service: Service,
+    be: Be,
+    service: Arc<Service>,
     status: String,
     /// `/programs` when the compat volume is mounted, otherwise the shell root.
     root: String,
@@ -242,7 +258,7 @@ pub struct Pkgd {
     /// A Windows installer the last install staged, waiting to be run once.
     setup: Option<String>,
     /// Parsed Winget source index, fetched once from Microsoft's cache.
-    winget: Option<loos_pkgd::wingetidx::Index>,
+    winget: Option<Arc<loos_pkgd::wingetidx::Index>>,
 }
 
 impl Pkgd {
@@ -263,9 +279,18 @@ impl Pkgd {
         // SAFETY: ent is writable; path is NUL-terminated.
         let root = if unsafe { (*be).fs_stat(cs("/programs").as_ptr(), &mut ent) } && ent.is_dir { "/programs".to_string() } else { String::new() };
         let status = if service.sources.iter().any(|s| s.enabled) { "Ubuntu mirror configured" } else { "No package source configured" }.to_string();
-        let mut d = Self { be, service, status, root, db: Db::default(), setup: None, winget: None };
+        let mut d = Self { be: Be(be), service: Arc::new(service), status, root, db: Db::default(), setup: None, winget: None };
         d.load_db();
         d
+    }
+
+    /// The index of the Winget source, which is fetched once: a listing on a copy hands it back.
+    pub fn take_winget(&mut self) -> Option<Arc<loos_pkgd::wingetidx::Index>> {
+        self.winget.take()
+    }
+    /// See [`Self::take_winget`].
+    pub fn keep_winget(&mut self, index: Option<Arc<loos_pkgd::wingetidx::Index>>) {
+        self.winget = self.winget.take().or(index);
     }
 
     fn load_db(&mut self) {
@@ -277,9 +302,11 @@ impl Pkgd {
     /// Refreshes the signed Release and Packages indexes.
     pub fn refresh(&mut self, now: i64) -> Result<String, String> {
         self.status = "Contacting the mirror...".into();
-        let mut t = WebTransport;
-        match self.service.refresh(&mut t, now) {
+        // The old index serves until the new one is complete.
+        let mut service = Service::new(self.service.sources.clone());
+        match service.refresh(&mut WebTransport, now) {
             Ok(r) => {
+                self.service = Arc::new(service);
                 self.status = alloc::format!(
                     "{}: {} packages in {} components{}",
                     self.label(),
@@ -303,7 +330,7 @@ impl Pkgd {
         }
         let mut e = FsEntry::EMPTY;
         // SAFETY: e is writable; path is NUL-terminated.
-        if unsafe { (*self.be).fs_stat(cs("/programs").as_ptr(), &mut e) } && e.is_dir {
+        if self.be.with(|b| b.fs_stat(cs("/programs").as_ptr(), &mut e)) && e.is_dir {
             self.root = "/programs".to_string();
             self.load_db();
         }
@@ -347,7 +374,7 @@ impl Pkgd {
             if loos_pkgd::service::BASE_PACKAGES.contains(&pkg.as_str()) || self.db.version(&pkg).is_some() {
                 continue;
             }
-            let mut sink = FsSink::new(self.be as *const c_void, &self.root);
+            let mut sink = FsSink::new(self.be.0.cast(), &self.root);
             let r = match self.service.install_named(&pkg, &mut t, &mut sink) {
                 Ok(r) => r,
                 Err(e) => {
@@ -450,7 +477,7 @@ impl Pkgd {
         let Some(rel) = self.script_of(key) else { return };
         let path = self.root_path(&rel);
         // SAFETY: path is NUL-terminated.
-        unsafe { be_fs_remove(self.be, cs(&path).as_ptr()) };
+        self.be.with(|b| unsafe { be_fs_remove(b, cs(&path).as_ptr()) });
         let list: String = self.apps_list().lines().filter(|l| l.split('|').nth(2) != Some(path.as_str())).map(|l| alloc::format!("{l}\n")).collect();
         self.write_rel(APPS_LIST, list.as_bytes(), false);
     }
@@ -484,7 +511,7 @@ impl Pkgd {
                 }
                 if self.winget.is_none() {
                     let mut t = WebTransport;
-                    self.winget = catalog::winget_index(&mut t).ok();
+                    self.winget = catalog::winget_index(&mut t).ok().map(Arc::new);
                 }
                 match &self.winget {
                     Some(idx) => catalog::winget_search(idx, query, limit).into_iter().map(RemoteHit::from_app).collect(),
@@ -508,7 +535,7 @@ impl Pkgd {
             acc.push_str(part);
             let p = cs(&self.root_path(&acc));
             // SAFETY: path is NUL-terminated; existing directories are fine.
-            unsafe { be_fs_mkdir(self.be, p.as_ptr()) };
+            self.be.with(|b| unsafe { be_fs_mkdir(b, p.as_ptr()) });
         }
         true
     }
@@ -519,12 +546,12 @@ impl Pkgd {
         }
         let p = cs(&self.root_path(rel));
         // SAFETY: path is NUL-terminated; data is valid for its length.
-        if !unsafe { be_fs_write(self.be, p.as_ptr(), data.as_ptr().cast(), data.len()) } {
+        if !self.be.with(|b| unsafe { be_fs_write(b, p.as_ptr(), data.as_ptr().cast(), data.len()) }) {
             return false;
         }
         if exec {
             // SAFETY: path is NUL-terminated; the backend copy is live for this call.
-            unsafe { (*self.be).fs_set_exec(p.as_ptr(), true) };
+            self.be.with(|b| b.fs_set_exec(p.as_ptr(), true));
         }
         true
     }
@@ -533,7 +560,7 @@ impl Pkgd {
         let mut buf = alloc::vec![0u8; max];
         let p = cs(&self.root_path(rel));
         // SAFETY: buf is writable for its length; path is NUL-terminated.
-        let n = unsafe { be_fs_read(self.be, p.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        let n = self.be.with(|b| unsafe { be_fs_read(b, p.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) });
         if n <= 0 { None } else { buf.truncate(n as usize); Some(buf) }
     }
 
@@ -541,7 +568,7 @@ impl Pkgd {
         let mut e = FsEntry::EMPTY;
         let p = cs(&self.root_path(rel));
         // SAFETY: e is writable; path is NUL-terminated.
-        unsafe { (*self.be).fs_stat(p.as_ptr(), &mut e) }
+        self.be.with(|b| b.fs_stat(p.as_ptr(), &mut e))
     }
 
     /// Installs a Winget package: fetch the manifest, download the selected installer, verify its
@@ -550,7 +577,7 @@ impl Pkgd {
         self.ensure_root();
         if self.winget.is_none() {
             let mut t = WebTransport;
-            self.winget = catalog::winget_index(&mut t).ok();
+            self.winget = catalog::winget_index(&mut t).ok().map(Arc::new);
         }
         let app = self
             .winget
@@ -811,7 +838,7 @@ impl Pkgd {
         let rel = alloc::format!("snap/{name}");
         self.mkdirs(&rel);
         let dir = self.root_path(&rel);
-        let mut sink = FsSink::new(self.be as *const c_void, &dir);
+        let mut sink = FsSink::new(self.be.0.cast(), &dir);
         let mut t = WebTransport;
         match loos_pkgd::snapstore::install(name, &mut t, &mut sink) {
             Ok(r) => Ok((r, sink.skipped_symlinks)),
@@ -828,13 +855,13 @@ impl Pkgd {
         self.unregister(name);
         if let Some(dir) = name.strip_prefix("snap:").map(|n| format!("snap/{n}")).or_else(|| self.rel_exists(&format!("winget/{name}")).then(|| format!("winget/{name}"))) {
             // SAFETY: path is NUL-terminated.
-            unsafe { be_fs_remove(self.be, cs(&self.root_path(&dir)).as_ptr()) };
+            self.be.with(|b| unsafe { be_fs_remove(b, cs(&self.root_path(&dir)).as_ptr()) });
         }
         if self.db.version(name).is_some() {
             let plan = self.db.plan_remove(name).map_err(|e| alloc::format!("remove {name}: {e:?}"))?;
             for f in &plan.delete {
                 // SAFETY: path is NUL-terminated.
-                unsafe { be_fs_remove(self.be, cs(&self.full(f)).as_ptr()) };
+                self.be.with(|b| unsafe { be_fs_remove(b, cs(&self.full(f)).as_ptr()) });
             }
             let _ = self.db.remove(name);
             self.save_db();

@@ -194,7 +194,7 @@ impl Service {
     /// Base libraries (`libc6`, `libstdc++6`, ...) are supplied by the Linux layer; this method
     /// installs the named payload, not a dependency closure. [`Service::plan`] reports the
     /// closure for a future transactional installer.
-    pub fn install_named(&mut self, name: &str, t: &mut dyn Transport, sink: &mut dyn loos_dpkg::archive::Sink) -> Result<InstallReport, Error> {
+    pub fn install_named(&self, name: &str, t: &mut dyn Transport, sink: &mut dyn loos_dpkg::archive::Sink) -> Result<InstallReport, Error> {
         let entry = self.find(name).cloned().ok_or(Error::NotFound)?;
         let data = self.download(&entry, t)?;
         let files = loos_dpkg::archive::unpack(&data, sink).map_err(|e| match e {

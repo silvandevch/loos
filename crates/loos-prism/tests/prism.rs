@@ -106,7 +106,7 @@ fn runs_arm64_program_on_the_interpreter() {
     }
     let out = String::from_utf8_lossy(&sys.console_out).into_owned();
     assert_eq!(out, EXPECTED.concat(), "diag: {}", sys.diag);
-    assert!(sys.diag.contains("exits with status 7"), "diag: {}", sys.diag);
+    assert_eq!(sys.ended, [(pid, 7 << 8)], "it ends with the status main returned");
 }
 
 #[test]

@@ -15,6 +15,7 @@ use crate::ffi::{self};
 use crate::font::ShellFont;
 use crate::font_data;
 use crate::pkgd::{now_unix, Pkgd, RemoteHit};
+use crate::work::{self, Job};
 use loos_pkgd::catalog::Origin;
 use crate::ui::{self, UiCtx};
 use alloc::boxed::Box;
@@ -65,6 +66,12 @@ pub struct StoreUi {
     /// The install waiting to run (source, id), and the earliest frame to start it.
     job: Option<(Origin, String)>,
     job_at: u32,
+    /// An app to remove.
+    removal: Option<String>,
+    /// The refresh, install or removal under way: it works on a copy of `pkg`, which takes its place at the end.
+    work: Option<Job<(Pkgd, Result<String, String>)>>,
+    /// The listing under way, and the copy of `pkg` that has the indexes it fetched.
+    listing: Option<Job<(Pkgd, Vec<RemoteHit>)>>,
     /// Set when apps were installed or removed, so the desktop rebuilds Start.
     apps_changed: bool,
     apt_sel: usize,
@@ -94,6 +101,9 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         remote_job_at: 0,
         job: None,
         job_at: 0,
+        removal: None,
+        work: None,
+        listing: None,
         apps_changed: false,
         apt_sel: 0,
         apt_scroll: 0,
@@ -105,7 +115,7 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
 /// True while work is queued (the desktop keeps the window redrawing).
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_busy(app: *const c_void) -> bool {
-    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.job.is_some() || s.remote_job.is_some() || s.pkg_refresh)
+    unsafe { (app as *const StoreUi).as_ref() }.is_some_and(|s| s.job.is_some() || s.remote_job.is_some() || s.pkg_refresh || s.removal.is_some() || s.listing.is_some())
 }
 
 /// Copies a pending built-in launch target and clears it. Returns false when nothing is pending.
@@ -171,6 +181,7 @@ impl StoreUi {
         let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
         self.hits.clear();
         self.remote_job = None;
+        self.listing = None;
         self.apt_sel = 0;
         self.apt_scroll = 0;
         let q = if q.len() < 2 { String::new() } else { q };
@@ -210,68 +221,116 @@ impl StoreUi {
             }
             View::Updates => return,
         };
-        // Network sources run one step later, after the frame paints "Contacting...".
+        // Not at every letter: a moment after the last one.
         let what = if self.model.view == View::Discover { "every source" } else { self.live_source.label() };
         self.toast(format!("Contacting {what}..."), now);
         self.remote_job = Some(q);
         self.remote_job_at = now.wrapping_add(delay);
     }
 
-    /// Runs the queued listing: the view's source, or all of them for a Discover search.
-    fn run_listing(&mut self, q: &str, now: u32) {
-        if self.model.view == View::Discover {
-            // Ubuntu joins once its index is loaded; fetching it unasked is a 20 MB download.
-            for origin in [Origin::Winget, Origin::Snap, Origin::Flathub, Origin::Ubuntu] {
-                let found = self.pkg.search_remote(origin, q, 24);
-                self.hits.extend(found);
+    /// Starts what is due and takes in what is done. True if there is something new to show.
+    fn poll(&mut self, now: u32) -> bool {
+        let mut news = false;
+        if self.work.is_none() {
+            let copy = || (*self.pkg).clone();
+            if self.pkg_refresh && now >= self.pkg_refresh_at {
+                let mut pkg = copy();
+                self.work = Some(work::start("store index", true, move |_| {
+                    let r = pkg.refresh(work::inside(now_unix));
+                    (pkg, r)
+                }));
+            } else if let Some((origin, id)) = self.job.clone().filter(|_| now >= self.job_at) {
+                // Downloads, verifies and installs; the launcher and Start entry are pkgd's job.
+                let mut pkg = copy();
+                self.work = Some(work::start("store install", true, move |_| {
+                    let at = work::inside(now_unix);
+                    let r = match origin {
+                        Origin::Ubuntu => pkg.install(&id, at),
+                        Origin::Snap => pkg.install_snap(&id, at),
+                        Origin::Winget => pkg.install_winget(&id, at),
+                        Origin::Flathub => pkg.install_flathub(&id, at),
+                        Origin::Loos => Err(String::new()),
+                    };
+                    (pkg, r)
+                }));
+            } else if let Some(key) = self.removal.clone() {
+                let mut pkg = copy();
+                self.work = Some(work::start("store removal", true, move |_| {
+                    let r = pkg.remove(&key);
+                    (pkg, r)
+                }));
             }
-        } else {
-            self.hits = self.pkg.search_remote(self.live_source, q, 120);
         }
-        if self.hits.is_empty() {
-            self.toast(format!("No results{}", if q.is_empty() { String::new() } else { format!(" for \"{q}\"") }), now);
+        if self.work.is_some() {
+            self.status_until = self.status_until.max(now.wrapping_add(500)); // what it is about stays on screen
         }
-    }
-
-    /// Downloads, verifies and installs; the launcher and Start entry are pkgd's job.
-    fn run_job(&mut self, origin: Origin, id: &str, now: u32) {
-        let at = now_unix();
-        let done = match origin {
-            Origin::Ubuntu => self.pkg.install(id, at),
-            Origin::Snap => self.pkg.install_snap(id, at),
-            Origin::Winget => self.pkg.install_winget(id, at),
-            Origin::Flathub => self.pkg.install_flathub(id, at),
-            Origin::Loos => return,
-        };
-        match done {
-            Ok(msg) => {
-                self.toast(msg, now);
+        if let Some((pkg, r)) = self.work.as_ref().and_then(Job::take) {
+            self.work = None;
+            let winget = self.pkg.take_winget();
+            *self.pkg = pkg;
+            self.pkg.keep_winget(winget);
+            let refreshed = core::mem::take(&mut self.pkg_refresh);
+            if !refreshed {
+                (self.job, self.removal) = (None, None);
                 // A Windows installer has to run before there is an app: start it now.
-                if let Some(setup) = self.pkg.take_setup() {
+                if let Some(setup) = self.pkg.take_setup().filter(|_| r.is_ok()) {
                     self.set_launch(&setup);
                 }
+                // A failed install can still have left dependencies behind.
+                self.apps_changed = true;
+                self.sync_library();
             }
-            Err(msg) => self.toast(msg, now),
+            self.toast(r.unwrap_or_else(|e| e), now);
+            if refreshed || self.model.view == View::Installed {
+                self.refresh_live(now);
+            }
+            news = true;
         }
-        // A failed install can still have left dependencies behind.
-        self.apps_changed = true;
-        self.sync_library();
-        if self.model.view == View::Installed {
-            self.refresh_live(now);
+        if now >= self.remote_job_at {
+            if let Some(q) = self.remote_job.take() {
+                self.list(q);
+            }
         }
+        if let Some((mut pkg, found)) = self.listing.as_ref().and_then(Job::take) {
+            self.listing = None;
+            self.pkg.keep_winget(pkg.take_winget());
+            if self.model.view == View::Discover { self.hits.extend(found) } else { self.hits = found }
+            if self.hits.is_empty() {
+                let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
+                self.toast(format!("No results{}", if q.len() < 2 { String::new() } else { format!(" for \"{q}\"") }), now);
+            }
+            news = true;
+        }
+        news
+    }
+
+    /// Asks the view's source, or all of them for a Discover search.
+    fn list(&mut self, q: String) {
+        let mut pkg = (*self.pkg).clone();
+        // Ubuntu joins once its index is loaded; fetching it unasked is a 20 MB download.
+        let all = [Origin::Winget, Origin::Snap, Origin::Flathub, Origin::Ubuntu];
+        let (sources, limit) = if self.model.view == View::Discover { (all.to_vec(), 24) } else { (alloc::vec![self.live_source], 120) };
+        self.listing = Some(work::start("store listing", true, move |c| {
+            let mut found = Vec::new();
+            for origin in sources.into_iter().take_while(|_| !c.cancelled()) {
+                found.extend(pkg.search_remote(origin, &q, limit));
+            }
+            (pkg, found)
+        }));
     }
 
     fn remove_app(&mut self, key: &str, now: u32) {
-        match self.pkg.remove(key) {
-            Ok(msg) => self.toast(msg, now),
-            Err(msg) => self.toast(msg, now),
-        }
-        self.apps_changed = true;
-        self.sync_library();
-        if self.model.view == View::Installed {
-            self.refresh_live(now);
+        if self.job.is_none() && self.removal.is_none() && !self.pkg_refresh {
+            self.removal = Some(key.into());
+            self.toast("Removing...".into(), now);
         }
     }
+}
+
+/// Goes on with the Store's work. True if its window has something new to show.
+pub(crate) fn poll(app: *mut c_void, now: u32) -> bool {
+    // SAFETY: the desktop's Store, or null.
+    unsafe { (app as *mut StoreUi).as_mut() }.is_some_and(|s| s.poll(now))
 }
 
 /// A shelf entry as a live row: which source delivers it, under what id.
@@ -450,27 +509,7 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
     let t = tm(ui);
     let now = ui.now_ms;
 
-    // Mirror work runs one step per frame, after the previous frame has painted "Contacting...".
-    // The native transport is blocking, so the UI waits once per refresh/download rather than
-    // sprinkling sockets through the frame code.
-    if s.pkg_refresh && now >= s.pkg_refresh_at {
-        s.pkg_refresh = false;
-        match s.pkg.refresh(now_unix()) {
-            Ok(msg) => s.toast(msg, now),
-            Err(msg) => s.toast(msg, now),
-        }
-        s.refresh_live(now);
-    }
-    if now >= s.remote_job_at {
-        if let Some(q) = s.remote_job.take() {
-            s.run_listing(&q, now);
-        }
-    }
-    if now >= s.job_at {
-        if let Some((origin, id)) = s.job.take() {
-            s.run_job(origin, &id, now);
-        }
-    }
+    s.poll(now);
 
     // Layout. The detail panel folds away on narrow windows; the search stacks below the title.
     let rail = if w < 900 { RAIL_SMALL } else { RAIL };
@@ -1067,7 +1106,7 @@ fn details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, "Downloading and verifying...", t.text, 12, true);
+        txt(ui, r.x + 30, r.y + 12, &under_way(s), t.text, 12, true);
     } else if unavailable && !installed {
         fill(ui, r, mix(t.surface_hi, t.surface, 60), 8);
         stroke(ui, r, 8, 1, t.border);
@@ -1133,9 +1172,9 @@ fn start_install(s: &mut StoreUi, idx: usize, now: u32) {
     queue(s, origin, id, a.name, now);
 }
 
-/// Queues one install; the next frames paint "Contacting..." before the blocking download starts.
+/// Queues one install.
 fn queue(s: &mut StoreUi, origin: Origin, id: &str, name: &str, now: u32) {
-    if s.job.is_some() || s.pkg_refresh || origin == Origin::Loos {
+    if s.job.is_some() || s.pkg_refresh || s.removal.is_some() || origin == Origin::Loos {
         return;
     }
     s.job = Some((origin, id.into()));
@@ -1172,6 +1211,14 @@ fn size_bytes(n: u64) -> String {
         format!("{} KB", (n + 1023) / 1024)
     } else {
         format!("{} B", n)
+    }
+}
+
+/// What the work under way has done so far.
+fn under_way(s: &StoreUi) -> String {
+    match s.work.as_ref().map_or(0, Job::moved) >> 20 {
+        0 => "Downloading and verifying...".into(),
+        mb => format!("Downloading and verifying, {mb} MB..."),
     }
 }
 
@@ -1371,7 +1418,7 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, "Downloading and verifying...", t.text, 12, true);
+        txt(ui, r.x + 30, r.y + 12, &under_way(s), t.text, 12, true);
     } else if installed {
         match launch {
             Some(path) => {

@@ -1,4 +1,4 @@
-//! The full-screen terminal a program without a window of its own runs in: `loos-vt` keeps the cells,
+//! The terminal window a program without a window of its own runs in: `loos-vt` keeps the cells,
 //! this draws them and turns key codes into the bytes a terminal sends.
 
 use alloc::string::String;
@@ -21,14 +21,41 @@ pub(crate) struct Term {
     screen: Screen,
     parser: Parser,
     cell: i32,
+    /// Size of the window's inside.
+    size: (i32, i32),
+}
+
+/// Columns and rows that fit.
+fn grid(cell: i32, width: i32, height: i32) -> (usize, usize) {
+    (((width - 2 * PAD) / cell).max(20) as usize, ((height - 2 * PAD) / LINE).max(3) as usize)
 }
 
 impl Term {
     pub(crate) fn new(width: i32, height: i32) -> Self {
         let cell = loos_shell::text::width(&loos_shell::font_mono::mono(), SIZE, b"M").max(1);
-        let cols = ((width - 2 * PAD) / cell).max(20) as usize;
-        let rows = ((height - 2 * PAD) / LINE).max(5) as usize;
-        Self { screen: Screen::new(cols, rows), parser: Parser::new(), cell }
+        let (cols, rows) = grid(cell, width, height);
+        Self { screen: Screen::new(cols, rows), parser: Parser::new(), cell, size: (width, height) }
+    }
+
+    pub(crate) fn resize(&mut self, width: i32, height: i32) {
+        self.size = (width.max(1), height.max(1));
+        let (cols, rows) = grid(self.cell, width, height);
+        self.screen.resize(cols, rows);
+    }
+
+    /// Size of the window's inside.
+    pub(crate) fn pixels(&self) -> (i32, i32) {
+        self.size
+    }
+
+    /// What the terminal answers to the program's questions.
+    pub(crate) fn take_answer(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.screen.answers)
+    }
+
+    /// Arrow keys in the form the program asked for.
+    pub(crate) fn app_cursor(&self) -> bool {
+        self.screen.app_cursor
     }
 
     /// Rows and columns, as the program's `TIOCGWINSZ` should report them.
@@ -36,16 +63,8 @@ impl Term {
         (self.screen.rows as u16, self.screen.cols as u16)
     }
 
-    /// Program output; the line discipline's `ONLCR` turns each newline into CR LF.
     pub(crate) fn write(&mut self, bytes: &[u8]) {
-        let mut out = Vec::with_capacity(bytes.len() + 16);
-        for &b in bytes {
-            if b == b'\n' {
-                out.push(b'\r');
-            }
-            out.push(b);
-        }
-        self.screen.write(&mut self.parser, &out);
+        self.screen.write(&mut self.parser, bytes);
     }
 
     pub(crate) fn draw(&self, fb: &mut [u32], width: i32, height: i32) {
@@ -91,8 +110,29 @@ impl Term {
 }
 
 /// The bytes a terminal sends for an evdev key press.
-pub(crate) fn key_bytes(code: u32, shift: bool, ctrl: bool, caps: bool, out: &mut Vec<u8>) {
+pub(crate) fn key_bytes(code: u32, shift: bool, ctrl: bool, caps: bool, app_cursor: bool, out: &mut Vec<u8>) {
     let seq: &[u8] = match code {
+        1 => b"\x1b",
+        14 => b"\x7f",
+        15 if shift => b"\x1b[Z",
+        15 => b"\t",
+        28 => b"\r",
+        103 if app_cursor => b"\x1bOA",
+        108 if app_cursor => b"\x1bOB",
+        106 if app_cursor => b"\x1bOC",
+        105 if app_cursor => b"\x1bOD",
+        59 => b"\x1b[[A",
+        60 => b"\x1b[[B",
+        61 => b"\x1b[[C",
+        62 => b"\x1b[[D",
+        63 => b"\x1b[[E",
+        64 => b"\x1b[17~",
+        65 => b"\x1b[18~",
+        66 => b"\x1b[19~",
+        67 => b"\x1b[20~",
+        68 => b"\x1b[21~",
+        87 => b"\x1b[23~",
+        88 => b"\x1b[24~",
         103 => b"\x1b[A",
         108 => b"\x1b[B",
         106 => b"\x1b[C",
@@ -112,15 +152,15 @@ pub(crate) fn key_bytes(code: u32, shift: bool, ctrl: bool, caps: bool, out: &mu
     }
     let (_, ch) = loos_shell::hosted::evdev_to_shell(code, shift);
     let Ok(mut b) = u8::try_from(ch) else { return };
-    match b {
-        0 => return,
-        0x08 => b = 0x7f,
-        _ => {}
+    if b == 0 {
+        return;
     }
     if caps && b.is_ascii_alphabetic() {
         b ^= 0x20;
     }
-    if ctrl && (b'@'..=b'~').contains(&b) {
+    if ctrl && b == b' ' {
+        b = 0;
+    } else if ctrl && (b'@'..=b'~').contains(&b) {
         b &= 0x1f;
     }
     out.push(b);

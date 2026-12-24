@@ -216,6 +216,14 @@ pub trait FileSystem {
     fn flush(&mut self) -> Result<(), VfsError> {
         Ok(())
     }
+    /// [`Self::flush`] for the file system `path` is on.
+    fn flush_file(&mut self, _path: &str) -> Result<(), VfsError> {
+        self.flush()
+    }
+    /// Another handle on the same file system, if it is one that can be shared.
+    fn share(&self) -> Option<alloc::boxed::Box<dyn FileSystem>> {
+        None
+    }
     /// Whether the backend itself is intrinsically read-only.
     fn is_read_only(&self) -> bool {
         false
@@ -749,6 +757,12 @@ impl FileSystem for Vfs {
     fn mount_of(&mut self, path: &str) -> String {
         let m = self.manager();
         m.resolve(path).map_or_else(|_| "/".into(), |(i, _)| m.mounts[i].info.mountpoint.clone())
+    }
+    fn flush_file(&mut self, path: &str) -> Result<(), VfsError> {
+        self.manager().flush_path(path)
+    }
+    fn share(&self) -> Option<alloc::boxed::Box<dyn FileSystem>> {
+        Some(alloc::boxed::Box::new(self.clone()))
     }
     fn flush(&mut self) -> Result<(), VfsError> {
         self.manager().flush_all()

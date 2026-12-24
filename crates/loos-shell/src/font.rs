@@ -445,8 +445,10 @@ impl GlyphCache {
     }
 }
 
+// SAFETY: its pointers lead into its own pool.
+unsafe impl Send for GlyphCache {}
 #[cfg(not(test))]
-static mut CACHE: GlyphCache = GlyphCache::new();
+static CACHE: loos_ksync::SpinLock<GlyphCache> = loos_ksync::SpinLock::new(GlyphCache::new());
 
 #[cfg(test)]
 std::thread_local! {
@@ -455,18 +457,17 @@ std::thread_local! {
     static TEST_CACHE: core::cell::UnsafeCell<GlyphCache> = const { core::cell::UnsafeCell::new(GlyphCache::new()) };
 }
 
-/// The process-wide glyph cache (per test thread under `cargo test`).
+/// The glyph cache, for as long as the caller keeps it: several processors draw text.
+#[cfg(not(test))]
+pub(crate) fn cache() -> impl core::ops::DerefMut<Target = GlyphCache> {
+    CACHE.lock()
+}
+/// The test thread's own.
+#[cfg(test)]
 pub(crate) fn cache() -> &'static mut GlyphCache {
-    #[cfg(test)]
-    {
-        let p = TEST_CACHE.with(|c| c.get());
-        // SAFETY: the cache lives for the thread and is only borrowed from that thread.
-        unsafe { &mut *p }
-    }
-    #[cfg(not(test))]
-    // SAFETY: the shell is single-threaded (C used the same static pool/slots), and no caller
-    // holds a cache borrow across another call that could flush it.
-    unsafe { &mut *core::ptr::addr_of_mut!(CACHE) }
+    let p = TEST_CACHE.with(|c| c.get());
+    // SAFETY: the cache lives for the thread and is only borrowed from that thread.
+    unsafe { &mut *p }
 }
 
 /// Drops every cached glyph bitmap (C `font_cache_flush`).
@@ -476,7 +477,8 @@ pub fn cache_flush() {
 
 /// C `font_bitmap_get`: returns a pointer into the cache, valid until the next flush.
 pub fn bitmap_get(font: &Font, gi: usize, size_q4: i32, subx: i32) -> *const FontBitmap {
-    let cache = cache();
+    #[allow(unused_mut)]
+    let mut cache = cache();
     match cache.get_slot(font, gi, size_q4, subx) {
         Some(idx) => cache.slot_ptr(idx),
         None => core::ptr::null(),

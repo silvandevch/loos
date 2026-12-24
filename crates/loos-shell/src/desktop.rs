@@ -147,6 +147,8 @@ pub struct Desktop {
     pub tray_poll: u32,
     /// When the Task Manager next re-reads real processes and sockets.
     pub tm_poll: u32,
+    /// When the progress of jobs was last looked at.
+    pub work_shown: u32,
     /// The low-battery warning was shown for this discharge.
     pub bat_warned: bool,
     /// The volume indicator and clipboard history ([`crate::popups`]).
@@ -161,8 +163,9 @@ pub struct Desktop {
     pub launch: Option<alloc::vec::Vec<u8>>,
     /// Restart or Shut down asked for from Start ([`POWER_RESTART`], [`POWER_OFF`]), taken by `desktop_take_power`.
     pub power: i32,
-    /// The program the compat layer is running (its path), for grouping and pinning its windows. All-zero is `None`.
-    pub running: Option<Box<alloc::vec::Vec<u8>>>,
+    /// Paths of the programs started so far, each once: a window's owner number leads back to the path, for grouping and
+    /// pinning. All-zero is `None`.
+    pub programs: Option<Box<alloc::vec::Vec<alloc::vec::Vec<u8>>>>,
 }
 
 /// Built-in apps: Start target and the window owner their window carries.
@@ -434,7 +437,7 @@ impl Desktop {
         }
         cmd.extend(arg);
         self.launch = Some(openwith::request_text(&cmd).into_bytes());
-        self.running = Some(Box::new(prog.clone()));
+        self.note_program(&prog);
         say(self, &[b"Starting ", name, b" (", openwith::layer_name(op).as_bytes(), b")"]);
     }
 
@@ -811,7 +814,7 @@ impl Desktop {
         drop(self.warning.take());
         drop(self.cfg_saved.take());
         drop(self.hosted.take());
-        drop(self.running.take());
+        drop(self.programs.take());
         drop(self.taskbar.ui.take());
         drop(self.comp.frost.take());
         let (log, aux) = (self.log, self.aux);
@@ -932,8 +935,8 @@ impl Desktop {
     pub fn set_pinned(&mut self, owner: u32, pin: bool) -> bool {
         let target: alloc::vec::Vec<u8> = match APP_OWNERS.iter().find(|&&(_, o)| o == owner) {
             Some((t, _)) => t.to_vec(),
-            None => match self.running.as_deref() {
-                Some(p) if program_owner(p) == owner => p.clone(),
+            None => match self.programs.iter().flat_map(|l| l.iter()).find(|p| program_owner(p) == owner) {
+                Some(p) => p.clone(),
                 _ => match self.taskbar.pins[..self.taskbar.npins as usize].iter().find(|p| p.owner == owner) {
                     Some(p) => nul(&p.target).to_vec(),
                     None => return false,
@@ -1765,6 +1768,34 @@ impl Desktop {
         }
     }
 
+    /// A key in both forms the keyboard driver knows it in: `key`, `ch` and `mods` for the shell (`key` 0: it has no name
+    /// for it), `code` (evdev) for a program's window. Shell shortcuts come first in either case.
+    pub fn key_both(&mut self, key: u32, ch: u32, mods: u32, code: u32, down: bool) {
+        self.evdev_mods = mods;
+        if !self.is_hosted(self.comp.focus) {
+            if key != 0 {
+                self.key(key, ch, mods, down);
+            }
+            return;
+        }
+        if key != 0 && self.shortcut(key, ch, mods, down) && key != crate::compositor::KEY_ALT {
+            return; // the switcher watches Alt, and the program gets it too
+        }
+        if self.host_key(code, down, mods) {
+            self.comp.kbd_mods = mods;
+        } else if key != 0 {
+            self.key(key, ch, mods, down); // the shortcut moved the focus to a window of the shell
+        }
+    }
+
+    /// Remembers a program that was started, for its windows' taskbar button.
+    pub fn note_program(&mut self, path: &[u8]) {
+        let list = self.programs.get_or_insert_with(Default::default);
+        if !list.iter().any(|p| p == path) {
+            list.push(path.to_vec());
+        }
+    }
+
     /// A key as a Linux evdev code (what the compat session reads from the keyboard): shell shortcuts first, then
     /// the focused window. Hosted windows get the evdev code itself; shell windows get the shell key and character.
     pub fn key_evdev(&mut self, code: u32, down: bool) {
@@ -1784,7 +1815,7 @@ impl Desktop {
         if key != 0 && self.shortcut(key, ch, mods, down) {
             return;
         }
-        if self.host_key(code, down) {
+        if self.host_key(code, down, mods) {
             self.comp.kbd_mods = mods;
             return;
         }
@@ -2154,10 +2185,15 @@ impl Desktop {
             }
             _ => {}
         }
-        // The Store animates an install; keep its window repainting until the transaction ends.
-        if self.aw[A_STORE].is_open() && !self.app[A_STORE].is_null() && unsafe { crate::apps::store::loos_store_busy(self.app[A_STORE]) } {
-            self.aw[A_STORE].dirty = true;
+        // Work that goes on beside the desktop: what is new shows at once, how far it is ten times a second.
+        let progress = now_ms / 100 != self.work_shown / 100;
+        self.work_shown = now_ms;
+        if !self.app[A_STORE].is_null() {
+            let busy = unsafe { crate::apps::store::loos_store_busy(self.app[A_STORE]) };
+            self.aw[A_STORE].dirty |= crate::apps::store::poll(self.app[A_STORE], now_ms) || busy && progress;
         }
+        self.aw[A_BROWSER].dirty |= crate::apps::browser::poll(self.app[A_BROWSER]);
+        self.aw[A_FILES].dirty |= (progress || self.files.task.is_none()) && crate::filemgr::poll(&mut self.files);
         // Real processes and sockets change on their own; re-read once a second while the Task Manager is open.
         if self.mode == MODE_NORMAL && self.aw[A_TASKS].is_open() && !self.app[A_TASKS].is_null() && now_ms.wrapping_sub(self.tm_poll) as i32 >= 0 {
             self.tm_poll = now_ms.wrapping_add(1000);
@@ -2451,17 +2487,15 @@ pub unsafe extern "C" fn desktop_take_launch(d: *mut Desktop, out: *mut c_char, 
     }
     text.len() as i64
 }
-/// The started program has ended (`status` as `wait` reports it, negative when it could not start): tell the user
-/// and repaint everything (the program had the screen).
+/// A started program has ended (`status` as `wait` reports it, negative when it could not start): tell the user.
 #[no_mangle]
 pub unsafe extern "C" fn desktop_launch_finished(d: *mut Desktop, status: i32) {
     let d = unsafe { &mut *d };
     let msg: &[u8] = if status < 0 { b"The program could not start\0" } else if status == 0 { b"The program finished\0" } else { b"The program ended with an error\0" };
     crate::filemgr::set_status(&mut d.files, msg);
     crate::filemgr::refresh(&mut d.files);
-    d.running = None;
+    d.aw[A_FILES].dirty = true;
     d.reload_apps(); // an installer may just have added its shortcuts
-    d.render_all();
 }
 
 #[no_mangle]
@@ -2701,6 +2735,47 @@ pub(crate) mod tests {
         d.tick(1100, 9, 42);
         assert!(d.render().w > 0, "opening apps damages the screen");
         assert!(d.aw[A_CALC].is_open() && d.aw[A_TERM].is_open());
+    }
+
+    #[test]
+    fn several_processors_paint_the_same_pixels_as_one() {
+        let _g = crate::test_lock();
+        let paint = || {
+            let (mut d, back) = desk(1920, 1080);
+            let mut shots = alloc::vec![back.clone()];
+            let mut step = |d: &mut Desktop, t: u32| {
+                d.tick(t, 9, 42);
+                d.render();
+                shots.push(back.clone());
+            };
+            d.open(A_CALC);
+            d.open(A_FILES);
+            step(&mut d, 1100);
+            d.pointer(300, 200, 1); // a drag or a press, whatever is there
+            d.pointer(40, 30, 1);
+            step(&mut d, 1200);
+            d.pointer(0, 0, 0);
+            d.night = 60;
+            d.comp.damage_all();
+            step(&mut d, 1300);
+            let win = d.host_open(b"program", 900, 700, true, Some((200, 100)));
+            let px: alloc::vec::Vec<u32> = (0..900 * 700u32).map(|i| 0xff00_0000 | i.wrapping_mul(2_654_435_761) >> 8).collect();
+            d.host_frame(win, 900, 700, Rect::new(0, 0, 900, 700), &px);
+            step(&mut d, 1400);
+            d.host_frame(win, 900, 700, Rect::new(100, 50, 640, 400), &px[..640 * 400]);
+            step(&mut d, 1500);
+            shots
+        };
+        crate::bands::set_parallel(None);
+        let one = paint();
+        crate::bands::set_parallel(Some(crate::bands::on_threads));
+        let many = paint();
+        crate::bands::set_parallel(None);
+        for (i, (a, b)) in one.iter().zip(&many).enumerate() {
+            let bad = a.iter().zip(b).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "step {i}: pixel {:?} differs", bad.map(|p| (p % 1920, p / 1920)));
+        }
+        assert!(one.windows(2).all(|w| w[0] != w[1]), "every step changed something");
     }
 
     #[test]

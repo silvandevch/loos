@@ -672,6 +672,11 @@ impl Stack {
         Ok(())
     }
 
+    /// Whether there is a socket that packets could come for.
+    pub fn has_sockets(&self) -> bool {
+        self.udp.iter().any(Option::is_some) || self.tcp.iter().any(|s| s.tcb.state != State::Closed)
+    }
+
     /// Every live socket (TCP connections and listeners, bound UDP sockets); closed TCP sockets are left out.
     pub fn connections(&self) -> Vec<ConnInfo> {
         fn state_name(s: State) -> &'static str {

@@ -74,6 +74,8 @@ void smp_wake_aps(void);                                                        
 uint32_t smp_online_count(void);
 void smp_tlb_shootdown(uint64_t from, uint64_t to);                                 /* flush [from,to) on every other CPU (vm.c) */
 
+int lapic_use_xapic(void);                                                           /* leaves x2APIC mode; 0 if the CPU cannot */
+
 /* cpu.c: per-CPU GDT/TSS/IST/stack/LAPIC state for application processors */
 #define SMP_MAX_CPUS 32
 struct tss64 {
@@ -91,7 +93,7 @@ struct cpu_local {
     uint8_t ist[2][8192] __attribute__((aligned(16)));
     uint8_t utrap[8192] __attribute__((aligned(16)));   /* ring-3 trap stack (TSS.rsp0) */
     uint8_t ucpu[64] __attribute__((aligned(16)));      /* usermode.S per-CPU block */
-    uint8_t stack[65536] __attribute__((aligned(16)));  /* kernel stack for AP scheduling */
+    uint8_t stack[131072] __attribute__((aligned(16))); /* kernel stack: what the processor does between threads */
     uint32_t apic_id;
     volatile uint32_t online;
 };

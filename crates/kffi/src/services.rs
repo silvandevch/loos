@@ -8,7 +8,7 @@ use core::ops::Range;
 
 /// A place for one provider of `T`.
 pub struct Slot<T: ?Sized + 'static>(UnsafeCell<Option<&'static T>>);
-// SAFETY: the boot CPU's main loop only.
+// SAFETY: accessed with the kernel lock held.
 unsafe impl<T: ?Sized> Sync for Slot<T> {}
 
 impl<T: ?Sized> Slot<T> {
@@ -52,16 +52,23 @@ pub struct Process {
     pub written: u64,
 }
 
-/// What runs Linux, Windows and macOS programs for the desktop.
+/// What runs Linux, Windows and macOS programs. They run beside the desktop: [`Programs::start`] returns at once.
 pub trait Programs {
-    /// Runs one program on the whole screen until it exits; `argv` may start with `VAR=value` entries. Returns its wait
-    /// status (negative: it could not start).
-    fn run(&self, argv: Vec<String>, screen: &crate::console::Video) -> i32;
-    /// The running program's processes.
+    /// Starts a program; `argv` may start with `VAR=value` entries. Returns its process, or why it cannot start.
+    fn start(&self, argv: Vec<String>) -> Result<u32, String>;
+    /// Started programs that have ended since the last call, and their wait statuses.
+    fn ended(&self) -> Vec<(u32, i32)>;
+    /// The longest the main loop may sleep now, in microseconds.
+    fn rest(&self) -> u32;
+    /// The mouse moved. True if a program (a game) has the pointer to itself: it was told, and the desktop's stays.
+    fn pointer(&self, dx: i32, dy: i32) -> bool;
+    /// The running programs' processes.
     fn processes(&self) -> Vec<Process>;
     /// The process holding the socket `(is TCP, handle)` of the network stack.
     fn socket_owners(&self) -> Vec<((bool, usize), u32)>;
     fn kill(&self, pid: u32) -> bool;
+    /// Packets came in, or the network's timers ran: programs may wait for that.
+    fn network(&self);
     /// Whether `pid` is one of its processes.
     fn has(&self, pid: u32) -> bool;
 }
@@ -92,17 +99,12 @@ pub struct Installer {
 // SAFETY: points at constants of the installer module.
 unsafe impl Sync for Installer {}
 
-/// Keeps the screen alive during long work.
-pub trait Breathe {
-    fn breathe(&self);
-}
-
 /// Work that has to go on whatever has the foreground (the network's timers and packets).
 pub trait Task {
     fn run(&self);
 }
 struct Tasks(UnsafeCell<Vec<&'static dyn Task>>);
-// SAFETY: the boot CPU's main loop only.
+// SAFETY: accessed with the kernel lock held.
 unsafe impl Sync for Tasks {}
 static TASKS: Tasks = Tasks(UnsafeCell::new(Vec::new()));
 fn tasks() -> &'static mut Vec<&'static dyn Task> {
@@ -129,17 +131,9 @@ pub static SOUND: Slot<dyn Sound> = Slot::new();
 pub static PROGRAMS: Slot<dyn Programs> = Slot::new();
 pub static DRIVERS: Slot<dyn DriverManager> = Slot::new();
 pub static INSTALLER: Slot<Installer> = Slot::new();
-pub static BREATHE: Slot<dyn Breathe> = Slot::new();
-
-/// Long work (downloads, disk writes) calls this between steps.
-pub fn breathe() {
-    if let Some(b) = BREATHE.get() {
-        b.breathe();
-    }
-}
 
 /// Whether a provider lives in `range`.
 pub(crate) fn used_by(range: &Range<usize>) -> bool {
-    SOUND.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range) || BREATHE.within(range)
+    SOUND.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range)
         || tasks().iter().any(|t| range.contains(&(core::ptr::from_ref(*t).cast::<u8>() as usize)))
 }

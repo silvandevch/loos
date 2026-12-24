@@ -49,8 +49,8 @@ pub struct Elf {
     pub phoff: u64,
     /// Program headers.
     pub phdrs: Vec<Phdr>,
-    /// PT_INTERP path.
-    pub interp: Option<String>,
+    /// Where PT_INTERP is in the file: offset and length, the final NUL included.
+    pub interp_at: Option<(u64, usize)>,
     /// Executable stack requested.
     pub exec_stack: bool,
 }
@@ -68,6 +68,20 @@ fn u64le(d: &[u8], o: usize) -> Option<u64> {
 impl Elf {
     /// Parse and validate. Errors are errnos (`ENOEXEC` for non-ELF/foreign, `EINVAL` for malformed).
     pub fn parse(d: &[u8]) -> Result<Elf, i64> {
+        let elf = Self::parse_head(d, d.len() as u64)?;
+        if elf.interp_at.is_some_and(|(at, len)| d[at as usize + len - 1] != 0) {
+            return Err(EINVAL);
+        }
+        Ok(elf)
+    }
+
+    /// Where the head of a program names its interpreter: offset and length, the final NUL included.
+    pub fn interp_range(head: &[u8]) -> Option<(u64, usize)> {
+        Self::parse_head(head, u64::MAX).ok()?.interp_at
+    }
+
+    /// [`Self::parse`] from the first bytes `d` of a file of `len` bytes.
+    pub fn parse_head(d: &[u8], len: u64) -> Result<Elf, i64> {
         if d.len() < 64 || &d[..4] != b"\x7fELF" {
             return Err(ENOEXEC);
         }
@@ -91,7 +105,7 @@ impl Elf {
             return Err(EINVAL);
         }
         let mut phdrs = Vec::with_capacity(phnum);
-        let mut interp = None;
+        let mut interp_at = None;
         let mut exec_stack = false;
         let mut loads: Vec<(u64, u64)> = Vec::new();
         for i in 0..phnum {
@@ -108,7 +122,7 @@ impl Elf {
             match p.kind {
                 PT_LOAD => {
                     let end = p.vaddr.checked_add(p.memsz).filter(|&e| e <= crate::mem::USER_TOP).ok_or_else(bad)?;
-                    if p.filesz > p.memsz || p.offset.checked_add(p.filesz).is_none_or(|e| e > d.len() as u64) {
+                    if p.filesz > p.memsz || p.offset.checked_add(p.filesz).is_none_or(|e| e > len) {
                         return Err(EINVAL);
                     }
                     if p.align > 1 && (!p.align.is_power_of_two() || p.vaddr % p.align != p.offset % p.align) {
@@ -121,12 +135,8 @@ impl Elf {
                     loads.push((s, e));
                 }
                 PT_INTERP => {
-                    let end = p.offset.checked_add(p.filesz).filter(|&e| e <= d.len() as u64 && p.filesz > 1 && p.filesz <= 4096).ok_or_else(bad)?;
-                    let raw = &d[p.offset as usize..end as usize];
-                    if *raw.last().unwrap() != 0 {
-                        return Err(EINVAL);
-                    }
-                    interp = Some(String::from_utf8(raw[..raw.len() - 1].to_vec()).map_err(|_| EINVAL)?);
+                    p.offset.checked_add(p.filesz).filter(|&e| e <= len && p.filesz > 1 && p.filesz <= 4096).ok_or_else(bad)?;
+                    interp_at = Some((p.offset, p.filesz as usize));
                 }
                 PT_GNU_STACK => exec_stack = p.flags & 1 != 0,
                 _ => {}
@@ -136,7 +146,7 @@ impl Elf {
         if loads.is_empty() {
             return Err(EINVAL);
         }
-        Ok(Elf { etype, entry, phoff, phdrs, interp, exec_stack })
+        Ok(Elf { etype, entry, phoff, phdrs, interp_at, exec_stack })
     }
 
     /// Lowest/highest page-aligned address spanned by PT_LOAD (unbiased).

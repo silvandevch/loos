@@ -595,7 +595,13 @@ fn loopback_stream_sockets_connect_accept_echo_and_unix_pair() {
     let sa_x = put_bytes(&mut sys, cli, &sockaddr_in(9));
     let c2 = sc(&mut sys, cli, 41, &[2, 1, 0]) as u64;
     assert_eq!(sc(&mut sys, cli, 42, &[c2, sa_x, 16]), -111);
-    assert_eq!(sc(&mut sys, cli, 41, &[2, 2, 0]), -93);
+    // datagrams work on loopback without a network card
+    let (u1, u2) = (sc(&mut sys, cli, 41, &[2, 2, 0]) as u64, sc(&mut sys, cli, 41, &[2, 2, 0]) as u64);
+    let sa_u = put_bytes(&mut sys, cli, &sockaddr_in(4242));
+    assert_eq!(sc(&mut sys, cli, 49, &[u1, sa_u, 16]), 0);
+    let ping = put(&mut sys, cli, "ping");
+    assert_eq!(sc(&mut sys, cli, 44, &[u2, ping, 4, 0, sa_u, 16]), 4);
+    assert_eq!(sc(&mut sys, cli, 45, &[u1, rb, 16, 0, 0, 0]), 4);
     // socketpair
     let fds = put(&mut sys, cli, &"\0".repeat(8));
     assert_eq!(sc(&mut sys, cli, 53, &[1, 1, 0, fds]), 0);
@@ -1728,7 +1734,10 @@ fn proc_exposes_the_boot_id_flatpak_reads() {
     assert_eq!(n, 37, "boot_id length");
     let id = sys.process_mut(pid).unwrap().mem.read_vec(buf, n as usize).unwrap();
     assert!(id.ends_with(b"\n"));
-    assert_eq!(&id[..8], b"00000000");
+    assert!(id[..36].iter().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { *c == b'-' } else { c.is_ascii_hexdigit() }));
+    let again = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0]) as u64;
+    assert_eq!(sc(&mut sys, pid, 0, &[again, buf, 64]), 37);
+    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(buf, 37).unwrap(), id, "the same for the whole life of the system");
 }
 
 #[test]

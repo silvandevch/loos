@@ -16,6 +16,20 @@ static const uint64_t gdt_base[5] = {
     0x00affa000000ffffull,              /* 0x20 user code */
 };
 
+/* The kernel drives the local APIC through its memory window. Firmware of newer machines may hand over in x2APIC mode, where
+ * that is off: go back (only through "disabled"), unless the processor has been told to refuse. */
+int lapic_use_xapic(void)
+{
+    uint64_t base = rdmsr(0x1b);
+    if (!(base & (1u << 10))) return 1;
+    uint32_t a = 7, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if ((d & (1u << 29)) && (rdmsr(0x10a) & (1u << 21)) && (rdmsr(0xbd) & 1)) return 0;   /* LEGACY_XAPIC_DISABLED */
+    wrmsr(0x1b, base & ~0xc00ull);
+    wrmsr(0x1b, (base & ~0xc00ull) | 0x800);
+    return 1;
+}
+
 static void reload_segments(void)
 {
     __asm__ volatile(
@@ -66,9 +80,11 @@ void cpu_init_ap(uint32_t cpu)
 
     uint64_t *ucpu = (uint64_t *)c->ucpu;
     ucpu[3] = cr3;
+    ucpu[5] = cpu;                                          /* smp::this_cpu */
     ucpu[6] = (uint64_t)(uintptr_t)(c->utrap + sizeof c->utrap);
     wrmsr(0xC0000101u, (uint64_t)(uintptr_t)c->ucpu);      /* kernel GS */
     wrmsr(0xC0000102u, 0);                                 /* user GS (swapgs) */
+    lapic_use_xapic();
     user_init_ap(cpu);                                      /* SYSCALL MSRs, XSAVE, per-CPU slice timer */
 
     /* Local APIC: software-enable and keep a pointer for the IPI stub's EOI. */

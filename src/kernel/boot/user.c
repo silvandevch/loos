@@ -74,6 +74,7 @@ static void timer_base(uint32_t cpu)
 static void timer_init(void)
 {
     if (timers[0]) return;
+    lapic_use_xapic();
     outb(0x20, 0x11); outb(0xa0, 0x11); outb(0x21, 0x30); outb(0xa1, 0x38); outb(0x21, 4); outb(0xa1, 2);
     outb(0x21, 1); outb(0xa1, 1); outb(0x21, 0xff); outb(0xa1, 0xff);
     timer_base(0);
@@ -110,7 +111,9 @@ void user_timer_arm_cpu(uint32_t cpu, uint32_t us)
     volatile uint32_t *tl = timers[cpu];
     if (!tl) return;
     tl[0x380 / 4] = 0;
-    if (tl[0x210 / 4] & 1) __asm__ volatile("sti; nop; cli" ::: "memory");   /* IRR bit 0x20 */
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    if (!(flags & 0x200) && (tl[0x210 / 4] & 1)) __asm__ volatile("sti; nop; cli" ::: "memory");   /* IRR bit 0x20 */
     uint64_t n = (uint64_t)timer_per_ms * us / 1000;
     tl[0x380 / 4] = n ? (n > 0xffffffffu ? 0xffffffffu : (uint32_t)n) : 1;
 }

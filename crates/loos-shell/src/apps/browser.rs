@@ -21,6 +21,7 @@ mod css;
 use self::css::{Align, Anc, Decl, StyleSheet};
 use super::{cs, BeHost, Ui, MOD_CTRL};
 use crate::draw::Rect;
+use crate::work::Ctl;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -1136,6 +1137,26 @@ struct Tab {
     total_h: i32,
     status: String,
     ok: bool,
+    /// The page that is on its way; the one before it stays until then.
+    loading: Option<Loading>,
+}
+
+/// A page being fetched, in a thread of its own.
+struct Loading {
+    job: crate::work::Job<Loaded>,
+    url: String,
+    then: Then,
+}
+
+/// What a page is for once it is there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// A new entry in the tab's history.
+    Visit,
+    /// The entry it has.
+    Reload,
+    /// This entry (Back, Forward).
+    Restore(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1263,34 +1284,86 @@ impl Browser {
     }
 
     fn navigate_to(&mut self, input: &str) -> bool {
-        let nav = classify(input);
-        let loaded = self.load(&nav);
-        let url = loaded.url.clone().unwrap_or_else(|| nav_url(&nav));
-        {
-            let tab = self.current_mut();
-            if tab.pos + 1 < tab.hist.len() {
-                tab.hist.truncate(tab.pos + 1);
-            }
-            if tab.hist.last() != Some(&url) {
-                tab.hist.push(url.clone());
-            }
-            if tab.hist.len() > 64 {
-                tab.hist.remove(0);
-            }
-            tab.pos = tab.hist.len().saturating_sub(1);
-            tab.url = url.clone();
-            tab.title = loaded.title.clone();
-            tab.doc = loaded.doc;
-            tab.scroll = 0;
-            tab.total_h = 0;
-            tab.status = loaded.status;
-            tab.ok = loaded.ok;
-        }
+        self.open(classify(input), Then::Visit)
+    }
+
+    /// Opens a page in the current tab: one of LoOS's own at once, one of the web when it has come. False if it cannot be
+    /// shown; a page on its way counts as shown.
+    fn open(&mut self, nav: Nav, then: Then) -> bool {
+        self.stop();
+        let url = nav_url(&nav);
+        let Nav::Web(address) = nav else {
+            let loaded = self.load(&nav);
+            return self.show(self.active, loaded, url, then);
+        };
+        let job = crate::work::start("web page", true, move |c| load_web(c, &address, 0));
         self.set_addr(&url);
         self.blur_next = true;
-        self.links.clear();
-        self.status = self.current().status.clone();
-        self.log_history(&url, &loaded.title);
+        self.status = format!("Loading {url}...   (Esc stops)");
+        self.current_mut().loading = Some(Loading { job, url, then });
+        self.poll();
+        self.current().loading.is_some() || self.current().ok
+    }
+
+    /// Gives up on the page the current tab waits for.
+    fn stop(&mut self) -> bool {
+        let stopped = self.current_mut().loading.take().is_some();
+        if stopped {
+            self.status = "Stopped.".to_string();
+            let url = self.current().url.clone();
+            self.set_addr(&url);
+        }
+        stopped
+    }
+
+    /// Shows the pages that have come since the last call. True if there was one.
+    fn poll(&mut self) -> bool {
+        let mut any = false;
+        for i in 0..self.tabs.len() {
+            let Some(page) = self.tabs[i].loading.as_ref().and_then(|l| l.job.take()) else { continue };
+            if let Some(l) = self.tabs[i].loading.take() {
+                self.show(i, page, l.url, l.then);
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn show(&mut self, i: usize, loaded: Loaded, url: String, then: Then) -> bool {
+        let url = if then == Then::Visit { loaded.url.clone().unwrap_or(url) } else { url };
+        let tab = &mut self.tabs[i];
+        match then {
+            Then::Visit => {
+                if tab.pos + 1 < tab.hist.len() {
+                    tab.hist.truncate(tab.pos + 1);
+                }
+                if tab.hist.last() != Some(&url) {
+                    tab.hist.push(url.clone());
+                }
+                if tab.hist.len() > 64 {
+                    tab.hist.remove(0);
+                }
+                tab.pos = tab.hist.len().saturating_sub(1);
+            }
+            Then::Reload => {}
+            Then::Restore(pos) => tab.pos = pos,
+        }
+        tab.url = url.clone();
+        tab.title = loaded.title.clone();
+        tab.doc = loaded.doc;
+        tab.scroll = 0;
+        tab.total_h = 0;
+        tab.status = loaded.status;
+        tab.ok = loaded.ok;
+        if i == self.active {
+            self.set_addr(&url);
+            self.blur_next = true;
+            self.links.clear();
+            self.status = self.current().status.clone();
+        }
+        if then == Then::Visit {
+            self.log_history(&url, &loaded.title);
+        }
         loaded.ok
     }
 
@@ -1308,18 +1381,9 @@ impl Browser {
         let url = self.current().url.clone();
         if url.is_empty() {
             self.navigate_to(HOME);
-            return;
+        } else {
+            self.open(classify(&url), Then::Reload);
         }
-        let nav = classify(&url);
-        let loaded = self.load(&nav);
-        let tab = self.current_mut();
-        tab.doc = loaded.doc;
-        tab.title = loaded.title;
-        tab.status = loaded.status;
-        tab.ok = loaded.ok;
-        tab.scroll = 0;
-        self.status = self.current().status.clone();
-        self.links.clear();
     }
 
     fn back(&mut self) -> bool {
@@ -1329,7 +1393,7 @@ impl Browser {
         }
         let pos = tab.pos - 1;
         let url = tab.hist[pos].clone();
-        self.restore(url, pos)
+        self.open(classify(&url), Then::Restore(pos))
     }
 
     fn forward(&mut self) -> bool {
@@ -1339,26 +1403,7 @@ impl Browser {
         }
         let pos = tab.pos + 1;
         let url = tab.hist[pos].clone();
-        self.restore(url, pos)
-    }
-
-    fn restore(&mut self, url: String, pos: usize) -> bool {
-        let nav = classify(&url);
-        let loaded = self.load(&nav);
-        let tab = self.current_mut();
-        tab.pos = pos;
-        tab.url = url.clone();
-        tab.title = loaded.title;
-        tab.doc = loaded.doc;
-        tab.scroll = 0;
-        tab.total_h = 0;
-        tab.status = loaded.status;
-        tab.ok = loaded.ok;
-        self.set_addr(&url);
-        self.blur_next = true;
-        self.status = self.current().status.clone();
-        self.links.clear();
-        loaded.ok
+        self.open(classify(&url), Then::Restore(pos))
     }
 
     fn new_tab(&mut self) {
@@ -1443,122 +1488,8 @@ impl Browser {
                 );
                 Loaded { title: "Page not found".to_string(), doc, ok: false, status: format!("No such page: {url}"), url: None }
             }
-            Nav::Web(url) => self.load_web(url),
+            Nav::Web(url) => load_web(&Ctl::default(), url, 0),
             Nav::Local(path) => self.load_local(path),
-        }
-    }
-
-    fn web_get(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        let mut buf = alloc::vec![0u8; WEB_COMPRESSED_MAX];
-        let mut final_url = [0u8; 2048];
-        let (mut n, mut raw) = (0usize, 0usize);
-        // SAFETY: url is NUL-terminated; buf and final_url have their stated capacities; web.c writes within them.
-        let ok = unsafe {
-            loos_web_fetch(
-                cs(url).as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut n,
-                &mut raw,
-                final_url.as_mut_ptr().cast(),
-                final_url.len(),
-            )
-        };
-        if !ok || n == 0 || n > buf.len() || raw == 0 {
-            return None;
-        }
-        buf.truncate(n);
-        let data = miniz_oxide::inflate::decompress_to_vec_with_limit(&buf, raw.min(WEB_RAW_MAX) + 1).ok()?;
-        let flen = final_url.iter().position(|&b| b == 0).unwrap_or(0);
-        let final_s = String::from_utf8_lossy(&final_url[..flen]).into_owned();
-        Some((data, if final_s.is_empty() { url.to_string() } else { final_s }))
-    }
-
-    fn load_web(&self, url: &str) -> Loaded {
-        self.load_web_depth(url, 0)
-    }
-
-    fn load_web_depth(&self, url: &str, depth: u32) -> Loaded {
-        let Some((data, final_url)) = self.web_get(url) else {
-            let doc = parse_html(&format!(
-                "<h1>Page could not be loaded</h1>\
-                 <p>You asked for <b>{}</b>.</p>\
-                 <p><b>Reason:</b> {}</p>\
-                 <p>LoOS loads pages over its own network stack (DHCP, DNS, TCP and TLS 1.3 with a built-in list of trusted certificate authorities). In a virtual machine use a network adapter of type <b>e1000</b> (NAT). Under <b>./loos qemu</b> the development web bridge is used when the adapter has no address.</p>\
-                 <ul><li><a href=\"{HOME}\">Start page</a></li>\
-                 <li><a href=\"loos://about\">How the web bridge works</a></li>\
-                 <li><a href=\"loos://bookmarks\">Bookmarks</a></li></ul>",
-                html_escape(url),
-                html_escape(&web_error())
-            ), HOME);
-            return Loaded { title: "Page could not be loaded".to_string(), doc, ok: false, status: "Web fetch failed (bridge or request error)".to_string(), url: None };
-        };
-        let text = String::from_utf8_lossy(&data);
-        let head = text.get(..text.len().min(4096)).unwrap_or("").to_ascii_lowercase();
-        let looks_html = head.contains("<!doctype html") || head.contains("<html") || head.contains("<head") || head.contains("<body") || head.contains("<div") || head.contains("<p");
-        let doc = if looks_html {
-            let html = self.inline_stylesheets(&text, &final_url);
-            parse_html_web(&html, &final_url)
-        } else {
-            let name = final_url.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&final_url);
-            plain_doc(&text, name)
-        };
-        if let Some(r) = &doc.redirect {
-            if depth < 3 && !r.is_empty() && *r != final_url {
-                return self.load_web_depth(r, depth + 1);
-            }
-        }
-        let kb = (data.len() + 1023) / 1024;
-        Loaded {
-            title: doc.title.clone(),
-            doc,
-            ok: true,
-            status: format!("{final_url}  -  {kb} KB  -  loaded over the network"),
-            url: Some(final_url),
-        }
-    }
-
-    fn inline_stylesheets(&self, html: &str, base: &str) -> String {
-        let lower = html.to_ascii_lowercase();
-        let mut extra = String::new();
-        let mut from = 0usize;
-        let mut fetched = 0;
-        while fetched < 4 {
-            let Some(rel) = lower[from..].find("<link") else { break };
-            let start = from + rel;
-            let Some(gt) = find_tag_end(html, start) else { break };
-            let tag = &html[start + 5..gt];
-            from = gt + 1;
-            let relv = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
-            if !relv.contains("stylesheet") {
-                continue;
-            }
-            let Some(href) = attr(tag, "href") else { continue };
-            let target = resolve_href(base, &href);
-            if !(target.starts_with("http://") || target.starts_with("https://")) {
-                continue;
-            }
-            let Some((css, _)) = self.web_get(&target) else { continue };
-            if css.len() > 512 * 1024 {
-                continue;
-            }
-            let css = String::from_utf8_lossy(&css).replace("</style", "<\\/style");
-            extra.push_str("<style>");
-            extra.push_str(&css);
-            extra.push_str("</style>");
-            fetched += 1;
-        }
-        if extra.is_empty() {
-            return html.to_string();
-        }
-        if let Some(pos) = lower.find("</head>") {
-            let mut out = String::with_capacity(html.len() + extra.len());
-            out.push_str(&html[..pos]);
-            out.push_str(&extra);
-            out.push_str(&html[pos..]);
-            out
-        } else {
-            format!("{extra}{html}")
         }
     }
 
@@ -1727,6 +1658,7 @@ impl Browser {
 
     fn frame(&mut self, ui: &mut Ui, w: i32, h: i32) {
         let t = ui.t;
+        self.poll();
         ui.fill(Rect::new(0, 0, w, h), t.surface);
 
         // Global shortcuts run before the address field so a focused field cannot eat them.
@@ -1753,7 +1685,7 @@ impl Browser {
         if ui.take_key(0x103, MOD_ALT) {
             self.forward();
         }
-        if ui.take_key(27, 0) {
+        if ui.take_key(27, 0) && !self.stop() {
             ui.blur();
         }
         if self.blur_next {
@@ -1913,7 +1845,11 @@ impl Browser {
             self.forward();
         }
         x += 78;
-        if ui.button(Rect::new(x, by, 66, bh), "Reload", false) {
+        if self.current().loading.is_some() {
+            if ui.button(Rect::new(x, by, 66, bh), "Stop", false) {
+                self.stop();
+            }
+        } else if ui.button(Rect::new(x, by, 66, bh), "Reload", false) {
             self.reload();
         }
         x += 72;
@@ -1930,7 +1866,8 @@ impl Browser {
         }
         if !ui.focused(id) {
             // Keep the field in step with navigation from links, tabs and buttons.
-            let url = self.current().url.clone();
+            let tab = self.current();
+            let url = tab.loading.as_ref().map_or(&tab.url, |l| &l.url).clone();
             if self.addr_str() != url && !url.is_empty() {
                 self.set_addr(&url);
             }
@@ -1985,6 +1922,127 @@ enum TabAction {
     Close(usize),
     New,
 }
+
+/// Fetches `url`: its bytes and where they came from in the end, or why there are none.
+fn web_get(c: &Ctl, url: &str) -> Result<(Vec<u8>, String), String> {
+    if c.cancelled() {
+        return Err("stopped".into());
+    }
+    let mut buf = alloc::vec![0u8; WEB_COMPRESSED_MAX];
+    let mut final_url = [0u8; 2048];
+    let (mut n, mut raw) = (0usize, 0usize);
+    // SAFETY: url is NUL-terminated; buf and final_url have their stated capacities; web.c writes within them.
+    let fetched = crate::work::inside(|| unsafe {
+        let ok = loos_web_fetch(
+            cs(url).as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut n,
+            &mut raw,
+            final_url.as_mut_ptr().cast(),
+            final_url.len(),
+        );
+        if ok { Ok(()) } else { Err(web_error()) }
+    });
+    fetched?;
+    if n == 0 || n > buf.len() || raw == 0 {
+        return Err("the answer was empty".into());
+    }
+    buf.truncate(n);
+    let data = miniz_oxide::inflate::decompress_to_vec_with_limit(&buf, raw.min(WEB_RAW_MAX) + 1).map_err(|_| "the answer is damaged".to_string())?;
+    let flen = final_url.iter().position(|&b| b == 0).unwrap_or(0);
+    let final_s = String::from_utf8_lossy(&final_url[..flen]).into_owned();
+    Ok((data, if final_s.is_empty() { url.to_string() } else { final_s }))
+}
+
+/// Fetches and lays out a page of the web, with its style sheets.
+fn load_web(c: &Ctl, url: &str, depth: u32) -> Loaded {
+    let fetched = web_get(c, url);
+    let Ok((data, final_url)) = fetched else {
+        let why = fetched.err().unwrap_or_default();
+        let doc = parse_html(&format!(
+            "<h1>Page could not be loaded</h1>\
+             <p>You asked for <b>{}</b>.</p>\
+             <p><b>Reason:</b> {}</p>\
+             <p>LoOS loads pages over its own network stack (DHCP, DNS, TCP and TLS 1.3 with a built-in list of trusted certificate authorities). In a virtual machine use a network adapter of type <b>e1000</b> (NAT). Under <b>./loos qemu</b> the development web bridge is used when the adapter has no address.</p>\
+             <ul><li><a href=\"{HOME}\">Start page</a></li>\
+             <li><a href=\"loos://about\">How the web bridge works</a></li>\
+             <li><a href=\"loos://bookmarks\">Bookmarks</a></li></ul>",
+            html_escape(url),
+            html_escape(&why)
+        ), HOME);
+        return Loaded { title: "Page could not be loaded".to_string(), doc, ok: false, status: "Web fetch failed (bridge or request error)".to_string(), url: None };
+    };
+    let text = String::from_utf8_lossy(&data);
+    let head = text.get(..text.len().min(4096)).unwrap_or("").to_ascii_lowercase();
+    let looks_html = head.contains("<!doctype html") || head.contains("<html") || head.contains("<head") || head.contains("<body") || head.contains("<div") || head.contains("<p");
+    let doc = if looks_html {
+        let html = inline_stylesheets(c, &text, &final_url);
+        parse_html_web(&html, &final_url)
+    } else {
+        let name = final_url.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&final_url);
+        plain_doc(&text, name)
+    };
+    if let Some(r) = &doc.redirect {
+        if depth < 3 && !r.is_empty() && *r != final_url {
+            return load_web(c, r, depth + 1);
+        }
+    }
+    let kb = (data.len() + 1023) / 1024;
+    Loaded {
+        title: doc.title.clone(),
+        doc,
+        ok: true,
+        status: format!("{final_url}  -  {kb} KB  -  loaded over the network"),
+        url: Some(final_url),
+    }
+}
+
+/// Puts linked style sheets into the page.
+fn inline_stylesheets(c: &Ctl, html: &str, base: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut extra = String::new();
+    let mut from = 0usize;
+    let mut fetched = 0;
+    while fetched < 4 {
+        let Some(rel) = lower[from..].find("<link") else { break };
+        let start = from + rel;
+        let Some(gt) = find_tag_end(html, start) else { break };
+        let tag = &html[start + 5..gt];
+        from = gt + 1;
+        let relv = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
+        if !relv.contains("stylesheet") {
+            continue;
+        }
+        let Some(href) = attr(tag, "href") else { continue };
+        let target = resolve_href(base, &href);
+        if !(target.starts_with("http://") || target.starts_with("https://")) {
+            continue;
+        }
+        let Ok((css, _)) = web_get(c, &target) else { continue };
+        if css.len() > 512 * 1024 {
+            continue;
+        }
+        let css = String::from_utf8_lossy(&css).replace("</style", "<\\/style");
+        extra.push_str("<style>");
+        extra.push_str(&css);
+        extra.push_str("</style>");
+        fetched += 1;
+    }
+    if extra.is_empty() {
+        return html.to_string();
+    }
+    if let Some(pos) = lower.find("</head>") {
+        let mut out = String::with_capacity(html.len() + extra.len());
+        out.push_str(&html[..pos]);
+        out.push_str(&extra);
+        out.push_str(&html[pos..]);
+        out
+    } else {
+        format!("{extra}{html}")
+    }
+}
+
 
 struct Loaded {
     title: String,
@@ -2360,6 +2418,12 @@ pub unsafe extern "C" fn loos_browser_frame(app: *mut c_void, u: *mut super::UiC
 
 /// Open a URL/path in an existing browser. Returns true when a real page loaded (web addresses
 /// return false because this build is offline by design).
+/// Looks whether a page has come. True if the window has something new to show.
+pub(crate) fn poll(app: *mut c_void) -> bool {
+    // SAFETY: the desktop's browser, or null.
+    unsafe { (app as *mut Browser).as_mut() }.is_some_and(Browser::poll)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn loos_browser_navigate_to(app: *mut c_void, url: *const c_char) -> bool {
     if app.is_null() || url.is_null() {

@@ -86,8 +86,8 @@ impl LinNet for Stack {
     }
 }
 
-/// What a blocked thread waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a blocked thread waits for (and what [`LinSystem::wake_on`] announces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Wait {
     /// futex word (pid, address).
     Futex(Pid, u64),
@@ -101,8 +101,22 @@ pub enum Wait {
     Pipe(usize),
     /// A child to exit.
     Child,
-    /// Console input.
-    Stdin,
+    /// Terminal `i`: input for a reader, room for a writer, output for its master.
+    Tty(usize),
+    /// Terminal `i`'s master side.
+    Ptm(usize),
+    /// An epoll set whose registrations changed.
+    Epoll(usize),
+    /// A signal (`sigtimedwait`, `pause`, signalfd).
+    Signal,
+    /// inotify queue.
+    Notify(usize),
+    /// A process (pidfd).
+    Process(Pid),
+    /// A file lock on this file to go away.
+    Lock,
+    /// A System V semaphore set to change.
+    Sem(usize),
     /// Socket readable / connection pending.
     Sock(usize),
     /// `poll`/`select`/`epoll_wait`: re-checked after every event.
@@ -144,10 +158,16 @@ pub struct Thread {
     pub regs: Regs,
     /// State.
     pub state: TState,
+    /// The processor running it.
+    pub cpu: Option<u8>,
+    /// While it polls: the objects it is filed under.
+    poll_on: Vec<Wait>,
     /// Blocked-signal mask.
     pub sigmask: u64,
     /// Pending signals.
     pub pending: u64,
+    /// Who sent them and why, oldest first (real-time signals queue here).
+    infos: Vec<SigInfo>,
     /// Alternate signal stack (sp, size).
     pub altstack: (u64, u64),
     /// `set_tid_address` / CLONE_CHILD_CLEARTID.
@@ -156,6 +176,18 @@ pub struct Thread {
     pub robust: u64,
     /// Deadline of a poll that is being re-run after a wake-up (so waking does not restart its timeout).
     pub resume_deadline: Option<u64>,
+    /// The signal mask to go back to after `sigsuspend`, `ppoll`, `pselect` or `epoll_pwait`.
+    saved_mask: Option<u64>,
+    /// The system call it is in, for one that a signal interrupts.
+    in_call: Option<u64>,
+    /// That call, if it starts again once the signal is dealt with.
+    restart: Option<u64>,
+    /// Bytes a blocking `write` has already placed.
+    partial: u64,
+    /// `nanosleep`'s number and arguments: it reports the time left.
+    sleep_args: Option<(u64, [u64; 6])>,
+    /// CPU time consumed, nanoseconds.
+    pub cpu_ns: u64,
     /// x87/SSE/AVX register state (XSAVE standard-format image: FXSAVE legacy area, header at 512, AVX at 576),
     /// saved and restored by the kernel around each run.
     pub fx: Box<[u8; FX_SIZE]>,
@@ -235,8 +267,17 @@ enum FKind {
     Gen(Vec<u8>),
     Null,
     Zero,
+    /// `/dev/full`: reads as zeros, writing fails.
+    Full,
     Random,
-    Tty,
+    /// A terminal's slave side.
+    Tty(usize),
+    /// A terminal's master side.
+    Ptm(usize),
+    SignalFd(u64),
+    /// inotify.
+    Notify(usize),
+    PidFd(Pid),
     PipeR(usize),
     PipeW(usize),
     Dir(String),
@@ -285,9 +326,16 @@ struct FdEnt {
 struct Sock {
     key: Option<String>,
     listening: bool,
+    /// Its name was unlinked: nobody new finds it.
+    unnamed: bool,
     backlog: VecDeque<usize>,
     peer: Option<usize>,
+    /// The peer sends no more (it shut down or is gone).
     peer_closed: bool,
+    /// The peer is gone.
+    hup: bool,
+    /// Our side sends no more.
+    shut: bool,
     rx: VecDeque<u8>,
     closed: bool,
     udp: Option<usize>,
@@ -305,12 +353,24 @@ struct Sock {
     /// Local SOCK_SEQPACKET / SOCK_DGRAM: `rx` holds whole messages whose lengths are in `msgs`.
     packet: bool,
     msgs: VecDeque<usize>,
+    /// Made as AF_INET6: its addresses are shown that way.
+    v6: bool,
+    /// Who made it (pid, uid, gid), for the other end's SO_PEERCRED.
+    owner: (Pid, u32, u32),
 }
 
+impl Pipe {
+    fn new() -> Self {
+        Pipe { buf: VecDeque::new(), readers: 0, writers: 0, seen_r: false, seen_w: false, gen: 0 }
+    }
+}
 struct Pipe {
     buf: VecDeque<u8>,
     readers: usize,
     writers: usize,
+    /// A FIFO is opened one end at a time: a side that was never there is waited for, one that left is gone.
+    seen_r: bool,
+    seen_w: bool,
     /// Bumped whenever bytes go in or out (edge-triggered epoll).
     gen: u64,
 }
@@ -335,7 +395,7 @@ pub struct Process {
     /// Parent pid (0 = none).
     pub ppid: Pid,
     /// Address space.
-    pub mem: UserMem,
+    pub mem: Space,
     fds: BTreeMap<i32, FdEnt>,
     /// Working directory.
     pub cwd: String,
@@ -345,8 +405,37 @@ pub struct Process {
     pub argv: Vec<String>,
     /// Signal actions (index = signo).
     pub acts: Vec<SigAct>,
+    /// Environment (for `/proc/PID/environ`) and auxiliary vector as the program was started with them.
+    env: Rc<Vec<String>>,
+    auxv: Rc<Vec<(u64, u64)>>,
     /// Threads.
     pub threads: Vec<Pid>,
+    /// Signals sent to the process as a whole that no thread has taken.
+    pending: u64,
+    infos: Vec<SigInfo>,
+    /// Stopped (`SIGSTOP`, Ctrl+Z).
+    pub stopped: bool,
+    /// A stop or continue its parent has not heard of: (`CLD_*`, signal).
+    report: Option<(i32, u32)>,
+    /// `setitimer` (-1..-3) and POSIX timers.
+    alarms: BTreeMap<i32, Alarm>,
+    /// Process group and session.
+    pub pgid: Pid,
+    /// See `pgid`.
+    pub sid: Pid,
+    /// Controlling terminal.
+    ctty: Option<usize>,
+    /// `PR_SET_PDEATHSIG`, `PR_SET_CHILD_SUBREAPER`.
+    pdeath: u32,
+    subreaper: bool,
+    nice: i32,
+    /// CPU time of children it has waited for.
+    child_ns: u64,
+    start_ns: u64,
+    /// `setrlimit` values other than NOFILE.
+    limits: BTreeMap<u32, (u64, u64)>,
+    /// System V shared memory: address, segment.
+    shm: BTreeMap<u64, usize>,
     /// Wait status once zombie.
     pub exit: Option<i32>,
     /// umask.
@@ -494,26 +583,56 @@ pub struct LinSystem<F: LinFs> {
     /// When set, trace only the first process whose argv contains this text (`strace@explorer`); its pid once seen.
     pub trace_proc: Option<String>,
     trace_pid: Option<Pid>,
-    /// Last I/O fingerprint pollers were checked against, and when they were last swept.
-    io_seen: u64,
+    /// When pollers were last swept.
     poll_sweep_ns: u64,
     /// Diagnostics: per process, the last fd poll/epoll reported ready ("fd N <what> ev X").
     pub last_ready: BTreeMap<Pid, String>,
     /// When set, reads from the console return EOF instead of blocking (batch runs).
     pub stdin_eof: bool,
-    console_in: VecDeque<u8>,
-    /// The console's `termios`, the line being typed in canonical mode, a pending Ctrl-D, and the
-    /// window size (rows, columns) the terminal on screen has.
-    termios: [u8; 36],
-    tty_line: Vec<u8>,
-    tty_eof: bool,
-    pub tty_size: (u16, u16),
+    /// Terminals; the first is the console.
+    ttys: Vec<Tty>,
+    notifies: Vec<Notify>,
+    locks: Vec<Lock>,
+    shms: Vec<Shm>,
+    sems: Vec<SemSet>,
+    /// FIFOs by path: pipe and permission bits.
+    fifos: BTreeMap<String, (usize, u32)>,
+    /// Hard links made here: the new name, and the file's first one.
+    links: BTreeMap<String, String>,
+    /// Processes that ended since the desktop last asked: pid and wait status.
+    pub ended: Vec<(Pid, i32)>,
+    /// Bytes of memory in the machine, and free; the kernel keeps them current.
+    pub memory: (u64, u64),
+    /// Time processors spent asleep, summed (`/proc/uptime`).
+    pub idle_ns: u64,
+    /// One processor's part of `/proc/cpuinfo`, without its number.
+    pub cpu_text: String,
     bridge: Option<Box<dyn Bridge>>,
     rng: u64,
-    wakeq: Vec<Pid>,
-    deferred: Vec<(Pid, Option<Pid>, u32)>,
+    /// Threads to re-check, in the order things happened.
+    wakeq: VecDeque<Pid>,
+    /// Blocked threads by what they wait for.
+    waiters: BTreeMap<Wait, Vec<Pid>>,
+    /// Runnable threads no processor has.
+    ready: VecDeque<Pid>,
+    /// What the poll call being served looks at.
+    polled: Vec<Wait>,
+    /// When something is due next.
+    next_due: u64,
+    timers_seen: u64,
+    /// Threads on some processor that have a signal to take.
+    pokes: Vec<Pid>,
+    /// Named local sockets: the one bound to each address.
+    names: BTreeMap<String, usize>,
+    /// Sockets that are the desktop's end of a Wayland connection.
+    wl_conns: Vec<usize>,
+    deferred: Vec<(Pid, Option<Pid>, SigInfo)>,
     /// CPUs visible to Linux programs (the BSP plus the AP workers that run game threads).
     pub cpus: u32,
+    /// Something was handed to the network stack: it should be pumped soon.
+    net_dirty: bool,
+    /// The loopback network of a machine without a card.
+    lo: Stack,
     /// Optional LoOS network stack used by AF_INET datagram sockets.
     net: Option<Box<dyn LinNet>>,
     eventfds: Vec<(u64, bool)>,
@@ -540,8 +659,33 @@ pub struct LinSystem<F: LinFs> {
     pid_ns_reg: BTreeMap<usize, Rc<RefCell<PidNs>>>,
 }
 
+#[path = "files.rs"]
+mod files;
+#[path = "ipc.rs"]
+mod ipc;
+#[path = "procfs.rs"]
+mod procfs;
+#[path = "sched.rs"]
+mod sched;
 #[path = "sysio.rs"]
 mod sysio;
+#[path = "signal.rs"]
+mod signal;
+#[path = "tty.rs"]
+mod tty;
+use files::{Notify, IN_ATTRIB, IN_CREATE, IN_MODIFY};
+use ipc::{Lock, SemSet, Shm};
+use tty::Tty;
+pub use signal::SigInfo;
+use signal::Alarm;
+
+/// Where Linux programs find the desktop.
+const WAYLAND_SOCKET: &str = "unix:/run/user/1000/wayland-0";
+
+/// Whether the system makes up this path (rather than a file system having it).
+fn in_system(path: &str) -> bool {
+    ["/proc", "/dev", "/sys"].iter().any(|d| path.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/'))) && !path.starts_with("/dev/shm/")
+}
 
 fn err<T>(e: i64) -> Result<T, i64> {
     Err(e)
@@ -576,7 +720,7 @@ impl<F: LinFs> LinSystem<F> {
             sweeps: 0,
             cache_writable: Default::default(),
             pipes: Vec::new(),
-            socks: vec![Sock { key: Some("unix:/run/user/1000/wayland-0".into()), listening: true, ..Sock::default() }],
+            socks: vec![Sock { key: Some(WAYLAND_SOCKET.into()), listening: true, ..Sock::default() }],
             page_cache: BTreeMap::new(),
             clip_in: Vec::new(),
             clip_out: BTreeMap::new(),
@@ -604,20 +748,35 @@ impl<F: LinFs> LinSystem<F> {
             trace_proc: None,
             trace_pid: None,
             last_ready: BTreeMap::new(),
-            io_seen: 0,
             poll_sweep_ns: 0,
             stdin_eof: false,
-            console_in: VecDeque::new(),
-            termios: cooked_termios(),
-            tty_line: Vec::new(),
-            tty_eof: false,
-            tty_size: (24, 80),
+            ttys: vec![Tty::new()],
+            notifies: Vec::new(),
+            locks: Vec::new(),
+            shms: Vec::new(),
+            sems: Vec::new(),
+            fifos: BTreeMap::new(),
+            links: BTreeMap::new(),
+            ended: Vec::new(),
+            memory: (4 << 30, 2 << 30),
+            idle_ns: 0,
+            cpu_text: "vendor_id\t: LoOS\nmodel name\t: x86-64\nflags\t\t: fpu sse sse2 syscall nx lm\n".into(),
             bridge: None,
             rng: 0x9E37_79B9_7F4A_7C15,
-            wakeq: Vec::new(),
+            wakeq: VecDeque::new(),
+            waiters: BTreeMap::new(),
+            ready: VecDeque::new(),
+            polled: Vec::new(),
+            next_due: 0,
+            timers_seen: 0,
+            pokes: Vec::new(),
+            names: BTreeMap::from([(WAYLAND_SOCKET.into(), 0)]),
+            wl_conns: Vec::new(),
             deferred: Vec::new(),
             cpus: 1,
             net: None,
+            net_dirty: false,
+            lo: Stack::new(),
             eventfds: Vec::new(),
             timers: Vec::new(),
             epolls: Vec::new(),
@@ -640,7 +799,11 @@ impl<F: LinFs> LinSystem<F> {
         self.net.is_some()
     }
     fn stack_mut(&mut self) -> Option<&mut Stack> {
-        self.net.as_mut().and_then(|n| n.stack())
+        if self.net.as_mut().is_some_and(|n| n.stack().is_some()) { self.net.as_mut().and_then(|n| n.stack()) } else { Some(&mut self.lo) }
+    }
+    /// Whether a system call gave the network something to do since the last [`Self::poll_net`].
+    pub fn net_dirty(&self) -> bool {
+        self.net_dirty
     }
     /// True when some thread waits on I/O (so the caller must keep pumping the network instead of declaring deadlock).
     pub fn io_waiters(&self) -> bool {
@@ -648,14 +811,16 @@ impl<F: LinFs> LinSystem<F> {
     }
     /// Polls the attached network. The kernel calls this from its timer/NIC loop.
     pub fn poll_net(&mut self, now_ms: u64) {
+        self.net_dirty = false;
         if let Some(net) = self.net.as_mut() {
             net.pump(now_ms);
         }
-        let io: Vec<usize> = self.socks.iter().enumerate().filter_map(|(i, s)| (s.udp.is_some() || s.tcp.is_some()).then_some(i)).collect();
-        for i in io {
-            self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == i));
+        self.lo.poll(now_ms);
+        // Threads waiting for a socket of the network stack look again.
+        let waited: Vec<Wait> = self.waiters.keys().copied().filter(|w| matches!(w, Wait::Sock(i) if self.socks[*i].udp.is_some() || self.socks[*i].tcp.is_some())).collect();
+        for w in waited {
+            self.wake_on(w);
         }
-        self.wake_pollers();
         self.drain();
     }
 
@@ -676,11 +841,18 @@ impl<F: LinFs> LinSystem<F> {
             return Ok(b.clone());
         }
         let st = self.fs.lstat(path)?;
-        let mut bytes = vec![0u8; st.size.min(1 << 30) as usize];
-        let n = self.fs.read(path, 0, &mut bytes)?;
-        let mut pb = PageBuf::default();
-        pb.write_at(0, &bytes[..n]);
-        pb.grow_to(st.size as usize);
+        self.trim_cache();
+        let pb = match self.fs.pager(path) {
+            Some(source) => PageBuf::from_file(st.size as usize, source),
+            None => {
+                let mut bytes = vec![0u8; st.size.min(1 << 30) as usize];
+                let n = self.fs.read(path, 0, &mut bytes)?;
+                let mut pb = PageBuf::default();
+                pb.write_at(0, &bytes[..n]);
+                pb.set_file_len(st.size as usize);
+                pb
+            }
+        };
         let b = Rc::new(RefCell::new(pb));
         self.page_cache.insert(path.into(), b.clone());
         Ok(b)
@@ -759,14 +931,40 @@ impl<F: LinFs> LinSystem<F> {
     /// page cache: the next process that maps them shares the same pages instead of reading the file again.
     /// Writes, truncation, renames and unlinks keep them in step (see `cache_invalidate`).
     fn drop_unused_cache(&mut self) {
-        let unused: Vec<String> = self.page_cache.iter().filter(|(p, b)| Rc::strong_count(b) == 1 && self.cache_writable.contains(*p)).map(|(p, _)| p.clone()).collect();
+        let unused: Vec<String> = self.cache_writable.iter().filter(|p| self.page_cache.get(*p).is_none_or(|b| Rc::strong_count(b) == 1)).cloned().collect();
         for path in unused {
             self.cache_writable.remove(&path);
-            let b = self.page_cache.remove(&path).unwrap();
-            let Ok(st) = self.fs.lstat(&path) else { continue }; // deleted meanwhile
-            let mut bytes = vec![0u8; (st.size as usize).min(b.borrow().len())];
-            b.borrow().read_at(0, &mut bytes);
-            let _ = self.fs.write(&path, 0, &bytes);
+            if let Some(b) = self.page_cache.remove(&path) {
+                self.write_back(&path, &b, 0, u64::MAX);
+            }
+        }
+    }
+
+    /// Writes the cached pages of `path` that hold bytes of `[off, off + len)` to the file. It never gets longer: bytes past
+    /// its end are dropped, as the kernel does.
+    fn write_back(&mut self, path: &str, buf: &SharedBuf, off: u64, len: u64) {
+        let Ok(st) = self.fs.lstat(path) else { return }; // deleted meanwhile
+        let end = off.saturating_add(len).min(st.size);
+        let b = buf.borrow();
+        let mut run: (u64, Vec<u8>) = (0, Vec::new());
+        for (i, page) in b.resident_bytes((off / PAGE) as usize, end.div_ceil(PAGE) as usize) {
+            let at = i as u64 * PAGE;
+            if run.0 + run.1.len() as u64 != at || run.1.len() >= 1 << 20 {
+                let _ = self.fs.write(path, run.0, &run.1);
+                run = (at, Vec::new());
+            }
+            run.1.extend(&page[..(end - at).min(PAGE) as usize]);
+        }
+        if !run.1.is_empty() {
+            let _ = self.fs.write(path, run.0, &run.1);
+        }
+    }
+
+    /// Short of memory: files nobody maps are read again when they are needed.
+    fn trim_cache(&mut self) {
+        if self.memory.1 < self.memory.0 / 8 {
+            let writable = &self.cache_writable;
+            self.page_cache.retain(|p, b| Rc::strong_count(b) > 1 || writable.contains(p));
         }
     }
 
@@ -797,6 +995,7 @@ impl<F: LinFs> LinSystem<F> {
         if s.packet {
             s.msgs.push_back(data.len());
         }
+        self.wake_on(Wait::Sock(i));
     }
 
     /// Take up to `max` received bytes from local socket `i`, plus the fds sent with them. Like Linux,
@@ -821,11 +1020,12 @@ impl<F: LinFs> LinSystem<F> {
         let mut out: Vec<u8> = s.rx.drain(..take).collect();
         out.truncate(keep);
         s.rx_head += take as u64;
+        let peer = s.peer;
+        self.wake_on(Wait::Sock(i)); // a writer waits here for room
+        if let Some(pe) = peer {
+            self.wake_on(Wait::Sock(pe));
+        }
         (out, fds)
-    }
-
-    fn wake_pollers(&mut self) {
-        self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Poll, .. }));
     }
 
     /// Takes frames committed by Wayland clients, keyed by connection, and lets those clients
@@ -835,7 +1035,7 @@ impl<F: LinFs> LinSystem<F> {
     pub fn take_wayland_frames(&mut self, fire_callbacks_now: bool) -> Vec<(usize, WaylandFrame)> {
         let time_ms = (self.now_ns / 1_000_000) as u32;
         let mut out = Vec::new();
-        for i in 0..self.socks.len() {
+        for i in self.wl_conns.clone() {
             if let Some(server) = self.socks[i].wayland.as_mut() {
                 let frames = server.take_frames();
                 if !frames.is_empty() && fire_callbacks_now {
@@ -848,9 +1048,42 @@ impl<F: LinFs> LinSystem<F> {
         out
     }
 
+    /// The desktop lost what it had of a window: the next frame of `surface` is a whole one.
+    pub fn wayland_redraw(&mut self, conn: usize, surface: u32) {
+        if let Some(w) = self.socks.get_mut(conn).and_then(|s| s.wayland.as_mut()) {
+            w.redraw(surface);
+        }
+    }
+
+    /// Whether the desktop has something to do for programs: windows that changed, terminal output, a program that ended.
+    pub fn desktop_news(&self) -> bool {
+        !self.ended.is_empty()
+            || !self.console_out.is_empty()
+            || !self.diag.is_empty()
+            || self.ttys.iter().skip(1).any(|t| t.masters > 0 && t.desktop && !t.out.is_empty())
+            || self.wl_conns.iter().any(|&i| self.socks[i].peer_closed || self.socks[i].wayland.as_ref().is_some_and(WaylandServer::has_news))
+    }
+
+    /// The program at the other end of Wayland connection `conn`.
+    pub fn wayland_client(&self, conn: usize) -> Option<Pid> {
+        self.socks.get(conn)?.peer.map(|c| self.socks[c].owner.0)
+    }
+
+    /// Forgets Wayland connections whose programs are gone; the desktop has closed their windows.
+    pub fn sweep_wayland(&mut self) {
+        let socks = &mut self.socks;
+        self.wl_conns.retain(|&i| {
+            let alive = !socks[i].peer_closed;
+            if !alive {
+                socks[i].wayland = None;
+            }
+            alive
+        });
+    }
+
     /// True while any Wayland client waits on a `wl_surface.frame` callback.
     pub fn has_wayland_frame_callbacks(&self) -> bool {
-        self.socks.iter().any(|s| s.wayland.as_ref().is_some_and(|w| w.has_pending_frame_callbacks()))
+        self.wl_conns.iter().any(|&i| self.socks[i].wayland.as_ref().is_some_and(|w| w.has_pending_frame_callbacks()))
     }
 
     /// The screen showing the latest Wayland frames was presented: fire every pending
@@ -858,7 +1091,7 @@ impl<F: LinFs> LinSystem<F> {
     pub fn wayland_presented(&mut self) {
         // Clients compare callback times with their own CLOCK_MONOTONIC (GTK, Firefox's vsync).
         let time_ms = (self.now_ns / 1_000_000) as u32;
-        for i in 0..self.socks.len() {
+        for i in self.wl_conns.clone() {
             if let Some(server) = self.socks[i].wayland.as_mut() {
                 server.frames_presented(time_ms);
                 self.wayland_flush(i);
@@ -869,8 +1102,8 @@ impl<F: LinFs> LinSystem<F> {
     /// Surfaces clients asked to activate (`xdg_activation_v1`), keyed by connection.
     pub fn take_wayland_activations(&mut self) -> Vec<(usize, u32)> {
         let mut out = Vec::new();
-        for (i, s) in self.socks.iter_mut().enumerate() {
-            if let Some(server) = s.wayland.as_mut() {
+        for &i in &self.wl_conns {
+            if let Some(server) = self.socks[i].wayland.as_mut() {
                 out.extend(server.take_activations().into_iter().map(|c| (i, c)));
             }
         }
@@ -880,8 +1113,8 @@ impl<F: LinFs> LinSystem<F> {
     /// Windows to drag with the mouse (`xdg_toplevel.move`), keyed by connection.
     pub fn take_wayland_moves(&mut self) -> Vec<(usize, u32)> {
         let mut out = Vec::new();
-        for (i, s) in self.socks.iter_mut().enumerate() {
-            if let Some(server) = s.wayland.as_mut() {
+        for &i in &self.wl_conns {
+            if let Some(server) = self.socks[i].wayland.as_mut() {
                 out.extend(server.take_moves().into_iter().map(|c| (i, c)));
             }
         }
@@ -891,8 +1124,8 @@ impl<F: LinFs> LinSystem<F> {
     /// Surfaces whose windows should close, keyed by connection (role destroyed or client gone).
     pub fn take_wayland_closed(&mut self) -> Vec<(usize, u32)> {
         let mut out = Vec::new();
-        for (i, s) in self.socks.iter_mut().enumerate() {
-            if let Some(server) = s.wayland.as_mut() {
+        for &i in &self.wl_conns {
+            if let Some(server) = self.socks[i].wayland.as_mut() {
                 out.extend(server.take_closed().into_iter().map(|c| (i, c)));
             }
         }
@@ -917,17 +1150,12 @@ impl<F: LinFs> LinSystem<F> {
     /// The desktop clipboard changed: every Wayland client is told (the one it came from, `from`, keeps its source).
     pub fn set_clipboard(&mut self, text: Option<Vec<u8>>, from: Option<usize>) {
         self.clip_text = text.clone();
-        for conn in 0..self.socks.len() {
+        for conn in self.wl_conns.clone() {
             if let Some(w) = self.socks[conn].wayland.as_mut() {
                 w.set_clipboard(text.clone(), from == Some(conn));
                 self.wayland_flush(conn);
             }
         }
-    }
-
-    fn wake_all_pipes(&mut self) {
-        self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Pipe(_), .. }));
-        self.wake_pollers();
     }
 
     /// Deliver compositor input/requests to connection `conn` (pointer, keys, close).
@@ -961,7 +1189,7 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 OutFd::Pipe(_) => {
                     // wl_data_source.send: the client writes its selection into the pipe and closes it
-                    self.pipes.push(Pipe { buf: VecDeque::new(), readers: 0, writers: 0, gen: 0 });
+                    self.pipes.push(Pipe::new());
                     let i = self.pipes.len() - 1;
                     let reader = self.new_fd(FKind::PipeR(i), 0);
                     files.push(self.new_fd(FKind::PipeW(i), 1));
@@ -970,8 +1198,6 @@ impl<F: LinFs> LinSystem<F> {
             }
         }
         self.sock_push(cli, &events, files);
-        self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == cli));
-        self.wake_pollers();
     }
 
     /// Feed client bytes (and passed fds) to the compositor connection `srv`.
@@ -1005,7 +1231,6 @@ impl<F: LinFs> LinSystem<F> {
             }
             self.release(f); // the reader sees the end of the text
         }
-        self.wake_all_pipes();
         self.wayland_flush(srv);
         r.map_err(|_| EPROTO)
     }
@@ -1091,12 +1316,6 @@ impl<F: LinFs> LinSystem<F> {
     pub fn thread_ids(&self) -> Vec<Pid> {
         self.threads.keys().copied().collect()
     }
-    /// Earliest blocking deadline (ns) of any thread, if one exists.
-    pub fn next_deadline(&self) -> Option<u64> {
-        let timers = self.timers.iter().filter(|t| t.next > self.now_ns).map(|t| t.next);
-        self.threads.values().filter_map(|t| if let TState::Blocked { deadline, .. } = &t.state { *deadline } else { None }).chain(timers).min()
-    }
-
     /// Expirations of timerfd `i` up to now; consumes them (re-arming periodic timers).
     fn timer_take(&mut self, i: usize) -> u64 {
         let now = self.now_ns;
@@ -1124,67 +1343,7 @@ impl<F: LinFs> LinSystem<F> {
     pub fn thread_mut(&mut self, tid: Pid) -> Option<&mut Thread> {
         self.threads.get_mut(&tid)
     }
-    /// Feed console input (unblocks readers of /dev/tty).
-    pub fn console_feed(&mut self, data: &[u8]) {
-        self.console_in.extend(data);
-        let w: Vec<Pid> = self.threads.values().filter(|t| matches!(t.state, TState::Blocked { wait: Wait::Stdin, .. })).map(|t| t.tid).collect();
-        self.wakeq.extend(w);
-        self.drain();
-    }
-    /// Bytes typed at the console: the line discipline (echo, line editing, Ctrl-C, Ctrl-D) as the
-    /// program's `termios` asks for it.
-    pub fn tty_input(&mut self, data: &[u8]) {
-        let flag = |t: &[u8; 36], at: usize| u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]);
-        let (iflag, lflag) = (flag(&self.termios, 0), flag(&self.termios, 12));
-        let (icrnl, isig, icanon, echo) = (iflag & 0x100 != 0, lflag & 1 != 0, lflag & 2 != 0, lflag & 8 != 0);
-        let mut ready = Vec::new();
-        for &b in data {
-            let b = if b == b'\r' && icrnl { b'\n' } else { b };
-            if isig && b == 3 {
-                self.tty_line.clear();
-                if echo {
-                    self.console_out.extend_from_slice(b"^C\n");
-                }
-                let pids: Vec<Pid> = self.procs.keys().copied().collect();
-                for pid in pids {
-                    self.send_signal(pid, None, 2);
-                }
-                continue;
-            }
-            if !icanon {
-                ready.push(b);
-                if echo {
-                    self.console_out.push(b);
-                }
-                continue;
-            }
-            match b {
-                0x7f | 0x08 => {
-                    if self.tty_line.pop().is_some() && echo {
-                        self.console_out.extend_from_slice(b"\x08 \x08");
-                    }
-                }
-                4 => {
-                    // Ctrl-D: hand over what is typed; on an empty line that reads as end of file.
-                    self.tty_eof = self.tty_line.is_empty();
-                    ready.append(&mut self.tty_line);
-                }
-                _ => {
-                    self.tty_line.push(b);
-                    if echo {
-                        self.console_out.push(b);
-                    }
-                    if b == b'\n' {
-                        ready.append(&mut self.tty_line);
-                    }
-                }
-            }
-        }
-        if !ready.is_empty() || self.tty_eof {
-            self.console_feed(&ready);
-        }
-    }
-    /// Take and clear console output.
+    /// What programs printed on the console since the last call.
     pub fn console_take(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.console_out)
     }
@@ -1205,8 +1364,17 @@ impl<F: LinFs> LinSystem<F> {
 
     fn new_fd(&mut self, kind: FKind, flags: u32) -> FileRef {
         match &kind {
-            FKind::PipeR(i) => self.pipes[*i].readers += 1,
-            FKind::PipeW(i) => self.pipes[*i].writers += 1,
+            FKind::PipeR(i) => {
+                self.pipes[*i].readers += 1;
+                self.pipes[*i].seen_r = true;
+                self.wake_on(Wait::Pipe(*i));
+            }
+            FKind::PipeW(i) => {
+                self.pipes[*i].writers += 1;
+                self.pipes[*i].seen_w = true;
+            }
+            FKind::Tty(i) => self.slave_opened(*i),
+            FKind::Ptm(i) => self.ttys[*i].masters += 1,
             _ => {}
         }
         Rc::new(RefCell::new(OpenFile { kind, off: 0, flags }))
@@ -1218,7 +1386,7 @@ impl<F: LinFs> LinSystem<F> {
     /// The live local socket bound to file-system path `abs` (`bind` puts the name there; `unlink` removes it).
     fn bound_socket(&self, abs: &str) -> Option<usize> {
         // Accepted connections carry the listener's address too (getsockname); only the bound socket owns the name.
-        self.socks.iter().position(|s| !s.closed && s.peer.is_none() && s.key.as_deref().and_then(|k| k.strip_prefix("unix:")) == Some(abs))
+        self.names.get(&format!("unix:{abs}")).copied()
     }
 
     /// Socket address key for `bind`/`connect`: path-named local sockets are made absolute against the
@@ -1231,9 +1399,32 @@ impl<F: LinFs> LinSystem<F> {
         }
     }
 
+    /// Changes a file's length, in the file and where it is mapped.
+    fn truncate_file(&mut self, path: &str, len: u64) -> Result<(), i64> {
+        self.fs.truncate(path, len)?;
+        self.cache_invalidate(path);
+        if let Some(b) = self.page_cache.get(path) {
+            b.borrow_mut().set_file_len(len as usize);
+        }
+        self.notify(path, IN_MODIFY);
+        Ok(())
+    }
+
+    /// A name for a file without one, on the mount of `near`: a rename cannot leave it.
+    fn hidden_name(&mut self, near: &str) -> Result<String, i64> {
+        let dir = format!("{}/{UNLINKED_DIR}", self.fs.mount_of(near).trim_end_matches('/'));
+        let hidden = format!("{dir}/{}", self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.fs.lstat(&dir).is_err() {
+            self.fs.mkdir(&dir, 0o700)?;
+        }
+        Ok(hidden)
+    }
+
     fn unlink(&mut self, p: &mut Process, abs: &str) -> Result<(), i64> {
         if let Some(i) = self.bound_socket(abs) {
-            self.socks[i].key = None;
+            self.names.remove(&format!("unix:{abs}"));
+            self.socks[i].unnamed = true;
             return Ok(());
         }
         let open: Vec<FileRef> = p
@@ -1247,13 +1438,7 @@ impl<F: LinFs> LinSystem<F> {
             return self.fs.remove(abs, false);
         }
         self.fs.lstat(abs)?;
-        // On the same mount: a rename cannot leave it.
-        let dir = format!("{}/{UNLINKED_DIR}", self.fs.mount_of(abs).trim_end_matches('/'));
-        let hidden = format!("{dir}/{}", self.next_id);
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.fs.lstat(&dir).is_err() {
-            self.fs.mkdir(&dir, 0o700)?;
-        }
+        let hidden = self.hidden_name(abs)?;
         self.fs.rename(abs, &hidden)?;
         // Distinct open-file objects (dup'd and inherited descriptors share one).
         let mut objs: Vec<FileRef> = Vec::new();
@@ -1265,6 +1450,7 @@ impl<F: LinFs> LinSystem<F> {
         }
         self.unlinked_open.insert(hidden.clone(), objs.len());
         if let Some(b) = self.page_cache.remove(abs) {
+            b.borrow_mut().renamed(&hidden);
             self.page_cache.insert(hidden.clone(), b);
         }
         if let Some(sl) = self.seals.remove(abs) {
@@ -1274,6 +1460,9 @@ impl<F: LinFs> LinSystem<F> {
             for m in q.iter_mut().filter(|m| m.2 == abs) {
                 m.2 = hidden.clone();
             }
+        }
+        for q in self.procs.values_mut().chain(core::iter::once(p)) {
+            q.mem.rename_file(&|s| (s == abs).then(|| hidden.clone()));
         }
         Ok(())
     }
@@ -1314,6 +1503,17 @@ impl<F: LinFs> LinSystem<F> {
         }
     }
 
+    /// `p` closed a descriptor of `f`.
+    fn close_file(&mut self, p: &Process, f: FileRef) {
+        if !self.locks.is_empty() {
+            if let FKind::Reg(path) = &f.borrow().kind {
+                let path = path.clone();
+                self.record_locks_gone(p.pid, Some(&path));
+            }
+        }
+        self.release(f);
+    }
+
     fn release(&mut self, f: FileRef) {
         self.release_inner(f);
         self.reap_unlinked();
@@ -1321,6 +1521,20 @@ impl<F: LinFs> LinSystem<F> {
 
     fn release_inner(&mut self, f: FileRef) {
         if Rc::strong_count(&f) == 1 {
+            self.file_locks_gone(&f);
+            let (reg, flags) = match &f.borrow().kind {
+                FKind::Reg(path) => (Some(path.clone()), f.borrow().flags),
+                _ => (None, 0),
+            };
+            if let Some(path) = reg {
+                self.closed(&path, flags);
+            }
+            match f.borrow().kind {
+                FKind::Tty(i) => self.tty_released(i, false),
+                FKind::Ptm(i) => self.tty_released(i, true),
+                FKind::Notify(i) => self.notifies[i] = Notify::default(),
+                _ => {}
+            }
             // Last descriptor of an unlinked file: now it really goes.
             if let FKind::Reg(path) = &f.borrow().kind {
                 if let Some(n) = self.unlinked_open.get_mut(path) {
@@ -1346,11 +1560,25 @@ impl<F: LinFs> LinSystem<F> {
                     }
                 }
                 self.socks[i].closed = true;
+                self.socks[i].rx = VecDeque::new();
                 if let Some(pe) = self.socks[i].peer {
                     self.socks[pe].peer_closed = true;
-                    self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == pe));
+                    self.socks[pe].hup = true;
+                    self.wake_on(Wait::Sock(pe));
                 }
-                self.socks[i].key = None;
+                // Connections nobody accepted yet are over.
+                for srv in core::mem::take(&mut self.socks[i].backlog) {
+                    if let Some(c) = self.socks[srv].peer {
+                        self.socks[c].peer_closed = true;
+                        self.socks[c].hup = true;
+                        self.wake_on(Wait::Sock(c));
+                    }
+                }
+                if let Some(k) = self.socks[i].key.take() {
+                    if self.names.get(&k) == Some(&i) {
+                        self.names.remove(&k);
+                    }
+                }
             }
             let (r, w) = match f.borrow().kind {
                 FKind::PipeR(i) => (Some(i), None),
@@ -1363,36 +1591,72 @@ impl<F: LinFs> LinSystem<F> {
             if let Some(i) = w {
                 self.pipes[i].writers -= 1;
             }
-            if r.is_some() || w.is_some() {
-                let i = r.or(w).unwrap();
-                self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Pipe(p), .. } if p == i));
+            if let Some(i) = r.or(w) {
+                let q = &mut self.pipes[i];
+                if q.readers == 0 {
+                    q.buf = VecDeque::new();
+                }
+                if q.readers + q.writers == 0 {
+                    (q.seen_r, q.seen_w) = (false, false);
+                }
+                self.wake_on(Wait::Pipe(i));
             }
         }
     }
 
     /// A `CLONE_VFORK` child exec'd or exited: its parent may run again.
     fn vfork_done(&mut self, child: Pid) {
-        let parents: Vec<Pid> = self.threads.values().filter(|t| matches!(t.state, TState::Blocked { wait: Wait::VFork(c), .. } if c == child)).map(|t| t.pid).collect();
-        for pid in parents {
-            if let Some(p) = self.procs.get_mut(&pid) {
-                p.mem.end_vfork();
-            }
-        }
-        self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::VFork(c), .. } if c == child));
-    }
-
-    fn wake_where(&mut self, pred: impl Fn(&Thread) -> bool) {
-        let v: Vec<Pid> = self.threads.values().filter(|t| pred(t)).map(|t| t.tid).collect();
-        self.wakeq.extend(v);
+        self.wake_on(Wait::VFork(child));
     }
 
     /// Create a process running `path` with fds 0-2 on the console.
     pub fn spawn(&mut self, path: &str, argv: &[String], envp: &[String]) -> Result<Pid, i64> {
+        self.spawn_on(path, argv, envp, 0)
+    }
+
+    /// Create a process running `path` in a session of its own on terminal `tty` (0: the console).
+    pub fn spawn_on(&mut self, path: &str, argv: &[String], envp: &[String], tty: usize) -> Result<Pid, i64> {
         let mut mem = UserMem::new();
         let seed = self.rand_u64();
-        let l = loader::load(&mut self.fs, &mut mem, path, argv, envp, seed)?;
+        let l = self.load(&MountNs::default(), &mut mem, path, argv, envp, seed)?;
         let regs = Regs { rip: l.entry, rsp: l.sp, rflags: 0x202, ..Regs::default() };
-        self.spawn_image(mem, regs, l.exe, argv)
+        let pid = self.spawn_image(mem, regs, l.exe, argv)?;
+        let mut p = self.procs.remove(&pid).unwrap();
+        (p.env, p.auxv) = (Rc::new(envp.to_vec()), Rc::new(l.auxv));
+        if tty != 0 {
+            let f = self.new_fd(FKind::Tty(tty), 2);
+            for i in 0..3 {
+                if let Some(old) = p.fds.insert(i, FdEnt { file: f.clone(), cloexec: false }) {
+                    self.release(old.file);
+                }
+            }
+        }
+        self.take_terminal(&mut p, tty);
+        self.procs.insert(pid, p);
+        Ok(pid)
+    }
+
+    /// Builds the image of program `path` as seen in mount namespace `ns`; its pages are the page cache's.
+    fn load(&mut self, ns: &MountNs, mem: &mut UserMem, path: &str, argv: &[String], envp: &[String], seed: u64) -> Result<loader::Loaded, i64> {
+        // The loader reads files through the namespace; pages come from the cache under the real path.
+        let files = loader::images(&mut crate::mountns::NsFs { fs: &mut self.fs, ns }, path)?;
+        let mut bufs = Vec::new();
+        for f in files {
+            let real = if ns.is_empty() { f.clone() } else { ns.translate(&f) };
+            bufs.push((f, self.cached_file(&real)?));
+        }
+        loader::load_cached(&mut crate::mountns::NsFs { fs: &mut self.fs, ns }, mem, path, argv, envp, seed, &bufs)
+    }
+
+    /// A process with nothing in it, to stand in for one that is being changed.
+    fn blank_process(&self, pid: Pid) -> Process {
+        Process {
+            pid, ppid: 0, mem: Space::new(UserMem::new()), fds: BTreeMap::new(), cwd: "/".into(), exe: String::new(), argv: Vec::new(), env: Default::default(), auxv: Default::default(),
+            acts: vec![SigAct::default(); 65], threads: Vec::new(), pending: 0, infos: Vec::new(), stopped: false, report: None, alarms: BTreeMap::new(), pgid: pid, sid: pid, ctty: None,
+            pdeath: 0, subreaper: false, nice: 0, child_ns: 0, start_ns: self.now_ns, limits: BTreeMap::new(), shm: BTreeMap::new(), exit: None, umask: 0o022, fmaps: Vec::new(),
+            nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0,
+            uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0,
+        }
     }
 
     /// Create a process from an address space another loader built (e.g. LoOS Prism's Mach-O
@@ -1400,101 +1664,17 @@ impl<F: LinFs> LinSystem<F> {
     pub fn spawn_image(&mut self, mut mem: UserMem, regs: Regs, exe: String, argv: &[String]) -> Result<Pid, i64> {
         self.map_clock_page(&mut mem)?;
         let pid = self.alloc_id();
-        let tty = self.new_fd(FKind::Tty, 2);
-        let mut fds = BTreeMap::new();
-        for i in 0..3 {
-            fds.insert(i, FdEnt { file: tty.clone(), cloexec: false });
-        }
-        let mut acts = vec![SigAct::default(); 65];
-        acts[0] = SigAct::default();
-        self.procs.insert(
-            pid,
-            Process { pid, ppid: 0, mem, fds, cwd: "/".into(), exe, argv: argv.to_vec(), acts, threads: vec![pid], exit: None, umask: 0o022, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 },
-        );
-        self.threads.insert(pid, Thread { tid: pid, pid, regs, state: TState::Runnable, sigmask: 0, pending: 0, altstack: (0, 0), clear_tid: 0, robust: 0, resume_deadline: None, fx: fx_default(), fault: None, name: String::new(), recent: Default::default() });
+        let tty = self.new_fd(FKind::Tty(0), 2);
+        let fds = (0..3).map(|i| (i, FdEnt { file: tty.clone(), cloexec: false })).collect();
+        let blank = self.blank_process(pid);
+        self.procs.insert(pid, Process { mem: Space::new(mem), fds, exe, argv: argv.to_vec(), threads: vec![pid], ..blank });
+        self.add_thread(Thread::new(pid, pid, regs));
         Ok(pid)
     }
 
-    /// Advance the clock: fires sleep/futex timeouts.
     /// Safety-net poller sweeps so far (each re-runs every blocked poll/epoll wait).
     pub fn sweeps(&self) -> u64 {
         self.sweeps
-    }
-
-    pub fn advance(&mut self, ns: u64) {
-        let before = self.now_ns;
-        self.now_ns += ns;
-        if self.now_ns / 1_000_000_000 != before / 1_000_000_000 {
-            self.fs.set_now(self.epoch_base_s as i64 + (self.now_ns / 1_000_000_000) as i64);
-        }
-        let now = self.now_ns;
-        // timerfds that expired in this step: their readers and pollers re-check.
-        // Safety net: sweep pollers every 10 ms even without a visible I/O change.
-        if now.saturating_sub(self.poll_sweep_ns) >= 10_000_000 {
-            self.poll_sweep_ns = now;
-            self.wake_pollers();
-            self.drain();
-            self.sweeps += 1;
-        }
-        let fired: Vec<usize> = (0..self.timers.len()).filter(|&i| self.timers[i].next != 0 && self.timers[i].next > before && self.timers[i].next <= now).collect();
-        if !fired.is_empty() {
-            self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Poll, .. } | TState::Blocked { wait: Wait::Timer(_), .. }));
-            self.drain();
-        }
-        let due: Vec<(Pid, Wait)> = self
-            .threads
-            .values()
-            .filter_map(|t| match &t.state {
-                TState::Blocked { wait, deadline: Some(d), .. } if *d <= now => Some((t.tid, *wait)),
-                _ => None,
-            })
-            .collect();
-        let mut restart = false;
-        for (tid, w) in due {
-            if matches!(w, Wait::Timer(_)) {
-                self.wakeq.push(tid); // re-run the read: it now returns the expiration count
-                restart = true;
-                continue;
-            }
-            if let Wait::FutexSet(id) = w {
-                self.futex_sets.remove(&id);
-            }
-            if let Wait::NtSync(id) = w {
-                self.ntsync_waits.remove(&id);
-            }
-            let t = self.threads.get_mut(&tid).unwrap();
-            t.state = TState::Runnable;
-            t.regs.rax = if matches!(w, Wait::Sleep | Wait::Poll) { 0 } else { (-ETIMEDOUT) as u64 };
-        }
-        if restart {
-            self.drain();
-        }
-    }
-
-    fn drain(&mut self) {
-        while let Some(tid) = self.wakeq.pop() {
-            let Some(t) = self.threads.get_mut(&tid) else { continue };
-            if let TState::Blocked { restart, wait, deadline } = t.state.clone() {
-                t.state = TState::Runnable;
-                if wait == Wait::Poll {
-                    t.resume_deadline = deadline;
-                }
-                match restart {
-                    Some((nr, a)) => {
-                        self.syscall_inner(tid, nr, a);
-                    }
-                    None => {
-                        if !matches!(wait, Wait::NtSync(_)) {
-                            t.regs.rax = if let Wait::VFork(c) = wait { c as u64 } else { 0 };
-                        }
-                    }
-                }
-            }
-        }
-        let d = core::mem::take(&mut self.deferred);
-        for (pid, tid, sig) in d {
-            self.send_signal(pid, tid, sig);
-        }
     }
 
     /// A CPU exception in user mode: queue the matching signal with the fault details
@@ -1510,6 +1690,8 @@ impl<F: LinFs> LinSystem<F> {
         let Some(t) = self.threads.get_mut(&tid) else { return };
         t.fault = Some((vector, error, cr2));
         let pid = t.pid;
+        // A mapped page past the end of its file.
+        let sig = if vector == 14 && self.procs.get(&pid).is_some_and(|p| p.mem.past_file(cr2)) { 7 } else { sig };
         // A fault the thread cannot take (signal blocked, e.g. inside its own SIGSEGV handler, or ignored) kills
         // the process, as Linux's force_sig_fault does: re-running the faulting instruction would loop forever.
         let bit = 1u64 << (sig - 1);
@@ -1520,218 +1702,26 @@ impl<F: LinFs> LinSystem<F> {
                 self.threads.get_mut(&tid).unwrap().sigmask &= !bit;
             }
         }
-        self.send_signal(pid, Some(tid), sig);
-    }
-
-    /// Queue signal `sig` for `pid` (or a specific `tid`). Wakes interruptible sleepers.
-    pub fn send_signal(&mut self, pid: Pid, tid: Option<Pid>, sig: u32) -> bool {
-        if sig == 0 || sig > 64 {
-            return false;
-        }
-        let Some(p) = self.procs.get(&pid) else { return false };
-        if p.exit.is_some() {
-            return false;
-        }
-        let target = match tid {
-            Some(t) if p.threads.contains(&t) => t,
-            Some(_) => return false,
-            None => *p.threads.iter().find(|t| self.threads[t].sigmask & (1 << (sig - 1)) == 0).unwrap_or(&p.threads[0]),
-        };
-        let ignored = {
-            let a = p.acts[sig as usize];
-            a.handler == 1 || (a.handler == 0 && matches!(sig, 17 | 18 | 23 | 28 | 19..=22))
-        };
-        let t = self.threads.get_mut(&target).unwrap();
-        if ignored && sig != 9 {
-            return true;
-        }
-        t.pending |= 1 << (sig - 1);
-        if t.sigmask & (1 << (sig - 1)) == 0 || sig == 9 {
-            if let TState::Blocked { .. } = t.state {
-                t.state = TState::Runnable;
-                t.regs.rax = (-EINTR) as u64;
-            }
-        }
-        true
-    }
-
-    /// Deliver one pending, unblocked signal to `tid` (call when the thread returns to user mode).
-    pub fn deliver_signal(&mut self, tid: Pid) -> Delivery {
-        let Some(t) = self.threads.get(&tid) else { return Delivery::None };
-        if t.state != TState::Runnable {
-            return Delivery::None;
-        }
-        let ready = t.pending & !t.sigmask | (t.pending & (1 << 8));
-        if ready == 0 {
-            return Delivery::None;
-        }
-        let sig = ready.trailing_zeros() + 1;
-        let pid = t.pid;
-        let act = self.procs[&pid].acts[sig as usize];
-        self.threads.get_mut(&tid).unwrap().pending &= !(1 << (sig - 1));
-        if sig != 9 && act.handler == 1 {
-            return Delivery::None;
-        }
-        if sig == 9 || act.handler == 0 {
-            if matches!(sig, 17 | 18 | 23 | 28 | 19..=22) {
-                return Delivery::None;
-            }
-            self.terminate_process(pid, sig as i32);
-            return Delivery::Killed(sig);
-        }
-        let mut p = self.procs.remove(&pid).unwrap();
-        let t = self.threads.get_mut(&tid).unwrap();
-        let r = t.regs;
-        let on_alt = act.flags & 0x0800_0000 != 0 && t.altstack.1 != 0;
-        let mut sp = if on_alt { t.altstack.0 + t.altstack.1 } else { r.rsp.wrapping_sub(128) };
-        // [pretcode][ucontext 8..432][siginfo 432..560][pad][fpstate 584.., 64-aligned for XSAVE images]
-        let (xfeatures, xsize) = xstate();
-        let fp_len = if xfeatures != 0 { xsize + 4 } else { 512 };
-        sp = (sp.wrapping_sub(584 + fp_len as u64 + 8)) & !63;
-        let frame = sp.wrapping_sub(8);
-        let mut buf = vec![0u8; 584 + fp_len];
-        let put = |b: &mut Vec<u8>, off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
-        put(&mut buf, 0, act.restorer);
-        // ucontext @8: flags, link, stack_t(sp, flags, size)
-        put(&mut buf, 8 + 16, t.altstack.0);
-        put(&mut buf, 8 + 32, t.altstack.1);
-        let mc = 8 + 40;
-        let order = [r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx, r.rsp, r.rip, r.rflags];
-        for (i, v) in order.iter().enumerate() {
-            put(&mut buf, mc + i * 8, *v);
-        }
-        // sigcontext tail: cs/gs/fs/ss, err, trapno, oldmask, cr2, fpstate pointer
-        let fault = t.fault.take();
-        let (vector, error, cr2) = fault.unwrap_or((0, 0, 0));
-        // The selectors the thread really runs with (LoOS's GDT: user code 0x23, user data 0x1b), not Linux's
-        // 0x33/0x2b: Wine compares them with its own %cs/%ss and treats a mismatch as 16-bit code.
-        put(&mut buf, mc + 18 * 8, (USER_SS as u64) << 48 | USER_CS as u64);
-        put(&mut buf, mc + 19 * 8, error);
-        put(&mut buf, mc + 20 * 8, vector);
-        put(&mut buf, mc + 21 * 8, t.sigmask);
-        put(&mut buf, mc + 22 * 8, cr2);
-        put(&mut buf, mc + 23 * 8, frame + 584);
-        put(&mut buf, 8 + 296 - 8 + 8, t.sigmask); // uc_sigmask @ mcontext+256
-        // siginfo @432: si_signo, si_errno, si_code, then si_addr for faults
-        buf[432..436].copy_from_slice(&sig.to_le_bytes());
-        if fault.is_some() {
-            let code: u32 = match (sig, vector) {
-                (11, _) => if error & 1 != 0 { 2 } else { 1 }, // SEGV_ACCERR / SEGV_MAPERR
-                (8, 0) => 1,                                    // FPE_INTDIV
-                (8, _) => 7,                                    // FPE_FLTINV
-                (4, _) => 2,                                    // ILL_ILLOPN
-                _ => 128,                                       // SI_KERNEL
-            };
-            buf[440..444].copy_from_slice(&code.to_le_bytes());
-            put(&mut buf, 448, if sig == 11 { cr2 } else { r.rip });
-        }
-        if xfeatures != 0 {
-            // As Linux: the full XSAVE image, announced by fpx_sw_bytes in the legacy area's software-reserved tail
-            // and FP_XSTATE_MAGIC2 right after it; uc_flags gets UC_FP_XSTATE.
-            buf[584..584 + xsize].copy_from_slice(&t.fx[..xsize]);
-            let sw = 584 + 464;
-            buf[sw..sw + 4].copy_from_slice(&0x4650_5853u32.to_le_bytes());
-            buf[sw + 4..sw + 8].copy_from_slice(&(xsize as u32 + 4).to_le_bytes());
-            buf[sw + 8..sw + 16].copy_from_slice(&xfeatures.to_le_bytes());
-            buf[sw + 16..sw + 20].copy_from_slice(&(xsize as u32).to_le_bytes());
-            buf[584 + xsize..588 + xsize].copy_from_slice(&0x4650_5845u32.to_le_bytes());
-            buf[8] |= 1;
-        } else {
-            buf[584..1096].copy_from_slice(&t.fx[..512]);
-        }
-        let ok = p.mem.write(frame, &buf).is_ok();
-        if !ok {
-            self.procs.insert(pid, p);
-            self.terminate_process(pid, 11);
-            return Delivery::Killed(11);
-        }
-        t.sigmask |= act.mask | if act.flags & 0x4000_0000 != 0 { 0 } else { 1 << (sig - 1) };
-        if act.flags & 0x8000_0000 != 0 {
-            p.acts[sig as usize] = SigAct::default(); // SA_RESETHAND: one-shot handler
-        }
-        t.fx = fx_default(); // handlers start with a clean FPU state, as on Linux
-        t.regs.rsp = frame;
-        t.regs.rip = act.handler;
-        t.regs.rdi = sig as u64;
-        t.regs.rsi = frame + 432;
-        t.regs.rdx = frame + 8;
-        t.regs.rax = 0;
-        self.procs.insert(pid, p);
-        Delivery::Handler(sig)
-    }
-
-    fn terminate_process(&mut self, pid: Pid, sig: i32) {
-        let status = sig;
-        self.exit_process(pid, status);
-    }
-
-    fn exit_process(&mut self, pid: Pid, status: i32) {
-        let Some(mut p) = self.procs.remove(&pid) else { return };
-        for t in p.threads.drain(..) {
-            if let Some(th) = self.threads.remove(&t) {
-                if th.clear_tid != 0 && p.mem.write_u32(th.clear_tid, 0).is_ok() {
-                    self.futex_wake(pid, th.clear_tid, 1);
-                }
-            }
-            self.futex_sets.retain(|_, (tid, _)| *tid != t);
-            self.ntsync_waits.retain(|_, w| w.tid != t);
-        }
-        let fds: Vec<FdEnt> = core::mem::take(&mut p.fds).into_values().collect();
-        for f in fds {
-            self.release(f.file);
-        }
-        p.exit = Some(status);
-        p.mem = UserMem::new(); // a zombie keeps no memory (and releases what it shared with a vfork parent)
-        self.vfork_done(pid);
-        let ppid = p.ppid;
-        // Orphans are reparented to nobody and auto-reaped.
-        for c in self.procs.values_mut().filter(|c| c.ppid == pid) {
-            c.ppid = 0;
-        }
-        // A waiting parent's process is briefly absent from `procs` while its own syscall is being
-        // serviced; the thread table still proves it is alive. Reaping the child then loses the wait.
-        let parent_alive = ppid != 0 && (self.procs.contains_key(&ppid) || self.threads.values().any(|t| t.pid == ppid));
-        let reap = !parent_alive;
-        if !reap {
-            self.procs.insert(pid, p);
-            self.deferred.push((ppid, None, 17));
-            self.wake_where(|t| t.pid == ppid && matches!(t.state, TState::Blocked { wait: Wait::Child, .. }));
-        }
-        // Dead zombies whose parent is gone.
-        let dead: Vec<Pid> = self.procs.values().filter(|c| c.exit.is_some() && c.ppid == 0).map(|c| c.pid).collect();
-        for d in dead {
-            self.procs.remove(&d);
-        }
+        self.send_info(pid, Some(tid), SigInfo::kernel(sig));
     }
 
     fn futex_wake(&mut self, pid: Pid, addr: u64, n: usize) -> usize {
-        let mut ws: Vec<(u64, Pid)> = self
-            .threads
-            .values()
-            .filter(|t| matches!(t.state, TState::Blocked { wait: Wait::Futex(p, a), .. } if p == pid && a == addr))
-            .map(|t| (t.tid as u64, t.tid))
-            .collect();
-        ws.sort();
         let mut woken = 0;
-        for (_, tid) in ws.into_iter().take(n) {
-            let t = self.threads.get_mut(&tid).unwrap();
-            t.state = TState::Runnable;
-            t.regs.rax = 0;
+        while woken < n {
+            // First come, first served.
+            let Some(&tid) = self.waiters.get(&Wait::Futex(pid, addr)).and_then(|w| w.first()) else { break };
+            self.threads.get_mut(&tid).unwrap().regs.rax = 0;
+            self.resume(tid);
             woken += 1;
         }
         // A `futex_waitv` waiter counts as one waiter for any of its keys.
-        if woken < n {
-            let mut sets: Vec<u32> = self.futex_sets.iter().filter(|(_, (_, keys))| keys.contains(&(pid, addr))).map(|(id, _)| *id).collect();
-            sets.sort_unstable();
-            for id in sets {
-                if woken >= n {
-                    break;
-                }
-                let Some((tid, _)) = self.futex_sets.remove(&id) else { continue };
-                let Some(t) = self.threads.get_mut(&tid) else { continue };
-                if matches!(t.state, TState::Blocked { wait: Wait::FutexSet(x), .. } if x == id) {
-                    t.state = TState::Runnable;
-                    t.regs.rax = 0;
+        if woken < n && !self.futex_sets.is_empty() {
+            let sets: Vec<(u32, Pid, usize)> = self.futex_sets.iter().filter_map(|(id, (tid, keys))| Some((*id, *tid, keys.iter().position(|k| *k == (pid, addr))?))).collect();
+            for (id, tid, index) in sets.into_iter().take(n - woken) {
+                self.futex_sets.remove(&id);
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.regs.rax = index as u64;
+                    self.resume(tid);
                     woken += 1;
                 }
             }
@@ -1741,10 +1731,8 @@ impl<F: LinFs> LinSystem<F> {
 
     /// Execute a syscall for `tid`. The result is also written to the thread's RAX.
     pub fn syscall(&mut self, tid: Pid, nr: u64, a: [u64; 6]) -> Sys {
-        if nr == 231 && a[0] & 0xff != 0 {
-            // A program giving up: say who it was and what it last did (the console is the only witness).
-            let who = self.threads.get(&tid).and_then(|t| self.procs.get(&t.pid)).map(|p| p.argv.join(" ")).unwrap_or_default();
-            self.diag += &format!("lin: [{tid}] exits with status {}: {}\n{}", a[0] & 0xff, who.chars().take(200).collect::<String>(), self.recent_syscalls(tid));
+        if let Some(t) = self.threads.get_mut(&tid) {
+            (t.in_call, t.restart, t.resume_deadline) = (Some(nr), None, None);
         }
         let r = self.syscall_inner(tid, nr, a);
         if let Some(t) = self.threads.get_mut(&tid) {
@@ -1779,21 +1767,10 @@ impl<F: LinFs> LinSystem<F> {
                 (59, Sys::Exec, Some(p)) => format!(" argv {:?}", p.argv),
                 _ => shown,
             };
-            let line = format!("[{tid}] {name}#{nr}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}){shown} = {r:?}\n", a[0], a[1], a[2], a[3], a[4], a[5]);
+            let line = format!("{}.{:03} [{tid}] {name}#{nr}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}){shown} = {r:?}\n", self.now_ns / 1_000_000_000, self.now_ns / 1_000_000 % 1000, a[0], a[1], a[2], a[3], a[4], a[5]);
             self.console_out.extend(line.as_bytes());
         }
         self.drain();
-        if Self::io_neutral(nr) {
-            return r;
-        }
-        // Re-check poll/epoll sleepers only when I/O state changed: re-running every sleeper's
-        // scan after every syscall made each syscall cost dozens.
-        let fp = self.io_fingerprint();
-        if fp != self.io_seen {
-            self.io_seen = fp;
-            self.wake_pollers();
-            self.drain();
-        }
         r
     }
 
@@ -1809,38 +1786,6 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     /// Cheap digest of everything poll/epoll readiness depends on (sockets, pipes, counters, timers).
-    /// Syscalls that never change pipe, socket, eventfd or timer state, so nobody waiting in poll/epoll can
-    /// become ready through them: memory mapping, signal masks and handlers, path lookups and stat, futexes,
-    /// clocks and ids. Skipping the I/O re-check after them matters because the check walks every pipe and
-    /// socket ever made (Wine makes thousands) and they are most of what Wine calls.
-    pub fn io_neutral(nr: u64) -> bool {
-        matches!(
-            nr,
-            4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 21 | 24 | 25 | 28 | 39 | 79 | 89 | 96 | 102 | 104 | 107 | 108 | 110 | 158 | 186 | 202 | 218 | 228 | 229 | 262 | 267 | 269 | 273 | 302 | 318 | 332 | 334 | 439
-        )
-    }
-
-    fn io_fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3);
-        for s in &self.socks {
-            mix(s.rx_tail);
-            mix(s.rx_head);
-            mix(s.backlog.len() as u64 | (s.peer_closed as u64) << 32 | (s.closed as u64) << 33 | (s.peer.is_some() as u64) << 34);
-        }
-        for p in &self.pipes {
-            mix(p.gen ^ (p.readers as u64) << 40 ^ (p.writers as u64) << 48);
-        }
-        for e in &self.eventfds {
-            mix(e.0);
-        }
-        for t in &self.timers {
-            mix(t.next);
-        }
-        mix(self.socks.len() as u64 ^ (self.pipes.len() as u64) << 20);
-        h
-    }
-
     fn syscall_inner(&mut self, tid: Pid, nr: u64, a: [u64; 6]) -> Sys {
         let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else { return Sys::Ret(-ESRCH) };
         let Some(mut p) = self.procs.remove(&pid) else { return Sys::Ret(-ESRCH) };
@@ -1862,6 +1807,10 @@ impl<F: LinFs> LinSystem<F> {
         }
         if let Sys::Ret(v) = r {
             if let Some(t) = self.threads.get_mut(&tid) {
+                let v = match core::mem::take(&mut t.partial) {
+                    0 => v,
+                    before => before as i64 + v.max(0),
+                };
                 t.regs.rax = v as u64;
             }
         }
@@ -1869,13 +1818,6 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     // ----- helpers -----
-
-    fn block(&mut self, tid: Pid, wait: Wait, nr: u64, a: [u64; 6], deadline: Option<u64>, restart: bool) -> Sys {
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.state = TState::Blocked { wait, restart: restart.then_some((nr, a)), deadline };
-        }
-        Sys::Blocked
-    }
 
     fn ns_node(p: &Process, abs: &str) -> Option<(NsKind, usize)> {
         let rest = abs.strip_prefix("/proc/")?;
@@ -1922,80 +1864,52 @@ impl<F: LinFs> LinSystem<F> {
             let seen = resolve(&mut crate::mountns::NsFs { fs: &mut self.fs, ns: &ns }, "/", &normalized, follow)?;
             return Ok(ns.translate(&seen));
         }
-        if path.starts_with("/proc/self/") || path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") {
-            return Ok(normalized);
+        if in_system(&normalized) {
+            return Ok(self.system_link(p, normalized, follow));
         }
         resolve(&mut self.fs, &base, path, follow)
     }
 
-    /// Contents of a generated file at `path`. A real `/etc/resolv.conf` takes precedence over the
-    /// generated one (the user's or image's resolver configuration wins).
-    fn generated(&mut self, p: &Process, path: &str) -> Option<Vec<u8>> {
-        if path == "/etc/resolv.conf" && self.fs.lstat(path).is_ok() {
-            return None;
+    /// Follows the links the system itself has: `/dev/fd`, `/dev/stdin`, `/proc/PID/cwd`, `/proc/mounts`.
+    fn system_link(&self, p: &Process, path: String, follow: bool) -> String {
+        if let Some(rest) = path.strip_prefix("/dev/fd/") {
+            return format!("/proc/self/fd/{rest}");
         }
-        self.gen_proc(p, path)
-    }
-
-    fn gen_proc(&self, p: &Process, path: &str) -> Option<Vec<u8>> {
-        let t = match path {
-            "/proc/self/maps" => p.mem.maps(),
-            "/proc/self/cmdline" => p.argv.iter().map(|a| format!("{a}\0")).collect(),
-            "/proc/self/comm" => format!("{}\n", p.exe.rsplit('/').next().unwrap_or("")),
-            "/proc/self/status" => format!("Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nThreads:\t{}\nVmSize:\t{} kB\n", p.exe.rsplit('/').next().unwrap_or(""), p.pid, p.pid, p.ppid, p.threads.len(), p.mem.mapped() / 1024),
-            "/proc/cpuinfo" => {
-                let mut s = String::new();
-                for c in 0..self.cpus.max(1) {
-                    s += &format!("processor\t: {c}\nvendor_id\t: LoOS\nmodel name\t: x86-64 (LoOS native)\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2 syscall nx lm\n\n");
+        if follow {
+            match path.as_str() {
+                "/dev/stdin" => return "/proc/self/fd/0".into(),
+                "/dev/stdout" => return "/proc/self/fd/1".into(),
+                "/dev/stderr" => return "/proc/self/fd/2".into(),
+                "/dev/fd" => return "/proc/self/fd".into(),
+                _ => {}
+            }
+        }
+        if let Some((q, rest)) = self.proc_of(p, &path) {
+            for (name, target) in [("cwd", q.cwd.as_str()), ("root", "/")] {
+                if let Some(below) = rest.strip_prefix(name).filter(|r| r.starts_with('/') || r.is_empty() && follow) {
+                    return normalize("/", &format!("{target}{below}"));
                 }
-                s
             }
-            "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/present" | "/sys/devices/system/cpu/possible" => {
-                format!("0-{}\n", self.cpus.max(1) - 1)
-            }
-            // The resolver configuration follows the network: its DNS server, when one is attached.
-            "/etc/resolv.conf" => {
-                let d = self.net.as_ref()?.dns_server()?;
-                format!("nameserver {}.{}.{}.{}\n", d[0], d[1], d[2], d[3])
-            }
-            "/proc/meminfo" => "MemTotal:        4194304 kB\nMemFree:         2097152 kB\nMemAvailable:    2097152 kB\n".into(),
-            "/proc/version" => "Linux version 6.1.0-loos (loos@loos) #1 SMP LoOS\n".into(),
-            "/proc/self/stat" => {
-                // All 52 fields, as proc(5) lists them; libuv reads rss (24) and vsize (23).
-                let (comm, vsize, rss) = (p.exe.rsplit('/').next().unwrap_or(""), p.mem.mapped(), p.mem.resident_pages());
-                let mut f = format!("{} ({comm}) R {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 0 {vsize} {rss} 18446744073709551615", p.local_pid, p.local_ppid, p.pid, p.pid, p.threads.len());
-                f += &" 0".repeat(52 - 25);
-                f + "\n"
-            }
-            "/proc/self/uid_map" => "0 1000 1\n".into(),
-            "/proc/self/gid_map" => "0 1000 1\n".into(),
-            "/proc/self/setgroups" => "deny\n".into(),
-            "/proc/sys/kernel/random/uuid" => "00000000-0000-4000-8000-000000000000\n".into(),
-            // Flatpak's OSTree reads the boot id; keep it stable for the life of the system.
-            "/proc/sys/kernel/random/boot_id" => "00000000-0000-4000-8000-000000000000\n".into(),
-            "/proc/sys/kernel/osrelease" => "6.1.0-loos\n".into(),
-            "/proc/sys/kernel/ostype" => "Linux\n".into(),
-            "/proc/sys/kernel/hostname" => format!("{}\n", p.hostname),
-            "/proc/sys/kernel/overflowuid" => "65534\n".into(),
-            "/proc/sys/kernel/overflowgid" => "65534\n".into(),
-            "/proc/sys/user/max_user_namespaces" => "15000\n".into(),
-            "/proc/sys/kernel/unprivileged_userns_clone" => "1\n".into(),
-            _ => return None,
-        };
-        Some(t.into_bytes())
+        }
+        path
     }
 
     fn stat_abs(&mut self, p: &Process, path: &str) -> Result<Stat, i64> {
+        let special = |ino: u64, kind: Kind, mode: u32| Stat { ino, kind, mode, size: 0, nlink: 1, uid: p.uid, gid: p.gid, mtime: 0, rdev: 0 };
         if let Some(st) = Self::device_stat(path) {
             return Ok(st);
         }
-        match path {
-            "/run/user/1000/wayland-0" => return Ok(Stat { ino: 17, kind: Kind::Fifo, mode: 0o777, size: 0, nlink: 1, uid: 1000, gid: 1000, mtime: 0, rdev: 0 }),
-            _ => {}
+        if let Some(i) = path.strip_prefix("/dev/pts/").and_then(|i| i.parse::<usize>().ok()) {
+            return if self.pts().contains(&i) { Ok(self.tty_stat(i)) } else { err(ENOENT) };
         }
-        if let Some((kind, id)) = Self::ns_node(p, path) {
-            let _ = id;
-            return Ok(Stat { ino: 14, kind: Kind::Symlink, mode: 0o777, size: kind.name().len() as u64 + 12, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 });
+        if path == "/run/user/1000/wayland-0" {
+            return Ok(special(17, Kind::Socket, 0o777));
+        }
+        if let Some(&(i, mode)) = self.fifos.get(path) {
+            return Ok(special(0x5_0000 + i as u64, Kind::Fifo, mode));
+        }
+        if let Some((kind, _)) = Self::ns_node(p, path) {
+            return Ok(Stat { size: kind.name().len() as u64 + 12, ..special(14, Kind::Symlink, 0o777) });
         }
         if self.bound_socket(path).is_some() {
             return Ok(Stat { ino: 19, kind: Kind::Socket, mode: 0o755, size: 0, nlink: 1, uid: 1000, gid: 1000, mtime: 0, rdev: 0 });
@@ -2003,16 +1917,71 @@ impl<F: LinFs> LinSystem<F> {
         if let Some(d) = self.generated(p, path) {
             return Ok(Stat { ino: 7, kind: Kind::File, mode: 0o444, size: d.len() as u64, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 });
         }
-        if path == "/proc/self/exe" {
-            return Ok(Stat { ino: 8, kind: Kind::Symlink, mode: 0o777, size: p.exe.len() as u64, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 });
+        if self.proc_link(p, path).is_some() {
+            return Ok(special(8, Kind::Symlink, 0o777));
         }
         if let Some(f) = Self::proc_fd(p, path) {
             return match &f?.borrow().kind {
-                FKind::Reg(target) | FKind::Dir(target) => self.fs.lstat(target),
-                _ => Ok(Stat { ino: 13, kind: Kind::Fifo, mode: 0o600, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
+                FKind::Reg(target) | FKind::Dir(target) if !in_system(target) => self.fs.lstat(target),
+                k => Ok(self.kind_stat(k)),
             };
         }
-        self.fs.lstat(path)
+        if in_system(path) && !path.starts_with("/dev/shm") {
+            if let Some(list) = self.virtual_dir(p, path) {
+                return Ok(Stat { nlink: 2 + list.iter().filter(|e| e.2 == 4).count() as u64, ..special(0x6_0000 + path.len() as u64, Kind::Dir, 0o555) });
+            }
+        }
+        let st = self.fs.lstat(path)?;
+        Ok(self.linked_stat(path, st))
+    }
+
+    /// `/proc/PID/exe` and its like: where they point.
+    fn proc_link(&self, p: &Process, path: &str) -> Option<String> {
+        match path {
+            "/proc/self" => return Some(p.pid.to_string()),
+            "/proc/thread-self" => return Some(format!("{}/task/{}", p.pid, p.pid)),
+            "/proc/mounts" | "/dev/fd" => return Some(if path == "/dev/fd" { "/proc/self/fd".into() } else { "self/mounts".into() }),
+            "/dev/stdin" => return Some("/proc/self/fd/0".into()),
+            "/dev/stdout" => return Some("/proc/self/fd/1".into()),
+            "/dev/stderr" => return Some("/proc/self/fd/2".into()),
+            _ => {}
+        }
+        let (q, rest) = self.proc_of(p, path)?;
+        match rest {
+            "exe" => Some(q.exe.clone()),
+            "cwd" => Some(q.cwd.clone()),
+            "root" => Some("/".into()),
+            _ => None,
+        }
+    }
+
+    fn tty_stat(&self, i: usize) -> Stat {
+        if i == 0 {
+            return Self::device_stat("/dev/tty").unwrap();
+        }
+        Stat { ino: 0x3_0000 + i as u64, kind: Kind::Char, mode: 0o620, size: 0, nlink: 1, uid: crate::fs::USER_ID, gid: 5, mtime: 0, rdev: crate::fs::makedev(136, i as u64) }
+    }
+
+    /// `stat` of an open file that is not in a file system.
+    fn kind_stat(&self, k: &FKind) -> Stat {
+        let special = |ino: usize, kind: Kind| Stat { ino: ino as u64, kind, mode: 0o600, size: 0, nlink: 1, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, mtime: 0, rdev: 0 };
+        let device = |p| Self::device_stat(p).unwrap();
+        match k {
+            FKind::Gen(d) => Stat { mode: 0o444, size: d.len() as u64, ..special(7, Kind::File) },
+            FKind::PipeR(i) | FKind::PipeW(i) => special(0x5_0000 + i, Kind::Fifo),
+            FKind::Sock(i) => Stat { mode: 0o777, ..special(0x10_0000 + i, Kind::Socket) },
+            FKind::Dir(_) => Stat { mode: 0o555, ..special(0x6_0000, Kind::Dir) },
+            FKind::NtSync | FKind::NtSyncObj(_) => device("/dev/ntsync"),
+            FKind::Dri(0) => device("/dev/dri/card0"),
+            FKind::Dri(_) => device("/dev/dri/renderD128"),
+            FKind::Null => device("/dev/null"),
+            FKind::Zero => device("/dev/zero"),
+            FKind::Full => device("/dev/full"),
+            FKind::Random => device("/dev/urandom"),
+            FKind::Tty(i) => self.tty_stat(*i),
+            FKind::Ptm(_) => device("/dev/ptmx"),
+            _ => special(13, Kind::File), // anonymous inodes
+        }
     }
 
     /// Where an mmap goes: the exact address for MAP_FIXED / MAP_FIXED_NOREPLACE (validated), the hint when
@@ -2036,6 +2005,8 @@ impl<F: LinFs> LinSystem<F> {
         let (ino, major, minor, mode) = match path {
             "/dev/null" => (3, 1, 3, 0o666),
             "/dev/zero" => (5, 1, 5, 0o666),
+            "/dev/full" => (6, 1, 7, 0o666),
+            "/dev/ptmx" | "/dev/pts/ptmx" => (7, 5, 2, 0o666),
             "/dev/random" => (8, 1, 8, 0o666),
             "/dev/urandom" => (9, 1, 9, 0o666),
             "/dev/tty" => (11, 5, 0, 0o666),
@@ -2046,6 +2017,18 @@ impl<F: LinFs> LinSystem<F> {
             _ => return None,
         };
         Some(Stat { ino, kind: Kind::Char, mode, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: crate::fs::makedev(major, minor) })
+    }
+
+    fn stat_open(&mut self, p: &Process, f: &FileRef) -> Result<Stat, i64> {
+        let path = match &f.borrow().kind {
+            FKind::Reg(x) | FKind::Dir(x) => x.clone(),
+            k => return Ok(self.kind_stat(k)),
+        };
+        let mut st = self.stat_abs(p, &path)?;
+        if self.unlinked_open.contains_key(&path) {
+            st.nlink = 0;
+        }
+        Ok(st)
     }
 
     fn write_stat(&self, mem: &mut UserMem, addr: u64, st: &Stat) -> Result<(), i64> {
@@ -2105,7 +2088,15 @@ impl<F: LinFs> LinSystem<F> {
             FKind::Sock(i) => format!("socket:[{}]", 10000 + i),
             FKind::PipeR(i) | FKind::PipeW(i) => format!("pipe:[{}]", 20000 + i),
             FKind::Null => "/dev/null".into(),
-            FKind::Tty => "/dev/tty".into(),
+            FKind::Tty(0) => "/dev/tty".into(),
+            FKind::Tty(i) => format!("/dev/pts/{i}"),
+            FKind::Ptm(_) => "/dev/ptmx".into(),
+            FKind::Full => "/dev/full".into(),
+            FKind::Zero => "/dev/zero".into(),
+            FKind::Random => "/dev/urandom".into(),
+            FKind::SignalFd(_) => "anon_inode:[signalfd]".into(),
+            FKind::Notify(_) => "anon_inode:inotify".into(),
+            FKind::PidFd(_) => "anon_inode:[pidfd]".into(),
             FKind::EventFd(_) => "anon_inode:[eventfd]".into(),
             FKind::TimerFd(_) => "anon_inode:[timerfd]".into(),
             FKind::Epoll(_) => "anon_inode:[eventpoll]".into(),
@@ -2139,11 +2130,21 @@ impl<F: LinFs> LinSystem<F> {
             };
         }
         let acc = flags & 3;
-        // /proc/self/fd: the process's open descriptors as a directory (listed by getdents64). Programs scan it to
-        // close inherited descriptors; without it they fall back to closing every number up to RLIMIT_NOFILE.
-        let pid_fd_dir = abs.strip_prefix("/proc/").and_then(|r| r.strip_suffix("/fd")).is_some_and(|w| w == p.pid.to_string().as_str() || w == p.local_pid.to_string().as_str());
-        if abs == "/proc/self/fd" || abs == "/proc/thread-self/fd" || pid_fd_dir {
-            return Ok(self.new_fd(FKind::Dir(PROC_FD_DIR.to_string()), flags));
+        if let Some(&(i, _)) = self.fifos.get(abs) {
+            return self.open_fifo(i, flags);
+        }
+        if let Some(f) = self.open_tty(p, abs, flags) {
+            return f;
+        }
+        if flags & 0o20000000 != 0 {
+            // O_TMPFILE: a file without a name.
+            if self.stat_abs(p, abs)?.kind != Kind::Dir || acc == 0 {
+                return err(EINVAL);
+            }
+            let hidden = self.hidden_name(abs)?;
+            self.fs.create(&hidden, mode & !p.umask & 0o7777)?;
+            self.unlinked_open.insert(hidden.clone(), 1);
+            return Ok(self.new_fd(FKind::Reg(hidden), flags & !0o20200000));
         }
         if let Some((kind, id)) = Self::ns_node(p, abs) {
             return Ok(self.new_fd(FKind::Ns(kind, id), flags));
@@ -2159,16 +2160,18 @@ impl<F: LinFs> LinSystem<F> {
         let kind = match abs {
             "/dev/null" => Some(FKind::Null),
             "/dev/zero" => Some(FKind::Zero),
+            "/dev/full" => Some(FKind::Full),
             "/dev/urandom" | "/dev/random" => Some(FKind::Random),
-            "/dev/tty" | "/dev/console" => Some(FKind::Tty),
             "/dev/ntsync" => Some(FKind::NtSync),
             "/dev/dri/card0" => Some(FKind::Dri(0)),
             "/dev/dri/renderD128" => Some(FKind::Dri(128)),
-            "/dev/dri" => Some(FKind::Dir("/dev/dri".to_string())),
             _ => self.generated(p, abs).map(FKind::Gen),
         };
         if let Some(k) = kind {
             return Ok(self.new_fd(k, flags));
+        }
+        if in_system(abs) && !abs.starts_with("/dev/shm") && self.virtual_dir(p, abs).is_some() {
+            return if acc == 0 { Ok(self.new_fd(FKind::Dir(abs.to_string()), flags)) } else { err(EISDIR) };
         }
         let st = match self.fs.lstat(abs) {
             Ok(st) => {
@@ -2179,6 +2182,7 @@ impl<F: LinFs> LinSystem<F> {
             }
             Err(e) if e == ENOENT && flags & 0o100 != 0 => {
                 self.fs.create(abs, mode & !p.umask & 0o7777)?;
+                self.notify(abs, IN_CREATE);
                 self.fs.lstat(abs)?
             }
             Err(e) => return Err(e),
@@ -2195,9 +2199,9 @@ impl<F: LinFs> LinSystem<F> {
                     return err(ENOTDIR);
                 }
                 if flags & 0o1000 != 0 && acc != 0 {
-                    self.fs.truncate(abs, 0)?;
-                    self.cache_invalidate(abs);
+                    self.truncate_file(abs, 0)?;
                 }
+                self.opened(abs);
                 Ok(self.new_fd(FKind::Reg(abs.to_string()), flags))
             }
             Kind::Symlink => err(ELOOP),
@@ -2211,7 +2215,14 @@ impl<F: LinFs> LinSystem<F> {
 
     fn alloc_fd(&self, p: &Process, min: i32) -> Result<i32, i64> {
         let lim = p.nofile.0.min(NOFILE_MAX) as i32;
-        (min..lim).find(|i| !p.fds.contains_key(i)).ok_or(EMFILE)
+        let mut free = min.max(0);
+        for &used in p.fds.range(free..).map(|(k, _)| k) {
+            if used != free {
+                break;
+            }
+            free += 1;
+        }
+        if free < lim { Ok(free) } else { err(EMFILE) }
     }
 
     fn do_read(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], f: &FileRef, buf: u64, count: u64, at: Option<u64>) -> Result<Sys, i64> {
@@ -2221,13 +2232,16 @@ impl<F: LinFs> LinSystem<F> {
             FKind::Reg(path) => Some((path.clone(), at.unwrap_or(f.borrow().off))),
             _ => None,
         };
+        if f.borrow().flags & 3 == 1 {
+            return err(EBADF);
+        }
         let is_reg = reg.is_some();
         let count = match reg {
             Some((path, off)) => {
                 // A mapped file's newest bytes (and length) may still be in the page cache.
                 let cached = self.page_cache.get(&path).map_or(0, |b| b.borrow().len() as u64);
                 let size = self.fs.lstat(&path).map_or(0, |s| s.size).max(cached);
-                count.min(size.saturating_sub(off).max(1 << 20)).min(0x7fff_f000)
+                count.min(size.saturating_sub(off).max(1)).min(0x7fff_f000)
             }
             None => count.min(1 << 20),
         } as usize;
@@ -2266,7 +2280,7 @@ impl<F: LinFs> LinSystem<F> {
                 return Ok(self.block(tid, Wait::Sock(i), nr, a, None, true));
             }
             let sk = &mut self.socks[i];
-            if sk.rx.is_empty() {
+            if sk.rx.is_empty() && sk.msgs.is_empty() {
                 if sk.peer_closed || sk.peer.is_none() {
                     return Ok(Sys::Ret(0));
                 }
@@ -2294,10 +2308,11 @@ impl<F: LinFs> LinSystem<F> {
                 FKind::Reg(path) => {
                     let path = path.clone();
                     drop(fb);
-                    let n = self.fs.read(&path, off, &mut data)?;
-                    if let Some(b) = self.page_cache.get(&path) {
-                        b.borrow().read_at(off as usize, &mut data[..n]); // mapped: the cache is newest
-                    }
+                    let n = match self.page_cache.get(&path) {
+                        // Cached (mapped now or before): the cache is the newest, and nearest.
+                        Some(b) => b.borrow_mut().read_file(off as usize, &mut data),
+                        None => self.fs.read(&path, off, &mut data)?,
+                    };
                     fb = f.borrow_mut();
                     n
                 }
@@ -2321,7 +2336,7 @@ impl<F: LinFs> LinSystem<F> {
                     data[..n].copy_from_slice(&s.as_bytes()[o..o + n]);
                     n
                 }
-                FKind::Zero => count,
+                FKind::Zero | FKind::Full => count,
                 FKind::Random => {
                     drop(fb);
                     for c in data.chunks_mut(8) {
@@ -2331,30 +2346,59 @@ impl<F: LinFs> LinSystem<F> {
                     fb = f.borrow_mut();
                     count
                 }
-                FKind::Tty => {
+                FKind::Tty(i) => {
+                    let i = *i;
                     drop(fb);
-                    if self.console_in.is_empty() {
-                        if core::mem::take(&mut self.tty_eof) || self.stdin_eof {
-                            return Ok(Sys::Ret(0));
-                        }
-                        if flags & 0o4000 != 0 {
-                            return err(EAGAIN);
-                        }
-                        return Ok(self.block(tid, Wait::Stdin, nr, a, None, true));
-                    }
-                    let n = count.min(self.console_in.len());
-                    for b in data.iter_mut().take(n) {
-                        *b = self.console_in.pop_front().unwrap();
-                    }
-                    fb = f.borrow_mut();
-                    n
+                    return self.tty_read(p, tid, nr, a, i, buf, count, flags & 0o4000 != 0);
                 }
+                FKind::Ptm(i) => {
+                    let i = *i;
+                    drop(fb);
+                    return match self.ptm_read(tid, nr, a, i, count, flags & 0o4000 != 0)? {
+                        Ok(d) => {
+                            p.mem.write(buf, &d)?;
+                            Ok(Sys::Ret(d.len() as i64))
+                        }
+                        Err(asleep) => Ok(asleep),
+                    };
+                }
+                FKind::SignalFd(mask) => {
+                    let mask = *mask;
+                    drop(fb);
+                    if count < 128 {
+                        return err(EINVAL);
+                    }
+                    let Some(info) = self.take_from(p, tid, mask) else {
+                        return if flags & 0o4000 != 0 { err(EAGAIN) } else { Ok(self.block(tid, Wait::Signal, nr, a, None, true)) };
+                    };
+                    // struct signalfd_siginfo
+                    let mut b = [0u8; 128];
+                    for (at, v) in [(0, info.signo), (8, info.code as u32), (12, info.pid), (16, info.uid), (40, info.value as u32), (44, info.value as u32)] {
+                        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    b[48..56].copy_from_slice(&info.value.to_le_bytes());
+                    p.mem.write(buf, &b)?;
+                    return Ok(Sys::Ret(128));
+                }
+                FKind::Notify(i) => {
+                    let i = *i;
+                    drop(fb);
+                    return match self.notify_read(i, count)? {
+                        Some(d) => {
+                            p.mem.write(buf, &d)?;
+                            Ok(Sys::Ret(d.len() as i64))
+                        }
+                        None if flags & 0o4000 != 0 => err(EAGAIN),
+                        None => Ok(self.block(tid, Wait::Notify(i), nr, a, None, true)),
+                    };
+                }
+                FKind::PidFd(_) => return err(EINVAL),
                 FKind::PipeR(i) => {
                     let i = *i;
                     drop(fb);
                     let pipe = &mut self.pipes[i];
                     if pipe.buf.is_empty() {
-                        if pipe.writers == 0 {
+                        if pipe.writers == 0 && pipe.seen_w {
                             return Ok(Sys::Ret(0));
                         }
                         if flags & 0o4000 != 0 {
@@ -2363,11 +2407,11 @@ impl<F: LinFs> LinSystem<F> {
                         return Ok(self.block(tid, Wait::Pipe(i), nr, a, None, true));
                     }
                     let n = count.min(pipe.buf.len());
-                    for b in data.iter_mut().take(n) {
-                        *b = pipe.buf.pop_front().unwrap();
-                        pipe.gen += 1;
+                    for (b, v) in data.iter_mut().zip(pipe.buf.drain(..n)) {
+                        *b = v;
                     }
-                    self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Pipe(q), .. } if q == i));
+                    pipe.gen += 1;
+                    self.wake_on(Wait::Pipe(i));
                     fb = f.borrow_mut();
                     n
                 }
@@ -2403,13 +2447,13 @@ impl<F: LinFs> LinSystem<F> {
                     }
                     let out = if sem { 1 } else { v };
                     self.eventfds[i].0 = v - out;
+                    self.wake_on(Wait::Event(i));
                     data[..8].copy_from_slice(&out.to_le_bytes());
                     fb = f.borrow_mut();
                     8
                 }
                 FKind::PipeW(_) | FKind::Sock(_) | FKind::Epoll(_) => return err(EBADF),
                 FKind::NtSync | FKind::NtSyncObj(_) => return err(EINVAL),
-                FKind::Ns(_, _) => return err(EINVAL),
                 FKind::Dir(_) => return err(EISDIR),
             };
             if at.is_none() && matches!(fb.kind, FKind::Reg(_) | FKind::Gen(_)) {
@@ -2427,7 +2471,10 @@ impl<F: LinFs> LinSystem<F> {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn do_write(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], f: &FileRef, buf: u64, count: u64, at: Option<u64>) -> Result<Sys, i64> {
-        let count = count.min(1 << 20) as usize;
+        if f.borrow().flags & 3 == 0 && !matches!(f.borrow().kind, FKind::Sock(_) | FKind::EventFd(_) | FKind::Map(_)) {
+            return err(EBADF);
+        }
+        let count = count.min(if matches!(f.borrow().kind, FKind::Reg(_)) { 16 << 20 } else { 1 << 20 }) as usize;
         let data = p.mem.read_vec(buf, count)?;
         self.write_bytes(p, tid, nr, a, f, &data, at)
     }
@@ -2447,10 +2494,10 @@ impl<F: LinFs> LinSystem<F> {
             if let Some(h) = self.socks[i].tcp {
                 let Some(net) = self.stack_mut() else { return err(ENOTCONN) };
                 if net.tcp_failure(h).is_some() || net.tcp_state(h) == Some(State::Closed) {
-                    self.deferred.push((p.pid, Some(tid), 13));
-                    return err(EPIPE);
+                    return self.broken_pipe(p, tid, nr, a);
                 }
                 let n = net.tcp_send(h, &data).map_err(|_| EPIPE)?;
+                self.net_dirty = true;
                 if n == 0 && !data.is_empty() {
                     if flags & 0o4000 != 0 {
                         return err(EAGAIN);
@@ -2460,12 +2507,11 @@ impl<F: LinFs> LinSystem<F> {
                 return Ok(Sys::Ret(n as i64));
             }
             let Some(pe) = self.socks[i].peer else { return err(ENOTCONN) };
-            if self.socks[pe].closed || self.socks[i].peer_closed {
-                self.deferred.push((p.pid, Some(tid), 13));
-                return err(EPIPE);
+            if self.socks[pe].closed || self.socks[i].hup || self.socks[i].shut {
+                return self.broken_pipe(p, tid, nr, a);
             }
             let room = PIPE_CAP.saturating_sub(self.socks[pe].rx.len());
-            if room == 0 {
+            if room == 0 || self.socks[pe].packet && data.len() > room && !self.socks[pe].rx.is_empty() {
                 if flags & 0o4000 != 0 {
                     return err(EAGAIN);
                 }
@@ -2476,9 +2522,8 @@ impl<F: LinFs> LinSystem<F> {
                 self.wayland_feed(pe, &data[..n], Vec::new())?;
             } else {
                 self.sock_push(pe, &data[..n], Vec::new());
-                self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == pe));
             }
-            return Ok(Sys::Ret(n as i64));
+            return Ok(self.wrote(tid, nr, a, Wait::Sock(pe), n, data.len(), flags));
         }
         let (off, kind) = {
             let o = f.borrow();
@@ -2502,7 +2547,24 @@ impl<F: LinFs> LinSystem<F> {
                     drop(o);
                     return Ok(Sys::Ret(data.len() as i64));
                 }
-                FKind::Tty | FKind::Null | FKind::Zero | FKind::Random => None,                FKind::EventFd(i) => {
+                FKind::Tty(i) => {
+                    let i = *i;
+                    drop(o);
+                    return match self.tty_write(i, data)? {
+                        Some(n) => Ok(self.wrote(tid, nr, a, Wait::Tty(i), n, data.len(), flags)),
+                        None if flags & 0o4000 != 0 => err(EAGAIN),
+                        None => Ok(self.block(tid, Wait::Tty(i), nr, a, None, true)),
+                    };
+                }
+                FKind::Ptm(i) => {
+                    let i = *i;
+                    drop(o);
+                    self.ptm_write(i, data);
+                    return Ok(Sys::Ret(data.len() as i64));
+                }
+                FKind::Full => return err(ENOSPC),
+                FKind::Null | FKind::Zero | FKind::Random => None,
+                FKind::EventFd(i) => {
                     let i = *i;
                     drop(o);
                     if data.len() < 8 {
@@ -2516,7 +2578,7 @@ impl<F: LinFs> LinSystem<F> {
                         return Ok(self.block(tid, Wait::Event(i), nr, a, None, true));
                     }
                     self.eventfds[i].0 += add;
-                    self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Event(q), .. } if q == i));
+                    self.wake_on(Wait::Event(i));
                     return Ok(Sys::Ret(8));
                 }
                 _ => return err(EBADF),
@@ -2536,7 +2598,10 @@ impl<F: LinFs> LinSystem<F> {
                 let n = self.fs.write(&path, o, &data)?;
                 p.io_write += n as u64;
                 if let Some(b) = self.page_cache.get(&path) {
-                    b.borrow_mut().write_at(o as usize, &data[..n]);
+                    b.borrow_mut().write_file(o as usize, &data[..n]);
+                }
+                if !self.notifies.is_empty() {
+                    self.notify(&path, IN_MODIFY);
                 }
                 if at.is_none() {
                     f.borrow_mut().off = o + n as u64;
@@ -2544,12 +2609,12 @@ impl<F: LinFs> LinSystem<F> {
                 n
             }
             Some(Err(i)) => {
-                if self.pipes[i].readers == 0 {
-                    self.deferred.push((p.pid, Some(tid), 13));
-                    return err(EPIPE);
+                if self.pipes[i].readers == 0 && self.pipes[i].seen_r {
+                    return self.broken_pipe(p, tid, nr, a);
                 }
                 let room = PIPE_CAP - self.pipes[i].buf.len();
-                if room == 0 {
+                // Up to PIPE_BUF bytes go in one piece.
+                if room == 0 || data.len() <= 4096 && data.len() > room {
                     if flags & 0o4000 != 0 {
                         return err(EAGAIN);
                     }
@@ -2558,17 +2623,37 @@ impl<F: LinFs> LinSystem<F> {
                 let n = room.min(data.len());
                 self.pipes[i].buf.extend(&data[..n]);
                 self.pipes[i].gen += 1;
-                self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Pipe(q), .. } if q == i));
-                n
+                self.wake_on(Wait::Pipe(i));
+                return Ok(self.wrote(tid, nr, a, Wait::Pipe(i), n, data.len(), flags));
             }
-            None => {
-                if matches!(f.borrow().kind, FKind::Tty) {
-                    self.console_out.extend(data);
-                }
-                data.len()
-            }
+            None => data.len(),
         };
         Ok(Sys::Ret(n as i64))
+    }
+
+    /// `n` of `len` bytes went into a pipe, socket or terminal: a blocking `write` goes on until all did.
+    #[allow(clippy::too_many_arguments)]
+    fn wrote(&mut self, tid: Pid, nr: u64, a: [u64; 6], wait: Wait, n: usize, len: usize, flags: u32) -> Sys {
+        if n == len || nr != 1 || flags & 0o4000 != 0 || (len as u64) < a[2] {
+            return Sys::Ret(n as i64);
+        }
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.partial += n as u64;
+        }
+        self.block(tid, wait, nr, [a[0], a[1] + n as u64, a[2] - n as u64, 0, 0, 0], None, true)
+    }
+
+    /// Writing where nobody reads: SIGPIPE, unless the caller said MSG_NOSIGNAL.
+    fn broken_pipe(&mut self, p: &Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        let flags = match nr {
+            44 | 307 => a[3],
+            46 => a[2],
+            _ => 0,
+        };
+        if flags & 0x4000 == 0 {
+            self.deferred.push((p.pid, Some(tid), SigInfo { signo: 13, code: 0, pid: p.pid, uid: p.uid, value: 0 }));
+        }
+        err(EPIPE)
     }
 
     fn read_strv(mem: &mut UserMem, mut addr: u64) -> Result<Vec<String>, i64> {
@@ -2613,7 +2698,7 @@ impl<F: LinFs> LinSystem<F> {
             17 | 18 => {
                 // pread64 / pwrite64
                 let f = self.fd(p, a[0] as i32)?;
-                if matches!(f.borrow().kind, FKind::PipeR(_) | FKind::PipeW(_) | FKind::Tty) {
+                if matches!(f.borrow().kind, FKind::PipeR(_) | FKind::PipeW(_) | FKind::Tty(_) | FKind::Ptm(_) | FKind::Sock(_)) {
                     return err(ESPIPE);
                 }
                 if nr == 17 {
@@ -2650,7 +2735,7 @@ impl<F: LinFs> LinSystem<F> {
             295 | 327 | 296 | 328 => {
                 // preadv / preadv2 / pwritev / pwritev2: vectored I/O at an explicit offset, fd position kept.
                 let f = self.fd(p, a[0] as i32)?;
-                if matches!(f.borrow().kind, FKind::PipeR(_) | FKind::PipeW(_) | FKind::Tty | FKind::Sock(_)) {
+                if matches!(f.borrow().kind, FKind::PipeR(_) | FKind::PipeW(_) | FKind::Tty(_) | FKind::Ptm(_) | FKind::Sock(_)) {
                     return err(ESPIPE);
                 }
                 if a[2] > 1024 {
@@ -2722,7 +2807,7 @@ impl<F: LinFs> LinSystem<F> {
             }
             3 => {
                 let e = p.fds.remove(&(a[0] as i32)).ok_or(EBADF)?;
-                self.release(e.file);
+                self.close_file(p, e.file);
                 ok(0)
             }
             8 => {
@@ -2740,6 +2825,14 @@ impl<F: LinFs> LinSystem<F> {
                     0 => 0,
                     1 => fb.off as i64,
                     2 => size,
+                    3 | 4 => {
+                        // SEEK_DATA / SEEK_HOLE: every file is one piece of data with its hole at the end.
+                        if a[1] as i64 >= size || (a[1] as i64) < 0 {
+                            return err(6);
+                        }
+                        fb.off = if a[2] == 3 { a[1] } else { size as u64 };
+                        return ok(fb.off as i64);
+                    }
                     _ => return err(EINVAL),
                 };
                 let n = base.checked_add(a[1] as i64).filter(|&n| n >= 0).ok_or(EINVAL)?;
@@ -2751,22 +2844,7 @@ impl<F: LinFs> LinSystem<F> {
                 let (st, out) = match nr {
                     5 => {
                         let f = self.fd(p, a[0] as i32)?;
-                        let k = match &f.borrow().kind {
-                            FKind::Reg(x) | FKind::Dir(x) => Ok(x.clone()),
-                            FKind::Gen(d) => Err(Stat { ino: 7, kind: Kind::File, mode: 0o444, size: d.len() as u64, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
-                            FKind::PipeR(_) | FKind::PipeW(_) | FKind::Sock(_) | FKind::EventFd(_) | FKind::Epoll(_) => Err(Stat { ino: 13, kind: Kind::Fifo, mode: 0o600, size: 0, nlink: 1, uid: 0, gid: 0, mtime: 0, rdev: 0 }),
-                            FKind::NtSync | FKind::NtSyncObj(_) => Err(Self::device_stat("/dev/ntsync").unwrap()),
-                            FKind::Dri(0) => Err(Self::device_stat("/dev/dri/card0").unwrap()),
-                            FKind::Dri(_) => Err(Self::device_stat("/dev/dri/renderD128").unwrap()),
-                            FKind::Null => Err(Self::device_stat("/dev/null").unwrap()),
-                            FKind::Zero => Err(Self::device_stat("/dev/zero").unwrap()),
-                            FKind::Random => Err(Self::device_stat("/dev/urandom").unwrap()),
-                            _ => Err(Self::device_stat("/dev/tty").unwrap()),
-                        };
-                        (match k {
-                            Ok(path) => self.fs.lstat(&path)?,
-                            Err(s) => s,
-                        }, a[1])
+                        (self.stat_open(p, &f)?, a[1])
                     }
                     4 | 6 => {
                         let path = p.mem.read_cstr(a[0], 4096)?;
@@ -2779,11 +2857,7 @@ impl<F: LinFs> LinSystem<F> {
                         let empty = fl & 0x1000 != 0;
                         let st = if path.is_empty() && empty {
                             let f = self.fd(p, a[0] as i32)?;
-                            let path = match &f.borrow().kind {
-                                FKind::Reg(x) | FKind::Dir(x) => x.clone(),
-                                _ => return err(ENOSYS),
-                            };
-                            self.fs.lstat(&path)?
+                            self.stat_open(p, &f)?
                         } else {
                             let abs = self.path_for(p, a[0] as i32, &path, fl & 0x100 == 0)?;
                             self.stat_abs(p, &abs)?
@@ -3068,7 +3142,7 @@ impl<F: LinFs> LinSystem<F> {
             309 => {
                 // getcpu(cpu *, node *, tcache)
                 if a[0] != 0 {
-                    p.mem.write_u32(a[0], 0)?;
+                    p.mem.write_u32(a[0], self.threads[&tid].cpu.map_or(0, u32::from))?;
                 }
                 if a[1] != 0 {
                     p.mem.write_u32(a[1], 0)?;
@@ -3076,7 +3150,7 @@ impl<F: LinFs> LinSystem<F> {
                 ok(0)
             }
             324 => {
-                // membarrier(cmd, flags, cpu, ...): one CPU, so the barriers are the syscall boundary itself.
+                // membarrier(cmd, flags, cpu, ...): the kernel has pulled the process's other threads out of user mode already.
                 match a[0] {
                     0 => ok(0x2 | 0x8 | 0x10), // QUERY: GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED
                     0x2 | 0x8 | 0x10 => ok(0),
@@ -3110,13 +3184,8 @@ impl<F: LinFs> LinSystem<F> {
                 ok(0)
             }
             227 | 164 => err(EPERM), // clock_settime / settimeofday: no CAP_SYS_TIME
-            132 | 235 => {
-                // utime / utimes: timestamps live in the VFS policy, not per file; the target must exist.
-                let path = p.mem.read_cstr(a[0], 4096)?;
-                let abs = self.path_for(p, AT_FDCWD, &path, true)?;
-                self.stat_abs(p, &abs)?;
-                ok(0)
-            }
+            132 | 235 | 261 | 280 => self.sys_utimes(p, nr, a),
+            133 | 259 => self.sys_mknod(p, nr, a),
             135 => {
                 // personality(PER_LINUX) and the query form are accepted; nothing else is modelled.
                 if a[0] == 0xffff_ffff || a[0] == 0 {
@@ -3245,27 +3314,7 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 ok(0)
             }
-            62 | 200 | 234 => {
-                // kill(pid,sig) / tkill(tid,sig) / tgkill(tgid,tid,sig)
-                let (pid, t, sig) = match nr {
-                    62 => (a[0] as i32, None, a[1] as u32),
-                    200 => (self.threads.get(&(a[0] as u32)).map_or(0, |t| t.pid) as i32, Some(a[0] as u32), a[1] as u32),
-                    _ => (a[0] as i32, Some(a[1] as u32), a[2] as u32),
-                };
-                if sig > 64 {
-                    return err(EINVAL);
-                }
-                let pid = if pid <= 0 { p.pid } else { pid as u32 };
-                if sig == 0 {
-                    return if pid == p.pid || self.procs.contains_key(&pid) { ok(0) } else { err(ESRCH) };
-                }
-                if pid == p.pid || self.procs.contains_key(&pid) {
-                    self.deferred.push((pid, t, sig));
-                    ok(0)
-                } else {
-                    err(ESRCH)
-                }
-            }
+            62 | 200 | 234 | 297 | 129 | 424 | 127 | 128 | 130 | 34 | 282 | 289 | 36..=38 | 222..=226 => self.sys_signal(p, tid, nr, a),
             16 => {
                 // ioctl
                 let f = self.fd(p, a[0] as i32)?;
@@ -3283,35 +3332,27 @@ impl<F: LinFs> LinSystem<F> {
                 if matches!(f.borrow().kind, FKind::Dri(_)) {
                     return self.dri_ioctl(p, a[1], a[2]);
                 }
-                let tty = matches!(f.borrow().kind, FKind::Tty);
+                let tty = match f.borrow().kind {
+                    FKind::Tty(i) => Some((i, false)),
+                    FKind::Ptm(i) => Some((i, true)),
+                    _ => None,
+                };
+                if let Some((i, master)) = tty.filter(|_| !matches!(a[1], 0x5421 | 0x5450 | 0x5451)) {
+                    if a[1] == 0x5441 && master {
+                        // TIOCGPTPEER: the slave of this master
+                        let f = self.new_fd(FKind::Tty(i), a[2] as u32);
+                        let fd = self.alloc_fd(p, 0)?;
+                        p.fds.insert(fd, FdEnt { file: f, cloexec: a[2] & 0o2000000 != 0 });
+                        return ok(i64::from(fd));
+                    }
+                    return self.tty_ioctl(p, i, master, a[1], a[2]).unwrap_or(err(ENOTTY));
+                }
                 match a[1] {
-                    0x5401 if tty => {
-                        // TCGETS: sane cooked defaults
-                        p.mem.write(a[2], &self.termios)?;
-                        ok(0)
-                    }
-                    0x5402..=0x5404 if tty => {
-                        // TCSETS, TCSETSW, TCSETSF
-                        let mut t = [0u8; 36];
-                        p.mem.read(a[2], &mut t)?;
-                        self.termios = t;
-                        // Leaving canonical mode releases a half-typed line.
-                        if t[12] & 2 == 0 {
-                            let line = core::mem::take(&mut self.tty_line);
-                            self.console_in.extend(line);
-                        }
-                        ok(0)
-                    }
-                    0x5413 if tty => {
-                        let (r, c) = self.tty_size;
-                        let (r, c) = (r.to_le_bytes(), c.to_le_bytes());
-                        p.mem.write(a[2], &[r[0], r[1], c[0], c[1], 0, 0, 0, 0])?;
-                        ok(0)
-                    }
                     0x541B => {
                         let n = match &f.borrow().kind {
                             FKind::PipeR(i) => self.pipes[*i].buf.len(),
-                            FKind::Tty => self.console_in.len(),
+                            FKind::Notify(i) => self.notifies[*i].events.front().map_or(0, Vec::len),
+                            FKind::Reg(path) => self.fs.lstat(path).map_or(0, |s| s.size.saturating_sub(f.borrow().off) as usize),
                             FKind::Sock(i) => {
                                 let (i, udp, tcp) = (*i, self.socks[*i].udp, self.socks[*i].tcp);
                                 match (udp, tcp) {
@@ -3345,12 +3386,16 @@ impl<F: LinFs> LinSystem<F> {
                 let (dirfd, pp) = if nr == 21 { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
                 let path = p.mem.read_cstr(pp, 4096)?;
                 let abs = self.path_for(p, dirfd, &path, true)?;
-                self.stat_abs(p, &abs)?;
+                let st = self.stat_abs(p, &abs)?;
+                let mode = if nr == 21 { a[1] } else { a[2] };
+                if mode & 1 != 0 && st.kind == Kind::File && st.mode & 0o111 == 0 {
+                    return err(EACCES);
+                }
                 ok(0)
             }
             22 | 293 => {
                 // pipe / pipe2
-                self.pipes.push(Pipe { buf: VecDeque::new(), readers: 0, writers: 0, gen: 0 });
+                self.pipes.push(Pipe::new());
                 let i = self.pipes.len() - 1;
                 let fl = if nr == 293 { a[1] as u32 } else { 0 };
                 let r = self.new_fd(FKind::PipeR(i), fl & 0o4000);
@@ -3385,16 +3430,7 @@ impl<F: LinFs> LinSystem<F> {
                             fb.flags = (fb.flags & !0o6000) | (a[2] as u32 & 0o6000);
                             ok(0)
                         }
-                        // Record locks: one process owns the files it locks here, so every lock is granted.
-                        6 | 7 | 37 | 38 => {
-                            self.fd(p, a[0] as i32)?;
-                            ok(0)
-                        }
-                        5 | 36 => {
-                            self.fd(p, a[0] as i32)?;
-                            p.mem.write(a[2], &2u16.to_le_bytes())?; // l_type = F_UNLCK: no conflicting lock
-                            ok(0)
-                        }
+                        5..=7 | 36..=38 => self.sys_record_lock(p, tid, nr, a),
                         8 | 9 | 15 | 16 => ok(0), // F_SETOWN / F_GETOWN (+_EX): no SIGIO delivery
                         1031 => ok(65536),       // F_SETPIPE_SZ
                         1032 => ok(65536),       // F_GETPIPE_SZ
@@ -3429,7 +3465,7 @@ impl<F: LinFs> LinSystem<F> {
                         return if nr == 33 { ok(n as i64) } else { err(EINVAL) };
                     }
                     if let Some(old) = p.fds.remove(&n) {
-                        self.release(old.file);
+                        self.close_file(p, old.file);
                     }
                     n
                 };
@@ -3444,22 +3480,24 @@ impl<F: LinFs> LinSystem<F> {
                     _ => return err(ENOTDIR),
                 };
                 let mut ents = vec![(".".to_string(), 1u64, 4u8), ("..".to_string(), 1, 4)];
-                if path == PROC_FD_DIR {
-                    ents.extend(p.fds.keys().map(|n| (n.to_string(), 0x1_0000 + *n as u64, 10u8)));
-                } else if path == "/dev/dri" {
-                    // Synthesized DRM nodes (the rootfs /dev is static); DT_CHR = 2.
-                    ents.push(("card0".to_string(), 15, 2));
-                    ents.push(("renderD128".to_string(), 16, 2));
-                    if let Ok(list) = self.fs.list(&path) {
-                        for e in list {
-                            if e.name != "card0" && e.name != "renderD128" {
-                                ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
+                let made_up = if in_system(&path) { self.virtual_dir(p, &path) } else { None };
+                match made_up {
+                    Some(list) => ents.extend(list),
+                    None => {
+                        for e in self.fs.list(&path)? {
+                            ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
+                        }
+                        // FIFOs and bound sockets have their names here, not in the file system.
+                        let inside = |full: &str| full.strip_prefix(path.trim_end_matches('/')).and_then(|r| r.strip_prefix('/')).filter(|r| !r.contains('/') && !r.is_empty()).map(ToString::to_string);
+                        ents.extend(self.fifos.iter().filter_map(|(k, (i, _))| Some((inside(k)?, 0x5_0000 + *i as u64, 1))));
+                        ents.extend(self.names.iter().filter_map(|(k, i)| Some((inside(k.strip_prefix("unix:")?)?, 0x10_0000 + *i as u64, 12))));
+                        if path == "/" {
+                            for (i, d) in ["dev", "proc", "sys"].into_iter().enumerate() {
+                                if !ents.iter().any(|e| e.0 == d) {
+                                    ents.push((d.into(), 0x7_0000 + i as u64, 4));
+                                }
                             }
                         }
-                    }
-                } else {
-                    for e in self.fs.list(&path)? {
-                        ents.push((e.name, e.ino, match e.kind { Kind::Dir => 4, Kind::Symlink => 10, _ => 8 }));
                     }
                 }
                 let mut idx = f.borrow().off as usize;
@@ -3506,7 +3544,7 @@ impl<F: LinFs> LinSystem<F> {
                         _ => return err(ENOTDIR),
                     }
                 };
-                if self.fs.lstat(&abs)?.kind != Kind::Dir {
+                if self.stat_abs(p, &abs)?.kind != Kind::Dir {
                     return err(ENOTDIR);
                 }
                 p.cwd = abs;
@@ -3517,8 +3555,8 @@ impl<F: LinFs> LinSystem<F> {
                 let (dirfd, pp, buf, sz) = if nr == 89 { (AT_FDCWD, a[0], a[1], a[2]) } else { (a[0] as i32, a[1], a[2], a[3]) };
                 let path = p.mem.read_cstr(pp, 4096)?;
                 let abs = self.path_for(p, dirfd, &path, false)?;
-                let t = if abs == "/proc/self/exe" {
-                    p.exe.clone()
+                let t = if let Some(t) = self.proc_link(p, &abs) {
+                    t
                 } else if let Some((k, id)) = Self::ns_node(p, &abs) {
                     format!("{}:[{}]", k.name(), id)
                 } else if let Some(f) = Self::proc_fd(p, &abs) {
@@ -3535,10 +3573,10 @@ impl<F: LinFs> LinSystem<F> {
                 let (d1, p1, d2, p2, fl) = if nr == 86 { (AT_FDCWD, a[0], AT_FDCWD, a[1], 0) } else { (a[0] as i32, a[1], a[2] as i32, a[3], a[4]) };
                 let (s1, s2) = (p.mem.read_cstr(p1, 4096)?, p.mem.read_cstr(p2, 4096)?);
                 let (f, t) = (self.path_for(p, d1, &s1, fl & 0x400 != 0)?, self.path_for(p, d2, &s2, false)?);
-                self.fs.link(&f, &t)?;
+                self.link(&f, &t)?;
                 ok(0)
             }
-            83 | 258 | 84 | 87 | 263 | 82 | 264 | 88 | 266 => {
+            83 | 258 | 84 | 87 | 263 | 82 | 264 | 316 | 88 | 266 => {
                 // mkdir/mkdirat rmdir unlink/unlinkat rename/renameat symlink/symlinkat
                 match nr {
                     83 | 258 => {
@@ -3546,6 +3584,7 @@ impl<F: LinFs> LinSystem<F> {
                         let path = p.mem.read_cstr(pp, 4096)?;
                         let abs = self.path_for(p, d, &path, false)?;
                         self.fs.mkdir(&abs, m as u32 & !p.umask)?;
+                        self.notify(&abs, IN_CREATE | 0x4000_0000);
                     }
                     84 | 87 | 263 => {
                         let (d, pp, dir) = match nr {
@@ -3555,26 +3594,20 @@ impl<F: LinFs> LinSystem<F> {
                         };
                         let path = p.mem.read_cstr(pp, 4096)?;
                         let abs = self.path_for(p, d, &path, false)?;
-                        if dir {
-                            self.fs.remove(&abs, true)?;
-                        } else {
-                            self.unlink(p, &abs)?;
-                            self.cache_invalidate(&abs);
-                        }
+                        self.remove_name(p, &abs, dir)?;
                     }
-                    82 | 264 => {
+                    82 | 264 | 316 => {
                         let (d1, p1, d2, p2) = if nr == 82 { (AT_FDCWD, a[0], AT_FDCWD, a[1]) } else { (a[0] as i32, a[1], a[2] as i32, a[3]) };
                         let (s1, s2) = (p.mem.read_cstr(p1, 4096)?, p.mem.read_cstr(p2, 4096)?);
                         let (f, t) = (self.path_for(p, d1, &s1, false)?, self.path_for(p, d2, &s2, false)?);
-                        self.fs.rename(&f, &t)?;
-                        self.cache_invalidate(&f);
-                        self.cache_invalidate(&t);
+                        self.rename(p, &f, &t, if nr == 316 { a[4] } else { 0 })?;
                     }
                     88 | 266 => {
                         let (d, link) = if nr == 88 { (AT_FDCWD, a[1]) } else { (a[1] as i32, a[2]) };
                         let (t, l) = (p.mem.read_cstr(a[0], 4096)?, p.mem.read_cstr(link, 4096)?);
                         let abs = self.path_for(p, d, &l, false)?;
                         self.fs.symlink(&t, &abs)?;
+                        self.notify(&abs, IN_CREATE);
                     }
                     _ => {}
                 }
@@ -3599,8 +3632,20 @@ impl<F: LinFs> LinSystem<F> {
                 ok(0)
             }
             // getpriority returns 20 - nice (every process runs at nice 0); setpriority is accepted.
-            140 => ok(20),
-            141 => ok(0),
+            140 | 141 => {
+                // getpriority / setpriority(which, who, nice): for one process (who 0: the caller)
+                let who = a[1] as Pid;
+                let q = if a[0] != 0 || who == 0 || who == p.pid { &mut *p } else { self.procs.get_mut(&who).ok_or(ESRCH)? };
+                if nr == 140 {
+                    return ok(i64::from(20 - q.nice));
+                }
+                let nice = (a[2] as i32).clamp(-20, 19);
+                if nice < q.nice && !q.userns {
+                    return err(EACCES);
+                }
+                q.nice = nice;
+                ok(0)
+            }
             // sched_setparam / sched_setscheduler accepted; every thread is SCHED_OTHER, priority 0.
             142 | 144 => ok(0),
             143 => {
@@ -3621,7 +3666,7 @@ impl<F: LinFs> LinSystem<F> {
                 };
                 let end = a[2].checked_add(a[3]).ok_or(EFBIG)?;
                 if a[1] == 0 && end > self.fs.lstat(&path)?.size {
-                    self.fs.truncate(&path, end)?;
+                    self.truncate_file(&path, end)?;
                 }
                 ok(0)
             }
@@ -3642,8 +3687,7 @@ impl<F: LinFs> LinSystem<F> {
                         return err(EPERM); // F_SEAL_SHRINK / F_SEAL_GROW
                     }
                 }
-                self.fs.truncate(&path, a[1])?;
-                self.cache_invalidate(&path);
+                self.truncate_file(&path, a[1])?;
                 ok(0)
             }
             90 | 268 | 452 => {
@@ -3658,6 +3702,7 @@ impl<F: LinFs> LinSystem<F> {
                     return ok(0);
                 }
                 self.fs.chmod(&abs, m as u32)?;
+                self.notify(&abs, IN_ATTRIB);
                 ok(0)
             }
             91 => {
@@ -3670,20 +3715,28 @@ impl<F: LinFs> LinSystem<F> {
                 ok(0)
             }
             74 | 75 | 306 => {
-                // fsync, fdatasync, syncfs: a commit covers the whole volume, so they are the same.
-                self.fd(p, a[0] as i32)?;
-                self.sync_maps(p, 0, u64::MAX);
-                self.fs.sync()?;
+                // fsync, fdatasync, syncfs: a commit covers the whole volume the file is on, so they are the same.
+                let path = match &self.fd(p, a[0] as i32)?.borrow().kind {
+                    FKind::Reg(x) | FKind::Dir(x) => x.clone(),
+                    _ => return if nr == 306 { ok(0) } else { err(EINVAL) },
+                };
+                if let Some(b) = self.page_cache.get(&path).filter(|_| self.cache_writable.contains(&path)).cloned() {
+                    self.write_back(&path, &b, 0, u64::MAX); // written through a mapping
+                }
+                self.fs.sync_file(&path)?;
                 ok(0)
             }
-            73 | 92 | 93 | 94 => ok(0), // flock, chown family
+            73 => self.sys_flock(p, tid, nr, a),
+            92 | 93 | 94 | 260 => ok(0), // chown family: every file belongs to the one user
             // setxattr .. fremovexattr: the file systems keep no extended attributes. Linux answers EOPNOTSUPP for
             // such a file system (ENOSYS made Wine fail storing security descriptors: access denied).
             188..=199 => err(EOPNOTSUPP),
             100 => {
-                // times(buf): no CPU accounting (all four times 0); returns clock ticks (USER_HZ = 100) since boot
+                // times(buf): user, system, and the same for children, in ticks (USER_HZ = 100); returns ticks since boot
                 if a[0] != 0 {
-                    p.mem.write(a[0], &[0u8; 32])?;
+                    for (i, ns) in [p.cpu_ns, 0, p.child_ns, 0].into_iter().enumerate() {
+                        p.mem.write_u64(a[0] + i as u64 * 8, ns / 10_000_000)?;
+                    }
                 }
                 ok((self.now_ns / 10_000_000) as i64)
             }
@@ -3716,7 +3769,47 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 ok(0)
             }
-            111 | 121 | 112 | 124 => ok(p.local_pid as i64),
+            111 => ok(i64::from(p.pgid)),
+            121 | 124 => {
+                // getpgid / getsid
+                let who = a[0] as Pid;
+                let q = if who == 0 || who == p.pid { &*p } else { self.procs.get(&who).ok_or(ESRCH)? };
+                ok(i64::from(if nr == 121 { q.pgid } else { q.sid }))
+            }
+            109 => {
+                // setpgid(pid, pgid)
+                let who = if a[0] == 0 { p.pid } else { a[0] as Pid };
+                let group = if a[1] == 0 { who } else { a[1] as Pid };
+                let (me, sid) = (p.pid, p.sid);
+                let there = group == who || p.pgid == group || self.procs.values().any(|q| q.pgid == group && q.sid == sid);
+                let q = if who == me { &mut *p } else { self.procs.get_mut(&who).filter(|q| q.ppid == me).ok_or(ESRCH)? };
+                if q.sid == q.pid || q.sid != sid || !there {
+                    return err(EPERM);
+                }
+                q.pgid = group;
+                ok(0)
+            }
+            112 => {
+                if p.pgid == p.pid {
+                    return err(EPERM);
+                }
+                (p.sid, p.pgid, p.ctty) = (p.pid, p.pid, None);
+                ok(i64::from(p.pid))
+            }
+            29..=31 | 64..=67 | 220 => self.sys_sysv(p, tid, nr, a),
+            275 | 276 | 278 => self.sys_splice(p, tid, nr, a),
+            277 => ok(0), // sync_file_range
+            434 => {
+                // pidfd_open(pid, flags)
+                let who = a[0] as Pid;
+                if who != p.pid && !self.procs.contains_key(&who) {
+                    return err(ESRCH);
+                }
+                let f = self.new_fd(FKind::PidFd(who), a[1] as u32 & 0o4000);
+                let fd = self.alloc_fd(p, 0)?;
+                p.fds.insert(fd, FdEnt { file: f, cloexec: true });
+                ok(i64::from(fd))
+            }
             95 => {
                 let old = p.umask;
                 p.umask = a[0] as u32 & 0o777;
@@ -3731,7 +3824,7 @@ impl<F: LinFs> LinSystem<F> {
             63 => {
                 // uname
                 let mut b = vec![0u8; 390];
-                for (i, s) in ["Linux", p.hostname.as_str(), "6.1.0-loos", "#1 SMP LoOS", "x86_64", "(none)"].iter().enumerate() {
+                for (i, s) in ["Linux", p.hostname.as_str(), "6.12.0-loos", "#1 SMP LoOS", "x86_64", "(none)"].iter().enumerate() {
                     b[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
                 }
                 p.mem.write(a[0], &b)?;
@@ -3740,8 +3833,8 @@ impl<F: LinFs> LinSystem<F> {
             99 => {
                 let mut b = vec![0u8; 112];
                 b[0..8].copy_from_slice(&(self.now_ns / 1_000_000_000).to_le_bytes());
-                b[32..40].copy_from_slice(&(4u64 << 30).to_le_bytes());
-                b[40..48].copy_from_slice(&(2u64 << 30).to_le_bytes());
+                b[32..40].copy_from_slice(&self.memory.0.to_le_bytes());
+                b[40..48].copy_from_slice(&self.memory.1.to_le_bytes());
                 b[80..82].copy_from_slice(&(self.procs.len() as u16).to_le_bytes());
                 b[104..108].copy_from_slice(&1u32.to_le_bytes());
                 p.mem.write(a[0], &b)?;
@@ -3750,41 +3843,70 @@ impl<F: LinFs> LinSystem<F> {
             97 | 98 => {
                 // getrlimit / getrusage
                 if nr == 97 {
-                    let (cur, max) = if a[0] == 7 { p.nofile } else { rlimit(a[0] as u32) };
+                    let (cur, max) = p.limit(a[0] as u32);
                     p.mem.write_u64(a[1], cur)?;
                     p.mem.write_u64(a[1] + 8, max)?;
                 } else {
-                    p.mem.write(a[1], &[0u8; 144])?;
+                    // RUSAGE_CHILDREN is -1, RUSAGE_THREAD 1
+                    let ns = match a[0] as i32 {
+                        0 => p.cpu_ns,
+                        -1 => p.child_ns,
+                        1 => self.threads[&tid].cpu_ns,
+                        _ => return err(EINVAL),
+                    };
+                    let kb = p.mem.resident_pages() as u64 * 4;
+                    p.mem.write(a[1], &signal::rusage(ns, kb))?;
                 }
                 ok(0)
             }
             160 | 302 => {
-                // setrlimit(res, new) / prlimit64(pid, res, new, old): only RLIMIT_NOFILE is stored (on the calling
-                // process); other limits keep their fixed values and changes to them are accepted and ignored.
+                // setrlimit(res, new) / prlimit64(pid, res, new, old)
                 let (res, new, old) = if nr == 160 { (a[0], a[1], 0) } else { (a[1], a[2], a[3]) };
-                let cur = if res == 7 { p.nofile } else { rlimit(res as u32) };
+                if res > 15 {
+                    return err(EINVAL);
+                }
+                let cur = p.limit(res as u32);
                 if old != 0 {
                     p.mem.write_u64(old, cur.0)?;
                     p.mem.write_u64(old + 8, cur.1)?;
                 }
-                if new != 0 && res == 7 {
+                if new != 0 {
                     let (soft, hard) = (p.mem.read_u64(new)?, p.mem.read_u64(new + 8)?);
                     if soft > hard {
                         return err(EINVAL);
                     }
-                    if hard > p.nofile.1 {
+                    if hard > cur.1 {
                         return err(EPERM); // raising the hard limit needs CAP_SYS_RESOURCE
                     }
-                    p.nofile = (soft, hard);
+                    if res == 7 {
+                        p.nofile = (soft, hard);
+                    } else {
+                        p.limits.insert(res as u32, (soft, hard));
+                    }
                 }
                 ok(0)
             }
             228 | 229 => {
                 // clock_gettime / clock_getres
-                if a[0] > 11 {
-                    return err(EINVAL);
-                }
-                let ns = if nr == 229 { 1 } else if a[0] == 0 { self.epoch_base_s * 1_000_000_000 + self.now_ns } else { self.now_ns };
+                let ns = match a[0] as i32 {
+                    0..=11 | i32::MIN..=-1 if nr == 229 => 1,
+                    0 | 5 | 8 | 11 => self.epoch_base_s * 1_000_000_000 + self.now_ns,
+                    2 => p.cpu_ns,
+                    3 => self.threads[&tid].cpu_ns,
+                    1 | 4 | 6 | 7 | 9 => self.now_ns,
+                    // The CPU clock of a process or thread: ~id << 3 | kind, bit 2 set for a thread.
+                    c if c < 0 => {
+                        let id = !(c >> 3) as Pid;
+                        if c & 4 != 0 {
+                            self.threads.get(&if id == 0 { tid } else { id }).ok_or(EINVAL)?.cpu_ns
+                        } else if id == 0 || id == p.pid {
+                            p.cpu_ns
+                        } else {
+                            self.procs.get(&id).ok_or(EINVAL)?.cpu_ns
+                        }
+                    }
+                    _ => return err(EINVAL),
+                };
                 p.mem.write_u64(a[1], ns / 1_000_000_000)?;
                 p.mem.write_u64(a[1] + 8, ns % 1_000_000_000)?;
                 ok(0)
@@ -3816,6 +3938,9 @@ impl<F: LinFs> LinSystem<F> {
                 };
                 if until <= self.now_ns {
                     return ok(0);
+                }
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.sleep_args = Some((nr, a));
                 }
                 Ok(self.block(tid, Wait::Sleep, nr, a, Some(until), false))
             }
@@ -3897,20 +4022,9 @@ impl<F: LinFs> LinSystem<F> {
             202 => self.sys_futex(p, tid, nr, a),
             56 => self.sys_clone(p, tid, a),
             57 => self.sys_clone(p, tid, [17, 0, 0, 0, 0, 0]),
-            // vfork: copied address space (safe even when the child scribbles on the shared stack), parent waits for exec/exit.
-            58 => self.sys_clone(p, tid, [0x4000 | 17, 0, 0, 0, 0, 0]),
-            59 => {
-                let r = self.sys_execve(p, tid, a);
-                if let Err(e) = r {
-                    let path = p.mem.read_cstr(a[0], 4096).unwrap_or_default();
-                    self.diag += &format!("lin: [{tid}] execve {path} failed: errno {e}\n");
-                    if e == EFAULT {
-                        let (argv, envp) = (Self::read_strv(&mut p.mem, a[1]).map(|v| v.len()), Self::read_strv(&mut p.mem, a[2]).map(|v| v.len()));
-                        self.diag += &format!("lin:   argv {argv:?} envp {envp:?}\n{}", self.recent_syscalls(tid));
-                    }
-                }
-                r
-            }
+            // vfork: the parent waits for exec or exit, and the child works in its memory.
+            58 => self.sys_clone(p, tid, [0x4000 | 0x100 | 17, 0, 0, 0, 0, 0]),
+            59 => self.sys_execve(p, tid, a),
             60 => self.sys_exit(p, tid, a[0] as i32, false),
             231 => self.sys_exit(p, tid, a[0] as i32, true),
             61 => self.sys_wait4(p, tid, nr, a),
@@ -3936,8 +4050,26 @@ impl<F: LinFs> LinSystem<F> {
             157 => match a[0] {
                 // prctl: PDEATHSIG, DUMPABLE, KEEPCAPS, NO_NEW_PRIVS, CHILD_SUBREAPER accepted; names kept per thread elsewhere.
                 // PR_SET_VMA (0x53564d41): naming anonymous mappings is cosmetic.
-                1 | 4 | 8 | 36 | 38 | 39 | 0x53564d41 => Ok(Sys::Ret(0)),
-                2 | 3 | 37 => Ok(Sys::Ret(if a[0] == 3 { 1 } else { 0 })),
+                1 => {
+                    p.pdeath = a[1] as u32;
+                    ok(0)
+                }
+                2 => {
+                    p.mem.write_u32(a[1], p.pdeath)?;
+                    ok(0)
+                }
+                36 => {
+                    p.subreaper = a[1] != 0;
+                    ok(0)
+                }
+                37 => {
+                    p.mem.write_u32(a[1], u32::from(p.subreaper))?;
+                    ok(0)
+                }
+                4 | 8 | 38 | 39 | 29 | 0x53564d41 => Ok(Sys::Ret(0)),
+                23 => ok(1), // PR_CAPBSET_READ
+                30 => ok(0), // PR_GET_TIMERSLACK
+                3 => Ok(Sys::Ret(if a[0] == 3 { 1 } else { 0 })),
                 15 => {
                     // Linux copies at most 16 bytes and truncates longer names silently.
                     let mut raw = Vec::new();
@@ -3974,25 +4106,14 @@ impl<F: LinFs> LinSystem<F> {
                     if a[2] & 4 != 0 {
                         p.fds.get_mut(&f).unwrap().cloexec = true;
                     } else if let Some(e) = p.fds.remove(&f) {
-                        self.release(e.file);
+                        self.close_file(p, e.file);
                     }
                 }
                 ok(0)
             }
             44 | 45 => self.dontwait(p, a[0], a[3], |s, p| s.sys_socket(p, tid, nr, a)),
             41..=55 | 288 => self.sys_socket(p, tid, nr, a),
-            7 | 23 | 270 | 271 | 213 | 291 | 233 | 232 | 281 | 284 | 290 | 118 | 120 | 307 | 253..=255 | 294 | 283 | 286 | 287 => self.sys_io(p, tid, nr, a),
-            280 => {
-                // utimensat(dirfd, path, times, flags): timestamps are not stored; the target must exist.
-                if a[1] == 0 {
-                    self.fd(p, a[0] as i32)?;
-                } else {
-                    let path = p.mem.read_cstr(a[1], 4096)?;
-                    let abs = self.path_for(p, a[0] as i32, &path, a[3] & 0x100 == 0)?;
-                    self.stat_abs(p, &abs)?;
-                }
-                ok(0)
-            }
+            7 | 23 | 270 | 271 | 213 | 291 | 233 | 232 | 281 | 441 | 284 | 290 | 118 | 120 | 307 | 299 | 253..=255 | 294 | 283 | 286 | 287 => self.sys_io(p, tid, nr, a),
             _ => err(ENOSYS),
         }
     }
@@ -4010,6 +4131,12 @@ impl<F: LinFs> LinSystem<F> {
             }
             2 if len >= 8 => {
                 Ok(format!("inet:{}.{}.{}.{}:{}", b[4], b[5], b[6], b[7], u16::from_be_bytes([b[2], b[3]])))
+            }
+            // The stack speaks IPv4: `::`, `::1` and IPv4-mapped addresses are what it can reach.
+            10 if len >= 24 => {
+                let ip = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&b[8..24]).unwrap());
+                let v4 = if ip.is_loopback() { Ipv4Addr::LOCALHOST } else if ip.is_unspecified() { Ipv4Addr::UNSPECIFIED } else { ip.to_ipv4_mapped().ok_or(101i64)? };
+                Ok(format!("inet:{v4}:{}", u16::from_be_bytes([b[2], b[3]])))
             }
             _ => err(97),
         }
@@ -4029,7 +4156,7 @@ impl<F: LinFs> LinSystem<F> {
         Ok((Ipv4Addr::from(oct), port.parse().map_err(|_| EINVAL)?))
     }
 
-    fn put_sockaddr(mem: &mut UserMem, key: &str, addr: u64, lenp: u64) -> Result<(), i64> {
+    fn put_sockaddr(mem: &mut UserMem, key: &str, v6: bool, addr: u64, lenp: u64) -> Result<(), i64> {
         if addr == 0 || lenp == 0 {
             return Ok(());
         }
@@ -4044,6 +4171,18 @@ impl<F: LinFs> LinSystem<F> {
             b[0] = 2;
             b[2..4].copy_from_slice(&port.parse::<u16>().map_err(|_| EINVAL)?.to_be_bytes());
             b[4..8].copy_from_slice(&oct);
+            if v6 {
+                let ip = match Ipv4Addr::from(oct) {
+                    Ipv4Addr::LOCALHOST => core::net::Ipv6Addr::LOCALHOST,
+                    Ipv4Addr::UNSPECIFIED => core::net::Ipv6Addr::UNSPECIFIED,
+                    ip => ip.to_ipv6_mapped(),
+                };
+                let port = [b[2], b[3]];
+                b = vec![0u8; 28];
+                b[0] = 10;
+                b[2..4].copy_from_slice(&port);
+                b[8..24].copy_from_slice(&ip.octets());
+            }
         } else {
             b = vec![0u8; 2 + key.len().saturating_sub(5) + 1];
             b[0] = 1;
@@ -4125,17 +4264,21 @@ impl<F: LinFs> LinSystem<F> {
                 }
             }
             let pe = self.socks[si].peer.ok_or(ENOTCONN)?;
+            if self.socks[pe].closed || self.socks[si].hup || self.socks[si].shut {
+                return self.broken_pipe(p, tid, nr, a);
+            }
+            if self.socks[pe].rx.len() > 4 << 20 {
+                return if f.borrow().flags & 0o4000 != 0 { err(EAGAIN) } else { Ok(self.block(tid, Wait::Sock(pe), nr, a, None, true)) };
+            }
             if self.socks[pe].wayland.is_some() {
                 self.wayland_feed(pe, &data, rights)?;
             } else {
                 self.sock_push(pe, &data, rights);
             }
-            let wake = if self.socks[pe].wayland.is_some() { si } else { pe };
-            self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == wake));
             return Ok(Sys::Ret(data.len() as i64));
         }
 
-        if self.socks[si].rx.is_empty() {
+        if self.socks[si].rx.is_empty() && self.socks[si].msgs.is_empty() {
             if self.socks[si].peer_closed || self.socks[si].peer.is_none() {
                 return Ok(Sys::Ret(0));
             }
@@ -4192,6 +4335,7 @@ impl<F: LinFs> LinSystem<F> {
 
     /// `inet:ip:port` of the local (or remote) end of a network socket, from the stack.
     fn net_sock_key(&mut self, i: usize, peer: bool) -> Option<String> {
+        let bound = self.socks[i].key.clone();
         let (tcp, udp, udp_peer, datagram) = (self.socks[i].tcp, self.socks[i].udp, self.socks[i].udp_peer, self.socks[i].datagram);
         let net = self.stack_mut()?;
         let (ip, port) = if let Some(h) = tcp {
@@ -4202,8 +4346,9 @@ impl<F: LinFs> LinSystem<F> {
                 let (ip, port) = udp_peer?;
                 (IpAddr::V4(ip), port)
             } else {
+                let bound = bound.as_deref().and_then(|k| Self::inet_key(k).ok()).map(|k| k.0).filter(|_| udp_peer.is_none());
                 let dst = IpAddr::V4(udp_peer.map_or(Ipv4Addr::new(8, 8, 8, 8), |p| p.0));
-                (net.source_for(dst).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), udp.and_then(|h| net.udp_port(h)).unwrap_or(0))
+                (bound.map(IpAddr::V4).or_else(|| net.source_for(dst)).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), udp.and_then(|h| net.udp_port(h)).unwrap_or(0))
             }
         } else {
             return None;
@@ -4212,6 +4357,112 @@ impl<F: LinFs> LinSystem<F> {
             IpAddr::V4(v) => Some(format!("inet:{}.{}.{}.{}:{}", v.octets()[0], v.octets()[1], v.octets()[2], v.octets()[3], port)),
             IpAddr::V6(_) => None,
         }
+    }
+
+    /// A TCP port on loopback that nobody has.
+    fn free_port(&mut self) -> Result<u16, i64> {
+        for _ in 0..1000 {
+            let port = 32768 + (self.rand_u64() >> 20) as u16 % 28232;
+            let taken = |ip: &str| self.names.contains_key(&format!("inet:{ip}:{port}"));
+            if !taken("127.0.0.1") && !taken("0.0.0.0") {
+                return Ok(port);
+            }
+        }
+        err(98)
+    }
+
+    /// A datagram may have come back through loopback: receivers look.
+    fn udp_arrived(&mut self) {
+        let waited: Vec<Wait> = self.waiters.keys().copied().filter(|w| matches!(w, Wait::Sock(i) if self.socks[*i].udp.is_some())).collect();
+        for w in waited {
+            self.wake_on(w);
+        }
+    }
+
+    /// `recv` on a local socket with MSG_PEEK (2), MSG_TRUNC (0x20: the message's whole length is returned) or MSG_WAITALL.
+    fn recv_flags(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6], i: usize, nonblock: bool) -> Result<Sys, i64> {
+        let (want, flags) = (a[2] as usize, a[3]);
+        let s = &self.socks[i];
+        let over = s.peer_closed || s.peer.is_none();
+        let have = s.rx.len();
+        let short = flags & 0x100 != 0 && !s.packet && have < want.min(PIPE_CAP) && flags & 2 == 0;
+        if (have == 0 && s.msgs.is_empty() || short) && !over {
+            return if nonblock || flags & 0x40 != 0 && !short { err(EAGAIN) } else { Ok(self.block(tid, Wait::Sock(i), nr, a, None, true)) };
+        }
+        let whole = if s.packet { s.msgs.front().copied().unwrap_or(0) } else { have };
+        let data = if flags & 2 != 0 {
+            s.rx.iter().take(whole.min(want)).copied().collect()
+        } else {
+            let (data, fds) = self.sock_pop(i, want);
+            fds.into_iter().for_each(|f| self.release(f));
+            data
+        };
+        p.mem.write(a[1], &data)?;
+        Ok(Sys::Ret(if flags & 0x20 != 0 && self.socks[i].packet { whole } else { data.len() } as i64))
+    }
+
+    /// `splice(in, off_in *, out, off_out *, len, flags)`, `tee` and `vmsplice`: through memory, not by moving pages.
+    fn sys_splice(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        if nr == 278 {
+            return self.dispatch(p, tid, if matches!(self.fd(p, a[0] as i32)?.borrow().kind, FKind::PipeR(_)) { 19 } else { 20 }, a);
+        }
+        let (inp, out) = (self.fd(p, a[0] as i32)?, self.fd(p, a[if nr == 275 { 2 } else { 1 }] as i32)?);
+        let (len, flags) = if nr == 275 { (a[4], a[5]) } else { (a[2], a[3]) };
+        let len = len.min(PIPE_CAP as u64) as usize;
+        let from = match &inp.borrow().kind {
+            FKind::PipeR(i) => Ok(*i),
+            FKind::Reg(path) => Err((path.clone(), inp.borrow().off)),
+            _ => return err(EINVAL),
+        };
+        let data: Vec<u8> = match &from {
+            Ok(i) => {
+                let q = &self.pipes[*i];
+                if q.buf.is_empty() {
+                    let wait = !(q.writers == 0 && q.seen_w);
+                    return match wait {
+                        false => Ok(Sys::Ret(0)),
+                        true if flags & 2 != 0 || inp.borrow().flags & 0o4000 != 0 => err(EAGAIN),
+                        true => Ok(self.block(tid, Wait::Pipe(*i), nr, a, None, true)),
+                    };
+                }
+                q.buf.iter().take(len).copied().collect()
+            }
+            Err((path, off)) => {
+                let off = if a[1] != 0 { p.mem.read_u64(a[1])? } else { *off };
+                let mut d = vec![0u8; len];
+                let n = match self.page_cache.get(path) {
+                    Some(b) => b.borrow_mut().read_file(off as usize, &mut d),
+                    None => self.fs.read(path, off, &mut d)?,
+                };
+                d.truncate(n);
+                d
+            }
+        };
+        if data.is_empty() {
+            return Ok(Sys::Ret(0));
+        }
+        let at = if nr == 275 && a[3] != 0 { Some(p.mem.read_u64(a[3])?) } else { None };
+        let Sys::Ret(n) = self.write_bytes(p, tid, nr, a, &out, &data, at)? else { return Ok(Sys::Blocked) };
+        match from {
+            Ok(i) if nr == 275 => {
+                self.pipes[i].buf.drain(..n as usize);
+                self.pipes[i].gen += 1;
+                self.wake_on(Wait::Pipe(i));
+            }
+            Err((_, off)) => {
+                if a[1] != 0 {
+                    let o = p.mem.read_u64(a[1])?;
+                    p.mem.write_u64(a[1], o + n as u64)?;
+                } else {
+                    inp.borrow_mut().off = off + n as u64;
+                }
+            }
+            _ => {}
+        }
+        if let Some(o) = at {
+            p.mem.write_u64(a[3], o + n as u64)?;
+        }
+        Ok(Sys::Ret(n))
     }
 
     /// Gives a datagram socket its stack handle (an ephemeral port) the first time it is used.
@@ -4264,12 +4515,16 @@ impl<F: LinFs> LinSystem<F> {
         match nr {
             41 => {
                 let (dom, ty) = (a[0], a[1] & 0xf);
-                if dom != 1 && dom != 2 {
+                if dom == 16 && ty == 2 || dom == 16 && ty == 3 {
+                    return err(93); // no netlink: programs fall back to ioctl or /proc
+                }
+                if !matches!(dom, 1 | 2 | 10) {
                     return err(97);
                 }
+                let owner = (p.pid, p.uid, p.gid);
                 if dom == 1 && (ty == 2 || ty == 5) {
                     // local datagram / sequenced-packet socket
-                    self.socks.push(Sock { packet: true, ..Sock::default() });
+                    self.socks.push(Sock { packet: true, owner, ..Sock::default() });
                     let i = self.socks.len() - 1;
                     return Ok(Sys::Ret(new_sock(self, p, i, a[1] & 0o2000000 != 0, a[1] & 0o4000 != 0)?));
                 }
@@ -4279,9 +4534,8 @@ impl<F: LinFs> LinSystem<F> {
                 if ty == 2 && self.stack_mut().is_none() {
                     return err(93); // EPROTONOSUPPORT until a LoOS stack is attached
                 }
-                self.socks.push(Sock::default());
+                self.socks.push(Sock { datagram: ty == 2, v6: dom == 10, owner, ..Sock::default() });
                 let i = self.socks.len() - 1;
-                self.socks[i].datagram = ty == 2;
                 Ok(Sys::Ret(new_sock(self, p, i, a[1] & 0o2000000 != 0, a[1] & 0o4000 != 0)?))
             }
             53 => {
@@ -4293,8 +4547,9 @@ impl<F: LinFs> LinSystem<F> {
                     return err(93); // EPROTONOSUPPORT
                 }
                 let packet = ty != 1;
-                self.socks.push(Sock { packet, ..Sock::default() });
-                self.socks.push(Sock { packet, ..Sock::default() });
+                let owner = (p.pid, p.uid, p.gid);
+                self.socks.push(Sock { packet, owner, ..Sock::default() });
+                self.socks.push(Sock { packet, owner, ..Sock::default() });
                 let (x, y) = (self.socks.len() - 2, self.socks.len() - 1);
                 self.socks[x].peer = Some(y);
                 self.socks[y].peer = Some(x);
@@ -4307,26 +4562,29 @@ impl<F: LinFs> LinSystem<F> {
             }
             49 => {
                 let (i, _) = sid(self, p, a[0])?;
-                let key = Self::sock_key_at(p, a[1], a[2])?;
+                let mut key = Self::sock_key_at(p, a[1], a[2])?;
                 if let Some(path) = key.strip_prefix("unix:").filter(|k| k.starts_with('/')) {
                     if self.fs.lstat(path).is_ok() {
                         return err(98); // EADDRINUSE: the name exists
                     }
                 }
-                if key.starts_with("inet:") {
-                    let (ip, _) = Self::inet_key(&key)?;
-                    // INADDR_ANY / in6addr_any needs no network: loopback clients still reach it.
-                    if !ip.is_loopback() && !ip.is_unspecified() && self.stack_mut().is_none() {
-                        return err(101);
+                if self.socks[i].datagram {
+                    let (ip, port) = Self::inet_key(&key)?;
+                    let net = self.stack_mut().ok_or(100i64)?;
+                    let h = net.udp_bind(port).map_err(|_| 98i64)?;
+                    key = format!("inet:{ip}:{}", net.udp_port(h).unwrap_or(port));
+                    self.socks[i].udp = Some(h);
+                } else if key.starts_with("inet:") {
+                    let (ip, port) = Self::inet_key(&key)?;
+                    if port == 0 {
+                        key = format!("inet:{ip}:{}", self.free_port()?);
                     }
                 }
-                if self.socks.iter().any(|s| s.key.as_deref() == Some(key.as_str()) && !s.closed) {
+                if !self.socks[i].datagram && self.names.contains_key(&key) {
                     return err(98); // EADDRINUSE
                 }
-                if self.socks[i].datagram {
-                    let (_, port) = Self::inet_key(&key)?;
-                    let Some(net) = self.stack_mut() else { return err(100) };
-                    self.socks[i].udp = Some(net.udp_bind(port).map_err(|_| 98)?);
+                if !self.socks[i].datagram {
+                    self.names.insert(key.clone(), i);
                 }
                 self.socks[i].key = Some(key);
                 Ok(Sys::Ret(0))
@@ -4336,6 +4594,7 @@ impl<F: LinFs> LinSystem<F> {
                 if self.socks[i].key.is_none() {
                     return err(EINVAL);
                 }
+                self.socks[i].owner = (p.pid, p.uid, p.gid);
                 self.socks[i].listening = true;
                 Ok(Sys::Ret(0))
             }
@@ -4350,7 +4609,7 @@ impl<F: LinFs> LinSystem<F> {
                 let key = Self::sock_key_at(p, a[1], a[2])?;
                 if key.starts_with("inet:") {
                     let (ip, port) = Self::inet_key(&key)?;
-                    if !ip.is_loopback() {
+                    if self.socks[i].datagram || !(ip.is_loopback() || ip.is_unspecified()) {
                         if self.socks[i].datagram {
                             self.ensure_udp(i)?;
                             self.socks[i].udp_peer = Some((ip, port));
@@ -4361,32 +4620,38 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 // A loopback client also reaches a listener on the unspecified address, same port.
                 let any = Self::inet_key(&key).ok().map(|(_, port)| format!("inet:0.0.0.0:{port}"));
-                let found = |k: &str| self.socks.iter().position(|s| s.listening && !s.closed && s.key.as_deref() == Some(k));
+                let found = |k: &str| self.names.get(k).copied().filter(|&l| self.socks[l].listening);
                 let Some(l) = found(&key).or_else(|| any.as_deref().and_then(found)) else {
                     // Linux distinguishes a missing socket file (ENOENT) from one that exists
                     // with no listener (ECONNREFUSED); GLib relies on that to fall back when
                     // there is no session bus.
-                    return err(if key.starts_with("unix:") { ENOENT } else { 111 });
+                    let there = key.strip_prefix("unix:").is_none_or(|path| self.names.contains_key(&key) || self.fs.lstat(path).is_ok());
+                    return err(if there { ECONNREFUSED } else { ENOENT });
                 };
                 if self.socks[l].backlog.len() >= 128 {
                     return err(111);
                 }
-                let packet = self.socks[l].packet;
-                self.socks.push(Sock { packet, ..Sock::default() });
+                let (packet, v6, owner) = (self.socks[l].packet, self.socks[l].v6, self.socks[l].owner);
+                if self.socks[i].key.is_none() && key.starts_with("inet:") {
+                    self.socks[i].key = Some(format!("inet:127.0.0.1:{}", self.free_port()?));
+                }
+                self.socks[i].owner = (p.pid, p.uid, p.gid);
+                self.socks.push(Sock { packet, v6, owner, ..Sock::default() });
                 let srv = self.socks.len() - 1;
                 self.socks[srv].key = Some(key.clone());
                 self.socks[srv].peer = Some(i);
                 self.socks[i].peer = Some(srv);
-                if key == "unix:/run/user/1000/wayland-0" {
+                if key == WAYLAND_SOCKET {
                     let mut w = WaylandServer::new();
                     w.set_clipboard(self.clip_text.clone(), true);
                     w.screen = self.wayland_screen;
                     w.work_area = self.wayland_work_area;
                     w.keymap_size = self.fs.lstat(KEYMAP_PATH).map_or(0, |st| st.size as u32);
                     self.socks[srv].wayland = Some(w);
+                    self.wl_conns.push(srv);
                 }
                 self.socks[l].backlog.push_back(srv);
-                self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == l));
+                self.wake_on(Wait::Sock(l));
                 Ok(Sys::Ret(0))
             }
             43 | 288 => {
@@ -4401,9 +4666,10 @@ impl<F: LinFs> LinSystem<F> {
                     return Ok(self.block(tid, Wait::Sock(i), nr, a, None, true));
                 };
                 if a[1] != 0 {
-                    if let Some(k) = self.socks[i].key.clone() {
-                        Self::put_sockaddr(&mut p.mem, &k, a[1], a[2])?;
-                    }
+                    // The client's address: a local socket usually has none.
+                    let k = self.socks[srv].peer.and_then(|c| self.socks[c].key.clone()).unwrap_or_else(|| "unix:".into());
+                    let v6 = self.socks[srv].v6;
+                    Self::put_sockaddr(&mut p.mem, &k, v6, a[1], a[2])?;
                 }
                 let fl = if nr == 288 { a[3] } else { 0 };
                 Ok(Sys::Ret(new_sock(self, p, srv, fl & 0o2000000 != 0, fl & 0o4000 != 0)?))
@@ -4424,9 +4690,16 @@ impl<F: LinFs> LinSystem<F> {
                         let data = p.mem.read_vec(a[1], a[2].min(1 << 20) as usize)?;
                         let Some(net) = self.stack_mut() else { return err(100) };
                         net.udp_send(h, IpAddr::V4(dst), port, &data).map_err(|_| 101)?;
+                        self.net_dirty = true;
+                        self.udp_arrived();
                         return Ok(Sys::Ret(data.len() as i64));
                     }
                     let Some(net) = self.stack_mut() else { return err(100) };
+                    if a[3] & 2 != 0 && net.udp_pending(h) {
+                        // MSG_PEEK: only the length can be told without taking it (MSG_TRUNC asks for just that)
+                        let n = net.udp_front_len(h).unwrap_or(0);
+                        return Ok(Sys::Ret(if a[3] & 0x20 != 0 { n } else { n.min(a[2] as usize) } as i64));
+                    }
                     let Some((from, port, data)) = net.udp_recv(h) else {
                         if f.borrow().flags & 0o4000 != 0 { return err(EAGAIN); }
                         return Ok(self.block(tid, Wait::Sock(si), nr, a, None, true));
@@ -4436,10 +4709,14 @@ impl<F: LinFs> LinSystem<F> {
                     if nr == 45 && a[4] != 0 {
                         if let IpAddr::V4(ip) = from {
                             let key = format!("inet:{}.{}.{}.{}:{}", ip.octets()[0], ip.octets()[1], ip.octets()[2], ip.octets()[3], port);
-                            Self::put_sockaddr(&mut p.mem, &key, a[4], a[5])?;
+                            let v6 = self.socks[si].v6;
+                            Self::put_sockaddr(&mut p.mem, &key, v6, a[4], a[5])?;
                         }
                     }
                     return Ok(Sys::Ret(n as i64));
+                }
+                if nr == 45 && self.socks[si].tcp.is_none() && a[3] & (2 | 0x20 | 0x100) != 0 {
+                    return self.recv_flags(p, tid, nr, a, si, f.borrow().flags & 0o4000 != 0);
                 }
                 if nr == 44 { self.do_write(p, tid, nr, a, &f, a[1], a[2], None) } else { self.do_read(p, tid, nr, a, &f, a[1], a[2], None) }
             }
@@ -4453,26 +4730,38 @@ impl<F: LinFs> LinSystem<F> {
                     }
                     return Ok(Sys::Ret(0));
                 }
-                if let Some(pe) = self.socks[i].peer {
-                    self.socks[pe].peer_closed = true;
-                    self.wake_where(|t| matches!(t.state, TState::Blocked { wait: Wait::Sock(q), .. } if q == pe));
+                let Some(pe) = self.socks[i].peer else { return err(ENOTCONN) };
+                // 0: no more receiving, 1: no more sending, 2: both
+                if a[1] != 1 {
+                    self.socks[i].peer_closed = true;
+                    self.socks[pe].hup |= a[1] == 2;
                 }
+                if a[1] != 0 {
+                    self.socks[pe].peer_closed = true;
+                    self.socks[i].shut = true;
+                }
+                self.wake_on(Wait::Sock(pe));
+                self.wake_on(Wait::Sock(i));
                 Ok(Sys::Ret(0))
             }
             51 | 52 => {
                 let (i, _) = sid(self, p, a[0])?;
                 if let Some(k) = self.net_sock_key(i, nr == 52) {
-                    Self::put_sockaddr(&mut p.mem, &k, a[1], a[2])?;
+                    let v6 = self.socks[i].v6;
+                    Self::put_sockaddr(&mut p.mem, &k, v6, a[1], a[2])?;
                     return Ok(Sys::Ret(0));
                 }
                 if nr == 52 && (self.socks[i].tcp.is_some() || self.socks[i].datagram) {
                     return err(ENOTCONN);
                 }
                 let k = if nr == 51 { self.socks[i].key.clone() } else { self.socks[i].peer.and_then(|pe| self.socks[pe].key.clone()) };
+                let s = &self.socks[i];
+                let v6 = s.v6;
+                let blank = if s.v6 || s.datagram || s.key.as_deref().is_some_and(|k| k.starts_with("inet:")) { "inet:0.0.0.0:0" } else { "unix:" };
                 match k {
-                    Some(k) => Self::put_sockaddr(&mut p.mem, &k, a[1], a[2])?,
-                    None if nr == 52 => return err(ENOTCONN),
-                    None => {}
+                    Some(k) => Self::put_sockaddr(&mut p.mem, &k, v6, a[1], a[2])?,
+                    None if nr == 52 && self.socks[i].peer.is_none() => return err(ENOTCONN),
+                    None => Self::put_sockaddr(&mut p.mem, blank, v6, a[1], a[2])?,
                 }
                 Ok(Sys::Ret(0))
             }
@@ -4493,15 +4782,14 @@ impl<F: LinFs> LinSystem<F> {
                         });
                         v.to_ne_bytes().to_vec()
                     }
-                    (1, 3) => (if self.socks[i].datagram { 2u32 } else { 1 }).to_ne_bytes().to_vec(), // SO_TYPE
+                    (1, 3) => (if self.socks[i].datagram || self.socks[i].packet { 2u32 } else { 1 }).to_ne_bytes().to_vec(), // SO_TYPE
                     (1, 7) | (1, 8) => 212_992u32.to_ne_bytes().to_vec(),                               // SO_SNDBUF / SO_RCVBUF
                     (1, 30) => (self.socks[i].listening as u32).to_ne_bytes().to_vec(),                 // SO_ACCEPTCONN
-                    (1, 39) => (if inet { 2u32 } else { 1 }).to_ne_bytes().to_vec(),                    // SO_DOMAIN
+                    (1, 39) => (if self.socks[i].v6 { 10u32 } else if inet { 2 } else { 1 }).to_ne_bytes().to_vec(),                    // SO_DOMAIN
                     (1, 17) => {
-                        // SO_PEERCRED: struct ucred { pid, uid, gid } (every process here runs as root)
-                        let mut c = p.pid.to_ne_bytes().to_vec();
-                        c.extend_from_slice(&[0; 8]);
-                        c
+                        // SO_PEERCRED: struct ucred { pid, uid, gid }
+                        let (pid, uid, gid) = self.socks[i].peer.map_or((0, u32::MAX, u32::MAX), |pe| self.socks[pe].owner);
+                        [pid, uid, gid].iter().flat_map(|v| v.to_ne_bytes()).collect()
                     }
                     _ => 0u32.to_ne_bytes().to_vec(),
                 };
@@ -4530,7 +4818,9 @@ impl<F: LinFs> LinSystem<F> {
             if n == 0 || !p.mem.may_write(start) {
                 continue;
             }
-            if let Ok(data) = p.mem.read_vec(start, n as usize) {
+            if let Some(b) = self.page_cache.get(&path).cloned() {
+                self.write_back(&path, &b, off, n);
+            } else if let Ok(data) = p.mem.read_vec(start, n as usize) {
                 let _ = self.fs.write(&path, off, &data);
             }
         }
@@ -4543,74 +4833,21 @@ impl<F: LinFs> LinSystem<F> {
         let status = (code & 0xff) << 8;
         if group || p.threads.len() == 1 {
             // exit_process re-inserts the zombie; take our own copy out of the way.
-            let mut dead = core::mem::replace(p, Process { pid: p.pid, ppid: p.ppid, mem: UserMem::new(), fds: BTreeMap::new(), cwd: String::new(), exe: String::new(), argv: vec![], acts: vec![], threads: vec![], exit: None, umask: 0, fmaps: Vec::new(), nofile: rlimit(7), mnt_ns: self.root_ns.clone(), userns: false, hostname: "loos".into(), child_pid_ns: self.root_pid_ns.clone(), local_pid: p.pid, local_ppid: 0, uid: crate::fs::USER_ID, gid: crate::fs::USER_ID, uid_map: Vec::new(), gid_map: Vec::new(), cpu_ns: 0, gpu_ns: 0, io_read: 0, io_write: 0 });
+            let blank = self.blank_process(p.pid);
+            let mut dead = core::mem::replace(p, blank);
+            for id in core::mem::take(&mut dead.shm).into_values() {
+                self.shm_left(id);
+            }
             let pid = dead.pid;
             dead.exit = None;
             self.procs.insert(pid, dead);
             self.exit_process(pid, status);
             return Ok(Sys::ProcessExit(status));
         }
-        let th = self.threads.remove(&tid).ok_or(ESRCH)?;
+        let th = self.remove_thread(tid).ok_or(ESRCH)?;
         p.threads.retain(|&t| t != tid);
-        self.futex_sets.retain(|_, (t, _)| *t != tid);
-        self.ntsync_waits.retain(|_, w| w.tid != tid);
-        if th.clear_tid != 0 && p.mem.write_u32(th.clear_tid, 0).is_ok() {
-            self.futex_wake(p.pid, th.clear_tid, 1);
-        }
+        self.thread_gone(&mut p.mem, p.pid, &th);
         Ok(Sys::ThreadExit)
-    }
-
-    fn sys_wait4(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
-        let want = a[0] as i32;
-        let kids: Vec<(Pid, Option<i32>)> = self.procs.values().filter(|c| c.ppid == p.pid && (want <= 0 || c.pid == want as u32)).map(|c| (c.pid, c.exit)).collect();
-        if kids.is_empty() {
-            return err(ECHILD);
-        }
-        if let Some((pid, Some(st))) = kids.iter().find(|k| k.1.is_some()).copied() {
-            if a[1] != 0 {
-                p.mem.write_u32(a[1], st as u32)?;
-            }
-            self.procs.remove(&pid);
-            return Ok(Sys::Ret(pid as i64));
-        }
-        if a[2] & 1 != 0 {
-            return Ok(Sys::Ret(0));
-        }
-        Ok(self.block(tid, Wait::Child, nr, a, None, true))
-    }
-
-    /// waitid(idtype, id, siginfo, options): P_ALL / P_PID, WEXITED with WNOHANG / WNOWAIT.
-    fn sys_waitid(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
-        let (idtype, id, info, opts) = (a[0], a[1] as u32, a[2], a[3]);
-        if opts & 4 == 0 || idtype > 1 {
-            return err(EINVAL);
-        }
-        let kids: Vec<(Pid, Option<i32>)> = self.procs.values().filter(|c| c.ppid == p.pid && (idtype == 0 || c.pid == id)).map(|c| (c.pid, c.exit)).collect();
-        if kids.is_empty() {
-            return err(ECHILD);
-        }
-        let mut si = [0u8; 128];
-        if let Some((pid, Some(st))) = kids.iter().find(|k| k.1.is_some()).copied() {
-            let (code, status) = if st & 0x7f == 0 { (1u32, (st >> 8) & 0xff) } else { (2, st & 0x7f) };
-            si[0..4].copy_from_slice(&17u32.to_le_bytes());
-            si[8..12].copy_from_slice(&code.to_le_bytes());
-            si[16..20].copy_from_slice(&pid.to_le_bytes());
-            si[24..28].copy_from_slice(&(status as u32).to_le_bytes());
-            if info != 0 {
-                p.mem.write(info, &si)?;
-            }
-            if opts & 0x0100_0000 == 0 {
-                self.procs.remove(&pid);
-            }
-            return Ok(Sys::Ret(0));
-        }
-        if opts & 1 != 0 {
-            if info != 0 {
-                p.mem.write(info, &si)?;
-            }
-            return Ok(Sys::Ret(0));
-        }
-        Ok(self.block(tid, Wait::Child, nr, a, None, true))
     }
 
     /// Futex identity. Private futexes (`FUTEX_PRIVATE_FLAG`) are per address space; a shared one
@@ -4865,7 +5102,6 @@ impl<F: LinFs> LinSystem<F> {
                 pid.and_then(|pid| self.procs.get_mut(&pid)).is_some_and(|q| q.mem.write_u32(args + 20, index as u32).is_ok())
             };
             if let Some(t) = self.threads.get_mut(&tid) {
-                t.state = TState::Runnable;
                 t.regs.rax = if !wrote {
                     (-EFAULT) as u64
                 } else if dead {
@@ -4874,6 +5110,7 @@ impl<F: LinFs> LinSystem<F> {
                     0
                 };
             }
+            self.resume(tid);
         }
     }
 
@@ -4906,12 +5143,18 @@ impl<F: LinFs> LinSystem<F> {
                 let woken = self.futex_wake(key.0, key.1, val as usize);
                 let key2 = Self::futex_key(&p.mem, op, uaddr2, p.pid);
                 let mut moved = 0;
-                let ids: Vec<Pid> = self.threads.values().filter(|t| matches!(t.state, TState::Blocked { wait: Wait::Futex(pp, ad), .. } if (pp, ad) == key)).map(|t| t.tid).collect();
-                for t in ids.into_iter().take(nreq) {
-                    if let TState::Blocked { wait, .. } = &mut self.threads.get_mut(&t).unwrap().state {
-                        *wait = Wait::Futex(key2.0, key2.1);
+                let (from, to) = (Wait::Futex(key.0, key.1), Wait::Futex(key2.0, key2.1));
+                let mut ids = if from == to { Vec::new() } else { self.waiters.remove(&from).unwrap_or_default() };
+                let rest = ids.split_off(ids.len().min(nreq));
+                if !rest.is_empty() {
+                    self.waiters.insert(from, rest);
+                }
+                for t in ids {
+                    if let Some(TState::Blocked { wait, .. }) = self.threads.get_mut(&t).map(|t| &mut t.state) {
+                        *wait = to;
                         moved += 1;
                     }
+                    self.waiters.entry(to).or_default().push(t);
                 }
                 Ok(Sys::Ret((woken + moved) as i64))
             }
@@ -4920,16 +5163,16 @@ impl<F: LinFs> LinSystem<F> {
                 let enc = a[5] as u32;
                 let (opc, cmp, oparg, cmparg) = (enc >> 28 & 7, enc >> 24 & 15, (enc >> 12 & 0xfff) as u32, (enc & 0xfff) as u32);
                 let oparg = if enc >> 28 & 8 != 0 { 1u32 << (oparg & 31) } else { oparg };
-                let old = p.mem.read_u32(a[4])?;
-                let new = match opc {
+                if opc > 4 {
+                    return err(ENOSYS);
+                }
+                let old = p.mem.update_u32(a[4], |old| match opc {
                     0 => oparg,
                     1 => old.wrapping_add(oparg),
                     2 => old | oparg,
                     3 => old & !oparg,
-                    4 => old ^ oparg,
-                    _ => return err(ENOSYS),
-                };
-                p.mem.write_u32(a[4], new)?;
+                    _ => old ^ oparg,
+                })?;
                 let mut n = self.futex_wake(key.0, key.1, val as usize);
                 let hit = match cmp {
                     0 => old == cmparg,
@@ -4945,6 +5188,42 @@ impl<F: LinFs> LinSystem<F> {
                     n += self.futex_wake(key2.0, key2.1, a[3] as usize);
                 }
                 Ok(Sys::Ret(n as i64))
+            }
+            6 | 8 | 13 => {
+                // FUTEX_LOCK_PI, TRYLOCK_PI, LOCK_PI2: the word holds the owner's thread id
+                loop {
+                    let v = p.mem.read_u32(uaddr)?;
+                    let owner = v & 0x3fff_ffff;
+                    if owner == tid {
+                        return err(35); // EDEADLK
+                    }
+                    let free = owner == 0 || !self.threads.contains_key(&owner);
+                    if !free && op & 127 == 8 {
+                        return err(EAGAIN);
+                    }
+                    let waiters = if self.waiters.contains_key(&Wait::Futex(key.0, key.1)) { 0x8000_0000 } else { 0 };
+                    let new = if free { tid | waiters | v & 0x4000_0000 } else { v | 0x8000_0000 };
+                    // The owner may be unlocking on another processor right now.
+                    if p.mem.compare_exchange(uaddr, v, new)? == v {
+                        if free {
+                            return Ok(Sys::Ret(0));
+                        }
+                        break;
+                    }
+                }
+                let deadline = if a[3] == 0 { None } else { Some(Self::timespec(&mut p.mem, a[3])?.saturating_sub(if op & 127 == 6 || op & 256 != 0 { self.epoch_base_s * 1_000_000_000 } else { 0 })) };
+                Ok(self.block(tid, Wait::Futex(key.0, key.1), nr, a, deadline, false))
+            }
+            7 => {
+                // FUTEX_UNLOCK_PI: hands the lock to the first waiter
+                if p.mem.read_u32(uaddr)? & 0x3fff_ffff != tid {
+                    return err(EPERM);
+                }
+                let list = self.waiters.get(&Wait::Futex(key.0, key.1)).map_or(&[][..], |w| w);
+                let next = list.first().map_or(0, |t| t | if list.len() > 1 { 0x8000_0000 } else { 0 });
+                p.mem.write_u32(uaddr, next)?;
+                self.futex_wake(key.0, key.1, 1);
+                Ok(Sys::Ret(0))
             }
             _ => err(ENOSYS),
         }
@@ -5137,28 +5416,32 @@ impl<F: LinFs> LinSystem<F> {
             return err(EINVAL);
         }
         let flags = p.mem.read_u64(base)?;
-        let _pidfd = p.mem.read_u64(base + 8)?;
+        let pidfd = p.mem.read_u64(base + 8)?;
         let child_tid = p.mem.read_u64(base + 16)?;
         let parent_tid = p.mem.read_u64(base + 24)?;
         let exit_signal = p.mem.read_u64(base + 32)?;
         let stack = p.mem.read_u64(base + 40)?;
         let stack_size = p.mem.read_u64(base + 48)?;
         let tls = p.mem.read_u64(base + 56)?;
-        // set_tid (a PID namespace request) is not supported; neither is returning a pidfd yet.
+        // set_tid (a PID namespace request) is not supported.
         if size >= 72 && p.mem.read_u64(base + 64)? != 0 {
             return err(EINVAL);
         }
         if size >= 80 && p.mem.read_u64(base + 72)? != 0 {
             return err(EINVAL);
         }
-        if flags & 0x1000 != 0 {
-            return err(EINVAL); // CLONE_PIDFD: no pidfd descriptor yet
-        }
         if flags & 0xff != 0 || exit_signal > 64 {
             return err(EINVAL); // clone3 keeps the exit signal out of the flag word
         }
         let sp = if stack == 0 { 0 } else { stack.checked_add(stack_size).ok_or(EINVAL)? };
-        self.sys_clone(p, tid, [flags | exit_signal, sp, parent_tid, child_tid, tls, 0])
+        if flags & 0x1000 == 0 {
+            return self.sys_clone(p, tid, [flags | exit_signal, sp, parent_tid, child_tid, tls, 0]);
+        }
+        let r = self.sys_clone(p, tid, [flags | exit_signal, sp, pidfd, child_tid, tls, 0])?;
+        if flags & 0x10_0000 != 0 {
+            p.mem.write_u32(parent_tid, self.next_id)?;
+        }
+        Ok(r)
     }
 
     /// `sendfile`: regular file -> any writable file. The input offset only advances by what was written.
@@ -5180,7 +5463,7 @@ impl<F: LinFs> LinSystem<F> {
         let mut data = vec![0u8; count];
         let n = self.fs.read(&path, off, &mut data)?;
         if let Some(b) = self.page_cache.get(&path) {
-            b.borrow().read_at(off as usize, &mut data[..n]);
+            b.borrow_mut().read_file(off as usize, &mut data[..n]);
         }
         if n == 0 {
             return Ok(Sys::Ret(0));
@@ -5228,14 +5511,14 @@ impl<F: LinFs> LinSystem<F> {
         let mut data = vec![0u8; count];
         let n = self.fs.read(&spath, soff, &mut data)?;
         if let Some(b) = self.page_cache.get(&spath) {
-            b.borrow().read_at(soff as usize, &mut data[..n]);
+            b.borrow_mut().read_file(soff as usize, &mut data[..n]);
         }
         if n == 0 {
             return Ok(Sys::Ret(0));
         }
         let w = self.fs.write(&dpath, doff, &data[..n])?;
         if let Some(b) = self.page_cache.get(&dpath) {
-            b.borrow_mut().write_at(doff as usize, &data[..w]);
+            b.borrow_mut().write_file(doff as usize, &data[..w]);
         }
         if w > 0 {
             let (next_in, next_out) = (soff + w as u64, doff + w as u64);
@@ -5283,20 +5566,28 @@ impl<F: LinFs> LinSystem<F> {
             }
             let clear = if flags & 0x20_0000 != 0 { ctid } else { 0 };
             p.threads.push(new);
-            self.threads.insert(new, Thread { tid: new, pid: p.pid, regs, state: TState::Runnable, sigmask: mask, pending: 0, altstack: (0, 0), clear_tid: clear, robust: 0, resume_deadline: None, fx: parent_fx.clone(), fault: None, name: String::new(), recent: Default::default() });
+            let name = self.threads[&tid].name.clone();
+            self.add_thread(Thread { sigmask: mask, clear_tid: clear, fx: parent_fx, name, ..Thread::new(new, p.pid, regs) });
             return Ok(Sys::Ret(new as i64));
         }
-        // fork / vfork / CLONE_VM|CLONE_VFORK (posix_spawn): copy semantics
+        // fork, or vfork / posix_spawn (CLONE_VM | CLONE_VFORK), which shares the memory
         if self.procs.len() >= 4096 {
             return err(EAGAIN);
         }
         let vm_shared = flags & 0x100 != 0;
         let mut child = p.clone();
-        child.mem = if vm_shared { p.mem.share_all() } else { p.mem.fork() };
+        if !vm_shared {
+            child.mem = Space::new(p.mem.fork());
+        }
         child.pid = new;
         child.ppid = p.pid;
         child.threads = vec![new];
         child.exit = None;
+        (child.pending, child.stopped, child.report, child.pdeath, child.subreaper) = (0, false, None, 0, false);
+        (child.cpu_ns, child.gpu_ns, child.child_ns, child.io_read, child.io_write, child.start_ns) = (0, 0, 0, 0, 0, self.now_ns);
+        child.infos.clear();
+        child.alarms.clear();
+        self.shm_inherited(p);
         // CLONE_NEWPID gives the child a fresh namespace where it is PID 1; otherwise it
         // inherits the parent's child namespace and the next local pid.
         if flags & 0x2000_0000 != 0 {
@@ -5327,7 +5618,7 @@ impl<F: LinFs> LinSystem<F> {
         for f in child.fds.values() {
             let _ = f; // shared open-file descriptions: Rc clone already bumped refs
         }
-        if flags & 0x10_0000 != 0 {
+        if flags & 0x10_0000 != 0 && flags & 0x1000 == 0 {
             p.mem.write_u32(ptid, new)?;
             child.mem.write_u32(ptid, new).ok();
         }
@@ -5336,7 +5627,15 @@ impl<F: LinFs> LinSystem<F> {
         }
         let clear = if flags & 0x20_0000 != 0 { ctid } else { 0 };
         self.procs.insert(new, child);
-        self.threads.insert(new, Thread { tid: new, pid: new, regs, state: TState::Runnable, sigmask: mask, pending: 0, altstack: (0, 0), clear_tid: clear, robust: 0, resume_deadline: None, fx: parent_fx.clone(), fault: None, name: String::new(), recent: Default::default() });
+        let (name, altstack) = (self.threads[&tid].name.clone(), if vm_shared { (0, 0) } else { self.threads[&tid].altstack });
+        self.add_thread(Thread { sigmask: mask, altstack, clear_tid: clear, fx: parent_fx, name, ..Thread::new(new, new, regs) });
+        if flags & 0x1000 != 0 {
+            // CLONE_PIDFD: the parent gets a descriptor of the child (where clone() returns the tid)
+            let f = self.new_fd(FKind::PidFd(new), 0);
+            let fd = self.alloc_fd(p, 0)?;
+            p.fds.insert(fd, FdEnt { file: f, cloexec: true });
+            p.mem.write_u32(ptid, fd as u32)?;
+        }
         if flags & 0x4000 != 0 {
             return Ok(self.block(tid, Wait::VFork(new), 0, a, None, false));
         }
@@ -5369,9 +5668,11 @@ impl<F: LinFs> LinSystem<F> {
         let seed = self.rand_u64();
         // The program's interpreter is looked up where the program sees it.
         let ns = p.mnt_ns.borrow().clone();
-        let l = loader::load(&mut crate::mountns::NsFs { fs: &mut self.fs, ns: &ns }, &mut mem, &abs, &argv, &envp, seed)?;
+        let seen = if path.starts_with("/proc/") { abs } else { path_seen(&p.cwd, &path) };
+        let l = self.load(&ns, &mut mem, &seen, &argv, &envp, seed)?;
         let regs = Regs { rip: l.entry, rsp: l.sp, rflags: 0x202, ..Regs::default() };
         self.exec_commit(p, tid, mem, regs, l.exe, l.argv)?;
+        (p.env, p.auxv) = (Rc::new(envp), Rc::new(l.auxv));
         Ok(Sys::Exec)
     }
 
@@ -5388,7 +5689,7 @@ impl<F: LinFs> LinSystem<F> {
     fn exec_commit(&mut self, p: &mut Process, tid: Pid, mut mem: UserMem, regs: Regs, exe: String, argv: Vec<String>) -> Result<(), i64> {
         self.map_clock_page(&mut mem)?;
         // Point of no return.
-        p.mem = mem;
+        p.mem = Space::new(mem);
         p.exe = exe;
         p.argv = argv;
         for s in 1..65 {
@@ -5399,20 +5700,25 @@ impl<F: LinFs> LinSystem<F> {
         let closing: Vec<i32> = p.fds.iter().filter(|(_, f)| f.cloexec).map(|(&k, _)| k).collect();
         for k in closing {
             if let Some(f) = p.fds.remove(&k) {
-                self.release(f.file);
+                self.close_file(p, f.file);
             }
         }
         let others: Vec<Pid> = p.threads.iter().copied().filter(|&t| t != tid).collect();
         for t in others {
-            self.threads.remove(&t);
+            self.remove_thread(t);
         }
         p.threads = vec![tid];
+        p.alarms.retain(|id, _| *id < 0); // POSIX timers go, setitimer's stay
+        for id in core::mem::take(&mut p.shm).into_values() {
+            self.shm_left(id);
+        }
         let t = self.threads.get_mut(&tid).unwrap();
+        t.name = String::new();
+        t.robust = 0;
         t.regs = regs;
         t.fx = fx_default();
         t.altstack = (0, 0);
         t.clear_tid = 0;
-        t.pending = 0;
         self.vfork_done(p.pid);
         Ok(())
     }
@@ -5422,8 +5728,18 @@ impl<F: LinFs> LinSystem<F> {
 const NOFILE_MAX: u64 = 1 << 20;
 
 
-/// Directory-descriptor path standing for the calling process's `/proc/self/fd` (listed from its fd table).
-const PROC_FD_DIR: &str = "/proc/self/fd";
+
+/// The path a program is started by, absolute (a script sees it as `$0`).
+fn path_seen(cwd: &str, path: &str) -> String {
+    if path.starts_with('/') { path.into() } else { format!("{}/{path}", cwd.trim_end_matches('/')) }
+}
+
+impl Process {
+    /// `getrlimit`: soft and hard.
+    fn limit(&self, res: u32) -> (u64, u64) {
+        if res == 7 { self.nofile } else { self.limits.get(&res).copied().unwrap_or_else(|| rlimit(res)) }
+    }
+}
 
 fn rlimit(res: u32) -> (u64, u64) {
     // A typical desktop Linux's defaults (`ulimit -a`); programs cast some of these to int.
@@ -5452,5 +5768,6 @@ fn cooked_termios() -> [u8; 36] {
     t[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // ISIG | ICANON | ECHO..
     // c_cc: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN
     t[17..24].copy_from_slice(&[3, 28, 127, 21, 4, 0, 1]);
+    (t[27], t[31]) = (26, 23); // VSUSP, VWERASE
     t
 }

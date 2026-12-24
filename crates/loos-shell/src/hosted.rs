@@ -1,8 +1,8 @@
 //! Windows of programs that run outside the shell (Linux, Windows via Wine, macOS via Prism): the compat session
 //! hands the shell each window's pixels and gets back what the user did to it, so those windows live on the same
 //! desktop as everything else (taskbar, Alt+Tab, snap, Start). The program draws its own decorations (client-side,
-//! as Wayland toolkits do), so hosted windows have no shell chrome; the shell still moves, snaps and maximizes them
-//! and tells the program the size it should draw at ([`HostEvent::Resize`]).
+//! as Wayland toolkits do), so their windows have no shell chrome; the shell still moves, snaps and maximizes them
+//! and tells the program the size it should draw at ([`HostEvent::Resize`]). A terminal's window has the shell's own frame.
 //!
 //! Coordinates are device pixels, the same as the program's buffers.
 #![allow(missing_docs)]
@@ -13,6 +13,8 @@ use crate::draw::Rect;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::bands::Shared;
 
 /// Window owner tag of hosted windows (the built-in apps use small numbers).
 pub const OWNER_HOSTED: u32 = 0x484f_5354;
@@ -26,6 +28,9 @@ pub enum HostEvent {
     Button { x: i32, y: i32, code: u32, down: bool },
     /// Linux evdev key code.
     Key { code: u32, down: bool },
+    /// The modifiers held (`MOD_*`) from the next key on. Keys may wait in the queue: what is held when they are read says
+    /// nothing about them.
+    Modifiers(u32),
     /// The window got (true) or lost (false) the keyboard focus.
     Focus(bool),
     /// The shell gave the window this size (snap, maximize, restore): the program should draw at it.
@@ -36,10 +41,14 @@ pub enum HostEvent {
 
 pub struct Hosted {
     pub win: i32,
+    /// The shell draws the title bar and borders.
+    framed: bool,
     /// Client pixels (`w * h`), owned here and shown by the compositor.
     px: Vec<u32>,
     w: i32,
     h: i32,
+    /// Modifiers as last told.
+    mods: u32,
     /// Keys go straight here (the compositor's queue only knows shell key codes).
     keys: VecDeque<HostEvent>,
 }
@@ -61,7 +70,23 @@ impl Desktop {
     /// Opens a window for a program's `w x h` surface. Top-level windows get a taskbar button and the focus; popups
     /// (menus, tooltips) appear at (x, y) without either. Returns the window id, 0 when the window table is full.
     pub fn host_open(&mut self, title: &[u8], w: i32, h: i32, toplevel: bool, at: Option<(i32, i32)>) -> i32 {
-        let (w, h) = (w.max(1), h.max(1));
+        // Without a word on which program it is, the last one started.
+        let program = self.programs.as_ref().and_then(|l| l.last().cloned());
+        self.host_open_for(program.as_deref(), title, w, h, toplevel, at, false)
+    }
+
+    /// Size of a window whose inside is `w x h`.
+    fn outer(&self, framed: bool, w: i32, h: i32) -> (i32, i32) {
+        let m = &self.comp.m;
+        if framed { (w + 2 * m.border, h + 2 * m.border + m.title_h) } else { (w, h) }
+    }
+
+    /// [`Self::host_open`] for a window of `program` (its path: windows of one program share a taskbar button), with the
+    /// shell's frame around the `w x h` pixels if `framed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn host_open_for(&mut self, program: Option<&[u8]>, title: &[u8], w: i32, h: i32, toplevel: bool, at: Option<(i32, i32)>, framed: bool) -> i32 {
+        let (cw, ch) = (w.max(1), h.max(1));
+        let (w, h) = self.outer(framed, cw, ch);
         let wa = self.comp.work_area;
         let n = self.hosted.as_ref().map_or(0, |l| l.len()) as i32;
         let (x, y) = at.unwrap_or_else(|| {
@@ -70,20 +95,22 @@ impl Desktop {
             let y = wa.y + 40 + 24 * (n % 8);
             ((x.min(wa.x + wa.w - w)).max(wa.x), (y.min(wa.y + wa.h - h)).max(wa.y))
         });
-        let flags = WF_NOCHROME | if toplevel { 0 } else { WF_NOTASKBAR | WF_NOFOCUS };
-        // one program runs at a time: its windows share one owner (one taskbar button, pinnable by its path)
-        let owner = self.running.as_ref().map_or(OWNER_HOSTED, |p| crate::desktop::program_owner(p));
+        let flags = if framed { 0 } else { WF_NOCHROME } | if toplevel { 0 } else { WF_NOTASKBAR | WF_NOFOCUS };
+        let owner = program.map_or(OWNER_HOSTED, |p| {
+            self.note_program(p);
+            crate::desktop::program_owner(p)
+        });
         let win = self.comp.create(title, Rect::new(x, y, w, h), flags, owner);
         if win == 0 {
             return 0;
         }
-        if let Some(wd) = self.comp.get_mut(win) {
+        if let Some(wd) = self.comp.get_mut(win).filter(|_| !framed) {
             wd.min_w = 1; // the program decides its size, menus included
             wd.min_h = 1;
         }
         self.comp.set_rect(win, Rect::new(x, y, w, h));
-        let mut hw = Hosted { win, px: alloc::vec![0; (w * h) as usize], w, h, keys: VecDeque::new() };
-        self.comp.set_client(win, hw.px.as_mut_ptr(), w, h, w);
+        let mut hw = Hosted { win, framed, mods: 0, px: alloc::vec![0; (cw * ch) as usize], w: cw, h: ch, keys: VecDeque::new() };
+        self.comp.set_client(win, hw.px.as_mut_ptr(), cw, ch, cw);
         while self.comp.pop_event(win, &mut ShellEvent::default()) {} // creation's own resize/move/focus
         if toplevel {
             hw.keys.push_back(HostEvent::Focus(true));
@@ -92,12 +119,20 @@ impl Desktop {
         win
     }
 
-    /// The program drew a new `w x h` frame. A size change follows the program (it owns its size).
-    pub fn host_frame(&mut self, win: i32, w: i32, h: i32, px: &[u32]) {
+    /// Size of the pixels a hosted window has.
+    pub fn host_size(&self, win: i32) -> Option<(i32, i32)> {
+        self.hosted.as_ref()?.iter().find(|h| h.win == win).map(|h| (h.w, h.h))
+    }
+
+    /// The program drew into its `w x h` window: `px` are the pixels of `area`, which is all of it after a change of size.
+    /// A size change follows the program (it owns its size).
+    pub fn host_frame(&mut self, win: i32, w: i32, h: i32, area: Rect, px: &[u32]) {
         let (w, h) = (w.max(1), h.max(1));
-        if px.len() < (w * h) as usize {
+        let area = area.intersect(Rect::new(0, 0, w, h));
+        if area.is_empty() || px.len() < (area.w * area.h) as usize {
             return;
         }
+        let whole = area == Rect::new(0, 0, w, h);
         let Some(hw) = self.hosted_get(win) else { return };
         let resized = hw.w != w || hw.h != h;
         if resized {
@@ -105,10 +140,26 @@ impl Desktop {
             hw.w = w;
             hw.h = h;
         }
-        hw.px.copy_from_slice(&px[..(w * h) as usize]);
-        let opaque = hw.px.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 255;
-        let ptr = hw.px.as_mut_ptr();
-        if resized {
+        // Rows of the area, in parts of their own: large pictures come in on several processors.
+        let clear = AtomicBool::new(false);
+        let to = Shared(hw.px.as_mut_ptr());
+        crate::bands::rows(area.w, area.h, &|from, end| {
+            let mut all = u32::MAX;
+            for y in from..end {
+                let row = &px[(y * area.w) as usize..][..area.w as usize];
+                // SAFETY: the area lies in the window's `w * h` pixels, and each row is written by one processor.
+                unsafe { core::slice::from_raw_parts_mut(to.at(((area.y + y) * w + area.x) as usize), row.len()) }.copy_from_slice(row);
+                all = row.iter().fold(all, |a, &p| a & p);
+            }
+            if all >> 24 != 255 {
+                clear.store(true, Ordering::Relaxed);
+            }
+        });
+        // See-through pixels elsewhere stay: only a whole picture makes a window opaque again.
+        let part_opaque = !clear.load(Ordering::Relaxed);
+        let (ptr, framed) = (hw.px.as_mut_ptr(), hw.framed);
+        let opaque = part_opaque && (whole || self.comp.get(win).is_some_and(|wd| wd.flags & WF_OPAQUE != 0));
+        if resized && !framed {
             let r = self.comp.get(win).map_or(Rect::new(0, 0, 0, 0), |wd| wd.rect);
             // A window that grew (a program maximizing itself) stays inside the work area where it fits.
             let wa = self.comp.work_area;
@@ -119,8 +170,12 @@ impl Desktop {
             // the size it just drew
             self.drain_compositor(win, true);
         }
-        self.comp.set_client(win, ptr, w, h, w);
-        if let Some(wd) = self.comp.get_mut(win) {
+        if whole {
+            self.comp.set_client(win, ptr, w, h, w);
+        } else {
+            self.comp.invalidate(win, area);
+        }
+        if let Some(wd) = self.comp.get_mut(win).filter(|_| !framed) {
             wd.flags = if opaque { wd.flags | WF_OPAQUE } else { wd.flags & !WF_OPAQUE };
         }
     }
@@ -197,12 +252,15 @@ impl Desktop {
     }
 
     /// Queues a key for the focused hosted window (see [`Desktop::key_evdev`]).
-    pub(crate) fn host_key(&mut self, code: u32, down: bool) -> bool {
+    pub(crate) fn host_key(&mut self, code: u32, down: bool, mods: u32) -> bool {
         let f = self.comp.focus;
         // keep the order: pointer events that came first stay first
         self.drain_compositor(f, false);
         match self.hosted_get(f) {
             Some(hw) => {
+                if core::mem::replace(&mut hw.mods, mods) != mods {
+                    hw.keys.push_back(HostEvent::Modifiers(mods));
+                }
                 hw.keys.push_back(HostEvent::Key { code, down });
                 true
             }
@@ -298,14 +356,14 @@ mod tests {
         let win = d.host_open(b"app", 400, 300, true, Some((100, 100)));
         d.render_all();
         let frame = |alpha: u32| alloc::vec![alpha << 24 | 0x336699; 400 * 300];
-        d.host_frame(win, 400, 300, &frame(0xFF));
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &frame(0xFF));
         assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE != 0));
         let before = d.comp.stat_culled;
         d.render();
         assert!(d.comp.stat_culled > before, "an opaque client's frame repaints only itself");
         let mut half = frame(0xFF);
         half[5] = 0x80336699; // one translucent pixel: what is beneath shows through
-        d.host_frame(win, 400, 300, &half);
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &half);
         assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE == 0));
         let before = d.comp.stat_culled;
         d.render();
@@ -376,7 +434,7 @@ mod tests {
         let win = d.host_open(b"Firefox", 400, 300, true, None);
         assert!(win != 0 && on_taskbar(&d, win), "top-level windows get a taskbar button");
         assert_eq!(d.comp.focus, win, "and the focus");
-        d.host_frame(win, 400, 300, &px);
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &px);
         assert_eq!(drain(&mut d, win), [HostEvent::Focus(true)]);
 
         let r = d.comp.get(win).unwrap().rect;
@@ -391,7 +449,15 @@ mod tests {
         d.key_evdev(42, false);
         assert_eq!(
             drain(&mut d, win),
-            [HostEvent::Key { code: 42, down: true }, HostEvent::Key { code: 38, down: true }, HostEvent::Key { code: 38, down: false }, HostEvent::Key { code: 42, down: false }]
+            [
+                HostEvent::Modifiers(crate::compositor::MOD_SHIFT),
+                HostEvent::Key { code: 42, down: true },
+                HostEvent::Key { code: 38, down: true },
+                HostEvent::Key { code: 38, down: false },
+                HostEvent::Modifiers(0),
+                HostEvent::Key { code: 42, down: false }
+            ],
+            "Shift is told where it was pressed and let go, however late the program looks"
         );
     }
 
@@ -415,7 +481,7 @@ mod tests {
         assert!(!evs.contains(&HostEvent::Key { code: 103, down: true }), "the shortcut was the shell's: {evs:?}");
         // the program answers at the new size: the window keeps it and no new resize goes back
         let full = alloc::vec![0u32; (wa.w * wa.h) as usize];
-        d.host_frame(b, wa.w, wa.h, &full);
+        d.host_frame(b, wa.w, wa.h, Rect::new(0, 0, wa.w, wa.h), &full);
         assert!(!drain(&mut d, b).iter().any(|e| matches!(e, HostEvent::Resize { .. })));
         // Alt+Tab moves the focus between program windows (most recent first: the one before b is a)
         d.key_evdev(56, true);
@@ -433,6 +499,26 @@ mod tests {
         assert!(drain(&mut d, a).contains(&HostEvent::Close));
         d.host_close(a);
         assert!(d.comp.get(a).is_none() && !d.is_hosted(a));
+    }
+
+    #[test]
+    fn a_terminal_window_has_the_shells_frame_and_programs_keep_their_own_buttons() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        let term = d.host_open_for(Some(b"/usr/bin/bash"), b"bash", 640, 400, true, None, true);
+        let app = d.host_open_for(Some(b"/usr/bin/kcalc"), b"KCalc", 300, 200, true, None, false);
+        let w = *d.comp.get(term).unwrap();
+        let inside = d.comp.client_rect(&w);
+        assert_eq!((inside.w, inside.h), (640, 400), "the program's pixels fit the inside");
+        assert!(w.rect.h > 400 && w.owner != d.comp.get(app).unwrap().owner, "a title bar, and another taskbar button");
+        // the focused program gets evdev codes, the shell its own keys, from the same event
+        assert_eq!(d.comp.focus, app);
+        drain(&mut d, app);
+        d.key_both('a' as u32, 'a' as u32, 0, 30, true);
+        assert_eq!(drain(&mut d, app), [HostEvent::Key { code: 30, down: true }]);
+        d.host_close(term);
+        d.host_close(app);
+        d.key_both('b' as u32, 'b' as u32, 0, 48, true);
     }
 
     #[test]

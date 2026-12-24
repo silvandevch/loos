@@ -51,7 +51,7 @@ echo "loos" > "$stage/etc/hostname"
 printf 'root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n' > "$stage/etc/passwd"
 printf 'root:x:0:\nuser:x:1000:\n' > "$stage/etc/group"
 printf 'nameserver 10.0.2.3\n' > "$stage/etc/resolv.conf"
-printf '127.0.0.1 localhost\n' > "$stage/etc/hosts"
+printf '127.0.0.1 localhost loos\n::1 localhost loos\n' > "$stage/etc/hosts"   # its own name must not need the network
 printf 'hosts: files dns\npasswd: files\ngroup: files\n' > "$stage/etc/nsswitch.conf"
 for ca in /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt; do [ -e "$ca" ] && { mkdir -p "$stage$(dirname "$ca")"; cp -L "$ca" "$stage$ca"; }; done
 tar --format=ustar --hard-dereference --owner=0 --group=0 --numeric-owner -C "$stage" -cf "$out" .

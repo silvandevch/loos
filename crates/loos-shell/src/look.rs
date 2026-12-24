@@ -246,15 +246,23 @@ pub fn dim(fb: &mut Fb, r: Rect, pct: i32) {
     }
     let k = (pct as u32 * 256) / 100;
     let r = r.intersect(Rect::new(0, 0, fb.w, fb.h));
-    for y in r.y..r.y + r.h {
-        // SAFETY: the rectangle is clipped to the framebuffer, whose rows are `stride` pixels apart.
-        let row = unsafe { core::slice::from_raw_parts_mut(fb.px.add((y * fb.stride + r.x) as usize), r.w.max(0) as usize) };
-        for p in row {
-            let v = *p;
-            let (rr, g, b) = (((v >> 16) & 0xFF) * k >> 8, ((v >> 8) & 0xFF) * k >> 8, (v & 0xFF) * k >> 8);
-            *p = (v & 0xFF00_0000) | rr << 16 | g << 8 | b;
+    each_pixel(fb, r, &|v| {
+        let (rr, g, b) = (((v >> 16) & 0xFF) * k >> 8, ((v >> 8) & 0xFF) * k >> 8, (v & 0xFF) * k >> 8);
+        (v & 0xFF00_0000) | rr << 16 | g << 8 | b
+    });
+}
+
+/// Replaces every pixel of `r`, which lies in `fb`.
+fn each_pixel(fb: &mut Fb, r: Rect, f: &(dyn Fn(u32) -> u32 + Sync)) {
+    let (px, stride) = (crate::bands::Shared(fb.px), fb.stride);
+    crate::bands::rows(r.w, r.h, &|from, end| {
+        for y in r.y + from..r.y + end {
+            // SAFETY: the rectangle is clipped to the framebuffer, whose rows are `stride` pixels apart; each row is
+            // changed by one processor.
+            let row = unsafe { core::slice::from_raw_parts_mut(px.at((y * stride + r.x) as usize), r.w as usize) };
+            row.iter_mut().for_each(|p| *p = f(*p));
         }
-    }
+    });
 }
 
 pub fn night_tint(fb: &mut Fb, r: Rect, strength: i32) {
@@ -267,15 +275,10 @@ pub fn night_tint(fb: &mut Fb, r: Rect, strength: i32) {
     if r.is_empty() {
         return;
     }
-    for y in r.y..r.y + r.h {
-        // SAFETY: the rectangle is clipped to the framebuffer, whose rows are `stride` pixels apart.
-        let row = unsafe { core::slice::from_raw_parts_mut(fb.px.add((y * fb.stride + r.x) as usize), r.w as usize) };
-        for p in row {
-            let v = *p;
-            let (g, b) = (((v >> 8) & 0xFF) * kg >> 8, (v & 0xFF) * kb >> 8);
-            *p = (v & 0xFFFF_0000) | g << 8 | b;
-        }
-    }
+    each_pixel(fb, r, &|v| {
+        let (g, b) = (((v >> 8) & 0xFF) * kg >> 8, (v & 0xFF) * kb >> 8);
+        (v & 0xFFFF_0000) | g << 8 | b
+    });
 }
 
 #[cfg(test)]

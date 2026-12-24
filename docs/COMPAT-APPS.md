@@ -120,14 +120,11 @@ Linux-layer fixes Wine needed (each has a test in `crates/loos-lin/tests/lin.rs`
   the faulting instruction forever.
 - `clone3` (glibc's thread creation), `futex_waitv`/`futex_wake`/`futex_wait` (fsync-style fast waits),
   `openat2`, `madvise`/`mincore`, `membarrier`, `getcpu`, `sched_setaffinity`, `sendfile`, `copy_file_range`,
-  `preadv`/`pwritev`, `fsync`-family no-ops and the single-CPU `sched_getattr` surface that Wine, DXVK and
+  `preadv`/`pwritev`, and the `sched_getattr` surface that Wine, DXVK and
   vkd3d-proton probe at startup.
 
-Game limits today: threads of the main game process run on the application processors (the BSP services their
-traps and keeps the desktop/child processes); Mesa is still software (lavapipe), and there is no audio device or
-gamepad input path yet. Frame presentation was the frame-rate ceiling until it was fixed (a full-screen composite
-per frame hid the damaged-rectangle path: see `docs/LINUX-COMPAT.md`); with that gone, lavapipe is the limit
-again — `vkcube` holds ~53 fps at 500×500 on four cores.
+Game limits today: Mesa is still software (lavapipe), which caps the frame rate, and there is no sound or gamepad input for
+programs yet. Threads of every process run on all application processors ([LINUX-COMPAT.md](LINUX-COMPAT.md)).
 
 Wine uses the kernel's `/dev/ntsync` objects for fast synchronization when available and
 falls back to its wineserver otherwise. The remaining gap is GPU acceleration: software rasterization caps the

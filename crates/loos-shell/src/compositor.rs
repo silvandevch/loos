@@ -1478,9 +1478,15 @@ pub fn wallpaper_into(c: &Compositor, style: i32, fb: *mut Fb, w: i32, h: i32, c
     }
 }
 
-fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
-    if c.wall_cache.is_null() || unsafe { (*fb).w } != c.screen_w || unsafe { (*fb).h } != c.screen_h {
-        paint_wallpaper_live(c, fb, clip);
+/// Whether the wallpaper is kept ready for this screen.
+fn wallpaper_kept(c: &Compositor, fb: *mut Fb) -> bool {
+    // SAFETY: `fb` is the live screen.
+    !c.wall_cache.is_null() && unsafe { ((*fb).w, (*fb).h) } == (c.screen_w, c.screen_h)
+}
+
+/// Brings the ready wallpaper and its blurred copy up to date.
+fn prepare_wallpaper(c: &mut Compositor, fb: *mut Fb) {
+    if !wallpaper_kept(c, fb) {
         return;
     }
     let t = &c.theme;
@@ -1493,8 +1499,13 @@ fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         key = 1;
     }
     if key != c.wall_key {
-        let mut cf = Fb { px: c.wall_cache, w: c.screen_w, h: c.screen_h, stride: c.screen_w, scale: unsafe { (*fb).scale } };
-        paint_wallpaper_live(c, &mut cf as *mut Fb, Rect::new(0, 0, c.screen_w, c.screen_h));
+        let (whole, scale) = (Rect::new(0, 0, c.screen_w, c.screen_h), unsafe { (*fb).scale });
+        let (px, view) = (crate::bands::Shared(c.wall_cache), &View(c));
+        bands(whole, &|clip| {
+            // SAFETY: the cache is screen_w * screen_h pixels owned by the host; every band is another part of it.
+            let mut cf = Fb { px: unsafe { px.at(0) }, w: whole.w, h: whole.h, stride: whole.w, scale };
+            paint_wallpaper_live(view.get(), &mut cf, clip);
+        });
         c.wall_key = key;
     }
     if c.blur && c.frost.as_ref().map_or(true, |f| f.key != key) {
@@ -1504,6 +1515,12 @@ fn paint_wallpaper(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
         c.frost = Some(f);
     } else if !c.blur {
         c.frost = None;
+    }
+}
+
+fn paint_wallpaper(c: &Compositor, fb: *mut Fb, clip: Rect) {
+    if !wallpaper_kept(c, fb) {
+        return paint_wallpaper_live(c, fb, clip);
     }
     let v = clip.intersect(Rect::new(0, 0, c.screen_w, c.screen_h));
     if v.is_empty() {
@@ -1697,10 +1714,26 @@ fn window_hides(c: &Compositor, w: &Window, clip: Rect) -> bool {
         && clip.y + clip.h <= inside.y + inside.h
 }
 
+/// The compositor as several processors see it while they draw: nobody changes it.
+struct View<'a>(&'a Compositor);
+// SAFETY: drawing windows and the wallpaper only reads it and what it points at.
+unsafe impl Sync for View<'_> {}
+impl View<'_> {
+    fn get(&self) -> &Compositor {
+        self.0
+    }
+}
+
+/// Calls `f` with bands that together are `clip`, possibly on several processors at once.
+fn bands(clip: Rect, f: &(dyn Fn(Rect) + Sync)) {
+    crate::bands::rows(clip.w, clip.h, &|from, end| f(Rect::new(clip.x, clip.y + from, clip.w, end - from)));
+}
+
 fn paint_scene(c: &mut Compositor, fb: *mut Fb, clip: Rect, dash: bool, hz: Zone, hz_win: i32) {
     if clip.is_empty() {
         return;
     }
+    let screen = crate::bands::Shared(fb);
     let mut start = 0;
     if !c.no_cull && !dash {
         for i in (0..c.nwin as usize).rev() {
@@ -1715,13 +1748,27 @@ fn paint_scene(c: &mut Compositor, fb: *mut Fb, clip: Rect, dash: bool, hz: Zone
     if start > 0 {
         c.stat_culled += 1;
     } else {
-        paint_wallpaper(c, fb, clip);
+        prepare_wallpaper(c, fb);
+        let view = &View(c);
+        // SAFETY: the live screen; every band is another part of it.
+        bands(clip, &|clip| paint_wallpaper(view.get(), unsafe { screen.at(0) }, clip));
+        // Icons and the like keep state while they draw: one processor.
         if let Some(f) = c.backdrop.func.filter(|_| !dash) {
             // SAFETY: host-installed, valid for the compositor's lifetime.
             unsafe { f(c as *mut Compositor, fb, clip, c.backdrop.user) };
         }
     }
-    for i in if dash { c.nwin as usize } else { start }..c.nwin as usize {
+    if dash || start == c.nwin as usize {
+        return;
+    }
+    let view = &View(c);
+    // SAFETY: as above.
+    bands(clip, &|clip| paint_windows(view.get(), unsafe { screen.at(0) }, clip, start, hz, hz_win));
+}
+
+/// Draws the windows from the `start`th on, bottom to top.
+fn paint_windows(c: &Compositor, fb: *mut Fb, clip: Rect, start: usize, hz: Zone, hz_win: i32) {
+    for i in start..c.nwin as usize {
         let Some(w) = c.get(c.order[i]) else { continue };
         if !c.is_shown(w) {
             continue;

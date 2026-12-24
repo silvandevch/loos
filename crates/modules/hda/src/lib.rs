@@ -7,6 +7,7 @@ use alloc::string::String;
 use kernel::kprintln;
 use kernel::log::now_ms;
 use kernel::services::{Sound, SOUND};
+use kernel::thread::{self, Class, Job};
 use loos_drivers::hda::{Hda, ARENA_BYTES};
 use loos_drv::{by_class, Device, Dma, Global, Regs};
 
@@ -16,6 +17,8 @@ struct Card {
     hda: Hda<Regs, Dma>,
 }
 static CARD: Global<Option<Card>> = Global::new(None);
+/// Keeps the ring filled.
+static FEEDER: Global<Option<Job<()>>> = Global::new(None);
 
 fn with<T>(f: impl FnOnce(&mut Hda<Regs, Dma>) -> T) -> Option<T> {
     CARD.get().as_mut().map(|c| f(&mut c.hda))
@@ -53,6 +56,13 @@ fn init() -> Result<(), String> {
                 *CARD.get() = Some(c);
                 kprintln!("snd: {}, pin {pin} <- DAC {dac}", OUTPUT.name());
                 SOUND.set(Some(&OUTPUT));
+                // The ring holds 85 ms: whatever else is slow, this goes on.
+                *FEEDER.get() = Some(thread::spawn("sound", Class::Urgent, || {
+                    while !thread::cancelled() {
+                        OUTPUT.poll();
+                        thread::sleep_us(10_000);
+                    }
+                }));
                 return Ok(());
             }
             Err(why) => kprintln!("snd: HD Audio controller found: {why}"),
@@ -62,6 +72,9 @@ fn init() -> Result<(), String> {
 }
 
 fn exit() -> Result<(), String> {
+    if FEEDER.get().take().is_some_and(|f| !f.stop(1000)) {
+        return Err("its thread does not end".into());
+    }
     SOUND.set(None);
     *CARD.get() = None;
     Ok(())
@@ -78,7 +91,7 @@ fn main(args: &str) -> i32 {
     let start = now_ms();
     let from = with(|h| h.position()).unwrap_or(0);
     while now_ms().wrapping_sub(start) < 1300 {
-        OUTPUT.poll();
+        thread::sleep_us(10_000);
     }
     let (played, to) = with(|h| (h.mixer.played, h.position())).unwrap_or((0, 0));
     kprintln!("snd: test: {played} frames of tone played, ring position {from} -> {to}");

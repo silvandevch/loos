@@ -1,10 +1,12 @@
 //! Native HTTP/1.1 and HTTPS client for the browser: DNS over the stack's UDP, TCP, TLS 1.3 (`loos-security`) against the
-//! embedded root store, redirects, `Content-Length` and chunked bodies. Blocking (the UI waits, as it did for the COM2
-//! bridge) but bounded by timeouts. Results go back to the browser deflate-compressed, the same contract `web.rs` used.
+//! embedded root store, redirects, `Content-Length` and chunked bodies. It waits for the
+//! server, bounded by timeouts: call it from a thread (`kernel::thread`), which others work beside and can cancel. Results go back to the browser deflate-compressed, the same contract `web.rs` used.
 
 use super::*;
 use alloc::format;
 use alloc::string::ToString;
+use alloc::vec;
+use kernel::thread;
 use loos_security::tls::TlsClient;
 use loos_security::x509::RootStore;
 
@@ -32,9 +34,14 @@ fn now_ms() -> u64 {
     u64::from(kernel::log::now_ms())
 }
 
-fn pump() {
-    poll(now_ms());
-    kernel::services::breathe();
+/// Waits a moment for the network. Others have the kernel meanwhile, so nothing of the network's state is kept across it.
+fn wait() -> Result<(), String> {
+    if thread::cancelled() {
+        return fail("stopped");
+    }
+    poll(now_ms()); // what was sent goes out now
+    thread::sleep_us(300);
+    Ok(())
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -104,7 +111,7 @@ fn resolve(host: &str) -> Result<[u8; 4], String> {
     let t0 = now_ms();
     let mut last_send = None::<u64>;
     let res = loop {
-        pump();
+        wait()?;
         let Some(n) = NET.get().as_mut() else { return fail("the network went away") };
         if last_send.is_none_or(|t| now_ms() - t > 1500) {
             if now_ms() - t0 > 6000 {
@@ -149,7 +156,9 @@ fn tcp_write(h: usize, mut data: &[u8]) -> Result<(), String> {
     while !data.is_empty() {
         let n = net()?.stack.tcp_send(h, data).map_err(|_| "connection closed while sending".to_string())?;
         data = &data[n..];
+        poll(now_ms());
         if n == 0 {
+            wait()?;
             if net()?.stack.tcp_failure(h).is_some() {
                 return fail("connection reset while sending");
             }
@@ -157,22 +166,30 @@ fn tcp_write(h: usize, mut data: &[u8]) -> Result<(), String> {
                 return fail("timed out sending the request");
             }
         }
-        pump();
     }
     Ok(())
 }
 
 impl Conn<'_> {
-    /// Reads whatever is available; decrypted if TLS. Returns false at end of stream.
+    /// Reads whatever is available, or waits a moment; decrypted if TLS. Returns false at end of stream.
     fn read(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
-        pump();
-        let n = net()?;
-        let mut buf = [0u8; 4096];
-        let got = n.stack.tcp_recv(self.h, &mut buf).map_err(|_| "connection lost".to_string())?;
+        let mut buf = vec![0u8; 64 << 10];
+        let mut got = 0;
+        while got < buf.len() {
+            match net()?.stack.tcp_recv(self.h, &mut buf[got..]).map_err(|_| "connection lost".to_string())? {
+                0 => break,
+                n => got += n,
+            }
+        }
         if got > 0 {
+            if !thread::moved(got as u64) {
+                return fail("stopped");
+            }
+            poll(now_ms()); // the window is open again
             match &mut self.tls {
                 Some(t) => {
-                    let reply = t.feed(&buf[..got]).map_err(|e| format!("TLS error: {e:?}"))?;
+                    // Certificates and ciphers take a while, and nothing of anybody else's.
+                    let reply = thread::outside(|| t.feed(&buf[..got])).map_err(|e| format!("TLS error: {e:?}"))?;
                     if !reply.is_empty() {
                         tcp_write(self.h, &reply)?;
                     }
@@ -189,6 +206,7 @@ impl Conn<'_> {
         if let Some(f) = n.stack.tcp_failure(self.h) {
             return fail(format!("connection failed: {f:?}"));
         }
+        wait()?;
         Ok(true)
     }
 
@@ -239,7 +257,7 @@ fn get_once(u: &Url, roots: &RootStore, max_body: usize, extra: &str) -> Result<
     let h = net()?.stack.tcp_connect(IpAddr::V4(Ipv4Addr::from(ip)), u.port).map_err(|_| "no route to the host".to_string())?;
     let t0 = now_ms();
     loop {
-        pump();
+        wait()?;
         match net()?.stack.tcp_state(h) {
             Some(State::Established) => break,
             Some(State::Closed) | None => return fail(format!("{} refused or dropped the connection", u.host)),
@@ -274,12 +292,20 @@ fn get_once(u: &Url, roots: &RootStore, max_body: usize, extra: &str) -> Result<
     c.write(req.as_bytes())?;
     let mut raw = Vec::new();
     let mut idle = now_ms();
+    let mut looked = usize::MAX;
     loop {
         let before = raw.len();
         let open = c.read(&mut raw)?;
         if raw.len() != before {
             idle = now_ms();
         }
+        if raw.len() == looked && open {
+            if now_ms() - idle > IDLE_MS {
+                return fail("the server stopped sending data");
+            }
+            continue; // nothing new to look at
+        }
+        looked = raw.len();
         if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = core::str::from_utf8(&raw[..end]).map_err(|_| "bad response header".to_string())?;
             let body = &raw[end + 4..];
@@ -333,7 +359,7 @@ fn absolute(base: &Url, loc: &str) -> String {
 
 /// GETs `url`, following redirects. Returns the body and the final URL. With `pages`, a server's error page is a result too.
 fn get_with_limit(url: &str, max_body: usize, extra: &str, pages: bool) -> Result<(Vec<u8>, String), String> {
-    let store = roots();
+    let store = thread::outside(roots);
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = parse_url(&cur)?;

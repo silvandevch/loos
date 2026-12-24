@@ -19,11 +19,16 @@ use kernel::conf::SaveError;
 use kernel::console::Video;
 use kernel::input::{self, MOUSE};
 use kernel::log::now_ms;
-use kernel::services::{self, Breathe, BREATHE, DRIVERS, INSTALLER, PROGRAMS, SOUND};
+use kernel::services::{self, DRIVERS, INSTALLER, PROGRAMS, SOUND};
 use kernel::{auth, cli, conf, console, kprintln, modules, power, signing, stat, tree};
 use loos_shell::backend::{DriverRow, F_DRIVERS_FIX, F_DRIVERS_QUERY, F_NET_OFF_GET};
 use loos_shell::desktop::{self as desk, Desktop};
 use loos_shell::draw::Rect;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64};
+use kernel::thread::{self, Class, Job};
+use loos_shell::work;
 use splash::Splash;
 
 extern "C" {
@@ -46,14 +51,17 @@ struct State {
     user: Option<String>,
     clock: (i32, i32),
     clock_at: Option<u32>,
-    breathed: u32,
+    /// Threads that work for the shell.
+    jobs: Vec<Job<()>>,
+    /// Saves the file tree once a second.
+    saver: Option<Job<()>>,
     /// What the unsigned-driver switch last said, to tell a change there from one on the console.
     unsigned: bool,
 }
 struct Slot(UnsafeCell<State>);
-// SAFETY: modules run on the boot CPU's main loop only.
+// SAFETY: accessed with the kernel lock held.
 unsafe impl Sync for Slot {}
-static STATE: Slot = Slot(UnsafeCell::new(State { video: None, surfaces: Vec::new(), user: None, clock: (12, 0), clock_at: None, breathed: 0, unsigned: false }));
+static STATE: Slot = Slot(UnsafeCell::new(State { video: None, surfaces: Vec::new(), user: None, clock: (12, 0), clock_at: None, jobs: Vec::new(), saver: None, unsigned: false }));
 fn state() -> &'static mut State {
     // SAFETY: see the Sync impl; references are not kept across calls.
     unsafe { &mut *STATE.0.get() }
@@ -89,14 +97,13 @@ unsafe extern "C" fn log(line: *const c_char, _: *mut c_void) {
 
 fn feed_inputs() {
     for _ in 0..48 {
-        let Some(e) = input::poll() else { break };
-        // SAFETY: the running desktop.
-        unsafe {
-            if e.ty == MOUSE {
-                desk::desktop_pointer(d(), e.dx, e.dy, e.buttons);
-            } else {
-                desk::desktop_key(d(), e.key, e.ch, e.mods, e.down);
-            }
+        let Some((e, code)) = input::poll_both() else { break };
+        if e.ty != MOUSE {
+            d().key_both(e.key, e.ch, e.mods, code, e.down);
+        } else if (e.dx, e.dy) != (0, 0) && PROGRAMS.get().is_some_and(|p| p.pointer(e.dx, e.dy)) {
+            d().pointer(0, 0, e.buttons); // a game has the movement; clicks still go where the pointer is
+        } else {
+            d().pointer(e.dx, e.dy, e.buttons);
         }
     }
 }
@@ -134,15 +141,8 @@ fn show(r: Rect) {
     }
 }
 
-fn poll_sound() {
-    if let Some(s) = SOUND.get() {
-        s.poll();
-    }
-}
-
-/// One frame: sound, input, apps, repaint of what changed; then everything that is not the desktop's.
+/// One frame: input, apps, repaint of what changed; then everything that is not the desktop's.
 fn frame() {
-    poll_sound();
     feed_inputs();
     let now = now_ms();
     if state().clock_at.is_none_or(|t| now.wrapping_sub(t) > 1000) {
@@ -150,40 +150,70 @@ fn frame() {
         read_clock();
     }
     let (h, m) = state().clock;
-    // SAFETY: the running desktop.
-    show(unsafe {
+    // SAFETY: the running desktop. Drawing works on the desktop's own memory and the screen; what windows show was
+    // fetched from files and programs in `desktop_tick` and `background`.
+    unsafe {
         desk::desktop_tick(d(), now, h, m);
-        desk::desktop_render(d())
-    });
+        kernel::klock::outside(|| show(desk::desktop_render(d())));
+    }
     services::background();
 }
 
-/// Input, sound and the network card are polled, so sleep in short steps between frames: about 1 ms while the user is
-/// typing or moving the mouse (the controller hands over one byte at a time), 8 ms otherwise (sound runs 85 ms ahead).
+/// Input is polled, so sleep in short steps between frames: about 1 ms while the user is typing or moving the mouse (the
+/// controller hands over one byte at a time), 8 ms otherwise.
 fn idle() {
-    kernel::idle_us(if now_ms().wrapping_sub(input::last_ms()) < 200 { 1000 } else { 8000 });
+    let own = if now_ms().wrapping_sub(input::last_ms()) < 200 { 1000 } else { 8000 };
+    kernel::idle_us(PROGRAMS.get().map_or(own, |p| p.rest().clamp(50, own)));
 }
 
-/// Called from inside the updater's blocking downloads and disk writes: keeps the pointer and the screen alive. Only motion
-/// is delivered; a click or key here could start a second request inside the first.
-struct Keeper;
-static KEEPER: Keeper = Keeper;
-impl Breathe for Keeper {
-    fn breathe(&self) {
-        if !update::is_busy() || state().video.is_none() || now_ms().wrapping_sub(state().breathed) < 30 {
-            return;
+/// Shows a bare desktop on `v`, for a program started without one (`loos.lin=` in the boot configuration); [`close`] ends
+/// it. False when the screen cannot be used.
+pub fn open(v: &Video) -> bool {
+    state().video = Some(*v);
+    // SAFETY: the screen's buffer; surfaces are ours.
+    let ok = unsafe { desk::desktop_init(d(), v.back, v.w, v.h, 0, alloc_surface, core::ptr::null_mut()) };
+    if !ok {
+        state().video = None;
+    }
+    ok
+}
+
+/// One step of the main loop for somebody who waits: with the desktop if there is one of [`open`], then everything else.
+pub fn step(shown: bool) {
+    if shown {
+        frame();
+    } else {
+        services::background();
+    }
+    idle();
+}
+
+// ---------------------------------------------------------------- work beside the desktop
+
+/// The shell's jobs are kernel threads. They run without the kernel lock and take it for their steps.
+static WORK: work::Host = work::Host { spawn: spawn_job, inside: job_step, moved: thread::moved };
+
+fn job_step(f: &mut dyn FnMut()) {
+    thread::inside(f);
+}
+
+fn spawn_job(name: &str, wanted: bool, cancel: Arc<AtomicBool>, moved: Arc<AtomicU64>, job: Box<dyn FnOnce() + Send>) {
+    let class = if wanted { Class::Normal } else { Class::Background };
+    let jobs = &mut state().jobs;
+    jobs.retain(|j| !j.is_done());
+    jobs.push(thread::spawn_with(name, class, cancel, moved, || thread::outside(job)));
+}
+
+/// Ends the threads that use the desktop or its files. One in the middle of a step is waited for.
+fn stop_jobs() {
+    update::stop();
+    let mut jobs = core::mem::take(&mut state().jobs);
+    jobs.extend(state().saver.take());
+    jobs.iter().for_each(Job::cancel);
+    for j in jobs {
+        while !j.stop(1000) {
+            kprintln!("desktop: waiting for a job to end");
         }
-        poll_sound();
-        for _ in 0..48 {
-            let Some(e) = input::poll() else { break };
-            if e.ty == MOUSE {
-                // SAFETY: `busy` promises that nothing holds the desktop.
-                unsafe { desk::desktop_pointer(d(), e.dx, e.dy, 0) };
-            }
-        }
-        // SAFETY: as above.
-        show(unsafe { desk::desktop_render(d()) });
-        state().breathed = now_ms(); // 30 ms of work between frames, however long a frame took
     }
 }
 
@@ -235,30 +265,37 @@ fn power_request(what: i32) {
     }
 }
 
-/// Runs what the desktop asked for, full screen, until it exits.
-fn run_launch(v: &Video) {
+/// Starts what the desktop asked for, and tells it about programs that ended.
+/// Returns whether one was started, and how many ended.
+fn run_launch() -> (bool, usize) {
+    let mut running = false;
     let mut cmd = alloc::vec![0u8; 4096];
     // SAFETY: the running desktop, a buffer of this size.
     let n = unsafe { desk::desktop_take_launch(d(), cmd.as_mut_ptr().cast(), cmd.len()) };
-    if n <= 0 {
-        return;
-    }
-    let argv: Vec<String> = String::from_utf8_lossy(&cmd[..n as usize]).lines().filter(|l| !l.is_empty()).map(String::from).collect();
-    kprintln!("compat: starting {}", argv.last().map_or("", String::as_str));
-    if PROGRAMS.get().is_none() {
-        if let Err(e) = modules::load("linux") {
-            kprintln!("compat: {e}");
-            d().tell("Programs cannot run", &e.to_string());
+    if n > 0 {
+        let argv: Vec<String> = String::from_utf8_lossy(&cmd[..n as usize]).lines().filter(|l| !l.is_empty()).map(String::from).collect();
+        kprintln!("compat: starting {}", argv.last().map_or("", String::as_str));
+        let started = match PROGRAMS.get() {
+            None => modules::load("linux").map_err(|e| e.to_string()),
+            Some(_) => Ok(()),
+        }
+        .and_then(|()| PROGRAMS.get().ok_or("nothing here runs programs".to_string())?.start(argv));
+        running = started.is_ok();
+        if let Err(why) = started {
+            kprintln!("compat: {why}");
+            d().tell("The program did not start", &why);
+            // SAFETY: the running desktop.
+            unsafe { desk::desktop_launch_finished(d(), -1) };
         }
     }
-    let status = PROGRAMS.get().map_or(-1, |p| p.run(argv, v));
-    tree::forget_unlinked();
-    kprintln!("compat: program ended, status {status}");
-    input::reset(); // the program drove the keyboard itself
-    // SAFETY: the running desktop.
-    unsafe { desk::desktop_launch_finished(d(), status) };
-    tree::save();
-    show(Rect::new(0, 0, v.w, v.h));
+    let ended = PROGRAMS.get().map(|p| p.ended()).unwrap_or_default();
+    for (_, status) in &ended {
+        kprintln!("compat: program ended, status {status}");
+        // SAFETY: as above.
+        unsafe { desk::desktop_launch_finished(d(), *status) };
+        tree::save();
+    }
+    (running, ended.len())
 }
 
 /// The terminal's `loos` command. Colour codes are for the console.
@@ -485,9 +522,15 @@ fn start_desktop(v: &Video, scale: i32) -> bool {
     true
 }
 
-fn run_desktop(v: &Video) {
+fn run_desktop() {
     input::reset();
-    BREATHE.set(Some(&KEEPER));
+    // Changes to files reach the disk within a second, also while something else is slow.
+    state().saver = Some(thread::spawn("disk", Class::Background, || {
+        while !thread::cancelled() {
+            thread::sleep_us(1_000_000);
+            tree::save();
+        }
+    }));
     for problem in modules::take_failures() {
         d().tell("A module did not load", &problem);
     }
@@ -497,28 +540,26 @@ fn run_desktop(v: &Video) {
         // SAFETY: monotonic clock.
         let t0 = unsafe { time_us() }; // everything but the pause below is the kernel's (PID 1) CPU time
         frame();
-        run_launch(v);
+        run_launch();
         // SAFETY: the running desktop; nothing holds it here.
         unsafe {
             power_request(desk::desktop_take_power(d()));
-            if update::run(d()) {
-                power_request(1); // after `frame`, so "Checking..." is on screen while it works
-            }
-            update::background(d(), now_ms().wrapping_sub(started));
+        }
+        if update::run(d(), now_ms().wrapping_sub(started)) {
+            power_request(1);
         }
         sync_signing();
         if now_ms().wrapping_sub(saved) >= 1000 {
             saved = now_ms(); // at most one write a second
             save_settings();
-            tree::save();
         }
         // SAFETY: monotonic clock.
         stat::add_cpu_ns(unsafe { time_us() }.saturating_sub(t0) * 1000);
         idle();
     }
     save_settings();
+    stop_jobs();
     tree::save();
-    BREATHE.set(None);
 }
 
 fn screens(v: &Video) {
@@ -561,7 +602,13 @@ fn screens(v: &Video) {
         kprintln!("desktop: opening {path}");
         // SAFETY: a NUL-terminated string.
         unsafe { desk::desktop_open_path(d(), c(path).as_ptr()) };
-        run_launch(v);
+        let (started, mut ended) = run_launch();
+        // A boot test looks at what the program did: it gets as long as it needs.
+        while test && started && ended == 0 {
+            frame();
+            ended = run_launch().1;
+            idle();
+        }
     }
     if let Some(what) = conf::arg("loos.power") {
         // SAFETY: as above.
@@ -575,15 +622,17 @@ fn screens(v: &Video) {
         None => return show(Rect::new(0, 0, v.w, v.h)), // a test: the first frame was the point
     }
     kprintln!("LoOS kernel: desktop up");
-    run_desktop(v);
+    run_desktop();
 }
 
 /// Ends the desktop, whoever started it: takes back everything that points at it, then its memory.
 pub fn close() {
+    stop_jobs();
     // SAFETY: nothing uses the desktop from here on.
     unsafe {
         lkm_net::set_switch(None);
         desk::shutdown(desk::desktop_instance());
+        state().video = None;
         state().surfaces.drain(..).for_each(|p| kfree(p));
     }
 }
@@ -606,9 +655,13 @@ fn main(_: &str) -> i32 {
 }
 
 fn init() -> Result<(), String> {
+    loos_shell::bands::set_parallel(Some(kernel::smp::parallel));
+    work::set_host(Some(&WORK));
     Ok(())
 }
 fn exit() -> Result<(), String> {
+    loos_shell::bands::set_parallel(None);
+    work::set_host(None);
     Ok(())
 }
 

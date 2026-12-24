@@ -118,7 +118,6 @@ dependencies = [
  "loos-net",
  "loos-prism",
  "loos-shell",
- "loos-userland",
  "loos-vfs",
  "loos-vt",
  "loos-win32k",
@@ -410,6 +409,7 @@ version = "0.1.0"
 dependencies = [
  "loos-dpkg",
  "loos-fs",
+ "loos-ksync",
  "loos-msix",
  "loos-pkgd",
  "loos-pkgstate",

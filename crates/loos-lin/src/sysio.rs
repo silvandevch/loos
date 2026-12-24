@@ -56,72 +56,118 @@ impl<F: LinFs> LinSystem<F> {
             None => Ready { write: true, hup: true, ..Ready::default() },
             Some(pe) => Ready {
                 read: !rx_empty || peer_closed,
-                write: !peer_closed && PIPE_CAP > self.socks[pe].rx.len(),
-                hup: peer_closed && rx_empty,
+                write: !self.socks[i].shut && (self.socks[i].hup || PIPE_CAP > self.socks[pe].rx.len()),
+                hup: self.socks[i].hup || peer_closed && self.socks[i].shut,
                 err: false,
             },
         }
     }
 
-    fn readiness(&mut self, f: &FileRef) -> Ready {
-        enum K {
-            Plain,
-            Tty,
-            PipeR(usize),
-            PipeW(usize),
-            Event(usize),
-            Sock(usize),
-            Timer(usize),
-        }
-        let k = match f.borrow().kind {
-            FKind::Tty => K::Tty,
-            FKind::PipeR(i) => K::PipeR(i),
-            FKind::PipeW(i) => K::PipeW(i),
-            FKind::EventFd(i) => K::Event(i),
-            FKind::Sock(i) => K::Sock(i),
-            FKind::TimerFd(i) => K::Timer(i),
-            _ => K::Plain,
+    /// What `f` can do for thread `tid` of `p` now; the poll being served will also wait for it.
+    fn readiness(&mut self, p: &Process, tid: Pid, f: &FileRef) -> Ready {
+        let read = |read| Ready { read, ..Ready::default() };
+        let key = match f.borrow().kind {
+            FKind::Tty(i) => Wait::Tty(i),
+            FKind::Ptm(i) => Wait::Ptm(i),
+            FKind::PipeR(i) | FKind::PipeW(i) => Wait::Pipe(i),
+            FKind::EventFd(i) => Wait::Event(i),
+            FKind::Sock(i) => Wait::Sock(i),
+            FKind::TimerFd(i) => Wait::Timer(i),
+            FKind::SignalFd(_) => Wait::Signal,
+            FKind::Notify(i) => Wait::Notify(i),
+            FKind::PidFd(pid) => Wait::Process(pid),
+            FKind::Epoll(i) => Wait::Epoll(i),
+            _ => return Ready { read: true, write: true, ..Ready::default() },
         };
-        match k {
-            K::Plain => Ready { read: true, write: true, ..Ready::default() },
-            K::Tty => Ready { read: !self.console_in.is_empty() || self.stdin_eof, write: true, ..Ready::default() },
-            K::PipeR(i) => {
-                let p = &self.pipes[i];
-                Ready { read: !p.buf.is_empty() || p.writers == 0, hup: p.writers == 0, ..Ready::default() }
+        self.polled.push(key);
+        match key {
+            Wait::Tty(i) => {
+                let t = &self.ttys[i];
+                let gone = i != 0 && t.masters == 0;
+                Ready { read: t.readable() || gone || i == 0 && self.stdin_eof, write: true, hup: gone, err: false }
             }
-            K::PipeW(i) => {
-                let p = &self.pipes[i];
-                Ready { write: p.readers > 0 && p.buf.len() < PIPE_CAP, err: p.readers == 0, ..Ready::default() }
+            Wait::Ptm(i) => {
+                let t = &self.ttys[i];
+                Ready { read: !t.out.is_empty(), write: true, hup: t.slaves == 0 && t.gen > 0, err: false }
             }
-            K::Event(i) => Ready { read: self.eventfds[i].0 > 0, write: self.eventfds[i].0 < u64::MAX - 1, ..Ready::default() },
-            K::Sock(i) => self.sock_ready(i),
-            K::Timer(i) => {
-                let t = self.timers[i];
-                Ready { read: t.next != 0 && self.now_ns >= t.next, ..Ready::default() }
+            Wait::Pipe(i) => {
+                let q = &self.pipes[i];
+                if matches!(f.borrow().kind, FKind::PipeR(_)) {
+                    let over = q.writers == 0 && q.seen_w;
+                    Ready { hup: over, ..read(!q.buf.is_empty() || over) }
+                } else {
+                    let broken = q.readers == 0 && q.seen_r;
+                    Ready { write: broken || q.buf.len() + 4096 <= PIPE_CAP, err: broken, ..Ready::default() }
+                }
             }
+            Wait::Event(i) => Ready { write: self.eventfds[i].0 < u64::MAX - 1, ..read(self.eventfds[i].0 > 0) },
+            Wait::Sock(i) => self.sock_ready(i),
+            Wait::Timer(i) => read(self.timers[i].next != 0 && self.now_ns >= self.timers[i].next),
+            Wait::Signal => {
+                let FKind::SignalFd(mask) = f.borrow().kind else { return Ready::default() };
+                read((p.pending | self.threads.get(&tid).map_or(0, |t| t.pending)) & mask != 0)
+            }
+            Wait::Notify(i) => read(!self.notifies[i].events.is_empty()),
+            Wait::Process(pid) => read(self.procs.get(&pid).is_none_or(|q| q.exit.is_some()) && pid != p.pid),
+            Wait::Epoll(i) => read(!self.epoll_scan(p, tid, i, 1).is_empty()),
+            _ => Ready::default(),
         }
     }
 
-    fn poll_revents(&mut self, p: &Process, fd: i32, want: u16) -> u16 {
+    /// What epoll set `ep` has to report, at most `max`: (entry, events, data).
+    fn epoll_scan(&mut self, p: &Process, tid: Pid, ep: usize, max: usize) -> Vec<(usize, u32, u64)> {
+        self.epolls[ep].retain(|e| e.4.strong_count() > 0); // closed files report nothing
+        let mut hits = Vec::new();
+        for idx in 0..self.epolls[ep].len() {
+            let (_, want, data, seen, ref file) = self.epolls[ep][idx];
+            let Some(f) = file.upgrade().filter(|_| want & !(EPOLLET | EPOLLONESHOT) != 0) else { continue };
+            let r = self.readiness(p, tid, &f);
+            // EPOLLET: only report when something happened since the last report.
+            if want & EPOLLET != 0 && self.activity(&f) == seen {
+                continue;
+            }
+            let mut ev = 0;
+            if r.read {
+                ev |= want & (EPOLLIN | 0x40); // EPOLLRDNORM
+            }
+            if r.write {
+                ev |= want & (EPOLLOUT | 0x100); // EPOLLWRNORM
+            }
+            if r.err {
+                ev |= EPOLLERR;
+            }
+            if r.hup {
+                ev |= EPOLLHUP;
+            }
+            if want & EPOLLRDHUP != 0 && matches!(f.borrow().kind, FKind::Sock(i) if self.socks[i].peer_closed || r.hup) {
+                ev |= EPOLLRDHUP;
+            }
+            if ev != 0 {
+                hits.push((idx, ev, data));
+                if hits.len() == max {
+                    break;
+                }
+            }
+        }
+        hits
+    }
+
+    fn poll_revents(&mut self, p: &Process, tid: Pid, fd: i32, want: u16) -> u16 {
         if fd < 0 {
             return 0;
         }
         let Some(ent) = p.fds.get(&fd) else { return POLLNVAL };
         let f = ent.file.clone();
-        let r = self.readiness(&f);
-        if r.read || r.hup || r.err {
-            let extra = match f.borrow().kind {
-                FKind::Sock(i) => format!(" rx={} peer={:?} closed={}", self.socks[i].rx.len(), self.socks[i].peer, self.socks[i].peer_closed),
-                _ => String::new(),
-            };
-            self.last_ready.insert(p.pid, format!("fd {fd} {}{extra} read={} hup={}", Self::fd_link(&f), r.read, r.hup));
-        }
+        let r = self.readiness(p, tid, &f);
         let mut rev = 0;
-        if r.read && want & POLLIN != 0 {
-            rev |= POLLIN;
+        if r.read {
+            rev |= want & (POLLIN | 0x40);
         }
-        if r.write && want & POLLOUT != 0 {
-            rev |= POLLOUT;
+        if r.write {
+            rev |= want & (POLLOUT | 0x100);
+        }
+        if want & 0x2000 != 0 && matches!(f.borrow().kind, FKind::Sock(i) if self.socks[i].peer_closed) {
+            rev |= 0x2000; // POLLRDHUP
         }
         if r.err {
             rev |= POLLERR;
@@ -147,6 +193,18 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     pub(super) fn sys_io(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
+        self.polled.clear();
+        // The signal mask to wait with: a pointer, or for pselect6 a pointer to one.
+        let mask = match nr {
+            271 => a[3],
+            281 | 441 => a[4],
+            270 if a[5] != 0 => p.mem.read_u64(a[5])?,
+            _ => 0,
+        };
+        if mask != 0 {
+            let mask = p.mem.read_u64(mask)?;
+            self.temporary_mask(tid, mask);
+        }
         match nr {
             // poll(fds, nfds, timeout_ms) / ppoll(fds, nfds, timespec*, sigmask, sz)
             7 | 271 => {
@@ -164,7 +222,7 @@ impl<F: LinFs> LinSystem<F> {
                     let fd = p.mem.read_u32(base)? as i32;
                     let mut e = [0u8; 2];
                     p.mem.read(base + 4, &mut e)?;
-                    let rev = self.poll_revents(p, fd, u16::from_le_bytes(e));
+                    let rev = self.poll_revents(p, tid, fd, u16::from_le_bytes(e));
                     ready += i64::from(rev != 0);
                     revs.push(rev);
                 }
@@ -198,8 +256,8 @@ impl<F: LinFs> LinSystem<F> {
                     }
                     let Some(ent) = p.fds.get(&(fd as i32)) else { return err(EBADF) };
                     let f = ent.file.clone();
-                    let r = self.readiness(&f);
-                    for (k, hit) in [(0, r.read || r.hup), (1, r.write), (2, false)] {
+                    let r = self.readiness(p, tid, &f);
+                    for (k, hit) in [(0, r.read || r.hup), (1, r.write || r.err), (2, false)] {
                         if want(k) && hit {
                             out[k][byte] |= bit;
                             count += 1;
@@ -239,6 +297,8 @@ impl<F: LinFs> LinSystem<F> {
                 list.retain(|e| e.4.strong_count() > 0); // registrations of closed files are gone
                 let pos = list.iter().position(|e| e.0 == fd && e.4.upgrade().is_some_and(|f| Rc::ptr_eq(&f, &file)));
                 let weak = Rc::downgrade(&file);
+                self.wake_on(Wait::Epoll(ep)); // whoever waits on the set looks at the new entry
+                let list = &mut self.epolls[ep];
                 match (a[1], pos) {
                     (1, Some(_)) => err(EEXIST),
                     (1, None) => {
@@ -257,48 +317,16 @@ impl<F: LinFs> LinSystem<F> {
                 }
             }
             // epoll_wait / epoll_pwait(epfd, events*, max, timeout_ms)
-            232 | 281 => {
+            232 | 281 | 441 => {
                 let ep = match self.fd(p, a[0] as i32)?.borrow().kind {
                     FKind::Epoll(i) => i,
                     _ => return err(EINVAL),
                 };
                 let max = (a[2] as i32).clamp(1, 1024) as usize;
                 let ms = a[3] as i32;
-                let rel = (ms >= 0).then(|| ms as u64 * 1_000_000);
-                self.epolls[ep].retain(|e| e.4.strong_count() > 0); // closed files report nothing
-                let entries = self.epolls[ep].clone();
-                let mut hits: Vec<(usize, u32, u64)> = Vec::new();
-                for (idx, (_, want, data, seen, file)) in entries.iter().enumerate() {
-                    if hits.len() >= max || *want == 0 {
-                        continue;
-                    }
-                    let Some(f) = file.upgrade() else { continue };
-                    // EPOLLET: only report when something happened since the last report.
-                    let act = self.activity(&f);
-                    if want & EPOLLET != 0 && act == *seen {
-                        continue;
-                    }
-                    let r = self.readiness(&f);
-                    let mut ev = 0;
-                    if r.read && want & EPOLLIN != 0 {
-                        ev |= EPOLLIN;
-                    }
-                    if r.write && want & EPOLLOUT != 0 {
-                        ev |= EPOLLOUT;
-                    }
-                    if r.err {
-                        ev |= EPOLLERR;
-                    }
-                    if r.hup {
-                        ev |= EPOLLHUP | if want & EPOLLRDHUP != 0 { EPOLLRDHUP } else { 0 };
-                    }
-                    if ev != 0 {
-                        hits.push((idx, ev, *data));
-                        if want & EPOLLET != 0 {
-                            self.epolls[ep][idx].3 = act;
-                        }
-                    }
-                }
+                let rel = if nr == 441 { Self::read_timespec_ns(&mut p.mem, a[3], false)? } else { (ms >= 0).then(|| ms as u64 * 1_000_000) };
+                self.polled.push(Wait::Epoll(ep));
+                let hits = self.epoll_scan(p, tid, ep, max);
                 let deadline = self.wait_deadline(tid, rel);
                 if hits.is_empty() && rel != Some(0) && !deadline.is_some_and(|d| d <= self.now_ns) {
                     return Ok(self.block(tid, Wait::Poll, nr, a, deadline, true));
@@ -307,8 +335,14 @@ impl<F: LinFs> LinSystem<F> {
                     let at = a[1] + k as u64 * 12; // struct epoll_event is packed on x86-64
                     p.mem.write(at, &ev.to_le_bytes())?;
                     p.mem.write(at + 4, &data.to_le_bytes())?;
-                    if entries[*idx].1 & EPOLLONESHOT != 0 {
-                        self.epolls[ep][*idx].1 = 0;
+                    let f = self.epolls[ep][*idx].4.upgrade();
+                    let act = f.map_or(0, |f| self.activity(&f));
+                    let e = &mut self.epolls[ep][*idx];
+                    if e.1 & EPOLLET != 0 {
+                        e.3 = act;
+                    }
+                    if e.1 & EPOLLONESHOT != 0 {
+                        e.1 = 0;
                     }
                 }
                 // Linux re-queues a reported level-triggered fd at the tail of the ready list, so a full batch
@@ -382,35 +416,42 @@ impl<F: LinFs> LinSystem<F> {
                     };
                     self.timers[i].next = next;
                     self.timers[i].interval = interval;
+                    if next != 0 {
+                        self.due_at(next);
+                    }
+                    self.wake_on(Wait::Timer(i));
                 }
                 ok(0)
             }
-            // inotify_init / inotify_init1(flags): files never change behind a program's back here,
-            // so the fd is a silent event source (pollable, never readable).
-            253 | 294 => {
-                let flags = if nr == 294 { a[0] } else { 0 };
-                self.eventfds.push((0, false));
-                let i = self.eventfds.len() - 1;
-                let f = self.new_fd(FKind::EventFd(i), if flags & 0o4000 != 0 { 0o4000 } else { 0 });
-                let fd = self.alloc_fd(p, 0)?;
-                p.fds.insert(fd, FdEnt { file: f, cloexec: flags & 0o2000000 != 0 });
-                ok(fd as i64)
-            }
-            // inotify_add_watch(fd, path, mask) -> watch descriptor; inotify_rm_watch(fd, wd)
-            254 => {
-                let path = p.mem.read_cstr(a[1], 4096)?;
-                let abs = self.path_for(p, AT_FDCWD, &path, true)?;
-                self.stat_abs(p, &abs)?;
-                self.next_id = self.next_id.wrapping_add(1);
-                ok((self.next_id & 0x7fff_ffff) as i64)
-            }
-            255 => ok(0),
-            // getresuid / getresgid: everything is root (uid 0)
+            253..=255 | 294 => self.sys_inotify(p, nr, a),
+            // getresuid / getresgid
             118 | 120 => {
-                for k in 0..3 {
-                    p.mem.write_u32(a[k], crate::fs::USER_ID)?;
+                let id = if nr == 118 { p.uid } else { p.gid };
+                for at in &a[..3] {
+                    p.mem.write_u32(*at, id)?;
                 }
                 ok(0)
+            }
+            // recvmmsg(fd, msgvec*, vlen, flags, timeout): waits for the first message only
+            299 => {
+                let mut got = 0i64;
+                for i in 0..a[2].min(64) {
+                    let m = a[1] + i * 64;
+                    let flags = a[3] & !0x1_0000 | if got > 0 { 0x40 } else { 0 };
+                    match self.dontwait(p, a[0], flags, |s, p| s.sys_socket_msg(p, tid, 47, [a[0], m, flags, 0, 0, 0])) {
+                        Ok(Sys::Ret(n)) if n >= 0 => {
+                            p.mem.write_u32(m + 56, n as u32)?;
+                            got += 1;
+                        }
+                        Ok(Sys::Blocked) if got == 0 => {
+                            let wait = self.last_wait(tid);
+                            return Ok(self.block(tid, wait, nr, a, None, true));
+                        }
+                        r if got == 0 => return r,
+                        _ => break,
+                    }
+                }
+                ok(got)
             }
             // sendmmsg(fd, msgvec*, vlen, flags): each mmsghdr is a 56-byte msghdr plus a u32 length
             307 => {

@@ -1,33 +1,18 @@
-//! The system's half of OS updates: the network and disks behind [`loos_update`], driven by the desktop loop on behalf of
-//! the Updates page.
+//! The system's half of OS updates: the network and disks behind [`loos_update`]. The work is done in a thread; the desktop's
+//! loop starts it on behalf of the Updates page, shows what it says, and takes in the result.
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::block::{self, Chunked};
 use kernel::tree::System;
+use kernel::thread::{self, Class, Job};
 use kernel::{conf, kprintln, modules, tree};
 use loos_vfs::FileSystem;
 use loos_security::hash::sha256;
 use loos_shell::desktop::Desktop;
 use loos_shell::settings::{UPD_CHECK, UPD_INSTALL, UPD_RESTART};
 use loos_update::{self as update, Changes, Esp, File, Installed, Release, VERSION};
-
-static BUSY: AtomicBool = AtomicBool::new(false);
-
-/// Whether [`busy`] work is under way: only then may the screen be redrawn from inside it.
-pub(crate) fn is_busy() -> bool {
-    BUSY.load(Ordering::Relaxed)
-}
-
-/// Runs a blocking step with the desktop kept alive. `work` must not hold or reach the desktop.
-fn busy<T>(work: impl FnOnce() -> T) -> T {
-    BUSY.store(true, Ordering::Relaxed);
-    let out = work();
-    BUSY.store(false, Ordering::Relaxed);
-    out
-}
 
 /// After this long on the desktop a tried kernel counts as working.
 const SETTLED_MS: u32 = 10_000;
@@ -47,12 +32,25 @@ struct State {
     offer: Option<(Release, Changes)>,
     settled: bool,
     auto_checked: bool,
+    /// What is under way, and what it said last.
+    job: Option<Job<Outcome>>,
+    said: String,
 }
 
-static mut STATE: State = State { can_install: false, trial: false, take_loader: false, esp_guid: String::new(), offer: None, settled: false, auto_checked: false };
+/// What came of a job.
+enum Outcome {
+    /// Looked for a new release: what to tell, and what to offer. `asked`: the user did it.
+    Checked { asked: bool, result: Result<(String, Option<(Release, Changes)>), String> },
+    /// The release is ready for a restart.
+    Installed(Result<String, String>),
+    /// After the start: what became of the last update.
+    Settled(Vec<String>, bool),
+}
+
+static mut STATE: State = State { can_install: false, trial: false, take_loader: false, esp_guid: String::new(), offer: None, settled: false, auto_checked: false, job: None, said: String::new() };
 
 fn state() -> &'static mut State {
-    // SAFETY: only the single-threaded desktop loop calls in here, and no reference outlives one of those calls.
+    // SAFETY: accessed with the kernel lock held, and no reference is kept while others may have it.
     unsafe { &mut *core::ptr::addr_of_mut!(STATE) }
 }
 
@@ -111,9 +109,9 @@ fn installed() -> Installed {
     for path in tree::system_files(&mut t, base) {
         // A file that cannot be read has no hash, so it differs from every release.
         if let Some(d) = tree::read(&mut t, &format!("{base}{path}")) {
-            now.files.push((path, sha256(&d)));
+            now.files.push((path, thread::outside(|| sha256(&d))));
         }
-        kernel::services::breathe();
+        thread::pause();
     }
     if state().can_install {
         if let Err(e) = esp().and_then(|mut e| e.hash(&mut now)) {
@@ -136,24 +134,11 @@ fn fetch_file(bases: &[String], f: &File) -> Result<Vec<u8>, String> {
     once().or_else(|_| once()) // one dropped connection does not end an update of many files
 }
 
-/// Hashes what is installed, fetches the newest release's list, and compares. Keeps the release if something of it is
-/// missing here. Returns what to tell the user.
-///
-/// # Safety
-/// `d` is the running desktop and the caller holds no reference to it.
-unsafe fn check(d: *mut Desktop) -> Result<String, String> {
-    let bases = {
-        // SAFETY: per contract; dropped before the fetch.
-        let d = unsafe { &mut *d };
-        d.settings.update.offer = false;
-        state().offer = None;
-        allowed(d)?;
-        base_urls(d)
-    };
-    let (now, release) = busy(|| {
-        let now = installed();
-        list(&bases).map(|r| (now, r))
-    })?;
+/// Hashes what is installed, fetches the newest release's list, and compares. Returns what to tell the user, and the
+/// release if something of it is missing here.
+fn check(bases: &[String]) -> Result<(String, Option<(Release, Changes)>), String> {
+    let now = installed();
+    let release = list(bases)?;
     let mut changes = release.compare(&now);
     if !state().can_install {
         // Not hashed: this copy did not start from an installed boot partition.
@@ -162,11 +147,11 @@ unsafe fn check(d: *mut Desktop) -> Result<String, String> {
     let (newer, files) = (release.newer_than(VERSION), release.files.len());
     kprintln!("update: hashed {} files; {} of {files} in LoOS {} differ", now.files.len(), changes.files.len(), release.version);
     if !newer && (release.version != VERSION || changes.none()) {
-        return Ok(format!("LoOS {VERSION} is up to date.{}", if release.version == VERSION { format!(" All {files} system files match the release.") } else { String::new() }));
+        return Ok((format!("LoOS {VERSION} is up to date.{}", if release.version == VERSION { format!(" All {files} system files match the release.") } else { String::new() }), None));
     }
     if !state().can_install {
         let what = if newer { format!("LoOS {} is available", release.version) } else { format!("{} system files differ from the release", changes.files.len()) };
-        return Ok(format!("{what}, but this copy cannot update itself: that needs a UEFI install of LoOS."));
+        return Ok((format!("{what}, but this copy cannot update itself: that needs a UEFI install of LoOS."), None));
     }
     let bytes = size(release.bytes(&changes));
     let msg = if newer {
@@ -176,10 +161,7 @@ unsafe fn check(d: *mut Desktop) -> Result<String, String> {
         let what = if parts == 1 { "1 system file is".to_string() } else { format!("{parts} system files are") };
         format!("LoOS {VERSION} is up to date, but {what} damaged or changed. Installing it again repairs that ({bytes} to download).")
     };
-    // SAFETY: per contract.
-    unsafe { (*d).settings.update.offer = true };
-    state().offer = Some((release, changes));
-    Ok(msg)
+    Ok((msg, Some((release, changes))))
 }
 
 /// The newest signed release and the servers that have it, whatever is installed (the recovery media has no settings, so
@@ -255,39 +237,63 @@ fn adopt() -> Result<(), String> {
     Ok(())
 }
 
-/// # Safety
-/// As [`check`].
-unsafe fn install(d: *mut Desktop) -> Result<String, String> {
-    let bases = {
-        // SAFETY: per contract; dropped before the download.
-        let d = unsafe { &*d };
-        allowed(d)?;
-        base_urls(d)
-    };
+fn install(release: &Release, changes: &Changes, bases: &[String]) -> Result<String, String> {
     make_permanent()?;
-    let (release, changes) = state().offer.as_ref().ok_or("Check for updates first.")?;
-    // SAFETY: per contract; called between two steps of the work below, when nothing else refers to the desktop.
-    let tell = |msg: &str| report(unsafe { &mut *d }, msg);
-    busy(|| {
-        adopt()?;
-        let system = assemble(release, &bases, &mut tree::tree(), modules::base(), tell)?;
-        let said = |e: update::Error| e.message().to_string();
-        let kernel = if changes.kernel {
-            tell(&format!("Downloading the kernel, {}...", size(release.kernel.size)));
-            fetch_file(&bases, &release.kernel)?
-        } else {
-            esp().and_then(|mut e| e.kernel()).map_err(said)?
-        };
-        let loader = release.loader.as_ref().filter(|_| changes.loader).map(|f| fetch_file(&bases, f)).transpose()?;
-        let modules = system.boot_modules()?;
-        esp().and_then(|mut e| e.stage(&kernel, loader.as_deref(), &modules)).map_err(said)
-    })?;
-    // SAFETY: per contract.
-    let d = unsafe { &mut *d };
-    d.settings.update.offer = false;
-    d.settings.update.staged = true;
+    adopt()?;
+    let system = assemble(release, bases, &mut tree::tree(), modules::base(), thread::note)?;
+    let said = |e: update::Error| e.message().to_string();
+    let kernel = if changes.kernel {
+        thread::note(&format!("Downloading the kernel, {}...", size(release.kernel.size)));
+        fetch_file(bases, &release.kernel)?
+    } else {
+        esp().and_then(|mut e| e.kernel()).map_err(said)?
+    };
+    let loader = release.loader.as_ref().filter(|_| changes.loader).map(|f| fetch_file(bases, f)).transpose()?;
+    let modules = system.boot_modules()?;
+    esp().and_then(|mut e| e.stage(&kernel, loader.as_deref(), &modules)).map_err(said)?;
     kprintln!("update: staged");
     Ok(format!("LoOS {} is ready. Restart to finish.", release.version))
+}
+
+/// Confirms an update this start tried, or cleans up after one that did not work. Returns what to tell the user, and
+/// whether an update waits for a restart.
+fn settle() -> (Vec<String>, bool) {
+    let mut tell = Vec::new();
+    let was_trial = state().trial;
+    if was_trial {
+        tell.push(match make_permanent() {
+            Ok(()) => format!("LoOS was updated to {VERSION}."),
+            Err(e) => format!("The update could not be kept: {e}"),
+        });
+        if state().trial {
+            return (tell, false);
+        }
+    }
+    if let Err(e) = adopt() {
+        // Tried again at the next start, and before the next update.
+        kprintln!("update: the boot partition could not get modules: {e}");
+    }
+    let mut staged = false;
+    if state().can_install && !was_trial {
+        // A repair or an update that lost power after it had switched the kernel.
+        if modules::base() == tree::NEXT {
+            if let Err(e) = tree::commit_system(&mut tree::tree()) {
+                kprintln!("update: {e}");
+            }
+        }
+        if let Ok(mut e) = esp() {
+            if e.discard_failed() {
+                if let Err(e) = tree::discard_system(&mut tree::tree()) {
+                    kprintln!("update: {e}");
+                }
+                kprintln!("update: rolled back");
+                tell.push(format!("The last update did not start. You are still on LoOS {VERSION}."));
+            } else {
+                staged = e.staged();
+            }
+        }
+    }
+    (tell, staged)
 }
 
 /// Sets the Updates page's status line. Open windows redraw their contents when `settings.changes` moves.
@@ -309,95 +315,115 @@ pub(crate) fn init() {
     s.take_loader = conf::flag("loos.newloader") || !conf::flag("loos.chain");
 }
 
-/// Does what the Updates page asked for, if anything. This blocks on the network; the host calls it after presenting
-/// the frame that shows "Checking...". Returns true when the machine should restart.
-///
-/// # Safety
-/// `d` is the running desktop, and the caller holds no reference to it.
-pub(crate) unsafe fn run(d: *mut Desktop) -> bool {
-    // SAFETY: per contract; no reference outlives this statement.
-    let request = core::mem::take(unsafe { &mut (*d).settings.update.request });
-    let result = match request {
-        // SAFETY: the running desktop, no reference held.
-        UPD_CHECK => unsafe { check(d) },
-        UPD_INSTALL => unsafe { install(d) },
-        UPD_RESTART => return true,
-        _ => return false,
-    };
-    let msg = result.unwrap_or_else(|e| e);
-    kprintln!("update: {msg}");
-    // SAFETY: the blocking work is over.
-    report(unsafe { &mut *d }, &msg);
-    false
+/// Waits until nothing is under way, for the end of the desktop. A step that writes the boot partition is not left halfway.
+pub(crate) fn stop() {
+    if let Some(j) = state().job.take() {
+        while !j.stop(1000) {
+            kprintln!("update: waiting for its last step");
+        }
+    }
 }
 
-/// Called every frame with the time spent on the desktop: confirms or cleans up after an update, and checks
-/// automatically when the user opted in.
-///
-/// # Safety
-/// As [`run`].
-pub(crate) unsafe fn background(desk: *mut Desktop, desktop_ms: u32) {
-    // SAFETY: per contract.
-    let d = unsafe { &mut *desk };
-    let s = state();
-    if !s.settled && desktop_ms >= SETTLED_MS {
-        s.settled = true;
-        let was_trial = s.trial;
-        if s.trial {
-            let msg = match make_permanent() {
-                Ok(()) => format!("LoOS was updated to {VERSION}."),
-                Err(e) => format!("The update could not be kept: {e}"),
-            };
-            notify(d, &msg);
-            report(d, &msg);
-            if s.trial {
-                return;
-            }
+fn start(name: &str, class: Class, work: impl FnOnce() -> Outcome + 'static) {
+    state().said.clear();
+    state().job = Some(thread::spawn(name, class, work));
+}
+
+/// Looks for a new release, if that is allowed.
+fn start_check(d: &mut Desktop, asked: bool) -> Result<(), String> {
+    d.settings.update.offer = false;
+    state().offer = None;
+    allowed(d)?;
+    let bases = base_urls(d);
+    start("update check", if asked { Class::Normal } else { Class::Background }, move || Outcome::Checked { asked, result: check(&bases) });
+    Ok(())
+}
+fn start_install(d: &mut Desktop) -> Result<(), String> {
+    allowed(d)?;
+    let bases = base_urls(d);
+    let (release, changes) = state().offer.clone().ok_or("Check for updates first.")?;
+    start("update", Class::Normal, move || Outcome::Installed(install(&release, &changes, &bases)));
+    Ok(())
+}
+
+/// Called every frame with the time spent on the desktop: does what the Updates page asked for, shows how far it is, and
+/// what came of it; confirms or cleans up after an update; and checks by itself when the user opted in. Returns true when
+/// the machine should restart.
+pub(crate) fn run(d: &mut Desktop, desktop_ms: u32) -> bool {
+    let request = core::mem::take(&mut d.settings.update.request);
+    if request == UPD_RESTART {
+        return true;
+    }
+    if let Some(job) = &state().job {
+        let (note, outcome) = (job.note(), job.take());
+        if let Some(o) = outcome {
+            state().job = None;
+            finish(d, o);
+        } else if note != state().said {
+            report(d, &note);
+            state().said = note;
         }
-        if let Err(e) = adopt() {
-            // Tried again at the next start, and before the next update.
-            kprintln!("update: the boot partition could not get modules: {e}");
-        }
-        if s.can_install && !was_trial {
-            // A repair or an update that lost power after it had switched the kernel.
-            if kernel::modules::base() == tree::NEXT {
-                if let Err(e) = tree::commit_system(&mut tree::tree()) {
-                    kprintln!("update: {e}");
-                }
-            }
-            if let Ok(mut e) = esp() {
-                if e.discard_failed() {
-                    if let Err(e) = tree::discard_system(&mut tree::tree()) {
-                        kprintln!("update: {e}");
-                    }
-                    let msg = format!("The last update did not start. You are still on LoOS {VERSION}.");
-                    kprintln!("update: rolled back");
-                    notify(d, &msg);
-                    report(d, &msg);
-                } else if e.staged() {
-                    d.settings.update.staged = true;
-                    report(d, "An update is ready. Restart to finish.");
-                }
+        return false;
+    }
+    let refused = match request {
+        UPD_CHECK => start_check(d, true),
+        UPD_INSTALL => start_install(d),
+        _ => Ok(()),
+    };
+    if let Err(why) = refused {
+        kprintln!("update: {why}");
+        report(d, &why);
+    }
+    if state().job.is_some() {
+        return false;
+    }
+    if !state().settled && desktop_ms >= SETTLED_MS {
+        state().settled = true;
+        start("update check-up", Class::Background, || {
+            let (tell, staged) = settle();
+            Outcome::Settled(tell, staged)
+        });
+    } else if !state().auto_checked && desktop_ms >= AUTO_CHECK_MS {
+        state().auto_checked = true;
+        if !d.settings.update.staged && loos_shell::config::boolean(&d.be, "updates.enabled") {
+            if let Err(e) = start_check(d, false) {
+                kprintln!("update: automatic check failed: {e}");
             }
         }
     }
-    let s = state();
-    if !s.auto_checked && desktop_ms >= AUTO_CHECK_MS {
-        s.auto_checked = true;
-        if !d.settings.update.staged && loos_shell::config::boolean(&d.be, "updates.enabled") {
-            // SAFETY: the running desktop; `d` is not used until `check` returns.
-            let found = unsafe { check(desk) };
-            // SAFETY: as above.
-            let d = unsafe { &mut *desk };
-            match found {
-                Ok(msg) => {
-                    kprintln!("update: {msg}");
-                    report(d, &msg);
-                    if s.offer.is_some() {
-                        notify(d, &format!("{msg} Open Settings > Updates to install it."));
-                    }
-                }
-                Err(e) => kprintln!("update: automatic check failed: {e}"),
+    false
+}
+
+fn finish(d: &mut Desktop, o: Outcome) {
+    match o {
+        Outcome::Checked { asked, result: Ok((msg, offer)) } => {
+            kprintln!("update: {msg}");
+            report(d, &msg);
+            d.settings.update.offer = offer.is_some();
+            if offer.is_some() && !asked {
+                notify(d, &format!("{msg} Open Settings > Updates to install it."));
+            }
+            state().offer = offer;
+        }
+        Outcome::Checked { asked: false, result: Err(e) } => kprintln!("update: automatic check failed: {e}"),
+        Outcome::Installed(Ok(msg)) => {
+            d.settings.update.offer = false;
+            d.settings.update.staged = true;
+            kprintln!("update: {msg}");
+            report(d, &msg);
+        }
+        Outcome::Checked { result: Err(e), .. } | Outcome::Installed(Err(e)) => {
+            kprintln!("update: {e}");
+            report(d, &e);
+        }
+        Outcome::Settled(tell, staged) => {
+            for msg in &tell {
+                notify(d, msg);
+                report(d, msg);
+            }
+            if staged {
+                d.settings.update.staged = true;
+                report(d, "An update is ready. Restart to finish.");
             }
         }
     }

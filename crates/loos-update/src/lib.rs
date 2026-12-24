@@ -117,7 +117,7 @@ impl Error {
 }
 
 /// A file named by a verified manifest.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     /// Size in bytes.
     pub size: usize,
@@ -168,7 +168,7 @@ impl Installed {
 }
 
 /// How what is installed differs from a release.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     pub kernel: bool,
     pub loader: bool,
@@ -185,7 +185,7 @@ impl Changes {
 }
 
 /// A verified list.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     /// Version it installs.
     pub version: String,

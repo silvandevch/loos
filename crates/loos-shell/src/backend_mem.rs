@@ -503,7 +503,10 @@ unsafe extern "C" fn fs_write(u: *mut c_void, path: *const c_char, data: *const 
 }
 unsafe extern "C" fn fs_remove(u: *mut c_void, path: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    unsafe { arg(m, path, false) }.is_some_and(|p| p != "/" && ops::remove_tree(&mut m.vfs, &p).is_ok())
+    let Some(p) = (unsafe { arg(m, path, false) }).filter(|p| p != "/") else { return false };
+    // Others use the backend between two pieces of long work: only the tree is kept.
+    let mut vfs = m.vfs.clone();
+    ops::remove_tree_with(&mut vfs, &p, &mut crate::work::moved).is_ok()
 }
 /// Both names of a rename or copy; the new one must be free.
 unsafe fn pair(m: &mut MemBackend, from: *const c_char, to: *const c_char) -> Option<(String, String)> {
@@ -512,14 +515,17 @@ unsafe fn pair(m: &mut MemBackend, from: *const c_char, to: *const c_char) -> Op
 }
 unsafe extern "C" fn fs_rename(u: *mut c_void, from: *const c_char, to: *const c_char) -> bool {
     let m = unsafe { m(u) };
-    unsafe { pair(m, from, to) }.is_some_and(|(f, t)| ops::move_tree(&mut m.vfs, &f, &t).is_ok())
+    let Some((f, t)) = (unsafe { pair(m, from, to) }) else { return false };
+    let mut vfs = m.vfs.clone();
+    ops::move_tree_with(&mut vfs, &f, &t, &mut crate::work::moved).is_ok()
 }
 unsafe extern "C" fn fs_copy(u: *mut c_void, from: *const c_char, to: *const c_char) -> bool {
     let m = unsafe { m(u) };
     let Some((f, t)) = (unsafe { pair(m, from, to) }) else { return false };
-    let ok = ops::copy_tree(&mut m.vfs, &f, &t).is_ok();
+    let mut vfs = m.vfs.clone();
+    let ok = ops::copy_tree_with(&mut vfs, &f, &t, &mut crate::work::moved).is_ok();
     if !ok {
-        let _ = ops::remove_tree(&mut m.vfs, &t); // no half copies
+        let _ = ops::remove_tree(&mut vfs, &t); // no half copies
     }
     ok
 }
@@ -682,7 +688,7 @@ pub fn file_script(be: &ShellBackend, script: &str, log: &mut dyn FnMut(&str)) {
                 // SAFETY: the running desktop's Start list, only read; the shell is single-threaded.
                 let inv = unsafe { &(*crate::desktop::desktop_instance()).inv };
                 let n = (inv.n.max(0) as usize).min(inv.item.len());
-                !said.is_empty() && inv.item[..n].iter().any(|i| c_bytes(&i.target) == said.as_bytes())
+                !said.is_empty() && inv.item[..n].iter().any(|i| nul(&i.target) == said.as_bytes())
             }
             "write" => be.fs_write(ca.as_ptr(), cb.as_ptr(), b.len()),
             "mkdir" => be.fs_mkdir(ca.as_ptr()),

@@ -48,8 +48,8 @@ private writable copy. Overflowing page-range alignment is rejected.
     forever; wrapping file offsets and huge lengths are rejected without side effects.
   - Read-only shared file mappings, sealed mappings and the shared vDSO page are marked
     `may_write = false`; `mprotect` returns `EACCES` rather than adding write permission.
-  - The page-backing model still runs only on the host/single-CPU model; SMP TLB shootdown
-    and kernel page-table ownership remain in the C/MM boot layer.
+  - The model runs on every processor under the kernel lock. Before pages go away or change, the engine
+    (`crates/modules/linux/src/engine.rs`) makes the other processors in that address space leave ring 3.
 
 ## Objects
 

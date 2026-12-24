@@ -20,6 +20,7 @@ pub mod dump;
 pub mod elf;
 pub mod heap;
 pub mod input;
+pub mod klock;
 pub mod log;
 pub mod modules;
 pub mod pci;
@@ -32,6 +33,7 @@ pub mod signing;
 pub mod smp;
 mod start;
 pub mod stat;
+pub mod thread;
 pub mod tree;
 pub mod user;
 
@@ -140,9 +142,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
 }
 
-/// Callers serialize: everything outside ring 3 runs on the boot CPU.
+/// Callers hold the kernel lock ([`klock`]).
 struct Exec(UnsafeCell<Option<ObjectManager>>);
-// SAFETY: only touched from the boot CPU's main loop.
+// SAFETY: see above.
 unsafe impl Sync for Exec {}
 static EXEC: Exec = Exec(UnsafeCell::new(None));
 
@@ -154,14 +156,21 @@ pub fn executive() -> &'static mut Option<ObjectManager> {
 }
 
 extern "C" {
-    fn cpu_idle_us(us: u32);
+    fn time_us() -> u64;
 }
-/// Sleeps the boot CPU until an interrupt, at most this long.
+/// Has nothing to do until an interrupt, at most this long. Others have the kernel meanwhile ([`klock`]): keep no reference
+/// into the file tree, the network or a service across this call.
 pub fn idle_us(us: u32) {
-    // SAFETY: halts until the APIC timer fires.
-    unsafe { cpu_idle_us(us) };
+    if thread::here() {
+        return thread::sleep_us(us);
+    }
+    // SAFETY: monotonic clock.
+    stat::main_loop_step(unsafe { time_us() });
+    smp::boot_idle(us);
+    // SAFETY: as above.
+    stat::main_loop_woke(unsafe { time_us() });
 }
-/// Waits without sleeping.
+/// Waits without letting others have the kernel.
 pub fn delay_ms(ms: u32) {
     let start = log::now_ms();
     while log::now_ms().wrapping_sub(start) < ms {

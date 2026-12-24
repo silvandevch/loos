@@ -55,6 +55,7 @@ uint32_t smp_start_aps(const struct loos_bootinfo *bi, const struct acpi_cpus *c
     if (!free_low) { serial_puts("SMP: trampoline page not available\n"); return 1; }
 
     __asm__ volatile("movq %%cr3, %0" : "=r"(kernel_cr3));
+    lapic_use_xapic();
     uint64_t apic_base = rdmsr(0x1b);
     lapic = (volatile uint32_t *)(uintptr_t)(apic_base & 0x000ffffffffff000ull);
     if (!(apic_base & (1 << 11)) || (apic_base & (1 << 10))) { serial_puts("SMP: local APIC not in xAPIC mode\n"); return 1; }

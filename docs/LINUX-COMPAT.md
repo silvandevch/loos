@@ -204,105 +204,113 @@ and OpenGL subset for PE programs that don't go through Wine — see [VULKAN.md]
 
 ---
 
-## Implementation status (crate `crates/loos-lin`, host-tested)
+## How it works today
 
-| Milestone | State |
+Linux programs are ordinary processes of LoOS, as Windows programs are of Wine: no virtual machine, no second kernel. The
+program's code runs directly on the processor, and LoOS itself answers its system calls, on the processor that made them.
+Any number of programs run at the same time beside the desktop, each until it ends.
+
+| Part | Where |
 |---|---|
-| L0 ELF loader | `loader.rs`/`elf.rs`: ET_EXEC/ET_DYN, PT_INTERP, PT_PHDR/TLS/GNU_STACK, `#!` (4 levels), full bounds validation, Linux-exact stack + auxv (AT_PHDR/BASE/ENTRY/RANDOM/PLATFORM/EXECFN/...), growable stack, brk |
-| L1 syscalls | `sys.rs`: ~120 x86-64 numbers: file I/O (+ `/dev`, generated `/proc`), stat/statx, mmap/mremap/munmap/mprotect/brk, pipes, dup/fcntl/poll, getdents64, time, uname/sysinfo/prlimit, getrandom, errno convention |
-| L2 static binaries | hand-assembled static ELF runs entry→`write`→`exit_group` through loader+syscalls (test interpreter) |
-| L3 dynamic | host's unmodified `ld-linux`/`libc.so.6`/`/usr/bin/true` load: entry in interp, AT_BASE, libc `mmap`ed from a real fd with exact bytes, glibc startup probes (`arch_prctl`, `set_tid_address`, `rseq`→ENOSYS) |
-| L5 threads/signals | `clone`/`clone3` (thread + fork), `futex` (WAIT/WAKE/REQUEUE/CMP_REQUEUE/WAKE_OP/BITSET, timeouts), `futex_waitv`/`futex_wake`/`futex_wait` (fsync-style many-object waits), `exit` clears tid + wakes joiners, `wait4`, `execve`, signals: `rt_sigaction/procmask/sigaltstack/kill/tgkill`, Linux `rt_sigframe`, `rt_sigreturn`, EINTR, default actions |
-| L6 bridge | `bridge.rs`: syscalls `0x4C4F0000+n` drive `loos-win32k` (create/show/draw/text/events/destroy) |
-| Wine/games | `tools/wine-runtime.sh` stages host Wine + DXVK/vkd3d-proton bundles, Mono/Gecko, Registry overrides and CSMT; the Linux layer supplies `openat2`, `madvise`/`mincore`, `membarrier`, `getcpu`, `sched_setaffinity`, `sendfile`, `copy_file_range`, `preadv`/`pwritev`, `clone3` and a real `/dev/ntsync` device (events, mutexes, semaphores, `WAIT_ANY`/`WAIT_ALL`) so Wine uses kernel fast sync instead of its wineserver |
-| Linux GUI apps | `src/lin/liblooswin.h` public bridge ABI; `crates/loos-lin/src/wayland.rs` implements the tested registry/xdg-shell wire core; standard app launch still requires the socket/ancillary-fd compositor transport |
+| Who runs where, page tables, traps | `crates/modules/linux/src/engine.rs` |
+| Starting programs, what the desktop is told about them | `crates/modules/linux/src/session.rs` |
+| Their windows and terminals | `crates/modules/linux/src/windows.rs`, `term.rs` |
+| The Linux system interface (host-tested) | `crates/loos-lin/src/sys.rs` and beside it: `sched` (ready queue, waiting, timers), `signal`, `tty` (terminals), `files` (names, links, inotify, FIFOs), `ipc` (locks, System V), `procfs`, `sysio` (poll, epoll), `mem` (address spaces), `loader`, `wayland` |
+| Entering ring 3 | `src/kernel/boot/usermode.S`, `crates/kffi/src/user.rs` |
 
-Also: `MAP_SHARED` (shared buffers survive fork), `CLONE_VM` without `CLONE_THREAD` (vfork/posix_spawn) aliases parent memory until `execve`, and AF_UNIX/AF_INET(loopback) stream sockets (`socket/bind/listen/connect/accept4/socketpair/shutdown/getsockname`).
-`crates/loos-lin::vfs::VfsLinFs` now adapts the native `MountManager` to `LinFs`, so persistent Linux paths can use the mounted LoOS filesystem. The adapter delegates stat/read/write/create/truncate/mkdir/remove/rename/list/readlink/symlink and maps VFS errors to Linux errno. `crates/dpkg::archive` safely unpacks uncompressed `data.tar` members without running maintainer scripts; compressed payloads wait for the offline decoder wiring. Generated `/proc` and `/dev` entries continue to be supplied by `LinSystem`.
+### Processors and the kernel lock
 
-The first Linux corpus case is recorded in `tests/lin/corpus.json` and can be
-run with `python3 tests/lin/run_corpus.py`; it boots the ring-3 `lbox` test and
-requires QEMU and the kernel build inputs.
+Every application processor does the same: it takes the kernel lock (`crates/kffi/src/klock.rs`), serves what its program
+trapped for, picks the next thread from the one ready queue, and returns to ring 3 without the lock. The boot processor keeps
+the desktop, the network card and the disks; it runs programs only on a machine with a single processor. A processor with
+nothing to do looks around for 30 us, then halts until somebody has work for it or a timer is due.
 
-`src/lin/liblooswin_preload.c` builds `liblooswin.so`, a syscall-only bridge
-client for unmodified Linux processes. Use `tools/lin-preload.sh` to emit the
-`LD_PRELOAD` assignment after the host build; it has no host-network or GUI
-fallback when run outside LoOS.
+"The boot CPU's main loop only" in older comments means "while holding the kernel lock". The main loop holds it except while it
+sleeps (`idle_us`) and while it draws (`klock::outside`): drawing works on the desktop's own memory. Code on the drawing path
+must therefore not touch files, the network or processes.
 
-`tools/lin-rootfs-pack.py` provides the L4 rootfs boundary: deterministic USTAR
-packing and safe uncompressed `.deb` `data.tar` extraction. It rejects absolute
-and parent-traversing paths, device nodes, and compressed archives, and never
-runs maintainer scripts.
+Before pages of a process go away or change, the other processors running it are made to leave ring 3 (`Engine::evict`). They
+come back in only after the change, with fresh translations. This replaces TLB shootdown for programs.
 
-Wayland support is now split at a real protocol boundary: Lin exposes the
-synthetic `/run/user/1000/wayland-0` AF_UNIX endpoint, handles `sendmsg`/
-`recvmsg` `SCM_RIGHTS`, imports `memfd_create` + `wl_shm` buffers, and exposes
-committed frames to Win32k for framebuffer composition. Wine and DXVK games get
-`zwp_relative_pointer_manager_v1` (raw relative motion) and
-`zwp_pointer_constraints_v1` (pointer lock/confine) — when a game locks the
-pointer, the desktop cursor stays put and PS/2 deltas go to the window as
-`relative_motion`. The protocol core is covered by
-`crates/loos-lin/tests/wayland.rs`; an unmodified egui/winit app still requires
-an end-to-end QEMU run to validate its full dependency set.
+### Memory
 
-### Frame presentation: what actually limited the frame rate
+- Files are mapped from one page cache, read on demand in 64 KiB blocks, and shared by every process that uses them. Programs
+  and libraries are mapped, not copied: starting a second process of a 200 MB program costs its page tables.
+- `fork` is copy-on-write. `vfork` and `posix_spawn` run the child in the parent's memory until it starts its program.
+- Touching a mapped page past the end of its file is `SIGBUS`.
 
-A Linux program's window reaches the screen through `Lin::show` (`crates/modules/linux/src/session.rs`), which
-renders the shell's damaged rectangle into the video backbuffer and then calls `gui_present_rect`.
-Two things kept every GUI program — Wine games included — at ~8–14 fps regardless of how many CPUs
-it had:
+### Time
 
-1. The console panel (`show_console`, shown while a program has no window yet) was only toggled with
-   F12, so a test or a session launched without the desktop composited the **whole screen** every
-   frame (`render_all` + `gui_present`) instead of the damaged rectangle. The panel now goes away
-   when the program's first window appears, as `show_console`'s contract says.
-2. `video_present` pushed every rectangle through a `loos_compositor` surface (`commit` copy in,
-   `compose` copy out) although the Linux desktop is a single opaque full-screen surface. It is now
-   one masked row copy (in the module `linux`).
+The Linux clock is the processor's time stamp counter with one factor for the life of the system, so programs read it without a
+system call (the vDSO). Sleeping takes real time.
 
-The idle path also reset `last_present_us` to zero to flush a throttled frame, which defeated the
-console's own 4 Hz repaint limit and repainted the full screen ~12 times a second during Wine's
-boot. `Lin::show_inner(force)` now skips only the 60 Hz throttle, not the console rate limit.
+### Desktop
 
-Measured with Chocolate Doom + Freedoom (320×200 window, `-timedemo demo1` / normal play, 4 vCPUs,
-1600×1200 scan-out):
+Wayland surfaces are windows of the shell. A program started with `LOOS_CONSOLE=1` (Files does this for `*.tty.sh`) gets a
+terminal window; it is the master of a pseudo-terminal, so job control, Ctrl+C, resizing and full-screen programs work. From the
+console or the desktop's terminal: `loos run linux [VAR=value...] <program> [arguments]`.
 
-| | before | after |
-|---|---:|---:|
-| present per frame | ~60 ms (render 51, blit 9.5) | 2.7 ms (render 2.5, blit 0.2) |
-| Doom `-timedemo` (uncapped) | ~14 fps | ~65 fps |
-| Doom gameplay (35 fps cap) | ~8.5 fps | ~28 fps |
+### Speed
 
-Limits: file-backed `MAP_SHARED` is not written back; AF_INET datagrams use the attached LoOS stack after `LinSystem::attach_net`/`poll_net`, while stream sockets and non-loopback operation without an attached stack fail (`EPROTONOSUPPORT`/`ENETUNREACH`); no vDSO yet.
-**Not yet wired to the kernel entry** (`src/kernel/boot`): the `syscall` path for Linux
-threads must call `LinSystem::syscall` and the user-mode switch must honour `Sys` results.
+`boot/lin_conform_test.sh bench`, 4 processors in QEMU/KVM on an i7-10610U, on 2026-12-24. "Before" is the best of three runs of the
+version that served every call on the boot processor; the host is the same machine's Linux, without a virtual machine.
 
+| | before | now | host |
+|---|--:|--:|--:|
+| system calls /s, one thread | 39,000 | 292,000 | 3,198,000 |
+| system calls /s, all processors | 109,000 | 334,000 | 21,292,000 |
+| page faults /s | 33,000 | 239,000 | 332,000 |
+| start a dynamic program /s | 13 | 720 | 1,060 |
+| fork and exit with 80 MB /s | 295 | 798 | 149 |
+| thread create and join /s | 4,200 | 9,100 | 22,000 |
+| futex round trips /s | 32,000 | 178,000 | 104,000 |
+| Firefox: start to first window | 30.9 s | 4.7 s | |
+| VS Code: start to first window | 7.9 s, then stuck | 3.4 s | |
 
-## Kernel integration (ring 3) — done
+One lock for all system calls is what limits "all processors": programs that compute scale (2.9 times on 3 processors), programs
+that do nothing but system calls do not.
 
-`./boot/lin_test.sh` boots LoOS in QEMU and runs `tests/lin/lbox.c` (a freestanding static x86-64 ELF) from a tar initrd
-in **ring 3** on the real kernel: `write/open/read/getdents64`, `brk/mmap/munmap`, demand stack growth via #PF, `fork` + pipe + `wait4`,
-`MAP_SHARED` across fork, signal handler + `rt_sigreturn`, `socketpair`, `nanosleep`, `fork`+`execve`, SSE math, `liblooswin` window calls.
+## What is there, and what is not
 
-| Piece | Where |
+`tests/lin/conform.c` checks 83 things ordinary programs rely on: processes, signals with their senders, threads, shared and
+robust mutexes, files, links, locks, `inotify`, FIFOs, pipes, Unix and loopback sockets (IPv4 and IPv6), `epoll`, `signalfd`,
+`timerfd`, `pidfd`, System V IPC, pseudo-terminals, `/proc`. All pass, as they do on Linux.
+
+Known gaps:
+
+- **No GPU.** OpenGL and Vulkan run on the processor (llvmpipe, lavapipe). This is the frame rate limit of games.
+- **No sound** for programs, and no scroll wheel events.
+- **No sandboxing**: no seccomp, no enforcement by namespaces (see [FLATPAK-SNAP.md](FLATPAK-SNAP.md)). Browsers run with their sandbox off.
+- Every file belongs to the desktop user; `chown` is accepted and forgotten. Extended attributes answer `EOPNOTSUPP`. Of the file
+  times only the modification time is kept, in seconds.
+- Hard links on the RAM file system (`/tmp`) are copies that show the same inode; what is written later through one name does not
+  show under the other. FIFOs and socket names do not survive a restart.
+- No netlink, `io_uring`, `ptrace`, `mq_*`, `execveat` or `rseq`; `mlock` and scheduling policies are accepted without effect.
+- IPv6 beyond loopback, and System V message queues.
+- `inotify` does not see changes made by the desktop's own Files.
+
+`lin: unimplemented syscalls:` in the log names calls a program asked for in vain.
+
+## Tests
+
+| Script | What it proves |
 |---|---|
-| GDT: user data `0x18`, user code64 `0x20`, TSS moved to `0x28`; `TSS.rsp0` = trap stack | `entry.S`, `bugcheck.c` |
-| `SYSCALL`/`SYSRET` MSRs, SSE enable (CR0/CR4), per-CPU block via `swapgs` | `user.c`, `usermode.S` |
-| `run_user(frame)`: loads a full register frame + FPU state, switches CR3, `iretq`; returns on SYSCALL or ring-3 exception | `usermode.S` |
-| Exceptions from ring 3 diverted before `ktrap` (no bugcheck): #PF resolved by stack growth, else SIGSEGV/SIGILL/SIGFPE/... | `trap.S`, `lin.rs` |
-| User page tables built from the model: backing pages are page-aligned (`PageBuf`), so the CPU maps the very bytes `LinSystem` reads/writes; PML4[511] (kernel image) is shared, everything else is user-only. Rebuilt when `UserMem::version` changes | `lin.rs`, `mem.rs` |
-| Run loop: round-robin over runnable threads, signals delivered before resume, virtual clock follows `time_us`, deadlock detection | `crates/modules/linux/src/session.rs` |
-| Boot: `loos.lin=/bin/prog,arg1,arg2` + module `initrd=<ustar tar>` becomes the root fs (`MemFs::load_tar`) | `crates/modules/linux/src/lib.rs` |
+| `boot/lin_conform_test.sh [bench] [name...]` | the 83 checks, first on this machine's Linux, then on LoOS; or the speed |
+| `boot/lin_desktop_test.sh` | KCalc, a GTK dialog and a shell in a terminal at once beside the desktop; typing reaches the shell |
+| `boot/lin_app_test.sh <app>` | one real program draws and reacts: `firefox`, `vscode`, `kcalc`, `kwrite`, `win-notepad` (Wine), ... |
+| `boot/lofox_test.sh` | LoFox loads a page over HTTP through LoOS's network and paints it |
+| `boot/lin_test.sh` | ring 3 without any libraries, and the `liblooswin` bridge |
+| `cargo test -p loos-lin` | the system interface on the host |
 
-Limits: user scheduling stays on the BSP (the APIC slice timer preempts code that never traps; application processors
-are brought online but parked), console is the serial port,
-stdin is EOF, root fs is the initrd (a btrfs-backed `LinFs` still needs a btrfs write adapter), file-backed `MAP_SHARED` writes back on
-`msync`/`munmap`/exit. Real busybox/bash binaries were not available offline on the build host; they only need the same syscalls
-(drop them into the tar).
+A program's system calls: `STRACE=1 boot/lin_app_test.sh <app>` (or `STRACE=46,47`, `STRACE=@name`). While a program runs in the
+foreground of a boot test, the log says every 10 seconds where the time went: calls, faults, waiting for the kernel lock, and the
+places in programs that compute.
 
-### Firefox: Wayland frame-callback vsync (open bug)
+## Wine and games
 
-With `widget.wayland.vsync.enabled=true` (Firefox's default) the window and toolbar draw but web content never
-paints. Answering pending `wl_surface.frame` callbacks on a 60 Hz tick did not change this, so the stall is not just a
-missing vblank. Until it is found, `tests/lin/firefox-prefs.js` (installed as a Firefox default pref by
-`boot/lin_app_test.sh`) makes Firefox use its timer vsync, and pages render normally.
+`tools/wine-runtime.sh` stages the host's Wine with DXVK and vkd3d-proton bundles, Mono and Gecko, registry overrides and CSMT. Wine
+uses the kernel's `/dev/ntsync` for fast synchronisation. Games get raw mouse movement and pointer lock
+(`zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`); the desktop's pointer stays where it is meanwhile.
+
+`src/lin/liblooswin.h` is the public ABI for Linux programs that want LoOS windows directly; `src/lin/liblooswin_preload.c` builds the
+client library (`tools/lin-preload.sh`).

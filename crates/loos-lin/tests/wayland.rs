@@ -437,3 +437,63 @@ fn relative_pointer_and_lock_capture_game_motion() {
     s.pointer_motion(21, 18, 14, 3);
     assert!(events(&mut s).iter().any(|e| e.0 == 11 && e.1 == 2), "absolute motion after unlock");
 }
+
+/// A client that says what it changed costs that much: only those rows are copied, whatever else is in its buffer.
+#[test]
+fn only_damaged_pixels_are_copied_and_subsurfaces_move_them() {
+    let mut s = connected();
+    bind(&mut s, "wl_shm", 1, 10);
+    bind(&mut s, "wl_compositor", 5, 30);
+    bind(&mut s, "xdg_wm_base", 5, 40);
+    bind(&mut s, "wl_subcompositor", 1, 50);
+    let px = |v: &[u32]| v.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<u8>>();
+    let mut pb = PageBuf::default();
+    pb.write_at(0, &px(&[0xff00_0001; 16]));
+    let buf = Rc::new(RefCell::new(pb));
+    s.receive_with_fds(&req(10, 0, u32s(&[20, 4096])), &[SharedFd { buf: buf.clone() }]).unwrap();
+    s.receive(&req(20, 0, u32s(&[21, 0, 4, 4, 16, 0]))).unwrap(); // 4x4
+    s.receive(&req(20, 0, u32s(&[22, 256, 2, 1, 8, 0]))).unwrap(); // 2x1
+    s.receive(&req(30, 0, u32s(&[31]))).unwrap();
+    s.receive(&req(40, 2, u32s(&[41, 31]))).unwrap();
+    s.receive(&req(41, 1, u32s(&[42]))).unwrap();
+    let commit = |s: &mut Server, surface: u32, buffer: u32, damage: Option<[u32; 4]>| {
+        s.receive(&req(surface, 1, u32s(&[buffer, 0, 0]))).unwrap();
+        if let Some(d) = damage {
+            s.receive(&req(surface, 9, u32s(&d))).unwrap();
+        }
+        s.receive(&req(surface, 6, vec![])).unwrap();
+    };
+    commit(&mut s, 31, 21, Some([0, 0, u32::MAX >> 1, u32::MAX >> 1]));
+    let f = s.take_frames();
+    assert_eq!((f[0].area, f[0].pixels.len()), ((0, 0, 4, 4), 16));
+    assert!(!s.has_news() && s.take_frames().is_empty());
+
+    buf.borrow_mut().write_at(0, &px(&[0xff00_0002; 16]));
+    commit(&mut s, 31, 21, Some([1, 2, 2, 1]));
+    commit(&mut s, 31, 21, Some([1, 3, 1, 9])); // two commits, one frame
+    let f = s.take_frames();
+    assert_eq!((f.len(), f[0].width, f[0].area), (1, 4, (1, 2, 2, 2)));
+    assert_eq!(f[0].pixels, [0xff00_0002, 0xff00_0002, 0xff00_0002, 0xff00_0001], "what was not said to have changed is not copied");
+
+    // A subsurface at (2, 1): its damage is where it is in the window.
+    s.receive(&req(30, 0, u32s(&[32]))).unwrap();
+    s.receive(&req(50, 1, u32s(&[51, 32, 31]))).unwrap();
+    s.receive(&req(51, 1, u32s(&[2, 1]))).unwrap();
+    buf.borrow_mut().write_at(256, &px(&[0xff00_0003, 0xff00_0004]));
+    commit(&mut s, 32, 22, None);
+    s.receive(&req(31, 6, vec![])).unwrap();
+    assert_eq!(s.take_frames()[0].area, (0, 0, 4, 4), "a new subsurface: all of it");
+    buf.borrow_mut().write_at(256, &px(&[0xff00_0005, 0xff00_0006]));
+    commit(&mut s, 32, 22, Some([1, 0, 1, 1]));
+    let f = s.take_frames();
+    assert_eq!((f[0].area, &f[0].pixels[..]), ((3, 1, 1, 1), &[0xff00_0006][..]));
+    // Moving it shows what was below; a commit without news shows nothing.
+    s.receive(&req(51, 1, u32s(&[0, 0]))).unwrap();
+    s.receive(&req(31, 6, vec![])).unwrap();
+    let f = s.take_frames();
+    assert_eq!((f[0].area, f[0].pixels[0], f[0].pixels[7]), ((0, 0, 4, 4), 0xff00_0003, 0xff00_0001));
+    s.receive(&req(31, 6, vec![])).unwrap();
+    assert!(s.take_frames().is_empty());
+    s.redraw(31);
+    assert_eq!(s.take_frames()[0].area, (0, 0, 4, 4));
+}

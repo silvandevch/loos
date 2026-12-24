@@ -1591,7 +1591,7 @@ mod tests {
         fn a_programs_windows_share_one_button_that_cycles_them() {
             let _g = crate::test_lock();
             let (mut d, _b) = desk(1280, 720);
-            d.running = Some(alloc::boxed::Box::new(b"/programs/usr/bin/kcalc".to_vec()));
+            d.note_program(b"/programs/usr/bin/kcalc");
             let a = d.host_open(b"KCalc", 300, 200, true, None);
             let b = d.host_open(b"KCalc - History", 300, 200, true, None);
             let bs = btns(&d);

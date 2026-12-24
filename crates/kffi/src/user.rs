@@ -108,27 +108,62 @@ pub fn new_pml4() -> *mut u64 {
 /// Frees a user page-table tree: every table below the user half, never the shared kernel entry (511). The CPU must not
 /// be using it ([`run_user`] switches back to the kernel's).
 pub fn free_pml4(pml4: u64) {
-    unsafe fn level(t: *mut u64, depth: u32) {
-        // SAFETY: `t` is a table from new_table; present non-leaf entries point at tables we allocated.
-        unsafe {
-            if depth < 3 {
-                for i in 0..512 {
-                    let e = *t.add(i);
-                    if e & P != 0 {
-                        level((e & ADDR) as *mut u64, depth + 1);
-                    }
-                }
-            }
-            alloc::alloc::dealloc(t as *mut u8, TABLE);
-        }
-    }
     if pml4 != 0 {
         let t = pml4 as *mut u64;
         // SAFETY: as above; entry 511 is the kernel's, cleared so it is not walked.
         unsafe {
             *t.add(511) = 0;
-            level(t, 0);
+            free_level(t, 0);
         }
+    }
+}
+
+/// Removes every mapping of the user half; the table itself stays in use. No processor may be in ring 3 on it.
+pub fn reset_user(pml4: u64) {
+    let t = pml4 as *mut u64;
+    for i in 0..256 {
+        // SAFETY: a table of 512 entries from `new_pml4`; its lower tables are ours.
+        unsafe {
+            let e = *t.add(i);
+            if e & P != 0 {
+                *t.add(i) = 0;
+                free_level((e & ADDR) as *mut u64, 1);
+            }
+        }
+    }
+}
+
+/// Takes write permission from every page of the user half: a write faults, and the address space's owner decides.
+pub fn protect_user(pml4: u64) {
+    unsafe fn level(t: *mut u64, depth: u32, entries: usize) {
+        // SAFETY: as in `free_level`.
+        unsafe {
+            for i in 0..entries {
+                let e = *t.add(i);
+                if e & P == 0 {
+                    continue;
+                }
+                if depth == 3 { *t.add(i) = e & !W } else { level((e & ADDR) as *mut u64, depth + 1, 512) }
+            }
+        }
+    }
+    // SAFETY: the user half of a table from `new_pml4`.
+    unsafe { level(pml4 as *mut u64, 0, 256) };
+}
+
+/// Frees table `t` at `depth` (1: below the top) and all below it, not the pages they map.
+unsafe fn free_level(t: *mut u64, depth: u32) {
+    // SAFETY: `t` is a table from new_table; present non-leaf entries point at tables we allocated.
+    unsafe {
+        if depth < 3 {
+            for i in 0..512 {
+                let e = *t.add(i);
+                if e & P != 0 {
+                    free_level((e & ADDR) as *mut u64, depth + 1);
+                }
+            }
+        }
+        alloc::alloc::dealloc(t.cast(), TABLE);
     }
 }
 

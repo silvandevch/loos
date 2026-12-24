@@ -122,6 +122,7 @@ fn foreground(name: &str, args: &str) -> Option<i32> {
 pub unsafe extern "C" fn kmain(b: *mut BootInfo) -> ! {
     // SAFETY: the loader's block, identity mapped, checked right below.
     let bi = unsafe { &*b };
+    crate::klock::enter(); // for good: only `idle_us` lets other processors in
     kprintln!("LoOS kernel: entered at {:#018x}", kmain as *const () as usize);
     if bi.magic != MAGIC || bi.version != VERSION || bi.size as usize != core::mem::size_of::<BootInfo>() {
         die("BAD BOOTINFO: the boot loader and the kernel are from different versions");
@@ -173,6 +174,7 @@ pub unsafe extern "C" fn kmain(b: *mut BootInfo) -> ! {
         kprintln!("ACPI: RSDP {:#018x}{}", bi.rsdp_phys, if ok { format!(", MADT lists {} CPUs", cpus.count) } else { ", no MADT".into() });
         if safe { 1 } else { smp_start_aps(b, &cpus) }
     };
+    crate::smp::note_cpu(0);
     kprintln!("SMP: {online} CPUs online");
     let result = |ok| if ok { "ok" } else { "FAILED" };
     if online > 1 {

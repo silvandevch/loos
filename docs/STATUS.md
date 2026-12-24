@@ -114,8 +114,6 @@ is dropped (**unverified**: marker counts depend on the search pattern). Three
   Windows files to Wine (`openwith.rs`), and Wine is shipped only with
   `LOOS_WINE=1` (`boot/compat-modules.sh`). The native Win32 layer runs via
   the `loos.gui=`/`loos.win=` boot parameters (`kmain.c:343,359`).
-- **Run several compat programs at once.** "One compat program at a time: a
-  second program … waits until the first exits" (`DEFERRED.md`).
 - **Update anything but the kernel, or update a BIOS install.** UEFI installs
   update the kernel (desktop included) from a signed release
   ([`UPDATES.md`](UPDATES.md)); the loader and the compat payloads change only
@@ -166,7 +164,7 @@ In dependency order, with the evidence for each blocker:
    `Xhci::poll_input` into the input path (`sys.rs:191` currently drops it).
 4. **Enforcement** — a real firewall/permissions consumer and a real update
    path (`docs/SETTINGS-AUDIT.md` lists the inert keys).
-5. **Concurrency** — more than one compat program (`DEFERRED.md`).
+5. ~~**Concurrency** — more than one compat program~~ — done 2026-12-24 ([`LINUX-COMPAT.md`](LINUX-COMPAT.md)).
 6. **Green tests in CI** — fix the two measured `loos-shell` failures (header)
    and run the QEMU boot tests (**unverified** here that CI does).
 

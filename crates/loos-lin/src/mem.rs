@@ -10,7 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One 4 KiB page. Backing memory is page-aligned so the kernel can map it straight into a
 /// user page table (the model's bytes *are* the process's physical pages).
@@ -29,7 +29,14 @@ static ZERO: Page = Page([0; 4096]);
 pub struct PageBuf {
     pages: BTreeMap<usize, Slot>,
     n: usize,
+    /// For a file's page cache: the file's length. Pages past its end cannot be touched.
+    file_len: Option<usize>,
+    /// Where pages that are not here yet come from.
+    source: Option<Rc<RefCell<Box<dyn crate::fs::Pager>>>>,
 }
+
+/// Pages of a file read together.
+const READ_AHEAD: usize = 16;
 
 impl core::fmt::Debug for PageBuf {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -40,7 +47,7 @@ impl core::fmt::Debug for PageBuf {
 impl PageBuf {
     /// Zeroed buffer of `len` bytes (rounded up to pages); nothing is allocated yet.
     pub fn zeroed(len: u64) -> Self {
-        Self { pages: BTreeMap::new(), n: (len as usize).div_ceil(4096) }
+        Self { pages: BTreeMap::new(), n: (len as usize).div_ceil(4096), file_len: None, source: None }
     }
     /// Length in bytes.
     pub fn len(&self) -> usize {
@@ -130,6 +137,82 @@ impl PageBuf {
             done += n;
         }
     }
+    /// A page cache for a file of `len` bytes that reads pages from `source` when they are first used.
+    pub fn from_file(len: usize, source: Box<dyn crate::fs::Pager>) -> Self {
+        Self { pages: BTreeMap::new(), n: len.div_ceil(4096), file_len: Some(len), source: Some(Rc::new(RefCell::new(source))) }
+    }
+    /// The file has another name now.
+    pub fn renamed(&mut self, path: &str) {
+        if let Some(s) = &self.source {
+            s.borrow_mut().renamed(path);
+        }
+    }
+    /// Makes sure that pages `[lo, hi)` hold the file's bytes, if there is a file. Call before looking at pages of a buffer
+    /// that may be a page cache.
+    pub fn load(&mut self, lo: usize, hi: usize) {
+        let (Some(source), Some(len)) = (self.source.clone(), self.file_len) else { return };
+        let end = len.div_ceil(4096);
+        let mut i = lo;
+        while i < hi.min(end) {
+            if self.pages.contains_key(&i) {
+                i += 1;
+                continue;
+            }
+            // The rest of the block around it comes along: programs read on.
+            let first = i;
+            let last = (i / READ_AHEAD + 1) * READ_AHEAD;
+            let stop = (first + 1..last.min(end)).find(|j| self.pages.contains_key(j)).unwrap_or(last.min(end));
+            let mut bytes = vec![0u8; (stop - first) * 4096];
+            let there = (len - first * 4096).min(bytes.len());
+            source.borrow_mut().read(first as u64 * 4096, &mut bytes[..there]);
+            for (k, c) in bytes.chunks_exact(4096).enumerate() {
+                self.pages.insert(first + k, Rc::new(Box::new(Page(c.try_into().unwrap()))));
+            }
+            i = stop;
+        }
+    }
+    /// Pages in memory of `[lo, hi)`: index and bytes.
+    pub fn resident_bytes(&self, lo: usize, hi: usize) -> impl Iterator<Item = (usize, &[u8; 4096])> + '_ {
+        self.pages.range(lo..hi.max(lo)).map(|(&i, p)| (i, &p.0))
+    }
+
+    /// The file behind this cache is `len` bytes long now. What was cut off reads as zeros if the file grows again; the
+    /// pages stay, for programs still map them.
+    pub fn set_file_len(&mut self, len: usize) {
+        if let Some(old) = self.file_len.filter(|old| len > *old && self.source.is_some() && old % 4096 != 0) {
+            self.load(old / 4096, old / 4096 + 1); // its last page goes on with zeros, not with what is read later
+        }
+        if let Some(old) = self.file_len.filter(|old| *old > len) {
+            for i in len / 4096..old.div_ceil(4096) {
+                if self.pages.contains_key(&i) {
+                    let from = len.saturating_sub(i * 4096).min(4096);
+                    self.page_mut(i).0[from..].fill(0);
+                }
+            }
+        }
+        self.grow_to(len);
+        self.file_len = Some(len);
+    }
+    /// [`Self::read_at`], ending at the end of the file. Returns the bytes read.
+    pub fn read_file(&mut self, off: usize, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.file_len.unwrap_or(self.len()).saturating_sub(off));
+        self.load(off / 4096, (off + n).div_ceil(4096));
+        self.read_at(off, &mut out[..n]);
+        n
+    }
+    /// [`Self::write_at`], growing the file.
+    pub fn write_file(&mut self, off: usize, data: &[u8]) {
+        let end = off + data.len();
+        if self.file_len.is_some_and(|l| l < end) {
+            self.set_file_len(end);
+        }
+        self.load(off / 4096, end.div_ceil(4096));
+        self.write_at(off, data);
+    }
+    /// Whether page `i` lies past the end of the file.
+    fn past_end(&self, i: usize) -> bool {
+        self.file_len.is_some_and(|l| i * 4096 >= l)
+    }
     /// Pages actually backed by memory.
     pub fn resident(&self) -> usize {
         self.pages.len()
@@ -138,7 +221,7 @@ impl PageBuf {
     pub fn split_off(&mut self, byte: usize) -> PageBuf {
         let at = byte / 4096;
         let tail = self.pages.split_off(&at).into_iter().map(|(i, p)| (i - at, p)).collect();
-        let t = PageBuf { pages: tail, n: self.n.saturating_sub(at) };
+        let t = PageBuf { pages: tail, n: self.n.saturating_sub(at), file_len: None, source: None };
         self.n = self.n.min(at);
         t
     }
@@ -150,7 +233,7 @@ impl PageBuf {
     }
 }
 
-/// Shared backing store (MAP_SHARED / vfork-shared memory).
+/// Shared backing store (MAP_SHARED).
 pub type SharedBuf = Rc<RefCell<PageBuf>>;
 
 /// PROT_READ.
@@ -195,8 +278,6 @@ pub struct Region {
     /// When set the bytes live in a buffer shared with other address spaces
     /// (`data` is empty); `(buffer, offset, length)`.
     pub shared: Option<(SharedBuf, usize, usize)>,
-    /// Shared only for a `vfork` child's lifetime; private again afterwards ([`UserMem::end_vfork`]).
-    pub vfork: bool,
     /// A `MAP_PRIVATE` mapping of a file's page cache (`shared` is the file, `data` the pages this process
     /// wrote): as on Linux, a page reads the file's current page until the process writes it, and the first
     /// write copies it into `data`. Pages beyond the file live only in `data`.
@@ -226,7 +307,11 @@ impl Region {
     /// Bytes of page `i` as the process sees them.
     fn page_bytes(&self, i: usize) -> [u8; 4096] {
         match &self.shared {
-            Some((b, o, _)) if !self.cow || self.cow_base(i).is_some() => *b.borrow().page(o / 4096 + i),
+            Some((b, o, _)) if !self.cow || self.cow_base(i).is_some() => {
+                let mut b = b.borrow_mut();
+                b.load(o / 4096 + i, o / 4096 + i + 1);
+                *b.page(o / 4096 + i)
+            }
             _ => *self.data.page(i),
         }
     }
@@ -234,7 +319,11 @@ impl Region {
     fn page_for_write(&mut self, i: usize) -> (&mut [u8; 4096], bool) {
         if self.cow {
             if let Some(j) = self.cow_base(i) {
-                let bytes = *self.shared.as_ref().unwrap().0.borrow().page(j);
+                let bytes = {
+                    let mut b = self.shared.as_ref().unwrap().0.borrow_mut();
+                    b.load(j, j + 1);
+                    *b.page(j)
+                };
                 let (pg, _) = self.data.page_mut(i);
                 *pg = bytes;
                 return (pg, true);
@@ -263,9 +352,42 @@ impl Region {
     }
 }
 
+/// The address space of a process, which a `vfork` child (or any `CLONE_VM` process) uses together with its parent.
+#[derive(Clone)]
+pub struct Space(Rc<core::cell::UnsafeCell<UserMem>>);
+
+impl Space {
+    /// An address space for one process, so far.
+    pub fn new(mem: UserMem) -> Self {
+        Space(Rc::new(core::cell::UnsafeCell::new(mem)))
+    }
+}
+impl core::ops::Deref for Space {
+    type Target = UserMem;
+    fn deref(&self) -> &UserMem {
+        // SAFETY: `Rc` keeps it on one thread at a time (the kernel lock's holder), and the system call layer works on
+        // one process at a time: it never holds a reference into one process's memory while it changes another's that
+        // could be the same.
+        unsafe { &*self.0.get() }
+    }
+}
+impl core::ops::DerefMut for Space {
+    fn deref_mut(&mut self) -> &mut UserMem {
+        // SAFETY: as above.
+        unsafe { &mut *self.0.get() }
+    }
+}
+impl core::fmt::Debug for Space {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// Process address space.
 #[derive(Clone, Debug)]
 pub struct UserMem {
+    /// Different for every address space there ever was.
+    pub id: u64,
     regions: BTreeMap<u64, Region>,
     /// Initial program break.
     pub brk_start: u64,
@@ -278,6 +400,10 @@ pub struct UserMem {
     /// Pages whose physical backing changed outside a fault (kernel writes allocating or
     /// breaking copy-on-write); the page-table owner refreshes them via [`UserMem::take_remap`].
     remap: Vec<u64>,
+    /// Every private page became copy-on-write: the page tables must lose their write permissions.
+    pub protect_all: bool,
+    /// A translation other processors may hold has changed or gone since [`UserMem::take_remap`].
+    pub stale: bool,
 }
 
 impl Default for UserMem {
@@ -289,7 +415,7 @@ impl Default for UserMem {
 impl UserMem {
     /// Empty address space.
     pub fn new() -> Self {
-        Self { regions: BTreeMap::new(), brk_start: 0, brk: 0, stack: None, total: 0, version: NEXT_EPOCH.fetch_add(1 << 20, Ordering::Relaxed), remap: Vec::new() }
+        Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), regions: BTreeMap::new(), brk_start: 0, brk: 0, stack: None, total: 0, version: 0, remap: Vec::new(), protect_all: false, stale: false }
     }
 
     /// All regions in address order.
@@ -331,7 +457,7 @@ impl UserMem {
                 }
                 None => (r.data.split_off(cut), None),
             };
-            let nr = Region { start: addr, prot: r.prot, data: tail, name: r.name.clone(), shared, vfork: r.vfork, cow: r.cow, may_write: r.may_write };
+            let nr = Region { start: addr, prot: r.prot, data: tail, name: r.name.clone(), shared, cow: r.cow, may_write: r.may_write };
             self.regions.insert(addr, nr);
         }
     }
@@ -355,7 +481,7 @@ impl UserMem {
             }
         }
         // page tables: updated per page through `remap` (new pages are demand-zero; init pages are queued below)
-        self.regions.insert(start, Region { start, prot, data, name: name.to_string(), shared: None, vfork: false, cow: false, may_write: true });
+        self.regions.insert(start, Region { start, prot, data, name: name.to_string(), shared: None, cow: false, may_write: true });
         self.total += len;
         self.queue_resident(start, start + len);
         Ok(())
@@ -366,7 +492,7 @@ impl UserMem {
         let end = start + ceil(len);
         self.split_at(start);
         self.split_at(end);
-        self.version += 1;
+        (self.version, self.stale) = (self.version + 1, true);
         for (_, r) in self.regions.range_mut(start..end) {
             if r.shared.is_none() {
                 let mut d = core::mem::take(&mut r.data);
@@ -377,50 +503,13 @@ impl UserMem {
         }
     }
 
-    /// Make every mapping shared and return a second address space aliasing the same bytes
-    /// (`CLONE_VM` without `CLONE_THREAD`: vfork / posix_spawn). Later (un)mappings are private.
-    pub fn share_all(&mut self) -> UserMem {
-        let all: Vec<(u64, u64)> = self.regions.values().filter(|r| r.shared.is_none()).map(|r| (r.start, r.size())).collect();
-        for (s, l) in all {
-            self.make_shared(s, l);
-            for (_, r) in self.regions.range_mut(s..s + l) {
-                r.vfork = !r.cow;
-            }
-        }
-        self.stack = None;
-        let mut c = self.clone();
-        c.total = self.total;
-        c
-    }
-
-    /// The `vfork` child exec'd or exited: regions shared only for it become private again (once
-    /// the child no longer holds them), so later forks get copy-on-write snapshots, not live memory.
-    pub fn end_vfork(&mut self) {
-        let mut changed = false;
-        for r in self.regions.values_mut().filter(|r| r.vfork) {
-            let Some((buf, off, len)) = r.shared.take() else { continue };
-            match Rc::try_unwrap(buf) {
-                Ok(cell) if off == 0 && cell.borrow().len() == len => r.data = cell.into_inner(),
-                Ok(cell) => r.shared = Some((Rc::new(cell), off, len)),
-                Err(buf) => {
-                    r.shared = Some((buf, off, len)); // the child still runs on it
-                    continue;
-                }
-            }
-            r.vfork = r.shared.is_some();
-            changed = true;
-        }
-        if changed {
-            self.version += 1;
-        }
-    }
-
     /// Address space for a `fork` child: private pages become copy-on-write in both spaces
-    /// (the parent's page tables are rebuilt read-only), shared mappings stay shared.
+    /// (the parent's page tables lose their write permissions), shared mappings stay shared.
     pub fn fork(&mut self) -> UserMem {
-        self.version += 1;
+        (self.protect_all, self.stale) = (true, true);
         let mut c = self.clone();
-        c.version = NEXT_EPOCH.fetch_add(1 << 20, Ordering::Relaxed);
+        c.protect_all = false;
+        c.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         c.remap.clear();
         c
     }
@@ -433,6 +522,7 @@ impl UserMem {
             let hi = (end.min(r.end()) - r.start) / PAGE;
             r.each_present(lo as usize, hi as usize, |i, _, _| q.push(r.start + i as u64 * PAGE));
         }
+        self.stale |= !q.is_empty();
         self.remap.extend(q);
     }
 
@@ -447,11 +537,13 @@ impl UserMem {
             r.each_present(lo, hi, |i, _, _| q.push(r.start + i as u64 * PAGE));
             r.data.discard(lo, hi);
         }
+        self.stale |= !q.is_empty();
         self.remap.extend(q);
     }
 
     /// Pages to refresh in the page tables (see `remap`).
     pub fn take_remap(&mut self) -> Vec<u64> {
+        self.stale = false;
         core::mem::take(&mut self.remap)
     }
 
@@ -539,9 +631,9 @@ impl UserMem {
         // page tables need a full rebuild only when unshare moved pages other mappings of `buf` still point at.
         // (Rebuilding on every file mapping made each DLL a program loads cost a whole address-space walk.)
         if moved {
-            self.version += 1;
+            (self.version, self.stale) = (self.version + 1, true);
         }
-        self.regions.insert(start, Region { start, prot, data: PageBuf::default(), name: name.to_string(), shared: Some((buf, off, len_usize)), vfork: false, cow, may_write: true });
+        self.regions.insert(start, Region { start, prot, data: PageBuf::default(), name: name.to_string(), shared: Some((buf, off, len_usize)), cow, may_write: true });
         if cow {
             self.regions.get_mut(&start).unwrap().data = PageBuf::zeroed(len);
         }
@@ -678,7 +770,11 @@ impl UserMem {
             let (i, po) = (s / 4096, s % 4096);
             match &r.shared {
                 Some(_) if r.cow => buf[off..off + n].copy_from_slice(&r.page_bytes(i)[po..po + n]),
-                Some((b, o, _)) => buf[off..off + n].copy_from_slice(&b.borrow().page(o / 4096 + i)[po..po + n]),
+                Some((b, o, _)) => {
+                    let mut b = b.borrow_mut();
+                    b.load(o / 4096 + i, o / 4096 + i + 1);
+                    buf[off..off + n].copy_from_slice(&b.page(o / 4096 + i)[po..po + n]);
+                }
                 None => buf[off..off + n].copy_from_slice(&r.data.page(i)[po..po + n]),
             }
             off += n;
@@ -713,6 +809,7 @@ impl UserMem {
                 }
                 Some((b, o, _)) => {
                     let mut b = b.borrow_mut();
+                    b.load(o / 4096 + i, o / 4096 + i + 1);
                     let (pg, m) = b.page_mut(o / 4096 + i);
                     pg[po..po + n].copy_from_slice(&data[off..off + n]);
                     m
@@ -725,6 +822,7 @@ impl UserMem {
             };
             if moved {
                 self.remap.push(floor(a));
+                self.stale = true;
             }
             off += n;
             a = a.checked_add(n as u64).ok_or(EFAULT)?;
@@ -761,6 +859,36 @@ impl UserMem {
     pub fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), i64> {
         self.write(addr, &v.to_le_bytes())
     }
+    /// Replaces the word at `addr` by `new` if it is `old`, in one step also for threads running on other processors.
+    /// Returns what was there.
+    pub fn compare_exchange(&mut self, addr: u64, old: u32, new: u32) -> Result<u32, i64> {
+        if addr % 4 != 0 {
+            return Err(EINVAL);
+        }
+        // As a write of the program would: the page becomes its own first.
+        let (va, pa, prot) = self.handle_fault(addr, true).ok_or(EFAULT)?;
+        if prot & PROT_WRITE == 0 {
+            return Err(EFAULT);
+        }
+        self.remap.push(va);
+        self.stale = true;
+        // SAFETY: `pa` is the page itself (backing pages are identity mapped and stay while `self` maps them); the word
+        // lies in it, aligned.
+        let cell = unsafe { &*((pa + addr % PAGE) as *const core::sync::atomic::AtomicU32) };
+        Ok(cell.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).unwrap_or_else(|now| now))
+    }
+
+    /// Changes the word at `addr` by `f` in one step. Returns what was there.
+    pub fn update_u32(&mut self, addr: u64, f: impl Fn(u32) -> u32) -> Result<u32, i64> {
+        let mut now = self.read_u32(addr)?;
+        loop {
+            match self.compare_exchange(addr, now, f(now))? {
+                seen if seen == now => return Ok(now),
+                seen => now = seen,
+            }
+        }
+    }
+
     /// Read a NUL-terminated string (max `max` bytes).
     pub fn read_cstr(&mut self, addr: u64, max: usize) -> Result<String, i64> {
         let mut out = Vec::new();
@@ -843,6 +971,7 @@ impl UserMem {
                     r.page_for_write(i);
                 } else if let Some(j) = r.cow_base(i) {
                     let mut b = b.borrow_mut();
+                    b.load(j, j + 1);
                     if b.page_addr(j).is_none() {
                         b.page_mut(j); // the file page itself, shared with every other mapping
                     }
@@ -850,8 +979,10 @@ impl UserMem {
                     r.data.page_mut(i); // beyond the file: private zero page
                 }
             }
+            Some((b, o, _)) if b.borrow().past_end(o / 4096 + i) => return None,
             Some((b, o, _)) => {
                 let mut b = b.borrow_mut();
+                b.load(o / 4096 + i, o / 4096 + i + 1);
                 if write || b.page_addr(o / 4096 + i).is_none() {
                     b.page_mut(o / 4096 + i);
                 }
@@ -863,6 +994,22 @@ impl UserMem {
             }
         }
         self.pte(va).map(|(pa, prot)| (va, pa, prot))
+    }
+
+    /// Whether `addr` is mapped, but past the end of the file it maps (SIGBUS rather than SIGSEGV).
+    pub fn past_file(&self, addr: u64) -> bool {
+        let Some(r) = self.find(addr) else { return false };
+        let i = ((addr - r.start) / PAGE) as usize;
+        r.shared.as_ref().is_some_and(|(b, o, _)| b.borrow().past_end(o / 4096 + i))
+    }
+
+    /// Mappings of a file that got another name.
+    pub fn rename_file(&mut self, moved: &dyn Fn(&str) -> Option<String>) {
+        for r in self.regions.values_mut().filter(|r| r.shared.is_some()) {
+            if let Some(n) = moved(&r.name) {
+                r.name = n;
+            }
+        }
     }
 
     /// Mapping containing `addr`: (its name, offset of `addr` from the mapping start) — for crash reports.
@@ -878,7 +1025,9 @@ impl UserMem {
         let mut s = String::new();
         for r in self.regions.values() {
             let p = |b, c| if r.prot & b != 0 { c } else { '-' };
-            s.push_str(&format!("{:08x}-{:08x} {}{}{}p 00000000 00:00 0 {}\n", r.start, r.end(), p(PROT_READ, 'r'), p(PROT_WRITE, 'w'), p(PROT_EXEC, 'x'), r.name));
+            let shared = r.shared.is_some() && !r.cow;
+            let off = r.shared.as_ref().filter(|_| r.name.starts_with('/')).map_or(0, |s| s.1);
+            s.push_str(&format!("{:08x}-{:08x} {}{}{}{} {off:08x} 00:{:02x} {:<26} {}\n", r.start, r.end(), p(PROT_READ, 'r'), p(PROT_WRITE, 'w'), p(PROT_EXEC, 'x'), if shared { 's' } else { 'p' }, u32::from(r.name.starts_with('/')), u32::from(r.name.starts_with('/')), r.name));
         }
         s
     }

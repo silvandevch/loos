@@ -19,7 +19,7 @@ struct Edge {
 
 const EMPTY_EDGE: Edge = Edge { x0: 0, y0: 0, x1: 0, y1: 0 };
 
-/// Scratch buffers (C file statics): one rasterizer runs at a time in the single-threaded shell.
+/// Scratch buffers: one processor rasterises at a time.
 struct Raster {
     edges: [Edge; MAX_EDGES],
     nedge: usize,
@@ -30,7 +30,7 @@ struct Raster {
     acc: [u16; RASTER_MAX_SIZE as usize],
 }
 
-static mut RASTER: Raster = Raster {
+static RASTER: loos_ksync::SpinLock<Raster> = loos_ksync::SpinLock::new(Raster {
     edges: [EMPTY_EDGE; MAX_EDGES],
     nedge: 0,
     overflow: false,
@@ -38,13 +38,7 @@ static mut RASTER: Raster = Raster {
     y: [0; MAX_CONTOUR],
     on: [0; MAX_CONTOUR],
     acc: [0; RASTER_MAX_SIZE as usize],
-};
-
-fn state() -> &'static mut Raster {
-    // SAFETY: the shell is single-threaded (the C code used the same file-static buffers) and
-    // `fill` never calls itself.
-    unsafe { &mut *core::ptr::addr_of_mut!(RASTER) }
-}
+});
 
 impl Raster {
     fn add_edge(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -98,7 +92,8 @@ pub fn fill(xy: &[i16], on: &[u8], ends: &[u16], k_q24: i32, ox: i32, oy: i32, w
         return false;
     }
 
-    let st = state();
+    let mut st = RASTER.lock();
+    let st = &mut *st;
     st.nedge = 0;
     st.overflow = false;
 

@@ -6,6 +6,8 @@
 //!
 //! * blocks up to 2 KiB: power-of-two size classes, each a singly linked free list of equal blocks
 //!   carved from 64 KiB chunks (a block of class `c` is `c`-aligned);
+//! * single 4 KiB pages: a list of their own, filled [`PAGE_BATCH`] at a time. Programs' memory is made of these, and
+//!   they come and go by the thousand;
 //! * larger blocks: whole 4 KiB pages from an address-ordered free list of runs, first fit, split on
 //!   allocation and merged with both neighbours on free.
 //!
@@ -19,6 +21,8 @@ const SMALL_MAX: usize = 2048;
 const CHUNK: usize = 64 << 10;
 const PAGE: usize = 4096;
 const GROW_MIN: usize = 1 << 20;
+/// Pages taken from the run list at once for the list of single ones.
+const PAGE_BATCH: usize = 64;
 
 /// A free page run, stored at its own start.
 struct Run {
@@ -29,6 +33,9 @@ struct Run {
 /// The allocator state. `grow(size, align)` returns fresh memory or null.
 pub struct Heap {
     small: [*mut u8; CLASSES],
+    /// Free single pages, linked through their first word, and how many.
+    single: *mut u8,
+    singles: usize,
     runs: *mut Run,
     /// Pages on the run list (kept in step with `runs` for O(1) diagnostics/accounting).
     free_pages: usize,
@@ -45,7 +52,7 @@ fn class(size: usize) -> usize {
 impl Heap {
     /// An empty heap drawing fresh memory from `grow`.
     pub const fn new(grow: fn(usize, usize) -> *mut u8) -> Self {
-        Self { small: [null_mut(); CLASSES], runs: null_mut(), free_pages: 0, grow }
+        Self { small: [null_mut(); CLASSES], single: null_mut(), singles: 0, runs: null_mut(), free_pages: 0, grow }
     }
 
     /// Allocates `l` (null when out of memory). The returned memory is uninitialised.
@@ -90,8 +97,19 @@ impl Heap {
             return b;
         }
         let pages = size.div_ceil(PAGE);
-        // SAFETY: the run list only contains memory owned by this heap.
-        unsafe { self.take_pages(pages) }
+        // SAFETY: the lists only contain memory owned by this heap.
+        unsafe {
+            if pages == 1 {
+                return self.take_single();
+            }
+            let p = self.take_pages(pages);
+            if !p.is_null() || self.single.is_null() {
+                return p;
+            }
+            // The missing piece may be lying around in single pages.
+            self.merge_singles();
+            self.take_pages(pages)
+        }
     }
 
     /// Returns a block from [`Self::alloc`] with the same layout.
@@ -112,8 +130,50 @@ impl Heap {
             self.small[c] = p;
             return;
         }
+        if size <= PAGE {
+            // SAFETY: a page of this heap.
+            unsafe { *p.cast::<*mut u8>() = self.single };
+            self.single = p;
+            self.singles += 1;
+            return;
+        }
         // SAFETY: as above, page aligned and `pages` long.
         unsafe { self.free_pages(p, size.div_ceil(PAGE)) }
+    }
+
+    unsafe fn take_single(&mut self) -> *mut u8 {
+        // SAFETY: free pages hold the next pointer in their first word; a fresh batch is ours to cut up.
+        unsafe {
+            if self.single.is_null() {
+                let batch = self.take_pages(PAGE_BATCH);
+                if batch.is_null() {
+                    return self.take_pages(1);
+                }
+                for i in (0..PAGE_BATCH).rev() {
+                    let p = batch.add(i * PAGE);
+                    *p.cast::<*mut u8>() = self.single;
+                    self.single = p;
+                }
+                self.singles += PAGE_BATCH;
+            }
+            let p = self.single;
+            self.single = *p.cast::<*mut u8>();
+            self.singles -= 1;
+            p
+        }
+    }
+
+    /// Puts the single pages back among the runs, where neighbours become larger ones. Slow; only when memory is short.
+    unsafe fn merge_singles(&mut self) {
+        // SAFETY: as above.
+        unsafe {
+            while !self.single.is_null() {
+                let p = self.single;
+                self.single = *p.cast::<*mut u8>();
+                self.free_pages(p, 1);
+            }
+        }
+        self.singles = 0;
     }
 
     fn refill(&mut self, c: usize) -> bool {
@@ -207,7 +267,7 @@ impl Heap {
 
     /// Bytes on the large-run free list (diagnostics and tests).
     pub fn free_run_bytes(&self) -> usize {
-        self.free_pages.saturating_mul(PAGE)
+        (self.free_pages + self.singles).saturating_mul(PAGE)
     }
 }
 
@@ -262,6 +322,21 @@ mod tests {
     }
 
     #[test]
+    fn single_pages_are_recycled_and_merge_when_memory_is_short() {
+        let mut h = Heap::new(grow);
+        let page = Layout::from_size_align(PAGE, PAGE).unwrap();
+        // All of the 64 MiB arena in single pages, every one of them distinct.
+        let mut all: Vec<*mut u8> = core::iter::from_fn(|| Some(unsafe { h.alloc(page) }).filter(|p| !p.is_null())).collect();
+        assert!(all.len() > 15_000);
+        all.sort_unstable();
+        all.dedup();
+        let n = all.len();
+        all.into_iter().for_each(|p| unsafe { h.dealloc(p, page) });
+        assert_eq!(h.free_run_bytes(), n * PAGE);
+        assert!(!unsafe { h.alloc(Layout::from_size_align(32 << 20, PAGE).unwrap()) }.is_null(), "they make up a large block again");
+    }
+
+    #[test]
     fn neighbouring_runs_merge_back_into_one() {
         let mut h = Heap::new(grow);
         let l = Layout::from_size_align(8 * PAGE, PAGE).unwrap();
@@ -279,7 +354,7 @@ mod tests {
     }
 
     fn walk(h: &Heap) -> usize {
-        let (mut n, mut r) = (0, h.runs);
+        let (mut n, mut r) = (h.singles * PAGE, h.runs);
         while !r.is_null() {
             // SAFETY: list nodes are valid.
             unsafe {

@@ -15,6 +15,7 @@ pub mod apps;
 pub mod backend;
 pub mod backend_mem;
 pub mod center;
+pub mod bands;
 pub mod bar;
 pub mod clipboard;
 pub mod compositor;
@@ -66,6 +67,7 @@ pub mod ui;
 pub mod util;
 pub mod wallart;
 pub mod web;
+pub mod work;
 pub mod wm;
 
 pub use draw::{Canvas, Damage, Rect, Theme};

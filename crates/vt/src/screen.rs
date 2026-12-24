@@ -65,6 +65,12 @@ pub struct Screen {
     pub title: String,
     /// Lines scrolled off the top, oldest first (bounded).
     pub scrollback: Vec<Vec<Cell>>,
+    /// The normal screen while a full-screen program shows the alternate one: cells and cursor.
+    normal: Option<(Vec<Cell>, usize, usize)>,
+    /// Arrow keys send `ESC O` instead of `ESC [` (DECCKM).
+    pub app_cursor: bool,
+    /// What the terminal has to say to the program (cursor position, device attributes).
+    pub answers: Vec<u8>,
 }
 
 impl Screen {
@@ -85,7 +91,43 @@ impl Screen {
             cursor_visible: true,
             title: String::new(),
             scrollback: Vec::new(),
+            normal: None,
+            app_cursor: false,
+            answers: Vec::new(),
         }
+    }
+
+    /// Changes the size, keeping what fits: the lines around the cursor and the left part of each.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        let refit = |cells: &[Cell], (old_cols, old_rows): (usize, usize), cy: usize| {
+            let skip = (cy + 1).saturating_sub(rows);
+            let mut new = vec![BLANK; cols * rows];
+            for y in 0..rows.min(old_rows - skip) {
+                let w = cols.min(old_cols);
+                new[y * cols..y * cols + w].copy_from_slice(&cells[(y + skip) * old_cols..][..w]);
+            }
+            (new, cy - skip)
+        };
+        let old = (self.cols, self.rows);
+        (self.cells, self.cy) = refit(&self.cells, old, self.cy);
+        if let Some((cells, x, y)) = self.normal.take() {
+            let (cells, y) = refit(&cells, old, y);
+            self.normal = Some((cells, x.min(cols - 1), y));
+        }
+        (self.cols, self.rows, self.top, self.bottom) = (cols, rows, 0, rows - 1);
+        (self.cx, self.wrap_pending) = (self.cx.min(cols - 1), false);
+    }
+
+    /// Switches to the alternate screen, which has no history, or back.
+    fn alternate(&mut self, on: bool) {
+        if on && self.normal.is_none() {
+            let blank = vec![BLANK; self.cols * self.rows];
+            self.normal = Some((core::mem::replace(&mut self.cells, blank), self.cx, self.cy));
+        } else if let Some((cells, x, y)) = self.normal.take_if(|_| !on) {
+            (self.cells, self.cx, self.cy) = (cells, x, y);
+        }
+        (self.top, self.bottom, self.wrap_pending) = (0, self.rows - 1, false);
     }
 
     /// Cell at (col,row).
@@ -103,7 +145,7 @@ impl Screen {
         let c = self.cols;
         for _ in 0..n.min(self.rows) {
             // Only lines leaving the top of the screen are history.
-            if self.top == 0 {
+            if self.top == 0 && self.normal.is_none() {
                 if self.scrollback.len() >= 1000 {
                     self.scrollback.remove(0);
                 }
@@ -210,8 +252,13 @@ impl Screen {
                 }
                 if *private == Some(b'?') {
                     let on = *fin == 'h';
-                    if matches!(fin, 'h' | 'l') && params.contains(&25) {
-                        self.cursor_visible = on;
+                    for mode in params.iter().filter(|_| matches!(fin, 'h' | 'l')) {
+                        match mode {
+                            1 => self.app_cursor = on,
+                            25 => self.cursor_visible = on,
+                            47 | 1047 | 1049 => self.alternate(on),
+                            _ => {}
+                        }
                     }
                     return;
                 }
@@ -312,6 +359,12 @@ impl Screen {
                 self.cy = self.saved.1.min(self.rows - 1);
             }
             'm' => self.sgr(p),
+            'c' => self.answers.extend(b"\x1b[?6c"), // a VT102
+            'n' => match p.first() {
+                Some(5) => self.answers.extend(b"\x1b[0n"),
+                Some(6) => self.answers.extend(alloc::format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).into_bytes()),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -370,5 +423,31 @@ impl Screen {
         for e in &ev {
             self.apply(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::Parser;
+
+    #[test]
+    fn full_screen_programs_leave_the_shell_as_it_was() {
+        let (mut s, mut p) = (Screen::new(20, 4), Parser::new());
+        s.write(&mut p, b"$ vim\r\n");
+        s.write(&mut p, b"\x1b[?1049h\x1b[2J\x1b[Hfile\x1b[?1h");
+        assert_eq!((s.row_text(0).as_str(), s.app_cursor), ("file", true));
+        s.resize(30, 6);
+        s.write(&mut p, b"\x1b[?1049l");
+        assert_eq!((s.row_text(0).as_str(), s.cx, s.cy), ("$ vim", 0, 1));
+    }
+
+    #[test]
+    fn questions_are_answered_and_shrinking_keeps_the_cursor_line() {
+        let (mut s, mut p) = (Screen::new(10, 5), Parser::new());
+        s.write(&mut p, b"a\r\nb\r\nc\r\nd\r\n$ \x1b[6n\x1b[c");
+        assert_eq!(s.answers, b"\x1b[5;3R\x1b[?6c");
+        s.resize(10, 2);
+        assert_eq!((s.row_text(0).as_str(), s.row_text(1).as_str(), s.cy), ("d", "$", 1));
     }
 }

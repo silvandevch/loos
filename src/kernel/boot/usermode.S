@@ -3,7 +3,8 @@
  * the kernel image entry), so every entry path switches CR3 back before touching kernel data.
  *
  * Per-CPU block (addressed through GS in kernel mode; IA32_KERNEL_GS_BASE points at it while user code runs):
- *   0 kernel rsp left by run_user   8 user rsp scratch   16 spare   24 kernel CR3   32 struct uframe *   48 entry stack top
+ *   0 kernel rsp left by run_user   8 user rsp scratch   16 spare   24 kernel CR3   32 struct uframe *   40 processor number
+ *   48 entry stack top   56 local APIC EOI register
  *
  * struct uframe (layout shared with crates/kffi/src/lin.rs): gpr[16] in x86 encoding order (rax rcx rdx rbx rsp rbp rsi rdi
  * r8-r15), vector, error, rip, cs, rflags, rsp, ss, cr3 (24 qwords), 1024-byte XSAVE (or FXSAVE) area at offset 192
@@ -12,6 +13,8 @@
 .global run_user
 run_user:                               /* uint64_t run_user(struct uframe *f): returns the trap vector (0x100 = syscall) */
     pushq %rbp; pushq %rbx; pushq %r12; pushq %r13; pushq %r14; pushq %r15
+    cli                                 /* application processors run with interrupts on; from here to iretq an interrupt
+                                         * would find the user's CR3 or GS. iretq turns them on again (user RFLAGS). */
     movq %rsp, %gs:0
     movq %rdi, %gs:32
     movq %cr3, %rax
@@ -84,9 +87,10 @@ usave_gprs:
     movq 8*16(%r8), %rax                /* vector */
     ret
 
-/* Vector 0x20, the local-APIC timer that ends a user thread's slice: from ring 3 it leaves run_user like an exception
- * (lin.rs acknowledges it). The kernel runs with interrupts off, so a delivery in ring 0 only comes from
- * user_timer_arm draining a stale tick: acknowledge it and carry on. */
+/* Vector 0x20, the local-APIC timer that ends a user thread's slice (or another processor that wants this one out of
+ * ring 3): from ring 3 it leaves run_user like an exception, and the runtime acknowledges it. In ring 0 the slice ended
+ * while the kernel was serving the thread: the timer is set to come back shortly, so that a thread that then never traps
+ * is still stopped. Whoever sleeps or starts a new slice sets or stops the timer itself. */
 .global ktimer_stub
 ktimer_stub:
     pushq $0
@@ -94,9 +98,10 @@ ktimer_stub:
     testb $3, 24(%rsp)
     jnz utrap_entry
     pushq %rax
-    movq %gs:56, %rax
+    movq %gs:56, %rax                   /* EOI register, at 0xb0; the timer's initial count is at 0x380 */
     testq %rax, %rax
     jz 1f
+    movl $5000, 0x2d0(%rax)
     movl $0, (%rax)
 1:  popq %rax
     addq $16, %rsp

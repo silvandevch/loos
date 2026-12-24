@@ -9,6 +9,7 @@ extern const uint64_t ktrap_stubs[32];
 extern void ktimer_stub(void), kignore_stub(void), kipi_stub(void), ktlb_stub(void);   /* usermode.S: timer tick, stray interrupts, CPU wakeups, TLB shootdown */
 extern char kstack_bottom[], kstack_top[], kstack_guard[];
 extern uint64_t kgdt_tss[2];
+extern char ucpu[];
 uint64_t user_trap_stack_top(void);
 int64_t loos_kbugcheck_dump(uint8_t *out, size_t cap, uint32_t code, const uint64_t p[4], const struct ktrap_frame *f, uint64_t cr2, const uint64_t *frames, size_t n);
 
@@ -40,6 +41,7 @@ void trap_init(const struct loos_bootinfo *bi)
     }
     struct { uint16_t lim; uint64_t base; } __attribute__((packed)) p = { sizeof idt - 1, (uint64_t)(uintptr_t)idt };
     __asm__ volatile("lidt %0" : : "m"(p));
+    wrmsr(0xC0000101u, (uint64_t)(uintptr_t)ucpu);      /* kernel GS: smp::this_cpu reads the processor's number there */
     if (vm_unmap_page(bi->cr3, (uint64_t)(uintptr_t)kstack_guard) != 0) serial_puts("trap: no stack guard page\n");
     for (const char *c = bi->cmdline; *c; c++) if ((c == bi->cmdline || c[-1] == ' ') && !strncmp(c, "loos.test", 9)) test_mode = 1;
 }

@@ -12,6 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr};
 use core::sync::atomic::{AtomicBool, Ordering};
+use kernel::services::PROGRAMS;
+use kernel::thread::{self, Class, Job};
 use kernel::{conf, kprintln, log::now_ms};
 use loos_drivers::hw::Nic;
 use loos_drivers::DriverError;
@@ -197,7 +199,7 @@ pub fn config() -> Option<NetConfig> {
 pub fn wait_ready(ms: u32) -> bool {
     let start = now_ms();
     while !off() && config().is_some_and(|c| c.ip == 0) && now_ms().wrapping_sub(start) < ms {
-        poll(u64::from(now_ms()));
+        thread::sleep_us(1000);
     }
     config().is_some_and(|c| c.ip != 0)
 }
@@ -294,11 +296,23 @@ fn selftest() -> u32 {
     r
 }
 
-struct Pump;
-static PUMP: Pump = Pump;
-impl kernel::services::Task for Pump {
-    fn run(&self) {
-        poll(u64::from(now_ms()));
+/// The network's own thread.
+static PUMP: Global<Option<Job<()>>> = Global::new(None);
+
+/// Looks for packets: every millisecond while there are connections or something came in lately, else now and then.
+fn pump() {
+    let (mut frames, mut busy_until) = (0, 0);
+    while !thread::cancelled() {
+        let now = u64::from(now_ms());
+        poll(now);
+        let (seen, active) = NET.get().as_ref().map_or((0, false), |n| (n.rx, n.stack.has_sockets()));
+        if seen != frames || active {
+            (frames, busy_until) = (seen, now + 200);
+        }
+        if let Some(p) = PROGRAMS.get() {
+            p.network();
+        }
+        thread::sleep_us(if now < busy_until { 1_000 } else { 10_000 });
     }
 }
 
@@ -310,7 +324,7 @@ fn init() -> Result<(), String> {
     }
     match selftest() {
         0xf => {
-            kernel::services::add_task(&PUMP);
+            *PUMP.get() = Some(thread::spawn("network", Class::Urgent, pump));
             Ok(())
         }
         bits => Err(alloc::format!("the TCP/IP self-test failed ({bits:#x})")),
@@ -318,7 +332,9 @@ fn init() -> Result<(), String> {
 }
 
 fn exit() -> Result<(), String> {
-    kernel::services::remove_task(&PUMP);
+    if PUMP.get().take().is_some_and(|p| !p.stop(1000)) {
+        return Err("its thread does not end".into());
+    }
     *NET.get() = None;
     Ok(())
 }

@@ -415,7 +415,7 @@ fn load_chain(name: &str, unsigned: bool, chain: &mut Vec<String>) -> Result<(),
 /// Frees an image nothing refers to; otherwise it stays, and the log says so.
 fn release(l: Loaded) {
     let r = l.image.range();
-    if input::used_by(&r) || block::used_by(&r) || services::used_by(&r) || tree::FS.within(&r) {
+    if input::used_by(&r) || block::used_by(&r) || services::used_by(&r) || crate::thread::used_by(&r) || tree::FS.within(&r) {
         kwarn!("module: {} left something registered; its memory is kept", l.manifest.name);
         l.image.leak();
     }

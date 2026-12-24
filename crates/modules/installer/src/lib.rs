@@ -21,9 +21,12 @@ use alloc::borrow::Cow;
 use alloc::string::ToString;
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::ffi::{c_char, c_int, c_void};
+use core::cell::UnsafeCell;
 use core::ptr::{addr_of, addr_of_mut, null, null_mut};
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::block::{self, Chunked, Disk, Part};
 use kernel::conf::{self, module, CONFIG_BYTES, CONFIG_LBA, SLOT, TABLE_LBA};
+use kernel::thread::{self, Class};
 use kernel::{dump, kprintln, services, tree};
 use loos_fs::fat::{self, Fat};
 use loos_fs::{gpt, BlockDev};
@@ -555,8 +558,11 @@ fn too_small(d: &Disk) -> bool {
 }
 
 fn begin(cfg: &InstConfig) -> Result<(), &'static str> {
-    // SAFETY: single-threaded; the steps run from the desktop loop.
+    // SAFETY: the kernel lock is held; the wizard begins only while no thread installs.
     let job = unsafe { &mut *addr_of_mut!(JOB) };
+    if worker().is_some() {
+        return Err("an installation is in progress");
+    }
     *job = None;
     *job = Some(Job::new(cfg)?);
     Ok(())
@@ -620,20 +626,49 @@ unsafe extern "C" fn be_begin(_: *mut c_void, cfg: *const InstConfig, err: *mut 
     }
 }
 
+/// The thread that installs for the wizard; it ends when all is done or with why it could not go on.
+static WORKER: Worker = Worker(UnsafeCell::new(None));
+struct Worker(UnsafeCell<Option<thread::Job<Result<(), String>>>>);
+// SAFETY: accessed with the kernel lock held.
+unsafe impl Sync for Worker {}
+fn worker() -> &'static mut Option<thread::Job<Result<(), String>>> {
+    // SAFETY: see the Sync impl; references are not kept.
+    unsafe { &mut *WORKER.0.get() }
+}
+/// How far it is, in percent.
+static PERCENT: AtomicU32 = AtomicU32::new(0);
+
+fn work() -> Result<(), String> {
+    while let Some((percent, what)) = step()? {
+        PERCENT.store(percent as u32, Ordering::Relaxed);
+        thread::note(what);
+        thread::pause();
+    }
+    Ok(())
+}
+
 unsafe extern "C" fn be_step(_: *mut c_void, percent: *mut c_int, msg: *mut c_char, msg_cap: usize, err: *mut c_char, err_cap: usize) -> c_int {
     // SAFETY: the wizard's number and message buffers.
     unsafe {
-        match step() {
-            Ok(Some((p, what))) => {
-                *percent = p as c_int;
+        let w = worker().get_or_insert_with(|| {
+            PERCENT.store(0, Ordering::Relaxed);
+            thread::spawn("installer", Class::Normal, work)
+        });
+        let (result, what) = (w.take(), w.note());
+        if result.is_some() {
+            *worker() = None;
+        }
+        match result {
+            None => {
+                *percent = PERCENT.load(Ordering::Relaxed) as c_int;
                 put_text(msg, msg_cap, what.as_bytes());
                 0
             }
-            Ok(None) => {
+            Some(Ok(())) => {
                 *percent = 100;
                 1
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 put_text(err, err_cap, e.as_bytes());
                 -1
             }
@@ -705,7 +740,7 @@ fn init() -> Result<(), String> {
 }
 fn exit() -> Result<(), String> {
     // SAFETY: single-threaded; no step is running.
-    if unsafe { &*addr_of!(JOB) }.as_ref().is_some_and(|j| !matches!(j.phase, Phase::Done)) {
+    if worker().is_some() || unsafe { &*addr_of!(JOB) }.as_ref().is_some_and(|j| !matches!(j.phase, Phase::Done)) {
         return Err("an installation is in progress".into());
     }
     services::INSTALLER.set(None);

@@ -15,13 +15,12 @@ doctest = false
 [package.metadata.module]
 kind = "compat"
 load = "demand"
-about = "Linux and macOS programs"
+about = "Linux, Windows and macOS programs"
 
 [dependencies]
 kernel = { package = "loos-kffi", path = "../../kffi" }
 lkm-gui = { path = "../gui" }
 lkm-net = { path = "../net" }
-loos-userland = { path = "../userland" }
 loos-lin = { path = "../../loos-lin" }
 loos-net = { path = "../../loos-net" }
 loos-prism = { path = "../../loos-prism" }

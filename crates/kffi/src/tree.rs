@@ -147,7 +147,7 @@ impl System {
         for path in release_files(&release) {
             let data = read(from, &format!("{source}{path}")).ok_or_else(|| format!("{source}{path} cannot be read"))?;
             files.push((path, data));
-            crate::services::breathe();
+            crate::thread::pause();
         }
         Ok(System { release, files })
     }
@@ -188,7 +188,7 @@ impl System {
         }
         for (path, data) in &self.files {
             write(to, &format!("{prefix}{path}"), data)?;
-            crate::services::breathe();
+            crate::thread::pause();
         }
         write(to, &format!("{prefix}{RELEASE}"), &self.release)?;
         to.flush().map_err(|e| e.to_string())
