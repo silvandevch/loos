@@ -38,6 +38,58 @@ pub trait Sound {
     fn chime(&self);
 }
 
+/// What a [`Gpu`] can do.
+#[derive(Default)]
+pub struct GpuInfo {
+    /// Resources can be plain memory, and contexts name their command set.
+    pub blob: bool,
+    pub contexts: bool,
+    /// Command sets: number, version, capabilities. Empty without 3D.
+    pub capsets: Vec<(u32, u32, Vec<u8>)>,
+    /// Physical memory in which the host's memory can be shown: start and size.
+    pub window: Option<(u64, u64)>,
+}
+
+/// A picture that a program's GPU work made, on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPart {
+    /// The host's number for it.
+    pub resource: u32,
+    /// Where in the picture the part starts, where on the screen it goes, and its size, in pixels.
+    pub from: (u32, u32),
+    pub at: (u32, u32),
+    pub size: (u32, u32),
+    /// For a piece of memory that holds a picture row by row: how.
+    pub memory: Option<GpuMemory>,
+}
+
+/// A picture in plain memory of the GPU's: its size, bytes from one row to the next, where it starts, and whether its
+/// fourth byte is alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuMemory {
+    pub size: (u32, u32),
+    pub stride: u32,
+    pub offset: u32,
+    pub alpha: bool,
+}
+
+/// A GPU that takes virtio-gpu messages.
+pub trait Gpu {
+    /// Shows the screen: `drawn` (left, top, right, bottom) of `v.back` is new. The parts, bottom to top, come from the GPU;
+    /// what `v.back` has in their place is laid over them (premultiplied: 0 lets all of them through). They are drawn as
+    /// far as they are in `redraw`. False if this GPU does not show the screen: then the caller does.
+    fn present(&self, v: &crate::console::Video, drawn: [i32; 4], redraw: [i32; 4], parts: &[GpuPart]) -> bool;
+    /// Something terrible happened: the screen is the firmware's again.
+    fn abandon_screen(&self);
+    fn info(&self) -> &GpuInfo;
+    /// Sends a message and its data. With a fence number, [`Self::finished`] says when the work is done.
+    fn send(&self, message: &[u8], data: &[u8], fence: Option<u64>) -> bool;
+    /// Sends a message and waits for the answer: its kind; the body goes to `answer`.
+    fn ask(&self, message: &[u8], answer: &mut [u8]) -> Option<u32>;
+    /// Fences done since the last call.
+    fn finished(&self) -> Vec<u64>;
+}
+
 /// A process of a program runtime.
 pub struct Process {
     pub pid: u32,
@@ -129,11 +181,12 @@ pub fn background() {
 
 pub static SOUND: Slot<dyn Sound> = Slot::new();
 pub static PROGRAMS: Slot<dyn Programs> = Slot::new();
+pub static GPU: Slot<dyn Gpu> = Slot::new();
 pub static DRIVERS: Slot<dyn DriverManager> = Slot::new();
 pub static INSTALLER: Slot<Installer> = Slot::new();
 
 /// Whether a provider lives in `range`.
 pub(crate) fn used_by(range: &Range<usize>) -> bool {
-    SOUND.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range)
+    SOUND.within(range) || GPU.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range)
         || tasks().iter().any(|t| range.contains(&(core::ptr::from_ref(*t).cast::<u8>() as usize)))
 }

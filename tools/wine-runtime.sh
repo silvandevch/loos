@@ -185,6 +185,8 @@ $stage/home/.wine=/home/.wine
 /usr/lib64/libvulkan.so.1
 /usr/lib64/libvulkan_lvp.so
 /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+/usr/lib64/libvulkan_virtio.so
+/usr/share/vulkan/icd.d/virtio_icd.x86_64.json
 /usr/lib64/libEGL.so.1
 /usr/lib64/libEGL_mesa.so.0
 /usr/share/glvnd/egl_vendor.d

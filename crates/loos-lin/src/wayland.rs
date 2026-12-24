@@ -9,7 +9,9 @@
 //! `wl_display.delete_id`, and every event respects the version the client bound.
 
 use crate::mem::SharedBuf;
+use crate::sys::Bo;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -59,6 +61,9 @@ enum Iface {
     Viewport,
     Activation,
     ActivationToken,
+    Dmabuf,
+    DmabufParams,
+    DmabufFeedback,
     RelativePointerManager,
     RelativePointer,
     PointerConstraints,
@@ -75,7 +80,7 @@ struct Surface {
     xdg: Option<u32>,
     role_top: Option<u32>,
     /// Content of the last commit (`0xAARRGGBB`, premultiplied as wl_shm defines), width, height.
-    pixels: Vec<u32>,
+    pixels: Rc<Pixels>,
     size: (u32, u32),
     /// Subsurface role: parent surface and position relative to it.
     parent: Option<u32>,
@@ -94,7 +99,28 @@ struct Surface {
     /// Window surfaces: what the desktop has not fetched yet, and how the window was laid out when it last did
     /// (size, visible part).
     dirty: Option<Area>,
+    /// The size of the last GPU buffer shown, whose pixels may still be on their way.
+    coming: Option<(u32, u32)>,
+    /// The GPU buffer shown as it is, its object and itself: the client has it back when the next one comes.
+    held: Option<(u32, Rc<Bo>, Option<(u32, u32, bool)>)>,
+    /// Window surfaces: where a GPU buffer was replaced by one like it, and nothing else changed.
+    flipped: Option<Area>,
     laid: Option<((u32, u32), (u32, u32, u32, u32))>,
+}
+
+impl Surface {
+    /// Whether a buffer of this size is shown as it is. A viewport that does that counts as none: Firefox always has one.
+    fn plain(&self, (w, h): (u32, u32)) -> bool {
+        self.view_src.is_none_or(|v| v == (0, 0, w, h)) && self.view_dst.is_none_or(|v| v == (w, h))
+    }
+}
+
+/// What a surface shows. Frames that are being drawn share it; a commit meanwhile makes another one.
+#[derive(Clone, Debug, Default)]
+struct Pixels {
+    px: Vec<u32>,
+    /// Rows without a see-through pixel.
+    solid: Vec<bool>,
 }
 
 /// A rectangle: left, top, and the first column and row after it.
@@ -141,6 +167,8 @@ struct Obj {
     mimes: Vec<String>,
     /// Relative pointer: the wl_pointer it follows. Pointer constraint: the wl_pointer it constrains.
     pointer: Option<u32>,
+    /// `zwp_linux_buffer_params_v1`: the buffer, where the picture starts in it, and its stride.
+    plane: Option<(Rc<Bo>, u32, u32)>,
 }
 
 /// `xdg_positioner` state: where a popup goes relative to an anchor rectangle on its parent.
@@ -209,12 +237,35 @@ struct Buffer {
     height: u32,
     stride: u32,
     format: u32,
+    /// The GPU's buffer behind `pool`: its pixels have to be fetched first.
+    gpu: Option<Rc<Bo>>,
+}
+
+/// A GPU buffer that a client showed on a surface. Its pixels are on their way; then it goes to [`Server::fetched`].
+#[derive(Debug)]
+pub(crate) struct Fetch {
+    surface: u32,
+    buffer: u32,
+    of: Buffer,
+    area: Area,
+    /// The client redrew all of it, or the surface had another size before.
+    whole: bool,
+}
+impl Fetch {
+    /// Which pixels to bring: the buffer, a part of the picture (x, y, width, height), and where the picture starts in the
+    /// buffer, and the bytes from one row to the next.
+    pub(crate) fn wanted(&self) -> (&Rc<Bo>, (u32, u32, u32, u32), u64, u32) {
+        let a = self.area;
+        (self.of.gpu.as_ref().expect("only GPU buffers are fetched"), (a.0 as u32, a.1 as u32, (a.2 - a.0) as u32, (a.3 - a.1) as u32), self.of.offset as u64, self.of.stride)
+    }
 }
 
 /// A descriptor passed with requests: a file's page cache, or a pipe the host keeps (named by a token).
 #[derive(Clone, Debug)]
 pub enum InFd {
     File(SharedFd),
+    /// Memory of the GPU's.
+    Gpu(Rc<Bo>),
     /// The write end of a client pipe (`wl_data_offer.receive`): the host writes [`Server::take_clip_writes`] into it.
     Pipe(u32),
 }
@@ -224,6 +275,8 @@ pub enum InFd {
 pub enum OutFd {
     /// Open this file for the client.
     Path(String),
+    /// A file with these bytes.
+    Bytes(Vec<u8>),
     /// Make a pipe: the client gets the write end, the host reads the other (token from the event).
     Pipe(u32),
 }
@@ -239,7 +292,7 @@ pub struct SharedFd {
 }
 
 /// A committed wl_shm frame ready for compositor presentation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     /// wl_surface object id (the window key).
     pub surface: u32,
@@ -249,8 +302,12 @@ pub struct Frame {
     pub height: u32,
     /// What changed: x, y, width, height.
     pub area: (u32, u32, u32, u32),
-    /// The pixels of `area` in LoOS `0xAARRGGBB` format.
-    pub pixels: Vec<u32>,
+    /// The surfaces the window is made of, bottom to top.
+    layers: Vec<Layer>,
+    /// The GPU's pictures among them, bottom to top. [`Self::row`] has zeros in their place.
+    pub pictures: Vec<GpuPicture>,
+    /// The part of the window in which one of them is new.
+    pub news: (u32, u32, u32, u32),
     /// `xdg_toplevel.set_title`.
     pub title: Vec<u8>,
     /// `xdg_toplevel.set_app_id`.
@@ -259,6 +316,17 @@ pub struct Frame {
     pub toplevel: bool,
     /// A popup's place next to its parent ([`Placement`]).
     pub placed: Option<Placement>,
+}
+
+/// A buffer of the GPU's in a window.
+#[derive(Clone, Debug)]
+pub struct GpuPicture {
+    /// It stays the host's as long as somebody has this.
+    pub bo: Rc<Bo>,
+    /// Where it is in the window (x, y, width, height); parts may be outside.
+    pub at: (i32, i32, i32, i32),
+    /// If it is plain memory: bytes per row, where it starts, whether it has alpha.
+    pub memory: Option<(u32, u32, bool)>,
 }
 
 /// A global advertised by the registry.
@@ -272,7 +340,11 @@ pub struct Global {
     pub version: u32,
 }
 
-const GLOBALS: [(&str, u32, Iface); 13] = [
+const DMABUF: &str = "zwp_linux_dmabuf_v1";
+/// Pixel formats GPU buffers may have (`AR24`, `XR24`), and their layouts: as the driver likes it, and row by row.
+const GPU_FORMATS: [u32; 2] = [0x3432_5241, 0x3432_5258];
+const GPU_LAYOUTS: [u64; 2] = [0x00ff_ffff_ffff_ffff, 0];
+const GLOBALS: [(&str, u32, Iface); 14] = [
     ("wl_compositor", 5, Iface::Compositor),
     ("wl_subcompositor", 1, Iface::Subcompositor),
     ("wl_shm", 1, Iface::Shm),
@@ -288,6 +360,8 @@ const GLOBALS: [(&str, u32, Iface); 13] = [
     // Relative motion and pointer capture: Wine's Wayland driver needs both for mouse look in games.
     ("zwp_relative_pointer_manager_v1", 1, Iface::RelativePointerManager),
     ("zwp_pointer_constraints_v1", 1, Iface::PointerConstraints),
+    // GPU buffers; only offered when there is a GPU.
+    (DMABUF, 4, Iface::Dmabuf),
     ("wl_display", 0, Iface::Display), // sentinel, never advertised
 ];
 
@@ -328,6 +402,10 @@ pub struct Server {
     /// Active pointer constraint: (constraint object, surface, pointer, locked).
     constraint: Option<(u32, u32, u32, bool)>,
     time_ms: u32,
+    /// GPU buffers shown since the last [`Server::take_fetches`].
+    fetches: Vec<Fetch>,
+    /// The screen is the GPU's: its buffers are shown without fetching them.
+    pub direct: bool,
 }
 
 impl Default for Server {
@@ -339,15 +417,20 @@ impl Default for Server {
 impl Server {
     /// Whether the desktop has something to fetch: a frame, or a window that moves, closes or wants the focus.
     pub fn has_news(&self) -> bool {
-        !(!self.objects.values().any(|o| o.surf.as_ref().is_some_and(|s| s.dirty.is_some())) && self.closed.is_empty() && self.moves.is_empty() && self.activations.is_empty())
+        !(!self.objects.values().any(|o| o.surf.as_ref().is_some_and(|s| s.dirty.is_some() || s.flipped.is_some())) && self.closed.is_empty() && self.moves.is_empty() && self.activations.is_empty())
     }
 
     /// A fresh connection (object 1 is `wl_display`).
     pub fn new() -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
-        let globals = GLOBALS.iter().take(GLOBALS.len() - 1).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0 }
+        let globals = GLOBALS.iter().filter(|g| g.1 > 0 && g.0 != DMABUF).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0, fetches: Vec::new(), direct: false }
+    }
+
+    /// Lets clients show GPU buffers. Before the first request.
+    pub fn offer_gpu(&mut self) {
+        self.globals.push(Global { name: self.globals.len() as u32 + 1, interface: DMABUF, version: 4 });
     }
 
     /// The globals `wl_registry.global` advertises.
@@ -442,7 +525,7 @@ impl Server {
 
     /// What changed in each window since the last call, for presentation.
     pub fn take_frames(&mut self) -> Vec<Frame> {
-        let roots: Vec<u32> = self.objects.iter().filter(|(_, o)| o.surf.as_ref().is_some_and(|s| s.dirty.is_some())).map(|(&k, _)| k).collect();
+        let roots: Vec<u32> = self.objects.iter().filter(|(_, o)| o.surf.as_ref().is_some_and(|s| s.dirty.is_some() || s.flipped.is_some())).map(|(&k, _)| k).collect();
         roots.into_iter().filter_map(|r| self.compose(r)).collect()
     }
 
@@ -598,7 +681,11 @@ impl Server {
     /// Vertical wheel: `clicks` notches (positive = down).
     pub fn pointer_axis(&mut self, clicks: i32, time_ms: u32) {
         for p in self.with(Iface::Pointer) {
-            self.event(p, 4, &words(&[time_ms, 0, (clicks * 10 * 256) as u32]));
+            if self.objects.get(&p).is_some_and(|o| o.version >= 5) {
+                self.event(p, 6, &words(&[0])); // axis_source: a wheel
+                self.event(p, 8, &words(&[0, clicks as u32])); // axis_discrete
+            }
+            self.event(p, 4, &words(&[time_ms, 0, (clicks * 15 * 256) as u32])); // as far as libinput says for a notch
             self.pointer_frame(p);
         }
     }
@@ -793,6 +880,65 @@ impl Server {
                 }
             }
             (Subsurface, 4) | (Subsurface, 5) => {}
+            (Dmabuf, 0) | (DmabufParams, 0) | (DmabufFeedback, 0) => self.destroy(object),
+            (Dmabuf, 1) => {
+                self.new_id(p, 0, DmabufParams, object)?;
+            }
+            (Dmabuf, 2 | 3) => {
+                // get_default_feedback(id), get_surface_feedback(id, surface): which device, formats and layouts to use
+                let id = self.new_id(p, 0, DmabufFeedback, object)?;
+                let mut table = Vec::new();
+                for f in GPU_FORMATS {
+                    for l in GPU_LAYOUTS {
+                        table.extend(f.to_le_bytes().into_iter().chain([0; 4]).chain(l.to_le_bytes()));
+                    }
+                }
+                self.event(id, 1, &words(&[table.len() as u32]));
+                let entries = table.len() as u16 / 16;
+                self.out_fds.push(OutFd::Bytes(table));
+                let array = |bytes: &[u8]| {
+                    let mut b = Vec::new();
+                    put_array(&mut b, bytes);
+                    b
+                };
+                let device = array(&crate::sys::RENDER_NODE.to_le_bytes());
+                self.event(id, 2, &device); // main_device
+                self.event(id, 4, &device); // tranche_target_device
+                self.event(id, 6, &words(&[0])); // tranche_flags
+                self.event(id, 5, &array(&(0..entries).flat_map(u16::to_le_bytes).collect::<Vec<u8>>())); // tranche_formats
+                self.event(id, 3, &[]); // tranche_done
+                self.event(id, 0, &[]); // done
+            }
+            (DmabufParams, 1) => {
+                // add(fd, plane, offset, stride, layout: upper and lower half)
+                let Some(InFd::Gpu(bo)) = self.in_fds.pop_front() else { return Err(Error::InvalidState) };
+                let v = |i: usize| get_u32(p.get(i * 4..).ok_or(Error::Malformed)?);
+                if v(0)? == 0 {
+                    self.objects.get_mut(&object).unwrap().plane = Some((bo, v(1)?, v(2)?));
+                }
+            }
+            (DmabufParams, 2 | 3) => {
+                // create(width, height, format, flags), create_immed(id, width, height, format, flags)
+                let v = |i: usize| get_u32(p.get((i + op as usize - 2) * 4..).ok_or(Error::Malformed)?);
+                let (width, height, format) = (v(0)?, v(1)?, v(2)?);
+                let Some((bo, offset, stride)) = self.objects.get_mut(&object).unwrap().plane.take() else { return Err(Error::InvalidState) };
+                let end = u64::from(offset) + u64::from(stride) * u64::from(height);
+                if width == 0 || height == 0 || width > 16384 || stride < width * 4 || end > bo.len() || !GPU_FORMATS.contains(&format) {
+                    self.event(object, 1, &[]); // failed
+                    return if op == 2 { Ok(()) } else { Err(Error::InvalidState) };
+                }
+                let id = if op == 3 {
+                    self.new_id(p, 0, Buffer, object)?
+                } else {
+                    let id = self.next_server_id;
+                    self.next_server_id += 1;
+                    self.insert(id, Buffer, 1)?;
+                    self.event(object, 0, &words(&[id])); // created
+                    id
+                };
+                let pool = Pool { buf: bo.pages(), size: bo.len() as usize };
+                self.objects.get_mut(&id).unwrap().buffer = Some(self::Buffer { pool, offset: offset as usize, width, height, stride, format, gpu: Some(bo) });
+            }
             (Shm, 0) => {
                 let id = get_u32(p)?;
                 let size = get_u32(p.get(4..).ok_or(Error::Malformed)?)? as usize;
@@ -812,7 +958,7 @@ impl Server {
                     return Err(Error::InvalidState);
                 }
                 let id = self.new_id(p, 0, Buffer, object)?;
-                self.objects.get_mut(&id).unwrap().buffer = Some(self::Buffer { pool, offset, width, height, stride, format });
+                self.objects.get_mut(&id).unwrap().buffer = Some(self::Buffer { pool, offset, width, height, stride, format, gpu: None });
             }
             (ShmPool, 1) => self.destroy(object),
             (ShmPool, 2) => {
@@ -1144,6 +1290,11 @@ impl Server {
         let mut b = words(&[size.0, size.1]);
         let mut states: Vec<u32> = state.into_iter().collect();
         states.push(4); // activated
+        if state.is_none() && self.objects.get(&top).is_some_and(|o| o.version >= 2) {
+            // Tiled on all sides: toolkits then draw neither shadow nor round corners. The desktop makes the corners round,
+            // and an opaque window is much less work for a program that draws without a GPU, and for the desktop.
+            states.extend([5, 6, 7, 8]);
+        }
         put_array(&mut b, &words(&states));
         self.event(top, 0, &b);
         let s = self.next_serial();
@@ -1177,12 +1328,13 @@ impl Server {
         let damage = s.damage.take();
         let Some(b) = s.pending.take() else { return self.changed(id, None) };
         s.attached = if b == 0 { None } else { Some(b) };
-        let mut area = Area::ALL;
+        let area = Area::ALL;
         match self.surf(id).attached {
             None => {
                 let s = self.surf(id);
-                s.pixels.clear();
+                s.pixels = Rc::default();
                 s.size = (0, 0);
+                s.held = None;
                 if s.parent.is_none() {
                     s.dirty = None;
                     self.closed.push(id); // a window surface without a buffer is unmapped
@@ -1192,25 +1344,94 @@ impl Server {
             Some(bid) => {
                 let Some(buffer) = self.objects.get(&bid).and_then(|o| o.buffer.clone()) else { return Err(Error::InvalidState) };
                 let whole = Area(0, 0, buffer.width as i32, buffer.height as i32);
-                let s = self.surf(id);
-                let same = s.size == (buffer.width, buffer.height) && s.pixels.len() == (buffer.width * buffer.height) as usize && (s.view_src, s.view_dst) == (None, None);
-                match damage.map(|d| d.and(whole)).filter(|_| same) {
-                    // The rest of the buffer is what the last one was.
-                    Some(d) => {
-                        decode_pixels(&buffer, d, &mut s.pixels);
-                        area = d;
-                    }
-                    None => {
-                        let mut pixels = alloc::vec![0; (buffer.width * buffer.height) as usize];
-                        decode_pixels(&buffer, whole, &mut pixels);
-                        (s.pixels, s.size) = apply_viewport(pixels, (buffer.width, buffer.height), s.view_src, s.view_dst);
-                    }
+                if buffer.gpu.is_none() {
+                    return self.show(id, bid, &buffer, damage.map(|d| d.and(whole)));
                 }
-                // The pixels are copied, so the client gets the buffer back at once (as wlroots does for
-                // shm): toolkits that keep a single buffer per surface (Firefox) redraw only into a released one.
-                self.release_buffer(bid);
+                // The GPU's pictures only go to the screen as they are.
+                if self.direct && buffer.gpu.as_ref().is_some_and(|b| !b.is_picture() || buffer.offset == 0) && self.surf(id).plain((buffer.width, buffer.height)) {
+                    return self.hold(id, bid, &buffer, damage.map_or(whole, |d| d.and(whole)));
+                }
+                let s = self.surf(id);
+                let all = s.coming.replace((buffer.width, buffer.height)) != Some((buffer.width, buffer.height)) || !s.plain((buffer.width, buffer.height));
+                let area = damage.map_or(whole, |d| if all { whole } else { d.and(whole) });
+                self.fetches.push(Fetch { surface: id, buffer: bid, of: buffer, area, whole: all || damage.is_none() });
+                return self.changed(id, None);
             }
         }
+        self.changed(id, Some(area))
+    }
+
+    /// Shows a GPU buffer as it is, until the next one comes.
+    fn hold(&mut self, id: u32, bid: u32, buffer: &Buffer, area: Area) -> Result<(), Error> {
+        let Some(bo) = buffer.gpu.clone() else { return Err(Error::InvalidState) };
+        let s = self.surf(id);
+        let alike = s.held.is_some() && s.size == (buffer.width, buffer.height);
+        let memory = (!bo.is_picture()).then_some((buffer.stride, buffer.offset as u32, buffer.format == GPU_FORMATS[0]));
+        let old = s.held.replace((bid, bo, memory)).map(|h| h.0).filter(|b| *b != bid);
+        s.size = (buffer.width, buffer.height);
+        s.pixels = Rc::default();
+        s.coming = None;
+        if let Some(b) = old {
+            self.release_buffer(b);
+        }
+        if !alike {
+            return self.changed(id, Some(Area::ALL));
+        }
+        // Only the picture is another one: the desktop has nothing to draw.
+        self.changed(id, None)?;
+        let (mut root, mut area) = (id, area);
+        while let Some((s, p)) = self.objects.get(&root).and_then(|o| o.surf.as_ref()).and_then(|s| s.parent.map(|p| (s, p))) {
+            area = area.moved(s.pos.0, s.pos.1);
+            root = p;
+        }
+        let s = self.surf(root);
+        if s.laid.is_some() && !area.is_empty() {
+            s.flipped = Some(area.with(s.flipped));
+        }
+        Ok(())
+    }
+
+    /// GPU buffers that clients showed: bring their pixels, then call [`Self::fetched`], in this order.
+    pub(crate) fn take_fetches(&mut self) -> Vec<Fetch> {
+        core::mem::take(&mut self.fetches)
+    }
+    /// The pixels are here.
+    pub(crate) fn fetched(&mut self, f: Fetch) {
+        if self.objects.get(&f.surface).is_some_and(|o| o.surf.is_some()) {
+            let _ = self.show(f.surface, f.buffer, &f.of, (!f.whole).then_some(f.area));
+        } else {
+            self.release_buffer(f.buffer);
+        }
+    }
+
+    /// Takes the pixels of `buffer`, object `bid`, for surface `id`: those of `damage`, or all.
+    fn show(&mut self, id: u32, bid: u32, buffer: &Buffer, damage: Option<Area>) -> Result<(), Error> {
+        let (w, h) = (buffer.width, buffer.height);
+        let whole = Area(0, 0, w as i32, h as i32);
+        if let Some((b, ..)) = self.surf(id).held.take() {
+            self.release_buffer(b);
+        }
+        let s = self.surf(id);
+        let same = s.plain((w, h)) && s.size == (w, h) && s.pixels.px.len() == (w * h) as usize;
+        // All of it while the old pixels are being drawn: no need to copy those first.
+        let redrawn = |d: &Area| *d == whole && Rc::strong_count(&s.pixels) > 1;
+        let area = match damage.filter(|d| same && !redrawn(d)) {
+            // The rest of the buffer is what the last one was.
+            Some(d) => {
+                decode_pixels(buffer, d, Rc::make_mut(&mut s.pixels));
+                d
+            }
+            None => {
+                let mut pixels = Pixels { px: alloc::vec![0; (w * h) as usize], solid: alloc::vec![false; h as usize] };
+                decode_pixels(buffer, whole, &mut pixels);
+                s.size = apply_viewport(&mut pixels, (w, h), s.view_src, s.view_dst);
+                s.pixels = Rc::new(pixels);
+                Area::ALL
+            }
+        };
+        // The pixels are copied, so the client gets the buffer back at once (as wlroots does for
+        // shm): toolkits that keep a single buffer per surface (Firefox) redraw only into a released one.
+        self.release_buffer(bid);
         self.changed(id, Some(area))
     }
 
@@ -1268,33 +1489,27 @@ impl Server {
 
     /// The part of window `root` that changed since the last time: its surface and all subsurfaces on top of each other.
     fn compose(&mut self, root: u32) -> Option<Frame> {
-        let dirty = self.surf(root).dirty.take()?;
-        let layout = self.layout(root)?;
-        let (_, (gx, gy, width, height)) = layout;
+        let layout = self.layout(root);
         let s = self.surf(root);
-        let dirty = if s.laid.replace(layout) == Some(layout) { dirty } else { Area::ALL };
-        let a = dirty.and(Area(gx as i32, gy as i32, (gx + width) as i32, (gy + height) as i32));
-        if a.is_empty() {
+        let (dirty, flipped) = (s.dirty.take(), s.flipped.take());
+        let layout = layout?;
+        let (_, (gx, gy, width, height)) = layout;
+        let dirty = if s.laid.replace(layout) == Some(layout) { dirty.unwrap_or(Area(0, 0, 0, 0)) } else { Area::ALL };
+        let shown = Area(gx as i32, gy as i32, (gx + width) as i32, (gy + height) as i32);
+        let (a, news) = (dirty.and(shown), flipped.unwrap_or(Area(0, 0, 0, 0)).and(shown));
+        if a.is_empty() && news.is_empty() {
             return None;
         }
-        let (w, h) = ((a.2 - a.0) as u32, (a.3 - a.1) as u32);
-        let mut pixels = alloc::vec![0u32; (w * h) as usize];
+        let in_window = |a: Area| if a.is_empty() { (0, 0, 0, 0) } else { (a.0 as u32 - gx, a.1 as u32 - gy, (a.2 - a.0) as u32, (a.3 - a.1) as u32) };
+        let mut layers = Vec::new();
+        self.layers(root, -(gx as i32), -(gy as i32), 0, &mut layers);
         let s = self.objects.get(&root)?.surf.as_ref()?;
-        if !s.pixels.is_empty() {
-            for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
-                let from = (a.1 as usize + y) * s.size.0 as usize + a.0 as usize;
-                row.copy_from_slice(&s.pixels[from..from + w as usize]);
-            }
-        }
-        for &c in &s.children {
-            self.blend_into(&mut pixels, w, h, c, -a.0, -a.1, 0);
-        }
         let (xdg, top) = (s.xdg, s.role_top);
         let (title, app_id, toplevel, placed) = match top.and_then(|t| self.objects.get(&t)) {
             Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel, o.placed),
             None => (Vec::new(), Vec::new(), xdg.is_none(), None),
         };
-        Some(Frame { surface: root, width, height, area: (a.0 as u32 - gx, a.1 as u32 - gy, w, h), pixels, title, app_id, toplevel, placed })
+        Some(Frame { surface: root, width, height, area: in_window(a), news: in_window(news), pictures: layers.iter().filter_map(|l| l.gpu.clone().map(|(bo, memory)| GpuPicture { bo, memory, at: (l.x, l.y, l.size.0, l.size.1) })).collect(), layers, title, app_id, toplevel, placed })
     }
 
     /// A window is on screen: tell its surfaces (once) that they entered the output. Toolkits use
@@ -1329,34 +1544,16 @@ impl Server {
         (w, h)
     }
 
-    /// Alpha-blend subsurface `id` (and its own subsurfaces) into `dst` at its position plus (`ox`, `oy`).
-    #[allow(clippy::too_many_arguments)]
-    fn blend_into(&self, dst: &mut [u32], dw: u32, dh: u32, id: u32, ox: i32, oy: i32, depth: u32) {
-        let Some(s) = self.objects.get(&id).and_then(|o| o.surf.as_ref()) else { return };
-        if depth > 16 {
-            return;
-        }
-        let (x0, y0) = (ox + s.pos.0, oy + s.pos.1);
-        let (w, h) = s.size;
-        // Clip once per surface, then walk rows as slices: opaque pixels are plain stores.
-        let (xa, xb) = (x0.max(0), (x0 + w as i32).min(dw as i32));
-        let (ya, yb) = (y0.max(0), (y0 + h as i32).min(dh as i32));
-        if xa < xb && !s.pixels.is_empty() {
-            for dy in ya..yb {
-                let srow = ((dy - y0) as u32 * w) as usize + (xa - x0) as usize;
-                let drow = (dy as u32 * dw) as usize + xa as usize;
-                let n = (xb - xa) as usize;
-                for (d, &src) in dst[drow..drow + n].iter_mut().zip(&s.pixels[srow..srow + n]) {
-                    match src >> 24 {
-                        0xff => *d = src,
-                        0 if src == 0 => {}
-                        _ => *d = over(src, *d),
-                    }
-                }
-            }
+    /// Surface `id` with its top left corner at (`x`, `y`) of the window, and its subsurfaces.
+    fn layers(&self, id: u32, x: i32, y: i32, depth: u32, out: &mut Vec<Layer>) {
+        let Some(s) = self.objects.get(&id).and_then(|o| o.surf.as_ref()).filter(|_| depth <= 16) else { return };
+        if s.held.is_some() || !s.pixels.px.is_empty() {
+            out.push(Layer { pixels: s.pixels.clone(), gpu: s.held.as_ref().map(|h| (h.1.clone(), h.2)), size: (s.size.0 as i32, s.size.1 as i32), x, y });
         }
         for &c in &s.children {
-            self.blend_into(dst, dw, dh, c, x0, y0, depth + 1);
+            if let Some(pos) = self.objects.get(&c).and_then(|o| o.surf.as_ref()).map(|s| s.pos) {
+                self.layers(c, x + pos.0, y + pos.1, depth + 1, out);
+            }
         }
     }
 
@@ -1372,6 +1569,14 @@ impl Server {
         let iface = GLOBALS.iter().find(|x| x.0 == interface).unwrap().2;
         self.insert(id, iface, version)?;
         match iface {
+            Iface::Dmabuf if version < 4 => {
+                for f in GPU_FORMATS {
+                    self.event(id, 0, &words(&[f]));
+                    for l in GPU_LAYOUTS.iter().filter(|_| version == 3) {
+                        self.event(id, 1, &words(&[f, (l >> 32) as u32, *l as u32]));
+                    }
+                }
+            }
             Iface::Shm => {
                 self.event(id, 0, &words(&[0]));
                 self.event(id, 0, &words(&[1]));
@@ -1429,7 +1634,78 @@ impl Server {
 }
 
 fn new_obj(iface: Iface, version: u32) -> Obj {
-    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new(), pointer: None }
+    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new(), pointer: None, plane: None }
+}
+
+/// A surface of a window that is to be drawn: its pixels, their size, and where they are in the window.
+#[derive(Clone, Debug)]
+struct Layer {
+    pixels: Rc<Pixels>,
+    /// Or a picture of the GPU's.
+    gpu: Option<(Rc<Bo>, Option<(u32, u32, bool)>)>,
+    size: (i32, i32),
+    x: i32,
+    y: i32,
+}
+
+impl Layer {
+    /// Which of the `n` pixels in row `y` of the window from column `x` on it has: the first and the one after the last.
+    fn covers(&self, x: i32, y: i32, n: usize) -> Option<(usize, usize)> {
+        let (from, to) = (x.max(self.x), (x + n as i32).min(self.x + self.size.0));
+        ((self.y..self.y + self.size.1).contains(&y) && from < to).then(|| ((from - x) as usize, (to - x) as usize))
+    }
+    /// Its pixels there. Only if it has some.
+    fn row(&self, x: i32, y: i32, (from, to): (usize, usize)) -> &[u32] {
+        let at = ((y - self.y) * self.size.0 + x - self.x + from as i32) as usize;
+        &self.pixels.px[at..at + to - from]
+    }
+    /// Whether nothing below shows in row `y`, as far as it reaches.
+    fn hides(&self, y: i32) -> bool {
+        self.gpu.is_some() || self.pixels.solid.get((y - self.y) as usize) == Some(&true)
+    }
+}
+
+impl Frame {
+    /// Fills `out` with the window's pixels in row `y` from column `x` on, in LoOS `0xAARRGGBB` format, and zeros where a
+    /// picture of the GPU's is. True if it knows that nothing beneath the window shows there.
+    ///
+    /// Several processors may draw one frame, without the lock that protects the server: it only reads what nobody
+    /// changes while the frame is there.
+    pub fn row(&self, x: i32, y: i32, out: &mut [u32]) -> bool {
+        let n = out.len();
+        // From the topmost surface that hides all below, if there is one. Else from the lowest one, on nothing.
+        let base = self.layers.iter().rposition(|l| l.covers(x, y, n) == Some((0, n)) && l.hides(y));
+        let first = base.unwrap_or(0);
+        let mut above = first;
+        match self.layers.get(first).filter(|l| l.gpu.is_none() && l.covers(x, y, n) == Some((0, n))) {
+            Some(l) => {
+                out.copy_from_slice(l.row(x, y, (0, n)));
+                above += 1;
+            }
+            None => out.fill(0),
+        }
+        for (l, part) in self.layers.iter().skip(above).filter_map(|l| l.covers(x, y, n).map(|c| (l, c))) {
+            let to = &mut out[part.0..part.1];
+            if l.gpu.is_some() {
+                to.fill(0);
+                continue;
+            }
+            for (d, &s) in to.iter_mut().zip(l.row(x, y, part)) {
+                *d = over(s, *d);
+            }
+        }
+        base.is_some()
+    }
+
+    /// The pixels of `area`.
+    pub fn pixels(&self) -> Vec<u32> {
+        let (x, y, w, h) = self.area;
+        let mut out = alloc::vec![0; (w * h) as usize];
+        out.chunks_exact_mut(w.max(1) as usize).zip(y as i32..).for_each(|(row, y)| {
+            self.row(x as i32, y, row);
+        });
+        out
+    }
 }
 
 /// Premultiplied-alpha "over": `src` drawn on top of `dst`.
@@ -1451,18 +1727,22 @@ fn over(src: u32, dst: u32) -> u32 {
 }
 
 /// Copies `area` of a wl_shm buffer out of its (live) pool into `out`, which is as large as the buffer, as `0xAARRGGBB`.
-fn decode_pixels(b: &Buffer, area: Area, out: &mut [u32]) {
+fn decode_pixels(b: &Buffer, area: Area, out: &mut Pixels) {
     if area.is_empty() {
         return;
     }
-    let (x, n) = (area.0 as usize, (area.2 - area.0) as usize);
-    let mut row = alloc::vec![0u8; n * 4];
+    let (x, n, width) = (area.0 as usize, (area.2 - area.0) as usize, b.width as usize);
     let pool = b.pool.buf.borrow();
-    let alpha = if b.format == 1 || b.format == 0x3432_5258 { 0xff00_0000 } else { 0 }; // XRGB: opaque
+    let no_alpha = b.format == 1 || b.format == 0x3432_5258; // XRGB: opaque
     for y in area.1 as usize..area.3 as usize {
-        pool.read_at(b.offset + y * b.stride as usize + x * 4, &mut row);
-        let to = &mut out[y * b.width as usize + x..][..n];
-        to.iter_mut().zip(row.chunks_exact(4)).for_each(|(p, px)| *p = u32::from_le_bytes(px.try_into().unwrap()) | alpha);
+        let to = &mut out.px[y * width + x..][..n];
+        pool.read_pixels(b.offset + y * b.stride as usize + x * 4, to);
+        if no_alpha {
+            to.iter_mut().for_each(|p| *p |= 0xff00_0000);
+        }
+        // See-through pixels beside the area stay: only a whole row makes it opaque again.
+        let opaque = no_alpha || to.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 255;
+        out.solid[y] = opaque && (out.solid[y] || n == width);
     }
 }
 
@@ -1515,21 +1795,25 @@ fn get_string(b: &[u8]) -> Result<(&str, usize), Error> {
 
 /// The surface content a `wp_viewport` asks for: crop to `src` (buffer pixels), then scale to `dst`
 /// (nearest neighbour). Without a viewport the buffer is used as it is.
-fn apply_viewport(px: Vec<u32>, (w, h): (u32, u32), src: Option<(u32, u32, u32, u32)>, dst: Option<(u32, u32)>) -> (Vec<u32>, (u32, u32)) {
+fn apply_viewport(p: &mut Pixels, (w, h): (u32, u32), src: Option<(u32, u32, u32, u32)>, dst: Option<(u32, u32)>) -> (u32, u32) {
     let (sx, sy, sw, sh) = src.map_or((0, 0, w, h), |(x, y, cw, ch)| (x.min(w), y.min(h), cw.min(w.saturating_sub(x)), ch.min(h.saturating_sub(y))));
     let (dw, dh) = dst.unwrap_or((sw, sh));
     if (sx, sy, sw, sh, dw, dh) == (0, 0, w, h, w, h) || sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return (px, (w, h));
+        return (w, h);
     }
     let (dw, dh) = (dw.min(16384), dh.min(16384));
-    let mut out = Vec::with_capacity((dw * dh) as usize);
+    let mut out = Pixels { px: Vec::with_capacity((dw * dh) as usize), solid: Vec::with_capacity(dh as usize) };
     for y in 0..dh {
-        let row = (sy + y * sh / dh) * w;
-        for x in 0..dw {
-            out.push(px.get((row + sx + x * sw / dw) as usize).copied().unwrap_or(0));
+        let from = sy + y * sh / dh;
+        out.solid.push(p.solid.get(from as usize) == Some(&true));
+        if (sw, sx + sw <= w) == (dw, true) {
+            out.px.extend_from_slice(&p.px[(from * w + sx) as usize..][..dw as usize]);
+        } else {
+            out.px.extend((0..dw).map(|x| p.px.get((from * w + sx + x * sw / dw) as usize).copied().unwrap_or(0)));
         }
     }
-    (out, (dw, dh))
+    *p = out;
+    (dw, dh)
 }
 
 #[cfg(test)]

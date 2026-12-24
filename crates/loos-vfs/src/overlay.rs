@@ -292,6 +292,15 @@ impl<L: FileSystem, U: UpperFs> FileSystem for Overlay<L, U> {
     fn flush(&mut self) -> Result<()> {
         self.upper.flush()
     }
+    fn flush_begin(&mut self) -> Result<Option<crate::Flush>> {
+        self.upper.flush_begin()
+    }
+    fn flush_end(&mut self) -> Result<()> {
+        self.upper.flush_end()
+    }
+    fn behind(&self) -> bool {
+        self.upper.behind()
+    }
     fn is_read_only(&self) -> bool {
         self.upper.is_read_only()
     }

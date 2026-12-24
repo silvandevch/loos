@@ -17,7 +17,9 @@ pub struct ShellBackend {
     pub user: *mut c_void,
     pub funcs: [*mut c_void; F_COUNT],
 }
-pub const F_COUNT: usize = 34;
+pub const F_COUNT: usize = 35;
+/// `cpus(user, *mut u32 busy, max) -> i32`: how busy each processor was since the last call, in tenths of a percent.
+pub const F_CPUS: usize = 34;
 /// `fs_symlink(user, target, path) -> bool`: make `path` a symbolic link to `target`.
 pub const F_FS_SYMLINK: usize = 33;
 /// `audio_get(user, *mut AudioState) -> bool`: false when there is no output device.
@@ -220,6 +222,15 @@ impl ShellBackend {
         }
     }
     /// Run the one-click driver fix on the backend; returns drivers installed.
+    /// See [`F_CPUS`].
+    pub fn cpus(&self, busy: &mut [u32]) -> i32 {
+        type Cpus = unsafe extern "C" fn(*mut c_void, *mut u32, i32) -> i32;
+        match self.func::<Cpus>(F_CPUS) {
+            // SAFETY: the slot holds this kind of function; `busy` has room for that many.
+            Some(f) => unsafe { f(self.user, busy.as_mut_ptr(), busy.len() as i32) },
+            None => 0,
+        }
+    }
     pub fn drivers_fix(&self) -> i32 {
         match self.func::<DriversFix>(F_DRIVERS_FIX) {
             // SAFETY: backend contract.
@@ -314,6 +325,7 @@ pub struct PsProc {
     pub handles: u32,
     pub sockets: u32,
     pub mem: u64,
+    /// Tenths of a percent of all processors together.
     pub cpu_x10: u32,
     pub io_read: u64,
     pub io_write: u64,

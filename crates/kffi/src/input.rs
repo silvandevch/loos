@@ -11,7 +11,8 @@ pub enum Event {
     Scan(u8),
     /// A set 1 make code (`ext`: with the `E0` prefix; `0xE1` is Pause) from a device that reports changes only.
     Key { code: u8, ext: bool, down: bool },
-    Mouse { dx: i32, dy: i32, buttons: u32 },
+    /// `wheel`: notches, towards the user positive.
+    Mouse { dx: i32, dy: i32, wheel: i32, buttons: u32 },
 }
 
 /// An input driver, polled.
@@ -38,6 +39,7 @@ pub struct Kin {
     pub down: bool,
     pub dx: i32,
     pub dy: i32,
+    pub wheel: i32,
     pub buttons: u32,
 }
 
@@ -49,6 +51,7 @@ pub struct KRaw {
     pub down: i32,
     pub dx: i32,
     pub dy: i32,
+    pub wheel: i32,
     pub buttons: u32,
 }
 
@@ -283,7 +286,7 @@ pub fn poll() -> Option<Kin> {
     let i = input();
     loop {
         match i.next()? {
-            Event::Mouse { dx, dy, buttons } => return Some(Kin { ty: MOUSE, dx, dy, buttons, ..Kin::default() }),
+            Event::Mouse { dx, dy, wheel, buttons } => return Some(Kin { ty: MOUSE, dx, dy, wheel, buttons, ..Kin::default() }),
             Event::Key { code, ext, down } => {
                 if let Some((key, ch)) = i.decode(code, ext, down) {
                     let mods = u32::from(i.shift) | u32::from(i.ctrl) << 1 | u32::from(i.alt) << 2 | u32::from(i.sup) << 3;
@@ -300,7 +303,7 @@ pub fn poll() -> Option<Kin> {
 pub fn poll_both() -> Option<(Kin, u32)> {
     let i = input();
     match i.next()? {
-        Event::Mouse { dx, dy, buttons } => Some((Kin { ty: MOUSE, dx, dy, buttons, ..Kin::default() }, 0)),
+        Event::Mouse { dx, dy, wheel, buttons } => Some((Kin { ty: MOUSE, dx, dy, wheel, buttons, ..Kin::default() }, 0)),
         Event::Key { code, ext, down } => {
             let (key, ch) = i.decode(code, ext, down).unwrap_or((0, 0));
             let mods = u32::from(i.shift) | u32::from(i.ctrl) << 1 | u32::from(i.alt) << 2 | u32::from(i.sup) << 3;
@@ -329,7 +332,7 @@ pub fn poll_raw() -> Option<KRaw> {
     let i = input();
     loop {
         match i.next()? {
-            Event::Mouse { dx, dy, buttons } => return Some(KRaw { ty: MOUSE, dx, dy, buttons, ..KRaw::default() }),
+            Event::Mouse { dx, dy, wheel, buttons } => return Some(KRaw { ty: MOUSE, dx, dy, wheel, buttons, ..KRaw::default() }),
             Event::Key { code, ext, down } => {
                 let Some(key) = evdev(code, ext) else { continue };
                 return Some(KRaw { ty: KEY, key, down: down.into(), ..KRaw::default() });

@@ -49,14 +49,27 @@ usys_entry:
     swapgs
     movq %rsp, %gs:8
     movq %gs:48, %rsp
-    pushq $0x1b
+    pushq $0x2b
     pushq %gs:8
     pushq %r11                          /* user rflags */
-    pushq $0x23
+    pushq $0x33
     pushq %rcx                          /* user rip */
     pushq $0
     pushq $0x100
     jmp usave_gprs
+
+/* SYSCALL in 32-bit code (IA32_CSTAR): there is no such call. */
+.global usys_refuse
+usys_refuse:
+    movl $-38, %eax                     /* ENOSYS */
+    sysretl
+
+/* int $0x80: the system call of 32-bit code, which 64-bit code may use as well. */
+.global ksys32_stub
+ksys32_stub:
+    pushq $0
+    pushq $0x80
+    jmp utrap_entry
 
 /* Exception from ring 3 (from ktrap_common): the CPU already pushed ss/rsp/rflags/cs/rip on TSS.rsp0, the stub pushed
  * error code and vector. */
@@ -237,6 +250,31 @@ ktlb_stub:
     swapgs
     iretq
 
+/* Lines 1 (keyboard), 4 (serial port) and 12 (mouse) of the 8259s, which only the boot processor gets: note it for irq.rs
+ * and acknowledge. In ring 0 it has ended a hlt; from ring 3 it leaves run_user like the end of a time slice, because the
+ * main loop is wanted. */
+.macro IRQ line
+.global kirq\line\()_stub
+kirq\line\()_stub:
+    lock orl $(1 << \line), kirq_seen(%rip)
+    pushq %rax
+    movb $0x20, %al
+.if \line >= 8
+    outb %al, $0xa0
+.endif
+    outb %al, $0x20
+    popq %rax
+    testb $3, 8(%rsp)
+    jnz 1f
+    iretq
+1:  pushq $0
+    pushq $0x20
+    jmp utrap_entry
+.endm
+IRQ 1
+IRQ 4
+IRQ 12
+
 /* Every other vector >= 0x20: spurious APIC interrupts (0xff, no EOI) and masked 8259 lines. */
 .global kignore_stub
 kignore_stub:
@@ -246,6 +284,8 @@ kignore_stub:
 .balign 16
 .global ucpu
 ucpu:   .skip 64
+.global kirq_seen
+kirq_seen: .skip 4
 .balign 4096
 utrap_stack:    .skip 8192
 .global utrap_stack_end

@@ -215,8 +215,7 @@ impl<M: Mmio, D: DmaArena> Nvme<M, D> {
             done += n;
             cur += n as u64;
         }
-        // Flush: data must be on the medium when write() returns.
-        self.flush_sectors()
+        Ok(())
     }
 
     fn flush_sectors(&mut self) -> Result<(), DriverError> {

@@ -7,8 +7,8 @@ fn gdt_descriptors_match_architecture_values() {
     assert_eq!(data(0), 0x00cf_9200_0000_ffff);
     assert_eq!(code(3), 0x00af_fa00_0000_ffff);
     assert_eq!(data(3), 0x00cf_f200_0000_ffff);
-    assert_eq!(sel::USER_CS, 0x23);
-    assert_eq!(sel::USER_DS, 0x1b);
+    assert_eq!(code32(3), 0x00cf_fa00_0000_ffff);
+    assert_eq!((sel::USER_CS32, sel::USER_DS, sel::USER_CS), (0x23, 0x2b, 0x33), "as on Linux");
     assert_eq!(core::mem::size_of::<Tss>(), 104);
     let t = Tss::new();
     assert_eq!({ t.iomap_base }, 104);
@@ -25,15 +25,16 @@ fn tss_descriptor_splits_base() {
     assert_eq!(t[1], 0xffff_8000);
     let g = Gdt::new(0x1000);
     assert_eq!(g.entries[1], code(0));
-    assert_eq!(g.entries[5] >> 40 & 0xff, 0x89);
+    assert_eq!(g.entries[sel::TSS as usize / 8] >> 40 & 0xff, 0x89);
+    assert_eq!([sel::USER_CS32, sel::USER_DS, sel::USER_CS].map(|s| g.entries[s as usize / 8]), [code32(3), data(3), code(3)]);
 }
 
 #[test]
 fn star_layout_supports_sysret() {
-    // kernel CS 0x08, user data 0x1b -> sysret base 0x10 (CS = base+16 = 0x20|3, SS = base+8 = 0x18|3)
-    let s = msr::star(sel::KERNEL_CS, 0x10);
+    // sysret takes 32-bit code at the base, data at base + 8, 64-bit code at base + 16
+    let s = msr::star(sel::KERNEL_CS, sel::USER_CS32);
     assert_eq!(s >> 32 & 0xffff, 0x08);
-    assert_eq!(s >> 48 & 0xffff, 0x10);
+    assert_eq!(s >> 48 & 0xffff, 0x23);
     assert_eq!((s >> 48) as u16 + 16 | 3, sel::USER_CS);
     assert_eq!((s >> 48) as u16 + 8 | 3, sel::USER_DS);
 }

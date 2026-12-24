@@ -247,8 +247,7 @@ impl<M: Mmio, D: DmaArena> Ahci<M, D> {
             done += n;
             cur += n as u64;
         }
-        // FLUSH CACHE EXT: data must be on the medium when write() returns.
-        self.flush_disk(idx)
+        Ok(())
     }
 
     fn flush_disk(&mut self, idx: usize) -> Result<(), DriverError> {

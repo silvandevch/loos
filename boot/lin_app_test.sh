@@ -2,6 +2,7 @@
 # Runs a real host GUI application in the LoOS Linux layer (Wayland, software rendering) and proves it
 # draws and reacts: once its window is up, take a screenshot, type "loos", take another; the window must
 # change (apps that ignore letters list their own keys). Screenshots land in out/lin-app/<app>/.
+# LOOS_GPU=1 (OpenGL) or LOOS_GPU=vulkan draws with the host's GPU.
 # CLIP=1 also presses Ctrl+C and checks the copied text reached the LoOS clipboard.
 #   lin_app_test.sh <app>          apps: see the table below (lin_app_test.sh list)
 #   STRACE=1 / STRACE=46,47 / STRACE=46,47@name   syscall tracing (@name: first process whose argv has name; @147: that pid)
@@ -29,10 +30,10 @@ case $app in win-*) mem=12G; wine=$("$root/tools/wine-runtime.sh" "$root/out/win
 winapps=${WIN_APPS:-$root/out/win-apps}
 # Firefox runs with its defaults under Wine (forcing its sandboxes or launcher off makes this build crash).
 ffwin="MOZ_CRASHREPORTER_DISABLE=1"
-wenv="WINEPREFIX=/home/.wine HOME=/home USER=user WINEDLLOVERRIDES=mscoree,mshtml= WINEDEBUG=${WINEDEBUG:-err+all,fixme-all} VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+wenv="WINEPREFIX=/home/.wine HOME=/home USER=user WINEDLLOVERRIDES=mscoree,mshtml= WINEDEBUG=${WINEDEBUG:-err+all,fixme-all}"
 # name | rootfs paths (besides $common) | environment | command line | keys to type (QEMU names; default l o o s)
 table() { cat <<EOF
-firefox|/usr/lib64/firefox $root/tests/lin/firefox-prefs.js=/usr/lib64/firefox/defaults/pref/loos.js /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0|MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/tmp GTK_THEME=Adwaita:dark|/usr/lib64/firefox/firefox --no-remote|ctrl-l l o o s
+firefox|/usr/lib64/firefox /usr/lib64/libgtk-3.so.0 /usr/lib64/gdk-pixbuf-2.0|MOZ_CRASHREPORTER_DISABLE=1 HOME=/tmp GTK_THEME=Adwaita:dark|/usr/lib64/firefox/firefox --no-remote|ctrl-l l o o s
 kcalc|$qt /usr/bin/kcalc|QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software|/usr/bin/kcalc|1 2 3
 kwrite|$qt /usr/bin/kwrite /usr/lib64/qt6/plugins/kf6 /usr/share/katepart5 /usr/share/kf6|QT_QPA_PLATFORM=wayland|/usr/bin/kwrite|ctrl-n l o o s
 vscode|$nss /usr/share/code /usr/bin/code /usr/bin/bash|ELECTRON_DISABLE_SANDBOX=1 SHELL=/usr/bin/bash|/usr/share/code/code $electron --user-data-dir=/tmp/code --disable-extensions|ctrl-n l o o s
@@ -65,7 +66,12 @@ args=$out/app.args              # too long for the kernel command line: loos.lin
 cmp -s "$args.new" "$args" && rm -f "$args.new" || mv "$args.new" "$args"   # unchanged: keeps the cached rootfs valid
 sockdir=$(mktemp -d); trap 'rm -rf "$sockdir"' EXIT   # the data drive cannot hold Unix sockets
 mon=$sockdir/monitor.sock; log=$out/lin-dyn.log; rm -f "$log" "$out"/shot-*.ppm "$out/latency.txt"
-hmp() { echo "$1" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1; sleep 0.3; }
+hmp() {
+    # QEMU cannot see a GPU's screen: LoOS keeps a copy.
+    if [ -n "${LOOS_GPU:-}" ] && [[ $1 == screendump* ]]; then "$here/tools/gpu_shot.sh" "$mon" "$log" "${1#screendump }.png" && ffmpeg -v error -y -i "${1#screendump }.png" "${1#screendump }"; return; fi
+    echo "$1" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1; sleep 0.3
+}
+[ -n "${LOOS_GPU:-}" ] && export LOOS_CMDLINE=loos.gpushot
 dead="Rust panic\|kernel panic\|^lin: program finished\|^lin: deadlock\|^lin: out of memory\|^lin: unrecoverable fault\|^lin: cannot execute\|^lin: argument file not"
 drive() {
     until grep -aq "wayland window" "$log" 2>/dev/null; do
@@ -91,7 +97,7 @@ drive() {
 drive & driver=$!
 LIN_BOOT=${LIN_BOOT:-uefi} LIN_DISK_IF=${LIN_DISK_IF:-virtio} LOOS_BOOT_OUT=$out LOOS_KVM=${LOOS_KVM:-auto} \
 QEMU_MEM=${QEMU_MEM:-$mem} QEMU_EXTRA="-monitor unix:$mon,server,nowait" TIMEOUT=${TIMEOUT:-60} \
-ROOTFS_BINS="$args $files" "$here/lin_dyn_test.sh" "@$args" > "$out/build.log" 2>&1
+LIN_MESA=${LOOS_GPU:-} ROOTFS_BINS="$args $files" "$here/lin_dyn_test.sh" "@$args" > "$out/build.log" 2>&1
 kill $driver 2>/dev/null; wait   # QEMU is gone: stop waiting for a window that never came
 grep -a "^lin: wayland window\|^lin: .*running," "$log" | tail -2
 cat "$out/latency.txt" 2>/dev/null

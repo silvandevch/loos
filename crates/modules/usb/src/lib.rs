@@ -33,7 +33,7 @@ impl Source for Input {
             for c in &mut u.controllers {
                 u.queue.extend(c.xhci.poll_hid().into_iter().filter_map(|e| match e {
                     HidEvent::Key { usage, down } => usage_set1(usage).map(|(ext, code)| Event::Key { code, ext, down }),
-                    HidEvent::Mouse(m) => Some(Event::Mouse { dx: m.dx as i32, dy: m.dy as i32, buttons: u32::from(m.buttons & 7) }),
+                    HidEvent::Mouse(m) => Some(Event::Mouse { dx: m.dx as i32, dy: m.dy as i32, wheel: -m.wheel, buttons: u32::from(m.buttons & 7) }),
                 }));
             }
         }

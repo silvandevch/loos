@@ -69,6 +69,7 @@ pub fn name(code: u32) -> String {
 /// `dump` has `len` bytes and room up to the next multiple of 512; `name` is NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn loos_dump_save(dump: *const u8, len: usize, code: u32, name: *const u8, addr: u64) {
+    block::crashed();
     // SAFETY: per contract.
     let screen = |percent| unsafe { loos_stop_screen(name, code, addr, percent) };
     screen(0);

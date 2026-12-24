@@ -69,7 +69,14 @@ pref("places.history.enabled", true);
 pref("browser.sessionstore.resume_after_crash", true);
 pref("browser.sessionstore.max_resumed_crashes", 0);
 
-// --- product: media on a software-rendered desktop ----------------------------
+// --- product: media and drawing -----------------------------------------------
+// Firefox itself finds out whether there is a GPU, and draws with the processor
+// where there is none.
 pref("media.hardware-video-decoding.enabled", false);
 pref("media.ffmpeg.enabled", true);
-pref("gfx.webrender.software", true);
+
+// --- product: smooth without a GPU -------------------------------------------
+// Firefox starts spare content processes in advance, some seconds after a page
+// loaded. Where every frame is drawn by the processor, that makes the first
+// scrolling stutter; a new site opens a little later instead.
+pref("dom.ipc.processPrelaunch.enabled", false);

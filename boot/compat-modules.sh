@@ -80,7 +80,11 @@ if [ "${LOOS_LOFOX:-1}" != 0 ]; then
     if [ -x "$lofoxstage/usr/lib64/firefox/firefox" ]; then
         seed="$lofoxstage/home-user/.config/lofox/profile"
         mkdir -p "$seed"
-        [ -e "$seed/user.js" ] || sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$seed/user.js"
+        # The staged copy is kept between builds; its settings are the ones of now.
+        sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$work/user.js"
+        cmp -s "$work/user.js" "$seed/user.js" || cp "$work/user.js" "$seed/user.js"
+        cmp -s "$root/ports/lofox/defaults/pref/lofox.js" "$lofoxstage/usr/lib64/firefox/defaults/pref/lofox.js" ||
+            install -m 644 "$root/ports/lofox/defaults/pref/lofox.js" "$lofoxstage/usr/lib64/firefox/defaults/pref/lofox.js"
         items+=("$lofoxstage/usr/lib64/firefox=/usr/lib64/firefox"
                 "$lofoxstage/usr/bin/lofox=/usr/bin/lofox"
                 "$lofoxstage/usr/share/lofox=/usr/share/lofox"

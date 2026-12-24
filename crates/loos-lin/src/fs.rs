@@ -131,6 +131,10 @@ pub trait LinFs {
     fn sync_file(&mut self, _path: &str) -> Result<(), i64> {
         self.sync()
     }
+    /// So much waits to be written that writers should [`Self::sync`] before they go on.
+    fn behind(&self) -> bool {
+        false
+    }
     /// Reads `path` for as long as its pages are cached, whatever else happens to the file system; None: it has to be read
     /// all at once.
     fn pager(&self, _path: &str) -> Option<Box<dyn Pager>> {
@@ -316,6 +320,9 @@ impl<T: FileSystem> LinFs for T {
     }
     fn sync_file(&mut self, path: &str) -> Result<(), i64> {
         self.flush_file(path).map_err(errno)
+    }
+    fn behind(&self) -> bool {
+        FileSystem::behind(self)
     }
     fn pager(&self, path: &str) -> Option<Box<dyn Pager>> {
         Some(Box::new(FilePager { fs: self.share()?, path: path.into() }))

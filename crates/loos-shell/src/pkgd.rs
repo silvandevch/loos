@@ -1105,6 +1105,7 @@ pub fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::FSA_EXEC;
     use crate::backend_mem::MemBackend;
     use loos_dpkg::archive::Sink as _;
 

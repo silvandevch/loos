@@ -5,6 +5,7 @@ extern crate alloc;
 use alloc::string::String;
 use core::cell::Cell;
 use kernel::input::{self, Event, Source};
+use kernel::irq::Line;
 use kernel::log::{inb, outb};
 
 const DATA: u16 = 0x60;
@@ -13,11 +14,15 @@ const CMD: u16 = 0x64;
 struct Ps2 {
     mouse: Cell<bool>,
     /// The mouse packet so far.
-    packet: Cell<([u8; 3], usize)>,
+    packet: Cell<([u8; 4], usize)>,
+    /// Packets have a fourth byte: the wheel.
+    wheel: Cell<bool>,
 }
+/// The interrupts of the keyboard and the mouse.
+static LINES: Line = Line::new(1 << 1 | 1 << 12);
 // SAFETY: modules run on the boot CPU's main loop only.
 unsafe impl Sync for Ps2 {}
-static PS2: Ps2 = Ps2 { mouse: Cell::new(false), packet: Cell::new(([0; 3], 0)) };
+static PS2: Ps2 = Ps2 { mouse: Cell::new(false), packet: Cell::new(([0; 4], 0)), wheel: Cell::new(false) };
 
 /// A floating bus reads all ones: a machine without an i8042 must not look like one with endless input.
 fn present() -> bool {
@@ -54,9 +59,13 @@ fn mouse_command(b: u8) -> bool {
 
 impl Source for Ps2 {
     fn poll(&self) -> Option<Event> {
+        if !LINES.look() {
+            return None;
+        }
         for _ in 0..64 {
             let status = inb(CMD);
             if status == 0xff || status & 1 == 0 {
+                LINES.empty();
                 return None;
             }
             let b = inb(DATA);
@@ -68,12 +77,13 @@ impl Source for Ps2 {
                 continue; // out of step
             }
             p[n] = b;
-            self.packet.set((p, (n + 1) % 3));
-            if n < 2 || p[0] & 0xc0 != 0 {
+            let last = if self.wheel.get() { 3 } else { 2 };
+            self.packet.set((p, (n + 1) % (last + 1)));
+            if n < last || p[0] & 0xc0 != 0 {
                 continue;
             }
             let motion = |v: u8, sign: u8| i32::from(v) - if p[0] & sign != 0 { 256 } else { 0 };
-            return Some(Event::Mouse { dx: motion(p[1], 0x10), dy: -motion(p[2], 0x20), buttons: u32::from(p[0] & 7) });
+            return Some(Event::Mouse { dx: motion(p[1], 0x10), dy: -motion(p[2], 0x20), wheel: if last == 3 { i32::from((p[3] << 4) as i8 >> 4) } else { 0 }, buttons: u32::from(p[0] & 7) });
         }
         None
     }
@@ -84,7 +94,8 @@ impl Source for Ps2 {
     }
     fn reset(&self) {
         self.mouse.set(false);
-        self.packet.set(([0; 3], 0));
+        self.packet.set(([0; 4], 0));
+        self.wheel.set(false);
         if !present() {
             return;
         }
@@ -97,9 +108,17 @@ impl Source for Ps2 {
         // Defaults, then reporting on. The first command after enabling the port is often lost.
         self.mouse.set((0..3).any(|_| {
             mouse_command(0xf6);
+            // These three sample rates in a row ask a mouse with a wheel to say so, in the answer to "what are you".
+            let asked = [200, 100, 80].iter().all(|rate| mouse_command(0xf3) && mouse_command(*rate)) && mouse_command(0xf2);
+            self.wheel.set(asked && can_read() && inb(DATA) == 3);
+            mouse_command(0xf3);
+            mouse_command(100);
             mouse_command(0xf4)
         }));
         drain();
+        LINES.listen();
+        // The keyboard is on already; its answer, which counts as no key, shows whether interrupts arrive.
+        send(DATA, 0xf4);
     }
     fn has_mouse(&self) -> bool {
         self.mouse.get()

@@ -22,6 +22,9 @@ impl block::Driver for Disk {
     fn write(&mut self, lba: u64, data: &[u8]) -> bool {
         self.nvme.write(lba, data).is_ok()
     }
+    fn flush(&mut self) -> bool {
+        self.nvme.flush().is_ok()
+    }
 }
 
 static REGISTERED: Global<Vec<i32>> = Global::new(Vec::new());

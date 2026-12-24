@@ -12,6 +12,7 @@ extern void *loos_pmm_alloc(uint64_t size, uint64_t align, int prefer_high);
 extern void loos_pmm_free(void *p);
 extern void loos_pmm_init(uint64_t low_base, uint64_t low_end, uint64_t high_base, uint64_t high_end);
 extern uint64_t loos_pmm_free_bytes(void);
+extern uint64_t loos_heap_free_bytes(void);        /* crates/kffi/src/lib.rs: pages the Rust heap has and does not use */
 extern uint64_t loos_pmm_total_bytes(void);
 
 static uint64_t cur, end;
@@ -127,7 +128,7 @@ uint64_t kalloc_bump_high_cursor(void) { return hcur; }
 
 uint64_t kalloc_free(void)
 {
-    if (loos_pmm_live()) return loos_pmm_free_bytes();
+    if (loos_pmm_live()) return loos_pmm_free_bytes() + loos_heap_free_bytes();
     return (end - cur) + (hend - hcur);
 }
 
@@ -140,6 +141,6 @@ uint64_t kalloc_total(void)
 }
 uint64_t kalloc_used(void)
 {
-    if (loos_pmm_live()) return loos_pmm_total_bytes() - loos_pmm_free_bytes();
+    if (loos_pmm_live()) return loos_pmm_total_bytes() - kalloc_free();
     return (cur - cur0) + (hcur - hcur0);
 }

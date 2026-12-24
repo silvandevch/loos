@@ -9,9 +9,16 @@ cmd=${1:-/usr/bin/echo,dynamic-linking-works}
 # LIN_BOOT=uefi boots through OVMF, whose loader reads big rootfs images far faster than the BIOS path.
 boot=${LIN_BOOT:-bios}; fw=()
 [ "$boot" = uefi ] && fw=(-bios "${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}")
-img=$("$here/$boot/build.sh" "$out" --module initrd="$out/lin-rootfs.tar" --cmdline "console=ttyS0 loos.test=1 loos.net=1 loos.lin=$cmd") || exit 1
+img=$("$here/$boot/build.sh" "$out" --module initrd="$out/lin-rootfs.tar" --cmdline "console=ttyS0 loos.test=1 loos.net=1 loos.lin=$cmd${LOOS_CMDLINE:+ $LOOS_CMDLINE}") || exit 1
 log=$out/lin-dyn.log; rm -f "$log"
-timeout ${TIMEOUT:-60} qemu-system-x86_64 ${QEMU_ACCEL-$(LOOS_KVM=${LOOS_KVM:-auto} "$root/scripts/qemu-accel.sh" args)} -display ${QEMU_DISPLAY:-gtk} -vga ${QEMU_VGA:-std} -smp ${QEMU_SMP:-1} -m ${QEMU_MEM:-4G} -nic user,model=e1000 \
+# LOOS_GPU=1: the host's GPU for programs (OpenGL); LOOS_GPU=vulkan: Vulkan too.
+gpu=(-vga "${QEMU_VGA:-std}"); window=${QEMU_DISPLAY:-gtk}
+case ${LOOS_GPU:-0} in
+    0) ;;
+    vulkan) gpu=(-vga none -device virtio-vga-gl,hostmem=4G,blob=true,venus=true); window=gtk,gl=on ;;
+    *) gpu=(-vga none -device virtio-vga-gl); window=gtk,gl=on ;;
+esac
+timeout ${TIMEOUT:-60} qemu-system-x86_64 ${QEMU_ACCEL-$(LOOS_KVM=${LOOS_KVM:-auto} "$root/scripts/qemu-accel.sh" args)} -display "$window" "${gpu[@]}" -smp ${QEMU_SMP:-1} -m ${QEMU_MEM:-4G} -nic user,model=e1000 \
     -serial "file:$log" "${fw[@]}" -drive "file=$img,format=raw,if=${LIN_DISK_IF:-ide}" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot ${QEMU_EXTRA:-}
 grep -aE "^lin:" "$log" | head -20
 grep -aqF "program finished, status 0" "$log" && echo "lin dynamic test ok" || { echo "lin dynamic test FAILED"; tail -15 "$log"; exit 1; }

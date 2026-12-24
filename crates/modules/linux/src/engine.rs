@@ -17,14 +17,13 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::smp::{self, MAX_CPU};
 use kernel::{klock, thread};
-use kernel::user::{frame_of, free_pml4, map_page, new_pml4, protect_user, rdtsc, read_cr2, reset_user, run_user, wrmsr, MSR_FS_BASE, VEC_TICK};
-use loos_lin::sys::{Delivery, LinSystem, Pid, Sys};
+use kernel::user::{frame_of, free_pml4, load_segments, map_page, new_pml4, protect_user, rdmsr, rdtsc, read_cr2, reset_user, run_user, segments, MSR_FS_BASE, MSR_KERNEL_GS_BASE, VEC_SYSCALL32, VEC_TICK};
+use loos_lin::sys::{Delivery, LinSystem, Pid, Sys, USER_CS, USER_CS32};
 use loos_prism::Prism;
 use loos_vfs::Vfs;
 
 /// Time slice of a thread (Linux's desktop scheduler granularity is a few milliseconds).
 const SLICE_US: u32 = 4000;
-const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 const SYSCALL: u64 = 0x100;
 /// Pages mapped around a read fault, if they are in memory.
 const AROUND: u64 = 16;
@@ -33,8 +32,7 @@ extern "C" {
     fn user_timer_arm_cpu(cpu: u32, us: u32);
     fn user_timer_eoi_cpu(cpu: u32);
     fn time_us() -> u64;
-    fn kalloc_total() -> u64;
-    fn kalloc_free() -> u64;
+    fn time_cycles_per_us() -> u64;
 }
 
 /// Set under the lock before a processor goes to ring 3, cleared when it is back.
@@ -91,8 +89,9 @@ pub(crate) struct Counters {
     pub(crate) evictions: u64,
     /// Time in page faults, TSC cycles.
     fault_cycles: u64,
-    /// Time processors waited for the kernel lock, TSC cycles.
+    /// Time processors waited for the kernel lock, and time in evictions, TSC cycles.
     waited: u64,
+    evicting: u64,
 }
 
 pub(crate) struct Engine {
@@ -102,27 +101,27 @@ pub(crate) struct Engine {
     /// Page tables by address space (`UserMem::id`), and the `UserMem::version` they are for.
     tables: BTreeMap<u64, (u64, u64)>,
     cpus: [Cpu; MAX_CPU],
+    /// Processors there are.
+    online: usize,
     /// The Linux clock: nanoseconds per TSC tick (32.32 fixed point) and the TSC when it read zero.
     mult: u64,
     tsc0: u64,
     pub(crate) counters: Counters,
     /// Calls and TSC cycles by system call number.
     calls: Box<[(u32, u64); 512]>,
+    /// Since the last look at how much memory is left.
+    events: u32,
+    /// When a program was last ended for its memory, on the Linux clock.
+    pub(crate) ended_ns: u64,
+    relief: Option<kernel::thread::Job<()>>,
     /// Places in programs where slices ended, and how often.
     samples: BTreeMap<String, u32>,
 }
 
-/// Nanoseconds per TSC tick in 32.32 fixed point, measured against the kernel clock.
+/// Nanoseconds per TSC tick in 32.32 fixed point: the kernel clock's own measure, so that the two never drift apart.
 fn tsc_mult() -> u64 {
-    // SAFETY: monotonic microsecond clock.
-    let (u0, t0) = (unsafe { time_us() }, rdtsc());
-    let mut u1 = u0;
-    while u1 - u0 < 20_000 {
-        // SAFETY: as above.
-        u1 = unsafe { time_us() };
-    }
-    let ticks = rdtsc().wrapping_sub(t0).max(1);
-    ((u128::from((u1 - u0) * 1000) << 32) / u128::from(ticks)) as u64
+    // SAFETY: plain C accessor.
+    (1000 << 32) / unsafe { time_cycles_per_us() }.max(1)
 }
 
 /// System calls that take pages away from the process, or permissions on them.
@@ -150,12 +149,13 @@ impl Engine {
         let slot = unsafe { &mut *ENGINE.0.get() };
         if slot.is_none() {
             kernel::user::init();
-            let mut e = Box::new(Engine { sys: make(), prism: Prism::new(), tables: BTreeMap::new(), cpus: [Cpu::default(); MAX_CPU], mult: tsc_mult(), tsc0: rdtsc(), counters: Counters::default(), calls: Box::new([(0, 0); 512]), samples: BTreeMap::new() });
+            let mut e = Box::new(Engine { sys: make(), prism: Prism::new(), tables: BTreeMap::new(), cpus: [Cpu::default(); MAX_CPU], online: smp::online().min(MAX_CPU), mult: tsc_mult(), tsc0: rdtsc(), counters: Counters::default(), calls: Box::new([(0, 0); 512]), samples: BTreeMap::new(), events: 0, ended_ns: 0, relief: None });
             // Programs read the clock without a system call: one formula for as long as the system runs.
             e.sys.set_clock_page(e.tsc0, e.mult);
             *slot = Some(e);
             STOP.store(false, Ordering::Release);
             smp::set_runner(Some(&PROCESSORS));
+            slot.as_mut().unwrap().relief = Some(crate::relief::start());
             kernel::kprintln!("lin: programs run on {} processors", smp::online().min(MAX_CPU));
         }
         slot.as_deref_mut().unwrap()
@@ -178,7 +178,8 @@ impl Engine {
         let mut top: Vec<(usize, u32, u64)> = self.calls.iter().enumerate().filter(|(_, c)| c.0 > 0).map(|(nr, c)| (nr, c.0, c.1)).collect();
         top.sort_by_key(|t| core::cmp::Reverse(t.2));
         let top: Vec<String> = top.iter().take(8).map(|(nr, n, cycles)| alloc::format!("{}#{nr} {n}x {} ms", loos_lin::syscalls_generated::syscall_name(*nr as u64), ms(*cycles))).collect();
-        alloc::format!("{} system calls, {} faults in {} ms, {} switches, {} evictions, {} ms waiting for the kernel; {}", c.syscalls, c.faults, ms(c.fault_cycles), c.switches, c.evictions, ms(c.waited), top.join(", "))
+        let held = klock::held().map(|(all, longest)| alloc::format!("{} ms (longest {})", ms(all), ms(longest)));
+        alloc::format!("lock held for the desktop {}, threads {}, programs {}, of that {} ms evicting; {} system calls, {} faults in {} ms, {} switches, {} evictions, {} ms waiting for the kernel; {}", held[0], held[1], held[2], ms(c.evicting), c.syscalls, c.faults, ms(c.fault_cycles), c.switches, c.evictions, ms(c.waited), top.join(", "))
     }
 
     fn ns(&self, cycles: u64) -> u64 {
@@ -195,18 +196,19 @@ impl Engine {
     // ---------------------------------------------------------------- other processors
 
     /// Makes every other processor that runs in `pid`'s memory leave ring 3.
-    fn evict(&mut self, me: usize, pid: Pid) {
+    pub(crate) fn evict(&mut self, me: usize, pid: Pid) {
         if let Some(space) = self.sys.process(pid).map(|p| p.mem.id) {
             self.evict_space(me, space);
         }
     }
 
     fn evict_space(&mut self, me: usize, space: u64) {
-        let others: Vec<usize> = (0..MAX_CPU).filter(|&c| c != me && self.cpus[c].space == space && IN_USER[c].load(Ordering::Acquire)).collect();
+        let others: Vec<usize> = (0..self.online).filter(|&c| c != me && self.cpus[c].space == space && IN_USER[c].load(Ordering::Acquire)).collect();
         if others.is_empty() {
             return;
         }
         self.counters.evictions += 1;
+        let t0 = rdtsc();
         others.iter().for_each(|&c| smp::interrupt_user(c));
         for c in others {
             let mut spins = 0u32;
@@ -218,12 +220,13 @@ impl Engine {
                 }
             }
         }
+        self.counters.evicting += rdtsc().wrapping_sub(t0);
     }
 
     /// Before the lock is let go: processors whose process changed under them come back in, those whose thread has a
     /// signal look at it, and sleeping ones wake up for threads that have nobody to run them.
     fn publish(&mut self, me: usize) {
-        for c in 0..MAX_CPU {
+        for c in 0..self.online {
             let Some((_, pid)) = self.cpus[c].thread.filter(|_| c != me) else { continue };
             let space = self.cpus[c].space;
             let changed = match self.sys.process(pid) {
@@ -235,15 +238,23 @@ impl Engine {
             }
         }
         for tid in self.sys.take_pokes() {
-            if let Some(c) = (0..MAX_CPU).find(|&c| c != me && self.cpus[c].thread.is_some_and(|t| t.0 == tid)) {
+            if let Some(c) = (0..self.online).find(|&c| c != me && self.cpus[c].thread.is_some_and(|t| t.0 == tid)) {
                 smp::interrupt_user(c);
             }
         }
         if me != 0 && !DESKTOP_TOLD.load(Ordering::Relaxed) && self.sys.desktop_news() {
             DESKTOP_TOLD.store(true, Ordering::Relaxed);
-            smp::wake(0); // the desktop shows it now rather than at its next step
+            smp::wake_later(0); // the desktop shows it now rather than at its next step
         }
-        smp::programs(self.sys.ready_len(), self.due_us());
+        let (any, bound) = self.sys.waiting();
+        // Everybody is busy: whoever runs a thread that had much more than the first in the queue looks again.
+        if any > 0 && self.sys.front_waits() && !smp::somebody_idle() {
+            let had = |c: usize| self.cpus[c].thread.filter(|t| c != me && IN_USER[c].load(Ordering::Acquire) && self.sys.should_yield(c as u8, t.0, false));
+            if let Some(c) = (0..self.online).find(|&c| had(c).is_some()) {
+                smp::interrupt_user(c);
+            }
+        }
+        smp::programs(any, bound, self.due_us());
     }
 
     /// When the Linux clock next has something to do, on the kernel's microsecond clock.
@@ -259,6 +270,11 @@ impl Engine {
     }
 
     // ---------------------------------------------------------------- page tables
+
+    /// The page tables of an address space, as they are.
+    pub(crate) fn table(&self, space: u64) -> Option<u64> {
+        self.tables.get(&space).map(|t| t.0)
+    }
 
     /// The page tables of `pid`, up to date. 0 when out of memory.
     fn tables_of(&mut self, me: usize, pid: Pid) -> u64 {
@@ -318,8 +334,9 @@ impl Engine {
         // A page that was there and is now another one (copy-on-write): others may still see the old one.
         let replaced = error & 1 != 0;
         let mut around = Vec::new();
-        if error & 3 == 0 {
-            let from = (va & !(AROUND * 4096 - 1)).max(4096);
+        if error & 1 == 0 {
+            // What is there already around a read; what came along behind a write.
+            let from = if error & 2 == 0 { (va & !(AROUND * 4096 - 1)).max(4096) } else { va };
             around.extend((0..AROUND).map(|i| from + i * 4096).filter(|v| *v != va).filter_map(|v| p.mem.pte(v).map(|e| (v, e))));
         }
         let cr3 = self.tables_of(me, pid);
@@ -346,6 +363,18 @@ impl Engine {
         let r = &mut t.regs;
         [r.rax, r.rcx, r.rdx, r.rbx, _, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15] = f.gpr;
         (r.rip, r.rsp, r.rflags) = (f.rip, f.rsp, f.rflags);
+        r.code32 = f.cs == u64::from(USER_CS32);
+        let had = (r.seg.fs, r.seg.gs);
+        [r.seg.ds, r.seg.es, r.seg.fs, r.seg.gs] = segments();
+        // SAFETY: both exist. A thread that took a segment away has the base that was left.
+        unsafe {
+            if had.0 != 0 && r.seg.fs == 0 {
+                r.fs_base = rdmsr(MSR_FS_BASE);
+            }
+            if had.1 != 0 && r.seg.gs == 0 {
+                r.gs_base = rdmsr(MSR_KERNEL_GS_BASE);
+            }
+        }
         if fpu {
             self.save_fpu(me, tid);
         }
@@ -377,11 +406,10 @@ impl Engine {
         }
         let spent = self.ns(left.wrapping_sub(self.cpus[me].entered));
         self.counters.waited += rdtsc().wrapping_sub(left);
-        if let Some(t) = self.sys.thread_mut(tid) {
-            t.cpu_ns += spent;
-        }
-        if let Some(p) = self.sys.process_mut(pid) {
-            p.cpu_ns += spent;
+        self.sys.charge(tid, spent);
+        self.events += 1;
+        if self.events % 32 == 0 {
+            self.end_biggest_if_full(); // it can fill up between two looks of the thread
         }
         self.cpus[me].fpu = true;
         self.save(me, tid, vector != SYSCALL && vector != VEC_TICK && vector != 14);
@@ -412,6 +440,10 @@ impl Engine {
                 if let Some(c) = self.calls.get_mut(nr as usize) {
                     *c = (c.0 + 1, c.1 + rdtsc().wrapping_sub(t0));
                 }
+            }
+            VEC_SYSCALL32 => {
+                self.counters.syscalls += 1;
+                self.sys.syscall32(tid, g[0] as u32, [g[3], g[1], g[2], g[6], g[7], g[5]].map(|v| v as u32));
             }
             _ => {
                 self.counters.faults += 1;
@@ -470,9 +502,7 @@ impl Engine {
                     self.prism.reap(&self.sys);
                 }
                 let spent = self.ns(rdtsc().wrapping_sub(t0));
-                if let Some(p) = self.sys.process_mut(pid) {
-                    p.cpu_ns += spent;
-                }
+                self.sys.charge(tid, spent);
                 return Next::Pause;
             }
             self.prism.resume(&mut self.sys, tid);
@@ -494,16 +524,14 @@ impl Engine {
         let f = unsafe { &mut *frame_of(me) };
         f.gpr = [r.rax, r.rcx, r.rdx, r.rbx, 0, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
         (f.rip, f.rsp, f.cr3) = (r.rip, r.rsp, cr3);
+        f.cs = u64::from(if r.code32 { USER_CS32 } else { USER_CS });
         // Interrupts on: the slice timer and other processors must get through.
         f.rflags = r.rflags & 0xcd5 | 0x202;
         if !self.cpus[me].fpu {
             f.fx = *t.fx;
         }
-        // SAFETY: a thread's own FS and GS bases; KERNEL_GS_BASE becomes GS on the way into ring 3.
-        unsafe {
-            wrmsr(MSR_FS_BASE, r.fs_base);
-            wrmsr(MSR_KERNEL_GS_BASE, r.gs_base);
-        }
+        // SAFETY: the thread's own bases, which arch_prctl checked.
+        unsafe { load_segments(&r.seg, r.fs_base, r.gs_base) };
         Next::Go
     }
 
@@ -512,7 +540,7 @@ impl Engine {
         let mut now = self.sys.now_ns;
         if let Some((tid, _)) = self.cpus[me].thread {
             let slice_over = now >= self.cpus[me].slice_end;
-            if !(self.sys.may_run(tid) || self.sys.signal_waits(tid)) || slice_over && self.sys.ready_len() > 0 {
+            if !(self.sys.may_run(tid) || self.sys.signal_waits(tid)) || self.sys.should_yield(me as u8, tid, slice_over) {
                 self.drop_thread(me);
             } else if slice_over {
                 self.new_slice(me, now);
@@ -578,6 +606,22 @@ impl Engine {
     }
 }
 
+/// Makes files durable that the system call just served asked for. The disk is written without the kernel lock; the thread
+/// that asked stays on this processor and waits.
+fn flush(me: usize) {
+    let Some(e) = get() else { return };
+    let Some((tid, path)) = e.sys.flush.take() else { return };
+    let files = e.sys.fs.clone();
+    e.publish(me);
+    // SAFETY: the lock is held, and nothing it protects is kept; the write has all it needs with it.
+    let r = files.flush_beside(path.as_deref(), &mut |write| unsafe { klock::outside(write) });
+    if r.is_err() {
+        if let Some(t) = get().zip(tid).and_then(|(e, tid)| e.sys.thread_mut(tid)) {
+            t.regs.rax = -5i64 as u64; // EIO
+        }
+    }
+}
+
 struct Processors;
 static PROCESSORS: Processors = Processors;
 impl smp::Runner for Processors {
@@ -597,17 +641,19 @@ fn run(me: usize, until: Option<u64>) {
     let mut turn = false;
     loop {
         // The kernel's own threads take turns with programs.
-        if turn && until.is_none() && thread::waiting() {
+        let programs = get().is_some_and(|e| e.sys.ready_len() > 0);
+        if until.is_none() && thread::first(turn, programs) {
             turn = false;
             if let Some(e) = get() {
                 e.drop_thread(me);
                 e.publish(me);
             }
             thread::run_one(me);
+            klock::now_for(klock::For::Programs);
             continue;
         }
         let Some(e) = get() else { return };
-        let wanted = e.sys.now_ns >= e.cpus[me].until || me == 0 && DESKTOP_TOLD.load(Ordering::Relaxed);
+        let wanted = e.sys.now_ns >= e.cpus[me].until || me == 0 && (DESKTOP_TOLD.load(Ordering::Relaxed) || kernel::irq::waiting());
         if STOP.load(Ordering::Acquire) || wanted || !e.choose(me) {
             e.drop_thread(me);
             e.publish(me);
@@ -631,10 +677,12 @@ fn run(me: usize, until: Option<u64>) {
             (v, cr2, left)
         };
         klock::enter();
+        klock::now_for(klock::For::Programs);
         turn = true;
         if let Some(e) = get() {
             e.serve(me, vector, cr2, left);
         }
+        flush(me);
     }
 }
 
@@ -651,8 +699,7 @@ pub(crate) fn pump() {
     let Some(e) = get() else { return };
     DESKTOP_TOLD.store(false, Ordering::Relaxed);
     e.tick();
-    // SAFETY: plain C accessors.
-    e.sys.memory = unsafe { (kalloc_total(), kalloc_free()) };
+    e.sys.memory = kernel::memory::size();
     e.sys.idle_ns = (0..smp::online()).map(smp::idle_time_us).sum::<u64>() * 1000;
     if !kernel::modules::is_loaded("net") {
         network();
@@ -662,6 +709,9 @@ pub(crate) fn pump() {
 
 /// Sends the other processors home, so that the module's memory can go. False if one does not answer.
 pub(crate) fn stop() -> bool {
+    if get().and_then(|e| e.relief.take()).is_some_and(|r| !r.stop(2000)) {
+        return false;
+    }
     STOP.store(true, Ordering::Release);
     smp::set_runner(None);
     let start = kernel::log::now_ms();

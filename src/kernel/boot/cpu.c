@@ -2,18 +2,20 @@
  *
  * Every AP gets its own GDT (only the TSS descriptor differs), TSS with its own ring-3 and IST stacks,
  * GS block for usermode.S, kernel scheduling stack, and a pointer to its local-APIC EOI register. The
- * shared IDT is loaded from the TSS each CPU uses, so the same gate 0x28 selects the right TSS.
+ * shared IDT is loaded from the TSS each CPU uses, so the same selector 0x40 selects the right TSS.
  */
 #include "kernel.h"
 
 struct cpu_local cpu_locals[SMP_MAX_CPUS] __attribute__((aligned(4096)));
 
-static const uint64_t gdt_base[5] = {
+static const uint64_t gdt_base[7] = {
     0,
     0x00af9a000000ffffull,              /* 0x08 kernel code */
     0x00cf92000000ffffull,              /* 0x10 kernel data */
-    0x00cff2000000ffffull,              /* 0x18 user data */
-    0x00affa000000ffffull,              /* 0x20 user code */
+    0,
+    0x00cffa000000ffffull,              /* 0x20 user code, 32-bit */
+    0x00cff2000000ffffull,              /* 0x28 user data */
+    0x00affa000000ffffull,              /* 0x30 user code, 64-bit */
 };
 
 /* The kernel drives the local APIC through its memory window. Firmware of newer machines may hand over in x2APIC mode, where
@@ -52,14 +54,14 @@ void cpu_init_ap(uint32_t cpu)
 {
     if (cpu >= SMP_MAX_CPUS) return;
     struct cpu_local *c = &cpu_locals[cpu];
-    /* GDT: the five shared segments plus a 16-byte TSS descriptor at 0x28. */
+    /* GDT: the shared segments, a 16-byte TSS descriptor at 0x40, and room for the running thread's own (as in entry.S). */
     uint64_t *gdt = (uint64_t *)c->gdt;
-    for (int i = 0; i < 5; i++) gdt[i] = gdt_base[i];
+    for (int i = 0; i < 16; i++) gdt[i] = i < 7 ? gdt_base[i] : 0;
     uint64_t base = (uint64_t)(uintptr_t)&c->tss;
     uint64_t limit = sizeof(c->tss) - 1;
-    gdt[5] = (limit & 0xffff) | ((base & 0xffffff) << 16) | (0x89ull << 40) | (((limit >> 16) & 0xf) << 48) | (((base >> 24) & 0xff) << 56);
-    gdt[6] = base >> 32;
-    struct { uint16_t limit; uint64_t base; } __attribute__((packed)) gdtr = { 7 * 8 - 1, (uint64_t)(uintptr_t)gdt };
+    gdt[8] = (limit & 0xffff) | ((base & 0xffffff) << 16) | (0x89ull << 40) | (((limit >> 16) & 0xf) << 48) | (((base >> 24) & 0xff) << 56);
+    gdt[9] = base >> 32;
+    struct { uint16_t limit; uint64_t base; } __attribute__((packed)) gdtr = { 16 * 8 - 1, (uint64_t)(uintptr_t)gdt };
     __asm__ volatile("lgdt %0" : : "m"(gdtr) : "memory");
     reload_segments();
 
@@ -68,7 +70,7 @@ void cpu_init_ap(uint32_t cpu)
     c->tss.ist[0] = (uint64_t)(uintptr_t)(c->ist[0] + sizeof c->ist[0]);
     c->tss.ist[1] = (uint64_t)(uintptr_t)(c->ist[1] + sizeof c->ist[1]);
     c->tss.iomap = (uint16_t)sizeof c->tss;
-    __asm__ volatile("ltr %w0" : : "r"(0x28));
+    __asm__ volatile("ltr %w0" : : "r"(0x40));
 
     trap_load_idt();
 

@@ -3,6 +3,7 @@
 //! ([`say`], [`kwarn!`](crate::kwarn)) goes to COM1 and the console ([`crate::console`]).
 use alloc::string::String;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::fmt;
 
 extern "C" {
@@ -37,9 +38,32 @@ fn uart_present() -> bool {
     inb(COM1 + 5) != 0xff
 }
 
+/// The serial port's interrupts.
+static SERIAL: crate::irq::Line = crate::irq::Line::new(1 << 4);
+
+/// Has the serial port say when something is typed.
+pub(crate) fn serial_listen() {
+    if uart_present() {
+        outb(COM1 + 1, 3); // received data, and "ready to send": that is so now, and shows whether interrupts arrive
+        outb(COM1 + 4, 0x0b); // DTR, RTS, and the gate to the interrupt line
+        SERIAL.listen();
+    }
+}
+
 /// A byte typed on the serial console.
 pub fn serial_read() -> Option<u8> {
-    (uart_present() && inb(COM1 + 5) & 1 != 0).then(|| inb(COM1))
+    if !SERIAL.look() {
+        return None;
+    }
+    static PROVEN: AtomicBool = AtomicBool::new(false);
+    if SERIAL.works() && !PROVEN.swap(true, Ordering::Relaxed) {
+        outb(COM1 + 1, 1); // from now on only for received data
+    }
+    if uart_present() && inb(COM1 + 5) & 1 != 0 {
+        return Some(inb(COM1));
+    }
+    SERIAL.empty();
+    None
 }
 
 /// Writes to COM1 only.

@@ -214,7 +214,7 @@ static void test_hive_hw(void)
 
     uint8_t gate[16]; loos_idt_gate(0xffffffff80001234ull, 0x08, false, 0, 1, gate);
     CHECK(gate[0] == 0x34 && gate[1] == 0x12 && gate[2] == 0x08 && gate[4] == 1 && gate[5] == 0x8e);
-    uint8_t gdt[56]; loos_gdt_build(0xffff800000010000ull, gdt);
+    uint8_t gdt[128]; loos_gdt_build(0xffff800000010000ull, gdt);
     CHECK(gdt[8 + 5] == 0x9b || gdt[8 + 5] == 0x9a);                    /* kernel code descriptor present */
 
     loos_kbd *k = loos_kbd_new(); loos_key_event ke;

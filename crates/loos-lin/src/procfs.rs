@@ -16,7 +16,7 @@ impl<F: LinFs> LinSystem<F> {
         if pid == p.pid || pid == p.local_pid {
             return Some((p, rest));
         }
-        self.procs.get(&pid).map(|q| (q, rest))
+        self.procs.get(&self.pid_seen(p, pid)?).map(|q| (q, rest))
     }
 
     /// Contents of a generated file at `path`. A real `/etc/resolv.conf` takes precedence over the
@@ -34,7 +34,7 @@ impl<F: LinFs> LinSystem<F> {
                 let (a, b) = (self.rand_u64(), self.rand_u64());
                 return Some(format!("{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}\n", a >> 32, a >> 16 & 0xffff, a & 0xfff, b >> 52, b & 0xffff_ffff_ffff).into_bytes());
             }
-            return self.system_file(p, path).map(String::into_bytes).or_else(|| self.process_file(p, path));
+            return self.system_file(p, path).or_else(|| self.gpu_file(path)).map(String::into_bytes).or_else(|| self.process_file(p, path));
         }
         None
     }
@@ -143,10 +143,12 @@ impl<F: LinFs> LinSystem<F> {
                 let (rss, size) = (q.mem.resident_pages() as u64 * 4, q.mem.mapped() / 1024);
                 let name = match state { 'R' => "running", 'Z' => "zombie", 'T' => "stopped", _ => "sleeping" };
                 let tracer = 0;
+                let (nnp, mode) = self.threads.get(&thread).map_or((0, 0), |t| (u32::from(t.no_new_privs), t.seccomp.mode()));
+                let (eff, prm) = q.caps;
                 let (pend, mask) = self.threads.get(&thread).map_or((0, 0), |t| (t.pending, t.sigmask));
                 let sigs = |h: fn(u64) -> bool| (1..65).filter(|&s| h(q.acts.get(s).map_or(0, |a| a.handler))).fold(0u64, |m, s| m | 1 << (s - 1));
                 format!(
-                    "Name:\t{comm}\nUmask:\t{:04o}\nState:\t{state} ({name})\nTgid:\t{}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t{tracer}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t{}\nGroups:\t{g}\nVmPeak:\t{size:>8} kB\nVmSize:\t{size:>8} kB\nVmHWM:\t{rss:>8} kB\nVmRSS:\t{rss:>8} kB\nRssAnon:\t{rss:>8} kB\nRssFile:\t       0 kB\nVmData:\t{rss:>8} kB\nVmStk:\t     132 kB\nVmSwap:\t       0 kB\nThreads:\t{}\nSigPnd:\t{pend:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{mask:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+                    "Name:\t{comm}\nUmask:\t{:04o}\nState:\t{state} ({name})\nTgid:\t{}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t{tracer}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t{}\nGroups:\t{g}\nVmPeak:\t{size:>8} kB\nVmSize:\t{size:>8} kB\nVmHWM:\t{rss:>8} kB\nVmRSS:\t{rss:>8} kB\nRssAnon:\t{rss:>8} kB\nRssFile:\t       0 kB\nVmData:\t{rss:>8} kB\nVmStk:\t     132 kB\nVmSwap:\t       0 kB\nThreads:\t{}\nSigPnd:\t{pend:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{mask:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t{prm:016x}\nCapEff:\t{eff:016x}\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{nnp}\nSeccomp:\t{mode}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
                     q.umask, q.pid, q.ppid, q.fds.len().next_power_of_two().max(64), q.threads.len(), q.pending, sigs(|h| h == 1), sigs(|h| h > 1), (1u128 << self.cpus.clamp(1, 64)) - 1, self.cpus.max(1) - 1, u = q.uid, g = q.gid
                 )
             }
@@ -179,12 +181,15 @@ impl<F: LinFs> LinSystem<F> {
             "cgroup" => "0::/\n".into(),
             "io" => format!("rchar: {r}\nwchar: {w}\nsyscr: 0\nsyscw: 0\nread_bytes: {r}\nwrite_bytes: {w}\ncancelled_write_bytes: 0\n", r = q.io_read, w = q.io_write),
             "oom_score" | "oom_score_adj" | "loginuid" | "sessionid" => "0\n".into(),
-            "wchan" => "0".into(),
+            "wchan" => match self.threads.get(&q.pid).map(|t| &t.state) {
+                Some(TState::Blocked { wait, .. }) => format!("{wait:?}"),
+                _ => "0".into(),
+            },
             "schedstat" => format!("{} 0 0\n", q.cpu_ns),
             "auxv" => return Some(q.auxv.iter().flat_map(|(k, v)| [k.to_le_bytes(), v.to_le_bytes()]).flatten().collect()),
             "uid_map" => map_text(&q.uid_map),
             "gid_map" => map_text(&q.gid_map),
-            "setgroups" => "deny\n".into(),
+            "setgroups" => if q.setgroups { "allow\n" } else { "deny\n" }.into(),
             _ => match rest.strip_prefix("fdinfo/") {
                 Some(n) => {
                     let f = q.fds.get(&n.parse().ok()?)?.file.borrow();

@@ -3,13 +3,15 @@
 #include "kernel.h"
 
 extern char ucpu[], utrap_stack_end[];
-extern void usys_entry(void);
+extern void usys_entry(void), usys_refuse(void);
 
 uint64_t user_trap_stack_top(void) { return (uint64_t)(uintptr_t)utrap_stack_end; }
 
 #define MSR_EFER 0xC0000080u
 #define MSR_STAR 0xC0000081u
 #define MSR_LSTAR 0xC0000082u
+#define MSR_CSTAR 0xC0000083u
+#define MSR_SYSENTER_CS 0x174u
 #define MSR_FMASK 0xC0000084u
 #define MSR_GS_BASE 0xC0000101u
 #define MSR_KGS_BASE 0xC0000102u
@@ -88,6 +90,18 @@ static void timer_init(void)
     if (!timer_per_ms) { serial_puts("user: APIC timer does not count, no preemption\n"); return; }
 }
 
+/* Lets a line of the 8259s through to the boot CPU, on vector 0x30 + line. 0 without a local APIC to pass it on. */
+int pic_listen(uint32_t line)
+{
+    timer_init();
+    volatile uint32_t *l = timers[0];
+    if (!l || line > 15) return 0;
+    l[0x350 / 4] = 0x700;                                           /* LINT0: the 8259s' interrupts */
+    if (line >= 8) { outb(0xa1, inb(0xa1) & ~(1u << (line - 8))); line = 2; }
+    outb(0x21, inb(0x21) & ~(1u << line));
+    return 1;
+}
+
 /* Halt the boot CPU for at most `us` microseconds. The APIC one-shot (or any IPI) ends the wait; the kernel otherwise
  * keeps interrupts off, so they are only open around the hlt. Without a usable timer this stays a busy pause. */
 void cpu_idle_us(uint32_t us)
@@ -123,6 +137,16 @@ void user_timer_arm(uint32_t us) { user_timer_arm_cpu(0, us); }
 void user_timer_stop(void) { user_timer_stop_cpu(0); }
 void user_timer_eoi(void) { user_timer_eoi_cpu(0); }
 
+/* Where the SYSCALL instruction goes. 32-bit code has int 0x80 instead: what else could bring it into the kernel is closed
+ * (SYSCALL works there on AMD processors, SYSENTER on Intel's). */
+static void syscall_init(void)
+{
+    wrmsr(MSR_STAR, (0x23ull << 48) | (0x08ull << 32));           /* sysret: 32-bit CS=0x23, SS=0x2b, CS=0x33; syscall: CS=0x08 */
+    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)usys_entry);
+    wrmsr(MSR_CSTAR, (uint64_t)(uintptr_t)usys_refuse);
+    wrmsr(MSR_SYSENTER_CS, 0);
+}
+
 void user_init(void)
 {
     uint64_t cr0, cr4, cr3;
@@ -138,8 +162,7 @@ void user_init(void)
     ((uint64_t *)ucpu)[3] = cr3;
     ((uint64_t *)ucpu)[6] = user_trap_stack_top();
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);                         /* SCE */
-    wrmsr(MSR_STAR, (0x10ull << 48) | (0x08ull << 32));           /* sysret: SS=0x18|3, CS=0x20|3; syscall: CS=0x08 */
-    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)usys_entry);
+    syscall_init();
     wrmsr(MSR_FMASK, 0x4700);                                     /* clear IF, DF, TF, NT on entry */
     wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)ucpu);                /* kernel mode GS -> per-CPU block */
     wrmsr(MSR_KGS_BASE, 0);                                       /* user GS (swapped in by swapgs) */
@@ -159,8 +182,7 @@ void user_init_ap(uint32_t cpu)
     xsave_init(cr4);
     timer_base(cpu);
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);                         /* SCE */
-    wrmsr(MSR_STAR, (0x10ull << 48) | (0x08ull << 32));
-    wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)usys_entry);
+    syscall_init();
     wrmsr(MSR_FMASK, 0x4700);
     wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)cpu_locals[cpu].ucpu);
     wrmsr(MSR_KGS_BASE, 0);

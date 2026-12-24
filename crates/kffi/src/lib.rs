@@ -20,8 +20,10 @@ pub mod dump;
 pub mod elf;
 pub mod heap;
 pub mod input;
+pub mod irq;
 pub mod klock;
 pub mod log;
+pub mod memory;
 pub mod modules;
 pub mod pci;
 #[cfg(target_os = "none")]
@@ -101,7 +103,19 @@ unsafe impl GlobalAlloc for KAlloc {
         // every CPU and against interrupt-time re-entry. The grow callback
         // is plain C (kalloc_high) and never allocates Rust memory, so the
         // lock cannot be re-entered from inside an allocation.
-        unsafe { heap.alloc(l) }
+        unsafe {
+            let p = heap.alloc(l);
+            if !p.is_null() || l.size() > RESERVE {
+                return p;
+            }
+            // Memory is full. The reserve carries the kernel until somebody has made room (`memory`).
+            let reserve = memory::take_reserve();
+            if reserve.is_null() {
+                return p;
+            }
+            heap.give(reserve, RESERVE);
+            heap.alloc(l)
+        }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let _irq = IrqOff::new();
@@ -110,6 +124,17 @@ unsafe impl GlobalAlloc for KAlloc {
         unsafe { heap.dealloc(p, l) }
     }
 }
+/// Bytes kept back for when there is no other memory.
+const RESERVE: usize = 8 << 20;
+
+/// Memory the heap has and nobody uses, in bytes.
+#[cfg(target_os = "none")]
+#[no_mangle]
+extern "C" fn loos_heap_free_bytes() -> u64 {
+    let _irq = IrqOff::new();
+    A.0.lock().free_run_bytes() as u64
+}
+
 #[cfg(target_os = "none")]
 #[global_allocator]
 static A: KAlloc = KAlloc(loos_ksync::SpinLock::new(heap::Heap::new(kalloc_grow)));
@@ -166,9 +191,7 @@ pub fn idle_us(us: u32) {
     }
     // SAFETY: monotonic clock.
     stat::main_loop_step(unsafe { time_us() });
-    smp::boot_idle(us);
-    // SAFETY: as above.
-    stat::main_loop_woke(unsafe { time_us() });
+    stat::main_loop_woke(smp::boot_idle(us));
 }
 /// Waits without letting others have the kernel.
 pub fn delay_ms(ms: u32) {

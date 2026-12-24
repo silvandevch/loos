@@ -135,6 +135,7 @@ pub unsafe extern "C" fn kmain(b: *mut BootInfo) -> ! {
         time_init();
         conf::set(b);
     }
+    crate::memory::keep_reserve();
     conf::unpack_modules();
     let [_, w, h, bpp, _] = bi.framebuffer;
     if bi.fb_phys != 0 {
@@ -175,10 +176,14 @@ pub unsafe extern "C" fn kmain(b: *mut BootInfo) -> ! {
         if safe { 1 } else { smp_start_aps(b, &cpus) }
     };
     crate::smp::note_cpu(0);
+    crate::log::serial_listen();
     kprintln!("SMP: {online} CPUs online");
     let result = |ok| if ok { "ok" } else { "FAILED" };
     if online > 1 {
-        kprintln!("smp: workers {}", result(crate::smp::selftest(online)));
+        match crate::smp::selftest(online) {
+            Ok(()) => kprintln!("smp: workers ok"),
+            Err(why) => kprintln!("smp: workers FAILED: {why}"),
+        }
     }
     if conf::flag("loos.tlbtest") {
         kprintln!("tlb: ring3 shootdown {}", result(crate::smp::tlb_selftest(online)));

@@ -16,7 +16,48 @@ pub enum ChecksumError {
 ///
 /// Btrfs directory hashes use this raw form with a format-defined seed.  For
 /// stored block checksums, use [`crc32c`] instead.
-pub fn crc32c_raw(mut crc: u32, bytes: &[u8]) -> u32 {
+pub fn crc32c_raw(crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_instruction() {
+        return by_instruction(crc, bytes);
+    }
+    by_table(crc, bytes)
+}
+
+/// Whether the processor computes this checksum itself (SSE 4.2).
+#[cfg(target_arch = "x86_64")]
+fn has_instruction() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    match KNOWN.load(Ordering::Relaxed) {
+        0 => {
+            let has = core::arch::x86_64::__cpuid(1).ecx & 1 << 20 != 0;
+            KNOWN.store(1 + u8::from(has), Ordering::Relaxed);
+            has
+        }
+        k => k == 2,
+    }
+}
+
+/// It works on general registers only, so the kernel can use it, which has no others.
+#[cfg(target_arch = "x86_64")]
+fn by_instruction(crc: u32, bytes: &[u8]) -> u32 {
+    let mut c = u64::from(crc);
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        // SAFETY: the processor has the instruction; it changes `c` only.
+        unsafe { core::arch::asm!("crc32 {c}, {v}", c = inout(reg) c, v = in(reg) v, options(pure, nomem, nostack)) };
+    }
+    let mut c = c as u32;
+    for &b in words.remainder() {
+        // SAFETY: as above.
+        unsafe { core::arch::asm!("crc32 {c:e}, {b}", c = inout(reg) c, b = in(reg_byte) b, options(pure, nomem, nostack)) };
+    }
+    c
+}
+
+fn by_table(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut words = bytes.chunks_exact(8);
     for w in &mut words {
         let lo = crc ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
@@ -103,6 +144,15 @@ pub fn write_crc32c_block(block: &mut [u8]) -> Result<(), ChecksumError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_instruction_and_the_table_agree() {
+        let data: [u8; 5000] = core::array::from_fn(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8);
+        for (from, to) in [(0, 0), (0, 1), (3, 10), (0, 4096), (1, 4999), (7, 4100)] {
+            assert_eq!(crc32c_raw(0x1234_5678, &data[from..to]), by_table(0x1234_5678, &data[from..to]));
+        }
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    }
 
     #[test]
     fn crc32c_known_vector() {

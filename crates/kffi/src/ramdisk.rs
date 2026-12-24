@@ -94,6 +94,9 @@ impl Driver for RamDisk {
         }
         true
     }
+    fn flush(&mut self) -> bool {
+        true
+    }
 }
 
 /// Registers the volume in `image` as a disk.

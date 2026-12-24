@@ -23,6 +23,9 @@ const CANARY: u64 = 0x6b73_7461_636b_2121;
 /// A thread that calls [`pause`] keeps its processor for this long.
 const TURN_US: u64 = 2_000;
 
+/// A thread that waited this long for a processor goes first, whatever its class.
+const PATIENCE_US: u64 = 100_000;
+
 /// How urgent a thread is. Of those that can run, the more urgent one does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -65,13 +68,20 @@ struct Thread {
     /// An address in the module whose code it runs.
     code: usize,
     shared: Rc<Shared>,
-    /// When it got its processor, and how long it had one before.
+    /// When it got its processor or, while it waits for one, when it began to; and how long it had one in all.
     since: u64,
     ran_us: u64,
     /// Order among equals: the one that waited longest goes first.
     turn: u64,
     /// It let go of the kernel lock ([`outside`]).
     unlocked: bool,
+}
+
+impl Thread {
+    /// Its class, unless it has waited so long that it is time.
+    fn rank(&self, now: u64) -> Class {
+        if self.state == State::Ready && now.saturating_sub(self.since) > PATIENCE_US { Class::Urgent } else { self.class }
+    }
 }
 
 struct Table(UnsafeCell<(Vec<Box<Thread>>, u64)>);
@@ -141,6 +151,25 @@ fn refresh() {
 pub fn waiting() -> bool {
     READY.load(Ordering::Acquire) > 0 || NEXT.load(Ordering::Acquire) <= now()
 }
+/// For whoever runs programs, which holds the kernel lock: whether a thread should have this processor before the next
+/// program. An urgent one at any time; others in `turn` with programs, and work nobody waits for only when no program
+/// does (`programs`) or it was put off for long.
+pub fn first(turn: bool, programs: bool) -> bool {
+    if !waiting() {
+        return false;
+    }
+    let at = now();
+    let ready = table().0.iter().filter(|t| match t.state {
+        State::Ready => true,
+        State::Sleeping(until) => until <= at,
+        _ => false,
+    });
+    ready.map(|t| t.rank(at)).min().is_some_and(|c| match c {
+        Class::Urgent => true,
+        Class::Normal => turn,
+        Class::Background => turn && !programs,
+    })
+}
 /// When the next sleeping thread wakes up, on the microsecond clock. Needs no lock.
 pub fn next_due() -> u64 {
     NEXT.load(Ordering::Acquire)
@@ -185,9 +214,9 @@ pub fn run_one(me: usize) -> bool {
     let (list, turns) = table();
     for t in list.iter_mut().filter(|t| matches!(t.state, State::Sleeping(until) if until <= at)) {
         *turns += 1;
-        (t.state, t.turn) = (State::Ready, *turns);
+        (t.state, t.turn, t.since) = (State::Ready, *turns, at);
     }
-    let Some(t) = list.iter_mut().filter(|t| t.state == State::Ready).min_by_key(|t| (t.class, t.turn)) else {
+    let Some(t) = list.iter_mut().filter(|t| t.state == State::Ready).min_by_key(|t| (t.rank(at), t.turn)) else {
         refresh();
         return false;
     };
@@ -195,6 +224,7 @@ pub fn run_one(me: usize) -> bool {
     let (id, rsp, p) = (t.id, t.rsp as u64, core::ptr::from_mut(&mut **t));
     CURRENT[me].store(p, Ordering::Relaxed);
     refresh();
+    crate::klock::now_for(crate::klock::For::Thread);
     // SAFETY: `rsp` is what `leave` or `spawn` stored; the thread comes back here through BEFORE.
     unsafe { loos_switch(BEFORE[me].as_ptr(), rsp) };
     CURRENT[me].store(core::ptr::null_mut(), Ordering::Relaxed);
@@ -202,7 +232,9 @@ pub fn run_one(me: usize) -> bool {
     if let Some(i) = list.iter().position(|t| t.id == id) {
         let t = &mut list[i];
         assert!(t.stack[..4].iter().all(|w| *w == CANARY), "the kernel thread {} ran out of stack", t.name);
-        t.ran_us += now().saturating_sub(t.since);
+        let end = now();
+        t.ran_us += end.saturating_sub(t.since);
+        t.since = end;
         *turns += 1;
         t.turn = *turns;
         if t.state == State::Done {
@@ -237,7 +269,7 @@ fn start(name: &str, class: Class, shared: Rc<Shared>, work: Box<dyn FnOnce()>) 
         work: Some(work),
         code,
         shared,
-        since: 0,
+        since: now(),
         ran_us: 0,
         turn: *turns,
         unlocked: false,

@@ -5,12 +5,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kernel::input;
+use kernel::services::GPU;
 use loos_lin::sys::{LinSystem, Pid};
-use loos_lin::wayland::Frame;
+use loos_lin::wayland::{Frame, GpuPicture};
 use loos_shell::compositor::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 use loos_shell::desktop::Desktop;
 use loos_shell::draw::Rect;
-use loos_shell::hosted::HostEvent;
+use loos_shell::hosted::{GpuPiece, HostEvent};
 use loos_vfs::Vfs;
 
 use crate::say;
@@ -24,6 +25,8 @@ struct Shown {
     title: Vec<u8>,
     /// Modifiers held, as XKB masks.
     mods: u32,
+    /// Pictures of the GPU's in it: they are on the screen, so they stay.
+    pictures: Vec<GpuPicture>,
 }
 
 /// A terminal window and the programs on it.
@@ -46,7 +49,35 @@ pub(crate) struct Picture {
     pub(crate) w: i32,
     pub(crate) h: i32,
     pub(crate) area: Rect,
-    pub(crate) pixels: Vec<u32>,
+    pub(crate) content: Content,
+}
+pub(crate) enum Content {
+    /// The pixels of the area.
+    Pixels(Vec<u32>),
+    /// What a program committed: the surfaces are put together where they are shown.
+    Frame(Frame),
+}
+/// Lets several processors draw one frame.
+struct Drawn<'a>(&'a Frame);
+// SAFETY: drawing reads what nobody changes while the frame exists; its reference counts are left alone.
+unsafe impl Sync for Drawn<'_> {}
+impl Drawn<'_> {
+    fn row(&self, x: i32, y: i32, out: &mut [u32]) -> bool {
+        self.0.row(x, y, out)
+    }
+}
+
+impl Picture {
+    /// Puts it into its window. Needs no lock; dropping it does.
+    pub(crate) fn show(&self, d: &mut Desktop) {
+        match &self.content {
+            Content::Pixels(px) => d.host_frame(self.win, self.w, self.h, self.area, px),
+            Content::Frame(f) => {
+                let f = Drawn(f);
+                d.host_draw(self.win, self.w, self.h, self.area, &|x, y, out| f.row(x, y, out));
+            }
+        }
+    }
 }
 
 pub(crate) struct Windows {
@@ -129,6 +160,8 @@ impl Windows {
             let wa = d.comp.work_area;
             sys.wayland_work_area = (wa.w.max(1) as u32, wa.h.max(1) as u32);
             self.route(sys, d);
+            // Dimming and the night light work on the desktop's own pixels.
+            sys.show_directly(GPU.get().is_some() && d.night == 0 && d.taskbar.brightness >= 100);
         }
         for (conn, frame) in sys.take_wayland_frames(false) {
             pictures.extend(self.show(sys, desk.as_deref_mut(), conn, frame));
@@ -154,12 +187,23 @@ impl Windows {
         if let Some(d) = desk {
             self.terminals(sys, d, &mut pictures);
         }
-        // The last frames are on screen by now: draw the next ones.
-        if sys.now_ns.saturating_sub(self.vsync_ns) >= FRAME_NS && sys.has_wayland_frame_callbacks() {
-            self.vsync_ns = sys.now_ns;
+        pictures
+    }
+
+    /// Lets programs draw their next frame, if it is time. The last ones have been fetched.
+    pub(crate) fn vsync(&mut self, sys: &mut LinSystem<Vfs>) {
+        let since = sys.now_ns.saturating_sub(self.vsync_ns);
+        if since >= FRAME_NS && sys.has_wayland_frame_callbacks() {
+            // On time, or nearly: the pace stays even. Late: the program needed longer, and should not wait on top of that.
+            self.vsync_ns = if since < FRAME_NS + FRAME_NS / 4 { self.vsync_ns + FRAME_NS } else { sys.now_ns };
             sys.wayland_presented();
         }
-        pictures
+    }
+
+    /// The program whose window has the focus goes before the others.
+    pub(crate) fn follow_focus(&self, sys: &mut LinSystem<Vfs>, focus: i32) {
+        let window = self.shown.iter().find(|(_, s)| s.win == focus).and_then(|(k, _)| sys.wayland_client(k.0));
+        sys.set_front(window.or_else(|| self.terms.iter().find(|t| t.win == focus && t.pid != 0).map(|t| t.pid)));
     }
 
     /// How long the desktop may sleep before programs need it again, in microseconds.
@@ -178,7 +222,7 @@ impl Windows {
             // No screen: the window exists as far as the program can tell.
             if !self.shown.contains_key(&key) {
                 self.next_virtual += 1;
-                self.shown.insert(key, Shown { win: self.next_virtual, title, mods: 0 });
+                self.shown.insert(key, Shown { win: self.next_virtual, title, mods: 0, pictures: Vec::new() });
             }
             return None;
         };
@@ -203,7 +247,7 @@ impl Windows {
                 }
                 let place = d.comp.get(win).map_or((0, 0), |w| (w.rect.x, w.rect.y));
                 say(&alloc::format!("lin: wayland window \"{}\" {w}x{h} client at {},{} after {} ms\n", String::from_utf8_lossy(name), place.0, place.1, sys.now_ns / 1_000_000));
-                self.shown.insert(key, Shown { win, title, mods: 0 });
+                self.shown.insert(key, Shown { win, title, mods: 0, pictures: Vec::new() });
                 if frame.toplevel {
                     let surface = frame.surface;
                     sys.wayland_input(conn, |w| w.keyboard_focus(surface)); // a new top-level window has the focus
@@ -219,15 +263,27 @@ impl Windows {
         }
         // Copying a program's frame into its window is its display ("GPU") work: about a nanosecond per pixel.
         if let Some(p) = client.and_then(|pid| sys.process_mut(pid)) {
-            p.gpu_ns += frame.pixels.len() as u64;
+            p.gpu_ns += u64::from(frame.area.2) * u64::from(frame.area.3);
         }
         let (x, y, aw, ah) = frame.area;
         let area = Rect::new(x as i32, y as i32, aw as i32, ah as i32);
-        if d.host_size(win) != Some((w, h)) && area != Rect::new(0, 0, w, h) {
+        if !area.is_empty() && d.host_size(win) != Some((w, h)) && area != Rect::new(0, 0, w, h) {
             sys.wayland_redraw(conn, frame.surface); // a part is no use to a window that is new here
             return None;
         }
-        Some(Picture { win, w, h, area, pixels: frame.pixels })
+        let (x, y, nw, nh) = frame.news;
+        let pieces: Vec<GpuPiece> = frame.pictures.iter().map(|p| GpuPiece { resource: p.bo.number(), from: (0, 0), at: Rect::new(p.at.0, p.at.1, p.at.2, p.at.3), memory: p.memory.map(|(stride, offset, alpha)| (p.at.2 as u32, p.at.3 as u32, stride, offset, alpha)) }).collect();
+        // Where the picture starts left of or above the window, that part is cut off.
+        let pieces: Vec<GpuPiece> = pieces.into_iter().map(|p| {
+            let at = p.at.intersect(Rect::new(0, 0, w, h));
+            GpuPiece { from: (at.x - p.at.x, at.y - p.at.y), at, ..p }
+        }).filter(|p| !p.at.is_empty()).collect();
+        let news = if pieces.is_empty() { Rect::default() } else { Rect::new(x as i32, y as i32, nw as i32, nh as i32).union(area) };
+        d.host_gpu(win, &pieces, news);
+        if let Some(s) = self.shown.get_mut(&key) {
+            s.pictures = frame.pictures.clone();
+        }
+        (!area.is_empty()).then_some(Picture { win, w, h, area, content: Content::Frame(frame) })
     }
 
     /// What the user did to the windows of programs becomes Wayland events.
@@ -241,6 +297,10 @@ impl Windows {
                     HostEvent::Button { x, y, code, down } => sys.wayland_input(conn, |w| {
                         w.pointer_motion(surface, x, y, ms);
                         w.pointer_button(code, down, ms);
+                    }),
+                    HostEvent::Wheel { x, y, notches } => sys.wayland_input(conn, |w| {
+                        w.pointer_motion(surface, x, y, ms);
+                        w.pointer_axis(notches, ms);
                     }),
                     HostEvent::Key { code, down } => sys.wayland_input(conn, |w| {
                         w.keyboard_focus(surface);
@@ -347,7 +407,7 @@ impl Windows {
                 let (w, h) = t.term.pixels();
                 let mut px = alloc::vec![0u32; (w * h) as usize];
                 t.term.draw(&mut px, w, h);
-                pictures.push(Picture { win: t.win, w, h, area: Rect::new(0, 0, w, h), pixels: px });
+                pictures.push(Picture { win: t.win, w, h, area: Rect::new(0, 0, w, h), content: Content::Pixels(px) });
             }
             true
         });

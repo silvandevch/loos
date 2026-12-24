@@ -15,7 +15,7 @@ doctest = false
 [package.metadata.module]
 kind = "driver"
 load = "device"
-about = "virtio GPU (probe)"
+about = "virtio GPU: 3D for programs"
 pci = "id:1af4:1050"
 
 [dependencies]

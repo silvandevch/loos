@@ -19,7 +19,7 @@ use kernel::conf::SaveError;
 use kernel::console::Video;
 use kernel::input::{self, MOUSE};
 use kernel::log::now_ms;
-use kernel::services::{self, DRIVERS, INSTALLER, PROGRAMS, SOUND};
+use kernel::services::{self, GpuMemory, GpuPart, DRIVERS, GPU, INSTALLER, PROGRAMS, SOUND};
 use kernel::{auth, cli, conf, console, kprintln, modules, power, signing, stat, tree};
 use loos_shell::backend::{DriverRow, F_DRIVERS_FIX, F_DRIVERS_QUERY, F_NET_OFF_GET};
 use loos_shell::desktop::{self as desk, Desktop};
@@ -33,7 +33,6 @@ use splash::Splash;
 
 extern "C" {
     fn time_us() -> u64;
-    fn rtc_time(hour: *mut i32, minute: *mut i32, second: *mut i32);
     fn rtc_unix() -> u64;
     fn kalloc(size: u64, align: u64) -> *mut u8;
     fn kfree(p: *mut u8);
@@ -105,6 +104,9 @@ fn feed_inputs() {
         } else {
             d().pointer(e.dx, e.dy, e.buttons);
         }
+        if e.wheel != 0 {
+            d().wheel(e.wheel);
+        }
     }
 }
 
@@ -120,13 +122,10 @@ fn civil(unix: u64) -> (i32, i32, i32) {
 }
 
 fn read_clock() {
-    let (mut h, mut m, mut s) = (0, 0, 0);
-    // SAFETY: the CMOS clock into locals.
-    let date = unsafe {
-        rtc_time(&mut h, &mut m, &mut s);
-        civil(rtc_unix())
-    };
-    state().clock = (h, m);
+    // SAFETY: plain C accessor.
+    let unix = unsafe { rtc_unix() };
+    let date = civil(unix);
+    state().clock = ((unix / 3600 % 24) as i32, (unix / 60 % 60) as i32);
     // SAFETY: the running desktop.
     unsafe { desk::desktop_set_date(d(), date.0, date.1, date.2) };
 }
@@ -141,6 +140,21 @@ fn show(r: Rect) {
     }
 }
 
+/// [`show`] with a GPU: what the desktop drew, and what programs drew there.
+fn show_by_gpu(drawn: Rect) {
+    let Some(v) = state().video else { return };
+    let (pieces, news) = d().gpu_pieces();
+    let again = drawn.union(news);
+    if again.is_empty() {
+        return;
+    }
+    let parts: Vec<GpuPart> = pieces.iter().map(|p| GpuPart { resource: p.resource, from: (p.from.0 as u32, p.from.1 as u32), at: (p.at.x as u32, p.at.y as u32), size: (p.at.w as u32, p.at.h as u32), memory: p.memory.map(|(w, h, stride, offset, alpha)| GpuMemory { size: (w, h), stride, offset, alpha }) }).collect();
+    let edges = |r: Rect| [r.x, r.y, r.x + r.w, r.y + r.h];
+    if !v.present_parts(edges(drawn), edges(again), &parts) {
+        show(drawn);
+    }
+}
+
 /// One frame: input, apps, repaint of what changed; then everything that is not the desktop's.
 fn frame() {
     feed_inputs();
@@ -150,11 +164,21 @@ fn frame() {
         read_clock();
     }
     let (h, m) = state().clock;
+    let by_gpu = GPU.get().is_some();
     // SAFETY: the running desktop. Drawing works on the desktop's own memory and the screen; what windows show was
     // fetched from files and programs in `desktop_tick` and `background`.
     unsafe {
         desk::desktop_tick(d(), now, h, m);
-        kernel::klock::outside(|| show(desk::desktop_render(d())));
+        let drawn = kernel::klock::outside(|| {
+            let r = desk::desktop_render(d());
+            if !by_gpu {
+                show(r);
+            }
+            r
+        });
+        if by_gpu {
+            show_by_gpu(drawn); // messages: nothing that takes long
+        }
     }
     services::background();
 }
@@ -162,6 +186,9 @@ fn frame() {
 /// Input is polled, so sleep in short steps between frames: about 1 ms while the user is typing or moving the mouse (the
 /// controller hands over one byte at a time), 8 ms otherwise.
 fn idle() {
+    if state().video.is_some() && d().needs_render() {
+        return kernel::idle_us(0); // a program drew: that is shown now, but others may have the kernel first
+    }
     let own = if now_ms().wrapping_sub(input::last_ms()) < 200 { 1000 } else { 8000 };
     kernel::idle_us(PROGRAMS.get().map_or(own, |p| p.rest().clamp(50, own)));
 }
@@ -191,10 +218,14 @@ pub fn step(shown: bool) {
 // ---------------------------------------------------------------- work beside the desktop
 
 /// The shell's jobs are kernel threads. They run without the kernel lock and take it for their steps.
-static WORK: work::Host = work::Host { spawn: spawn_job, inside: job_step, moved: thread::moved };
+static WORK: work::Host = work::Host { spawn: spawn_job, inside: job_step, moved: job_moved };
 
 fn job_step(f: &mut dyn FnMut()) {
     thread::inside(f);
+}
+fn job_moved(n: u64) -> bool {
+    tree::keep_up();
+    thread::moved(n)
 }
 
 fn spawn_job(name: &str, wanted: bool, cancel: Arc<AtomicBool>, moved: Arc<AtomicU64>, job: Box<dyn FnOnce() + Send>) {

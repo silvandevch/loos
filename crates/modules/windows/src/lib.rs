@@ -127,7 +127,7 @@ static mut TICKS: u32 = 0;
 
 fn new_frame(p: &Process) -> UFrame {
     // Default FPU state: x87 control word 0x37f, MXCSR 0x1f80 (all exceptions masked).
-    UFrame { gpr: [0; 16], vector: 0, error: 0, rip: p.entry, cs: 0x23, rflags: 2, rsp: p.rsp, ss: 0x1b, cr3: 0, fx: *loos_lin::sys::fx_default() }
+    UFrame { gpr: [0; 16], vector: 0, error: 0, rip: p.entry, cs: u64::from(loos_lin::sys::USER_CS), rflags: 2, rsp: p.rsp, ss: u64::from(loos_lin::sys::USER_SS), cr3: 0, fx: *loos_lin::sys::fx_default() }
 }
 
 /// Runs `frame` in ring 3, serving syscalls. With a window manager `w`, user32/gdi32 calls are served too.

@@ -9,12 +9,17 @@ pub mod sel {
     pub const KERNEL_CS: u16 = 0x08;
     /// Kernel data.
     pub const KERNEL_DS: u16 = 0x10;
-    /// User data (ring 3) – placed before user code so `sysret` works with STAR.
-    pub const USER_DS: u16 = 0x18 | 3;
-    /// User code (ring 3).
-    pub const USER_CS: u16 = 0x20 | 3;
+    /// 32-bit user code. This and the next two are where Linux has them: programs that switch between 32-bit and 64-bit
+    /// code (Wine) have the numbers built in, and `sysret` wants them in this order.
+    pub const USER_CS32: u16 = 0x20 | 3;
+    /// User data (ring 3).
+    pub const USER_DS: u16 = 0x28 | 3;
+    /// 64-bit user code.
+    pub const USER_CS: u16 = 0x30 | 3;
     /// TSS (two slots).
-    pub const TSS: u16 = 0x28;
+    pub const TSS: u16 = 0x40;
+    /// First of the three slots for a thread's own segments (`set_thread_area`), also as on Linux.
+    pub const TLS_SLOT: usize = 12;
 }
 
 const fn seg(access: u8, flags: u8) -> u64 {
@@ -25,6 +30,11 @@ const fn seg(access: u8, flags: u8) -> u64 {
 /// Long-mode code descriptor for ring `dpl`.
 pub const fn code(dpl: u8) -> u64 {
     seg(0x9a | (dpl << 5), 0b1010)            // present, code, readable; G=1, L=1
+}
+
+/// 32-bit code descriptor for ring `dpl` (compatibility mode).
+pub const fn code32(dpl: u8) -> u64 {
+    seg(0x9a | (dpl << 5), 0b1100)          // present, code, readable; G=1, D=1
 }
 
 /// Data descriptor for ring `dpl`.
@@ -72,19 +82,19 @@ pub const fn tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
     [lo, base >> 32]
 }
 
-/// A complete GDT: null, kernel code/data, user data/code, TSS.
+/// A complete GDT: null, kernel code/data, user code/data, TSS, thread segments.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct Gdt {
-    /// Raw descriptor words (7 slots, TSS uses the last two).
-    pub entries: [u64; 7],
+    /// Raw descriptor words, at the selectors in [`sel`].
+    pub entries: [u64; 16],
 }
 
 impl Gdt {
     /// Builds the table for a TSS located at `tss_base`.
     pub const fn new(tss_base: u64) -> Self {
         let t = tss_descriptor(tss_base, core::mem::size_of::<Tss>() as u32 - 1);
-        Self { entries: [NULL, code(0), data(0), data(3), code(3), t[0], t[1]] }
+        Self { entries: [NULL, code(0), data(0), NULL, code32(3), data(3), code(3), NULL, t[0], t[1], NULL, NULL, NULL, NULL, NULL, NULL] }
     }
 }
 

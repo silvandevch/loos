@@ -7,7 +7,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -170,6 +174,47 @@ static void t_uname(void) { struct utsname u; CHECK(!uname(&u) && !strcmp(u.sysn
 static void t_clocks(void) { struct timespec a, b; for (int c = 0; c < 10; c++) if (c != 8 && c != 9) CHECK(!clock_gettime(c, &a)); CHECK(!clock_getres(CLOCK_MONOTONIC, &b) && b.tv_nsec >= 1); double t = now(); ms(20); t = now() - t; CHECK(t >= 0.02 && t < 0.1); CHECK(time(0) > 1600000000); }
 static void t_stack_growth(void) { volatile char b[4 << 20]; for (size_t i = sizeof b; i; i -= i > 4096 ? 4096 : i) b[i - 1] = 1; CHECK(b[4095] == 1 || 1); }
 static void t_exec_script(void) { put(at("sc"), "#!/bin/sh\necho \"$0 $1\" > \"$2\"\n"); CHECK(!chmod(at("sc"), 0755)); int s; pid_t c = fork(); if (!c) { execl(at("sc"), "x", "arg", at("so"), (char *)0); _exit(9); } CHECK(waitpid(c, &s, 0) == c && !s); char b[128]; CHECK(slurp(at("so"), b, 128) > 0 && strstr(b, "arg")); put(at("nx"), "x"); CHECK(execl(at("nx"), "nx", (char *)0) == -1 && errno == EACCES); }
+/* ---- sandboxes: seccomp, namespaces, chroot */
+#define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define ON(nr, what) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1), BPF_STMT(BPF_RET | BPF_K, what)
+#define REST BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+#define CONFINE(flags, ...) ({ struct sock_filter f_[] = { __VA_ARGS__ }; struct sock_fprog g_ = { sizeof f_ / sizeof *f_, f_ }; syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &g_); })
+static void t_seccomp_probe(void) { CHECK(prctl(PR_GET_SECCOMP) == 0); CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, 0) == -1 && errno == EFAULT); CHECK(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, 0) == -1 && errno == EFAULT);
+    unsigned a = SECCOMP_RET_TRAP, b = 0x12340000; CHECK(!syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &a)); CHECK(syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &b) == -1 && errno == EOPNOTSUPP);
+    CHECK(CONFINE(0, REST) == -1 && errno == EACCES); CHECK(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1); CHECK(CONFINE(0, LOAD(nr)) == -1 && errno == EINVAL); CHECK(!CONFINE(0, REST) && prctl(PR_GET_SECCOMP) == 2); }
+static void t_seccomp_errno(void) { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CHECK(!CONFINE(0, LOAD(nr), ON(SYS_getppid, SECCOMP_RET_ERRNO | 77), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_dup, 0, 3), LOAD(args[0]), ON(1, SECCOMP_RET_ERRNO | 78), REST));
+    CHECK(syscall(SYS_getppid) == -1 && errno == 77); CHECK(dup(1) == -1 && errno == 78); int d = dup(2); CHECK(d > 2); CHECK(!CONFINE(0, LOAD(nr), ON(SYS_getppid, SECCOMP_RET_ALLOW), ON(SYS_getuid, SECCOMP_RET_ERRNO), REST)); CHECK(syscall(SYS_getppid) == -1 && errno == 77 && syscall(SYS_getuid) == 0);
+    int s; pid_t c = fork(); if (!c) _exit(!(syscall(SYS_getppid) == -1 && errno == 77)); CHECK(waitpid(c, &s, 0) == c && s == 0); char b[4096]; int f = open("/proc/self/status", O_RDONLY); ssize_t n = read(f, b, sizeof b - 1); CHECK(n > 0); b[n] = 0; CHECK(strstr(b, "\nSeccomp:\t2\n") && strstr(b, "\nNoNewPrivs:\t1\n")); }
+static void on_sys(int s, siginfo_t *i, void *u) { (void)s; ucontext_t *c = u; got = *i; hits++; if (c->uc_mcontext.gregs[REG_RAX] == i->si_syscall) c->uc_mcontext.gregs[REG_RAX] = c->uc_mcontext.gregs[REG_RDI] * 2; }
+static void t_seccomp_trap(void) { struct sigaction a = { .sa_sigaction = on_sys, .sa_flags = SA_SIGINFO | SA_NODEFER }; sigaction(SIGSYS, &a, 0); prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CHECK(!CONFINE(0, LOAD(nr), ON(SYS_close, SECCOMP_RET_TRAP | 5), REST));
+    CHECK(syscall(SYS_close, 2100) == 4200 && hits == 1 && got.si_code == 1 && got.si_errno == 5 && got.si_syscall == SYS_close && got.si_arch == AUDIT_ARCH_X86_64 && got.si_call_addr); for (int i = 0; i < 1000; i++) CHECK(syscall(SYS_close, i) == 2 * i); }
+static void t_seccomp_kill(void) { int s; pid_t c = fork(); if (!c) { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CONFINE(0, LOAD(nr), ON(SYS_getppid, SECCOMP_RET_KILL_PROCESS), REST); syscall(SYS_getppid); _exit(0); } CHECK(waitpid(c, &s, 0) == c && WIFSIGNALED(s) && WTERMSIG(s) == SIGSYS);
+    c = fork(); if (!c) { prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT); syscall(SYS_write, 1, "", 0); syscall(SYS_getppid); syscall(SYS_exit, 0); } CHECK(waitpid(c, &s, 0) == c && WIFSIGNALED(s) && WTERMSIG(s) == SIGKILL); }
+static void t_seccomp_arch(void) { int r = 0; prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CHECK(!CONFINE(0, LOAD(arch), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 9), REST)); __asm__ volatile("int $0x80" : "=a"(r) : "0"(20) : "memory", "cc", "r8", "r9", "r10", "r11"); CHECK(r == -9); }
+static volatile int go; static void *confined(void *a) { while (!go) ms(1); errno = 0; return (void *)(long)(syscall(SYS_getppid) == -1 && errno == 77); }
+static void t_seccomp_threads(void) { pthread_t t[4]; void *r; for (int i = 0; i < 4; i++) pthread_create(t + i, 0, confined, 0); ms(20); prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CHECK(!CONFINE(SECCOMP_FILTER_FLAG_TSYNC, LOAD(nr), ON(SYS_getppid, SECCOMP_RET_ERRNO | 77), REST)); go = 1; for (int i = 0; i < 4; i++) { pthread_join(t[i], &r); CHECK(r); } }
+static void t_seccomp_exec(void) { int s; pid_t c = fork(); if (!c) { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); CONFINE(0, LOAD(nr), ON(SYS_exit_group, SECCOMP_RET_KILL_PROCESS), REST); execl("/proc/self/exe", "conform", "exit3", (char *)0); } CHECK(waitpid(c, &s, 0) == c && WIFSIGNALED(s) && WTERMSIG(s) == SIGSYS); }
+static int put_file(const char *n, const char *t) { int f = open(n, O_WRONLY); int r = write(f, t, strlen(t)) == (ssize_t)strlen(t); close(f); return r; }
+static int new_user(int flags) { char b[64]; int u = getuid(), g = getgid(); if (unshare(CLONE_NEWUSER | flags)) return 0; if (getuid() != 65534) return 0; if (!put_file("/proc/self/setgroups", "deny")) return 0; snprintf(b, 64, "%d %d 1", u, u); if (!put_file("/proc/self/uid_map", b)) return 0; snprintf(b, 64, "%d %d 1", g, g); return put_file("/proc/self/gid_map", b) && (int)getuid() == u && (int)getgid() == g; }
+static int gone(const char *n) { struct stat s; return open(n, O_RDONLY) == -1 && (errno == ENOENT || errno == ESRCH) && stat(n, &s) == -1 && (errno == ENOENT || errno == ESRCH); }
+static void t_user_namespace(void) { CHECK(unshare(CLONE_NEWNET) == -1 && errno == EPERM); CHECK(chroot("/") == -1 && errno == EPERM); CHECK(new_user(0)); CHECK(!put_file("/proc/self/uid_map", "0 0 1")); CHECK(!chroot("/"));
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 }; struct __user_cap_data_struct d[2]; CHECK(!syscall(SYS_capget, &h, d) && d[0].effective >> CAP_SYS_CHROOT & 1); memset(d, 0, sizeof d); CHECK(!syscall(SYS_capset, &h, d)); CHECK(chroot("/") == -1 && errno == EPERM); d[0].permitted = 1; CHECK(syscall(SYS_capset, &h, d) == -1 && errno == EPERM); }
+static void t_chroot(void) { CHECK(new_user(0)); int own = open("/proc/self/status", O_RDONLY); mkdir(at("root"), 0755); mkdir(at("root/in"), 0755); close(open(at("root/in/file"), O_CREAT | O_WRONLY, 0644)); (void)!symlink("/in/file", at("root/link")); CHECK(!chroot(at("root")) && !chdir("/")); struct stat s; CHECK(!stat("/in/file", &s) && !stat("/link", &s) && S_ISREG(s.st_mode) && !stat("/../../in", &s)); CHECK(gone("/proc/self/status") && gone("/dev/null") && gone("/etc") && gone("../etc")); char b; CHECK(read(own, &b, 1) == 1); }
+/* As Firefox does it: a helper that shares the root changes it to a folder that dies with the helper. */
+static void t_chroot_nowhere(void) { CHECK(new_user(0)); int s; pid_t c = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0); if (!c) _exit(!(!chroot("/proc/self/fdinfo") && !chdir("/"))); CHECK(waitpid(c, &s, 0) == c && s == 0); CHECK(gone("/etc/passwd") && gone("/proc/self/status") && gone("/dev/null") && gone("/tmp")); CHECK(mkdir("/x", 0755) == -1); struct sockaddr_un a = { AF_UNIX, "" }; strcpy(a.sun_path, "/run/x"); CHECK(connect(socket(AF_UNIX, SOCK_STREAM, 0), (void *)&a, sizeof a) == -1 && (errno == ENOENT || errno == ESRCH)); }
+static void t_net_namespace(void) { struct sockaddr_un a = { AF_UNIX, "\0conform-ns" }; socklen_t n = 2 + 11; int l = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(!bind(l, (void *)&a, n) && !listen(l, 1)); int c = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(!connect(c, (void *)&a, n)); CHECK(new_user(CLONE_NEWNET)); c = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(connect(c, (void *)&a, n) == -1 && errno == ECONNREFUSED); CHECK(!bind(c, (void *)&a, n));
+    struct sockaddr_in i = { .sin_family = AF_INET, .sin_port = htons(80), .sin_addr.s_addr = htonl(0x0a000202) }; CHECK(connect(socket(AF_INET, SOCK_STREAM, 0), (void *)&i, sizeof i) == -1 && errno == ENETUNREACH); CHECK(sendto(socket(AF_INET, SOCK_DGRAM, 0), "x", 1, 0, (void *)&i, sizeof i) == -1 && errno == ENETUNREACH); }
+static void t_pid_namespace(void) { int s; pid_t me = getpid(), c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0); if (!c) { handle(SIGUSR1, 0); int bad = getpid() != 1 || syscall(SYS_gettid) != 1 || kill(1, SIGUSR1) || hits != 1 || syscall(SYS_tgkill, 1, 1, SIGUSR1) || hits != 2; bad |= !(kill(me, 0) == -1 && errno == ESRCH); if (!fork()) { ms(3000); _exit(0); } _exit(bad); } double t = now(); CHECK(waitpid(c, &s, 0) == c && s == 0 && now() - t < 2); }
+/* ---- 32-bit code in a 64-bit program, as Wine runs it */
+extern char c32_start[], c32_code[], c32_end[];
+__asm__(".text\nc32_start: push %rbx; push %rbp; mov %rsi,0x10002208; mov %rsp,0x10002200; mov $0x10001ff0,%esp; mov %edi,%fs; mov $0x2b,%eax; mov %eax,%ds; mov %eax,%es; mov $41,%ecx; lcall *0x10002100\n"
+        "mov %eax,%ebx; xor %eax,%eax; mov %eax,%ds; mov %eax,%es; mov 0x10002200,%rsp; mov 0x10002208,%rsi; mov $0x1002,%edi; mov $158,%eax; syscall; mov %ebx,%eax; pop %rbp; pop %rbx; ret\n"
+        ".code32\nc32_code: movl %fs:0x18,%eax; .byte 0x41; addl %ecx,%eax\n1: cmpl $0,0x10002300; je 1b; push %eax; mov $243,%eax; mov $0x10002400,%ebx; int $0x80; mov %eax,0x10002310; pop %eax; lret\n.code64\nc32_end:\n");
+static void on_32(int s, siginfo_t *i, void *u) { (void)s; (void)i; ucontext_t *c = u; *(volatile int *)0x10002300 = (int)(c->uc_mcontext.gregs[REG_CSGSFS] & 0xffff); }
+static void t_code32(void) { char *m = mmap((void *)0x10000000, 0x3000, 7, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); CHECK(m == (void *)0x10000000); memcpy(m, c32_start, c32_end - c32_start); int r; unsigned *d = (void *)(m + 0x2000), old[2]; d[0] = -1; d[1] = 0x10001000; d[2] = 0xfffff; d[3] = 0x41;
+    __asm__ volatile("int $0x80" : "=a"(r) : "0"(243), "b"(d) : "memory", "cc", "r8", "r9", "r10", "r11"); CHECK(r == 0 && d[0] >= 12 && d[0] <= 14); unsigned *d2 = (void *)(m + 0x2400); memcpy(d2, d, 16); d2[0] = -1; *(int *)(m + 0x1018) = 1000; *(unsigned *)(m + 0x2100) = 0x10000000 + (c32_code - c32_start); *(unsigned short *)(m + 0x2104) = 0x23; CHECK(!syscall(SYS_arch_prctl, 0x1003, old));
+    static char stack[65536]; stack_t k = { stack, 0, sizeof stack }; sigaltstack(&k, 0); struct sigaction a = { .sa_sigaction = on_32, .sa_flags = SA_SIGINFO | SA_ONSTACK }; sigaction(SIGALRM, &a, 0); struct itimerval t = { { 0, 0 }, { 0, 60000 } }; pid_t other = fork(); if (!other) for (;;) go++; setitimer(ITIMER_REAL, &t, 0);
+    r = ((int (*)(unsigned, unsigned long))m)(d[0] * 8 + 3, *(unsigned long *)old); kill(other, SIGKILL); CHECK(r == 1042); CHECK(*(int *)(m + 0x2300) == 0x23); CHECK(*(int *)(m + 0x2310) == 0 && d2[0] != d[0]); }
 
 #define T(n) { #n, t_##n }
 static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -179,6 +224,7 @@ static const struct { const char *name; void (*run)(void); } tests[] = {
     T(file_basic), T(append), T(dirs), T(links), T(mode_time), T(unlinked_open), T(flock), T(fcntl_lock), T(mmap_file), T(mmap_sigbus), T(mremap), T(sendfile_splice), T(inotify), T(fifo), T(statvfs), T(fallocate_seek), T(openat_rel), T(rename_noreplace), T(tmpfile),
     T(pipe), T(sigpipe), T(unix_sock), T(unix_abstract), T(unix_dgram), T(scm_rights), T(tcp_loopback), T(udp_loopback), T(ipv6_loopback), T(connect_refused), T(epoll), T(epoll_wakeup), T(signalfd), T(timerfd), T(select), T(memfd),
     T(sysv_shm), T(sysv_sem), T(posix_shm), T(pty), T(forkpty_shell), T(pty_ctrl_c),
+    T(seccomp_probe), T(seccomp_errno), T(seccomp_trap), T(seccomp_kill), T(seccomp_arch), T(seccomp_threads), T(seccomp_exec), T(user_namespace), T(chroot), T(chroot_nowhere), T(net_namespace), T(pid_namespace), T(code32),
     T(proc_self), T(proc_other), T(proc_system), T(task_dir), T(rusage), T(limits), T(affinity), T(uname), T(clocks), T(stack_growth), T(exec_script),
 };
 #define N (int)(sizeof tests / sizeof *tests)

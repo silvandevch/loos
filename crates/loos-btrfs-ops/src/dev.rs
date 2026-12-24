@@ -20,6 +20,10 @@ pub trait Dev {
     fn flush(&mut self) -> Result<(), DevError>;
     /// Size in bytes.
     fn len(&self) -> u64;
+    /// Another handle on the same device, for writing beside whoever goes on using this one; None: writes happen in turn.
+    fn handle(&self) -> Option<alloc::boxed::Box<dyn Dev + Send>> {
+        None
+    }
     /// True for a zero-length device.
     fn is_empty(&self) -> bool {
         self.len() == 0

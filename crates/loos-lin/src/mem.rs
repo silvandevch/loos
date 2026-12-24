@@ -18,8 +18,48 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub struct Page(pub [u8; 4096]);
 
+/// A page of a device's memory, such as what a GPU's host shows.
+pub struct DevicePage(&'static mut Page);
+impl DevicePage {
+    /// # Safety
+    /// `at` is the address of 4096 bytes that are there as long as the system runs, page aligned, mapped at their physical
+    /// address, and not memory of the allocator.
+    pub unsafe fn new(at: *mut Page) -> Self {
+        // SAFETY: per contract. Programs and the device write it too: it holds bytes only, and nobody relies on them.
+        DevicePage(unsafe { &mut *at })
+    }
+}
+
+/// Where a page's bytes are.
+enum Frame {
+    Own(Box<Page>),
+    Device(DevicePage),
+}
+impl core::ops::Deref for Frame {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        match self {
+            Frame::Own(p) => p,
+            Frame::Device(p) => p.0,
+        }
+    }
+}
+impl core::ops::DerefMut for Frame {
+    fn deref_mut(&mut self) -> &mut Page {
+        match self {
+            Frame::Own(p) => p,
+            Frame::Device(p) => p.0,
+        }
+    }
+}
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Frame::Own(Box::new(Page(self.0)))
+    }
+}
+
 /// A present page; one whose `Rc` is shared with another address space is copy-on-write.
-type Slot = Rc<Box<Page>>;
+type Slot = Rc<Frame>;
 
 static ZERO: Page = Page([0; 4096]);
 
@@ -28,13 +68,20 @@ static ZERO: Page = Page([0; 4096]);
 #[derive(Clone, Default)]
 pub struct PageBuf {
     pages: BTreeMap<usize, Slot>,
+    /// Pages nobody used for a while, compressed ([`UserMem::pack`]); each is in one of the two maps. Only a process's own
+    /// pages, never those of a [`SharedBuf`]. Whoever looks at a page unpacks it first.
+    packed: BTreeMap<usize, Rc<[u8]>>,
     n: usize,
     /// For a file's page cache: the file's length. Pages past its end cannot be touched.
     file_len: Option<usize>,
+    /// When somebody last asked for this file, for a page cache.
+    pub used: u64,
     /// Where pages that are not here yet come from.
     source: Option<Rc<RefCell<Box<dyn crate::fs::Pager>>>>,
 }
 
+/// Pages of zeros made together.
+const AHEAD: usize = 7;
 /// Pages of a file read together.
 const READ_AHEAD: usize = 16;
 
@@ -47,7 +94,7 @@ impl core::fmt::Debug for PageBuf {
 impl PageBuf {
     /// Zeroed buffer of `len` bytes (rounded up to pages); nothing is allocated yet.
     pub fn zeroed(len: u64) -> Self {
-        Self { pages: BTreeMap::new(), n: (len as usize).div_ceil(4096), file_len: None, source: None }
+        Self { pages: BTreeMap::new(), packed: BTreeMap::new(), n: (len as usize).div_ceil(4096), file_len: None, used: 0, source: None }
     }
     /// Length in bytes.
     pub fn len(&self) -> usize {
@@ -57,8 +104,37 @@ impl PageBuf {
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
+    /// Whether page `i` has contents of its own, packed or not.
+    fn has(&self, i: usize) -> bool {
+        self.pages.contains_key(&i) || self.packed.contains_key(&i)
+    }
+    /// Brings page `i` back if it is packed. True if it was.
+    fn unpack(&mut self, i: usize) -> bool {
+        if self.packed.is_empty() {
+            return false;
+        }
+        let Some(p) = self.packed.remove(&i) else { return false };
+        let mut page = Box::new(Page([0; 4096]));
+        let n = miniz_oxide::inflate::decompress_slice_iter_to_slice(&mut page.0, core::iter::once(&p[..]), false, true);
+        assert_eq!(n, Ok(4096), "a packed page is damaged");
+        self.pages.insert(i, Rc::new(Frame::Own(page)));
+        true
+    }
+    /// Packs page `i`, if it is this buffer's alone and gets much smaller. Returns whether its memory is free now.
+    fn pack(&mut self, i: usize, packer: &mut Packer) -> bool {
+        let Some(p) = self.pages.get(&i).filter(|p| Rc::strong_count(p) == 1) else { return false };
+        if p.0.iter().all(|b| *b == 0) {
+            self.pages.remove(&i); // it comes back as zeros by itself
+            return true;
+        }
+        let Some(small) = packer.pack(&p.0) else { return false };
+        self.packed.insert(i, small.into());
+        self.pages.remove(&i);
+        true
+    }
     /// Bytes of page `i` (the shared zero page when untouched).
     pub fn page(&self, i: usize) -> &[u8; 4096] {
+        debug_assert!(!self.packed.contains_key(&i), "page {i} is packed");
         match self.pages.get(&i) {
             Some(p) => &p.0,
             None => &ZERO.0,
@@ -68,10 +144,10 @@ impl PageBuf {
     /// The flag is true when the page's physical address changed (its PTE must be refreshed).
     pub fn page_mut(&mut self, i: usize) -> (&mut [u8; 4096], bool) {
         assert!(i < self.n, "page {i} beyond {}", self.n);
-        let mut moved = false;
+        let mut moved = self.unpack(i);
         let slot = self.pages.entry(i).or_insert_with(|| {
             moved = true;
-            Rc::new(Box::new(Page([0; 4096])))
+            Rc::new(Frame::Own(Box::new(Page([0; 4096]))))
         });
         moved |= Rc::strong_count(slot) > 1;
         (&mut Rc::make_mut(slot).0, moved)
@@ -109,6 +185,7 @@ impl PageBuf {
         for i in gone {
             self.pages.remove(&i);
         }
+        self.packed.retain(|i, _| !(lo..hi).contains(i));
     }
     /// Extend with demand-zero pages to at least `len` bytes (existing pages never move).
     pub fn grow_to(&mut self, len: usize) {
@@ -121,6 +198,23 @@ impl PageBuf {
             let (i, po) = ((off + done) / 4096, (off + done) % 4096);
             let n = (4096 - po).min(out.len() - done);
             out[done..done + n].copy_from_slice(&self.page(i)[po..po + n]);
+            done += n;
+        }
+    }
+    /// [`Self::read_at`] for little-endian 32-bit words.
+    pub fn read_pixels(&self, off: usize, out: &mut [u32]) {
+        if off % 4 != 0 {
+            let mut bytes = alloc::vec![0; out.len() * 4];
+            self.read_at(off, &mut bytes);
+            out.iter_mut().zip(bytes.chunks_exact(4)).for_each(|(p, b)| *p = u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            return;
+        }
+        let mut done = 0;
+        while done < out.len() {
+            let (i, po) = ((off + done * 4) / 4096, (off + done * 4) % 4096);
+            let n = ((4096 - po) / 4).min(out.len() - done);
+            let page = &self.page(i)[po..po + n * 4];
+            out[done..done + n].iter_mut().zip(page.chunks_exact(4)).for_each(|(p, b)| *p = u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             done += n;
         }
     }
@@ -139,7 +233,12 @@ impl PageBuf {
     }
     /// A page cache for a file of `len` bytes that reads pages from `source` when they are first used.
     pub fn from_file(len: usize, source: Box<dyn crate::fs::Pager>) -> Self {
-        Self { pages: BTreeMap::new(), n: len.div_ceil(4096), file_len: Some(len), source: Some(Rc::new(RefCell::new(source))) }
+        Self { pages: BTreeMap::new(), packed: BTreeMap::new(), n: len.div_ceil(4096), file_len: Some(len), used: 0, source: Some(Rc::new(RefCell::new(source))) }
+    }
+    /// Memory of a device: these pages.
+    pub fn from_device(pages: Vec<DevicePage>) -> Self {
+        let n = pages.len();
+        Self { pages: pages.into_iter().map(|p| Rc::new(Frame::Device(p))).enumerate().collect(), n, ..Self::default() }
     }
     /// The file has another name now.
     pub fn renamed(&mut self, path: &str) {
@@ -166,7 +265,7 @@ impl PageBuf {
             let there = (len - first * 4096).min(bytes.len());
             source.borrow_mut().read(first as u64 * 4096, &mut bytes[..there]);
             for (k, c) in bytes.chunks_exact(4096).enumerate() {
-                self.pages.insert(first + k, Rc::new(Box::new(Page(c.try_into().unwrap()))));
+                self.pages.insert(first + k, Rc::new(Frame::Own(Box::new(Page(c.try_into().unwrap())))));
             }
             i = stop;
         }
@@ -221,7 +320,8 @@ impl PageBuf {
     pub fn split_off(&mut self, byte: usize) -> PageBuf {
         let at = byte / 4096;
         let tail = self.pages.split_off(&at).into_iter().map(|(i, p)| (i - at, p)).collect();
-        let t = PageBuf { pages: tail, n: self.n.saturating_sub(at), file_len: None, source: None };
+        let packed = self.packed.split_off(&at).into_iter().map(|(i, p)| (i - at, p)).collect();
+        let t = PageBuf { pages: tail, packed, n: self.n.saturating_sub(at), file_len: None, used: 0, source: None };
         self.n = self.n.min(at);
         t
     }
@@ -229,7 +329,32 @@ impl PageBuf {
     pub fn prepend_zero(&mut self, bytes: usize) {
         let k = bytes / 4096;
         self.pages = core::mem::take(&mut self.pages).into_iter().map(|(i, p)| (i + k, p)).collect();
+        self.packed = core::mem::take(&mut self.packed).into_iter().map(|(i, p)| (i + k, p)).collect();
         self.n += k;
+    }
+}
+
+/// Compresses pages, one after the other with the same working memory.
+pub struct Packer {
+    state: Box<miniz_oxide::deflate::core::CompressorOxide>,
+    out: Box<[u8; 2048]>,
+}
+
+impl Default for Packer {
+    fn default() -> Self {
+        // The fastest level, without a header.
+        let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(1, 0, 0);
+        Self { state: Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags)), out: Box::new([0; 2048]) }
+    }
+}
+
+impl Packer {
+    /// The page in at most half its size: more would not free anything, for memory is handed out in powers of two.
+    fn pack(&mut self, page: &[u8; 4096]) -> Option<&[u8]> {
+        use miniz_oxide::deflate::core::{compress, TDEFLFlush, TDEFLStatus};
+        self.state.reset();
+        let (status, _, n) = compress(&mut self.state, page, &mut self.out[..], TDEFLFlush::Finish);
+        (status == TDEFLStatus::Done).then_some(&self.out[..n])
     }
 }
 
@@ -302,10 +427,11 @@ impl Region {
     fn cow_base(&self, i: usize) -> Option<usize> {
         let (b, o, _) = self.shared.as_ref()?;
         let j = o / 4096 + i;
-        (self.cow && j < b.borrow().len() / 4096 && self.data.page_addr(i).is_none()).then_some(j)
+        (self.cow && j < b.borrow().len() / 4096 && !self.data.has(i)).then_some(j)
     }
     /// Bytes of page `i` as the process sees them.
-    fn page_bytes(&self, i: usize) -> [u8; 4096] {
+    fn page_bytes(&mut self, i: usize) -> [u8; 4096] {
+        self.data.unpack(i);
         match &self.shared {
             Some((b, o, _)) if !self.cow || self.cow_base(i).is_some() => {
                 let mut b = b.borrow_mut();
@@ -338,7 +464,7 @@ impl Region {
             self.data.present(lo, hi).for_each(|(i, a, own)| f(i, a, own));
             if let Some((b, o, _)) = &self.shared {
                 let o = *o / 4096;
-                b.borrow().present(o + lo, o + hi).filter(|(i, _, _)| self.data.page_addr(i - o).is_none()).for_each(|(i, a, _)| f(i - o, a, false));
+                b.borrow().present(o + lo, o + hi).filter(|(i, _, _)| !self.data.has(i - o)).for_each(|(i, a, _)| f(i - o, a, false));
             }
             return;
         }
@@ -436,8 +562,15 @@ impl UserMem {
         }).sum()
     }
 
+    /// The regions that have a part in [start, end), in order. They do not overlap, so only the last one before `start` can
+    /// reach into it.
+    fn touching(&self, start: u64, end: u64) -> impl Iterator<Item = &Region> {
+        let from = self.regions.range(..=start).next_back().filter(|(_, r)| r.end() > start).map_or(start, |(k, _)| *k);
+        self.regions.range(from..end.max(from)).map(|(_, r)| r)
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.regions.values().any(|r| r.start < end && r.end() > start)
+        self.touching(start, end).next().is_some()
     }
 
     /// Is [start,end) completely unmapped?
@@ -469,7 +602,7 @@ impl UserMem {
         }
         let len = ceil(len);
         let end = start.checked_add(len).filter(|&e| e <= USER_TOP).ok_or(ENOMEM)?;
-        let freed: u64 = self.regions.values().filter(|r| r.start < end && r.end() > start).map(|r| r.end().min(end) - r.start.max(start)).sum();
+        let freed: u64 = self.touching(start, end).map(|r| r.end().min(end) - r.start.max(start)).sum();
         if self.total - freed + len > MEM_CAP {
             return Err(ENOMEM);
         }
@@ -496,6 +629,8 @@ impl UserMem {
         for (_, r) in self.regions.range_mut(start..end) {
             if r.shared.is_none() {
                 let mut d = core::mem::take(&mut r.data);
+                let packed: Vec<usize> = d.packed.keys().copied().collect();
+                packed.into_iter().for_each(|i| drop(d.unpack(i)));
                 d.unshare();
                 let n = d.len();
                 r.shared = Some((Rc::new(RefCell::new(d)), 0, n));
@@ -517,7 +652,7 @@ impl UserMem {
     /// Queue every resident page of the regions overlapping [start, end) for a page-table refresh.
     fn queue_resident(&mut self, start: u64, end: u64) {
         let mut q = Vec::new();
-        for r in self.regions.values().filter(|r| r.start < end && r.end() > start) {
+        for r in self.touching(start, end) {
             let lo = (start.max(r.start) - r.start) / PAGE;
             let hi = (end.min(r.end()) - r.start) / PAGE;
             r.each_present(lo as usize, hi as usize, |i, _, _| q.push(r.start + i as u64 * PAGE));
@@ -531,7 +666,8 @@ impl UserMem {
     pub fn discard(&mut self, start: u64, len: u64) {
         let end = start.saturating_add(ceil(len));
         let mut q = Vec::new();
-        for r in self.regions.values_mut().filter(|r| r.start < end && r.end() > start && (r.shared.is_none() || r.cow)) {
+        let from = self.touching(start, end).next().map_or(end, |r| r.start);
+        for r in self.regions.range_mut(from..end.max(from)).map(|r| r.1).filter(|r| r.shared.is_none() || r.cow) {
             let lo = ((start.max(r.start) - r.start) / PAGE) as usize;
             let hi = ((end.min(r.end()) - r.start) / PAGE) as usize;
             r.each_present(lo, hi, |i, _, _| q.push(r.start + i as u64 * PAGE));
@@ -539,6 +675,29 @@ impl UserMem {
         }
         self.stale |= !q.is_empty();
         self.remap.extend(q);
+    }
+
+    /// The page at `va` was not used for a while: frees its memory if it is the process's own, and zero or easy to compress.
+    /// It comes back when it is touched. No processor may be using it.
+    pub fn pack(&mut self, va: u64, packer: &mut Packer) -> bool {
+        let Some(r) = self.find(va).filter(|r| r.shared.is_none() || r.cow) else { return false };
+        let (k, i) = (r.start, ((va - r.start) / PAGE) as usize);
+        let zero_is_file = r.cow; // a zero page over a file is not the same as none
+        let data = &mut self.regions.get_mut(&k).unwrap().data;
+        if zero_is_file && data.pages.get(&i).is_some_and(|p| p.0.iter().all(|b| *b == 0)) || !data.pack(i, packer) {
+            return false;
+        }
+        self.remap.push(floor(va));
+        self.stale = true;
+        true
+    }
+    /// Pages that are packed.
+    pub fn packed_pages(&self) -> usize {
+        self.regions.values().map(|r| r.data.packed.len()).sum()
+    }
+    /// Pages only this process has: what ending it gives back.
+    pub fn own_pages(&self) -> usize {
+        self.regions.values().map(|r| r.data.present(0, usize::MAX).filter(|p| p.2).count() + r.data.packed.len() / 2).sum()
     }
 
     /// Pages to refresh in the page tables (see `remap`).
@@ -615,7 +774,7 @@ impl UserMem {
         let len_usize = usize::try_from(len).map_err(|_| ENOMEM)?;
         let off_end = off.checked_add(len_usize).ok_or(EINVAL)?;
         let end = start.checked_add(len).filter(|&e| e <= USER_TOP).ok_or(ENOMEM)?;
-        let freed: u64 = self.regions.values().filter(|r| r.start < end && r.end() > start).map(|r| r.end().min(end) - r.start.max(start)).sum();
+        let freed: u64 = self.touching(start, end).map(|r| r.end().min(end) - r.start.max(start)).sum();
         if self.total - freed + len > MEM_CAP {
             return Err(ENOMEM);
         }
@@ -761,7 +920,8 @@ impl UserMem {
             if self.find(a).is_none() {
                 self.grow_stack(a);
             }
-            let r = self.find(a).ok_or(EFAULT)?;
+            let k = self.find(a).ok_or(EFAULT)?.start;
+            let r = self.regions.get_mut(&k).unwrap();
             if r.prot & PROT_READ == 0 {
                 return Err(EFAULT); // as copy_from_user: PROT_NONE pages are not readable
             }
@@ -775,7 +935,10 @@ impl UserMem {
                     b.load(o / 4096 + i, o / 4096 + i + 1);
                     buf[off..off + n].copy_from_slice(&b.page(o / 4096 + i)[po..po + n]);
                 }
-                None => buf[off..off + n].copy_from_slice(&r.data.page(i)[po..po + n]),
+                None => {
+                    r.data.unpack(i);
+                    buf[off..off + n].copy_from_slice(&r.data.page(i)[po..po + n]);
+                }
             }
             off += n;
             a = a.checked_add(n as u64).ok_or(EFAULT)?;
@@ -991,6 +1154,15 @@ impl UserMem {
                 if write || r.data.page_addr(i).is_none() {
                     r.data.page_mut(i);
                 }
+                // Whoever wrote the page before goes on, as a rule: the next few come along.
+                if write && i > 0 && r.data.page_addr(i - 1).is_some() {
+                    for next in i + 1..(i + 1 + AHEAD).min(r.data.n) {
+                        if r.data.has(next) {
+                            break;
+                        }
+                        r.data.page_mut(next);
+                    }
+                }
             }
         }
         self.pte(va).map(|(pa, prot)| (va, pa, prot))
@@ -1030,5 +1202,100 @@ impl UserMem {
             s.push_str(&format!("{:08x}-{:08x} {}{}{}{} {off:08x} 00:{:02x} {:<26} {}\n", r.start, r.end(), p(PROT_READ, 'r'), p(PROT_WRITE, 'w'), p(PROT_EXEC, 'x'), if shared { 's' } else { 'p' }, u32::from(r.name.starts_with('/')), u32::from(r.name.starts_with('/')), r.name));
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    extern crate std;
+    use super::*;
+    use std::println;
+
+    fn text(seed: u8) -> Vec<u8> {
+        (0..4096).map(|i| if i % 64 < 40 { seed } else { (i / 64) as u8 }).collect()
+    }
+
+    #[test]
+    fn packed_pages_come_back_whoever_looks() {
+        let (mut m, mut p) = (UserMem::new(), Packer::default());
+        let at = m.map_anywhere(8 * PAGE, PROT_READ | PROT_WRITE, &[], "x").unwrap();
+        for i in 0..6 {
+            m.write(at + i * PAGE, &text(i as u8 + 1)).unwrap();
+        }
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let noise: Vec<u8> = (0..4096).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        }).collect();
+        m.write(at + 6 * PAGE, &noise).unwrap();
+        m.write(at + 7 * PAGE, &[1]).unwrap();
+        m.write(at + 7 * PAGE, &[0]).unwrap();
+        m.take_remap();
+        let done: Vec<bool> = (0..8).map(|i| m.pack(at + i * PAGE, &mut p)).collect();
+        assert_eq!(done, [true, true, true, true, true, true, false, true], "noise stays, zeros go");
+        assert_eq!((m.packed_pages(), m.resident_pages(), m.take_remap().len()), (6, 1, 7));
+        assert!((0..6).all(|i| m.pte(at + i * PAGE).is_none()), "the page tables forget them");
+        // A system call reads one and writes one, a program faults on two, one is only partly overwritten.
+        assert_eq!(m.read_vec(at, 4096).unwrap(), text(1));
+        m.write(at + PAGE + 100, b"new").unwrap();
+        let mut want = text(2);
+        want[100..103].copy_from_slice(b"new");
+        assert_eq!(m.read_vec(at + PAGE, 4096).unwrap(), want);
+        assert!(m.handle_fault(at + 2 * PAGE, false).is_some() && m.handle_fault(at + 3 * PAGE, true).is_some());
+        assert_eq!((m.read_vec(at + 2 * PAGE, 4096).unwrap(), m.read_vec(at + 3 * PAGE, 4096).unwrap()), (text(3), text(4)));
+        // Fork, splitting and moving keep them; discarding does not.
+        let mut child = m.fork();
+        m.protect(at + 4 * PAGE, PAGE, PROT_READ).unwrap();
+        assert_eq!((child.read_vec(at + 4 * PAGE, 4096).unwrap(), m.read_vec(at + 4 * PAGE, 4096).unwrap()), (text(5), text(5)));
+        assert_eq!(child.read_vec(at + 5 * PAGE, 4096).unwrap(), text(6));
+        m.discard(at + 5 * PAGE, PAGE);
+        assert_eq!((m.read_vec(at + 5 * PAGE, 4096).unwrap(), m.packed_pages()), (vec![0; 4096], 0));
+    }
+
+    /// How long packing takes: cargo test --release -- --ignored --nocapture packing_speed
+    #[test]
+    #[ignore]
+    fn packing_speed() {
+        let (mut m, mut p) = (UserMem::new(), Packer::default());
+        let at = m.map_anywhere(4096 * PAGE, 3, &[], "x").unwrap();
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        for i in 0..4096 {
+            m.write(at + i * PAGE, &exe[i as usize * 509 % (exe.len() - 4096)..][..4096]).unwrap();
+        }
+        let t = std::time::Instant::now();
+        let n = (0..4096).filter(|i| m.pack(at + i * PAGE, &mut p)).count();
+        println!("pack {:?} a page, {n} of 4096 packed", t.elapsed() / 4096);
+        let t = std::time::Instant::now();
+        (0..4096).for_each(|i| drop(m.handle_fault(at + i * PAGE, true)));
+        println!("unpack {:?} a page", t.elapsed() / 4096);
+    }
+
+    #[test]
+    fn a_packed_private_page_still_hides_the_file_below() {
+        let (mut m, mut p) = (UserMem::new(), Packer::default());
+        let mut file = PageBuf::default();
+        file.write_at(0, &[7; 3 * 4096]);
+        let file = Rc::new(RefCell::new(file));
+        let at = m.map_private_view(None, 3 * PAGE, PROT_READ | PROT_WRITE, file.clone(), 0, "/f").unwrap();
+        m.write(at, &text(9)).unwrap();
+        m.write(at + PAGE, &[0; 4096]).unwrap();
+        assert!(m.pack(at, &mut p));
+        assert!(!m.pack(at + PAGE, &mut p), "zeros the process wrote are not the file's bytes");
+        assert!(!m.pack(at + 2 * PAGE, &mut p), "the file's own page is not the process's");
+        let mut seen = Vec::new();
+        m.for_each_page(|va, _, _| seen.push(va));
+        assert_eq!(seen, [at + PAGE, at + 2 * PAGE], "the file's first page does not show through");
+        assert_eq!(m.pte(at), None);
+        let (_, pa, prot) = m.handle_fault(at, false).unwrap();
+        assert_ne!((pa, prot & PROT_WRITE), (file.borrow().page_addr(0).unwrap().0, 0));
+        assert_eq!(m.read_vec(at, 4096).unwrap(), text(9));
+        assert_eq!(m.read_vec(at + PAGE, 8).unwrap(), [0; 8]);
+        // Making it shared unpacks what is left.
+        let own = m.map_anywhere(PAGE, 3, &text(3), "y").unwrap();
+        assert!(m.pack(own, &mut p));
+        m.make_shared(own, PAGE);
+        assert_eq!(m.read_vec(own, 4096).unwrap(), text(3));
     }
 }

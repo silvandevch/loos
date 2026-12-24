@@ -6,7 +6,7 @@
 struct ktrap_frame { uint64_t gpr[16], vector, error, rip, cs, rflags; };
 
 extern const uint64_t ktrap_stubs[32];
-extern void ktimer_stub(void), kignore_stub(void), kipi_stub(void), ktlb_stub(void);   /* usermode.S: timer tick, stray interrupts, CPU wakeups, TLB shootdown */
+extern void ktimer_stub(void), kignore_stub(void), kipi_stub(void), ktlb_stub(void), ksys32_stub(void), kirq1_stub(void), kirq4_stub(void), kirq12_stub(void);   /* usermode.S: timer tick, stray interrupts, CPU wakeups, TLB shootdown */
 extern char kstack_bottom[], kstack_top[], kstack_guard[];
 extern uint64_t kgdt_tss[2];
 extern char ucpu[];
@@ -30,13 +30,14 @@ void trap_init(const struct loos_bootinfo *bi)
     uint64_t b = (uint64_t)(uintptr_t)&tss, lim = sizeof tss - 1;
     kgdt_tss[0] = (lim & 0xffff) | (b & 0xffffff) << 16 | 0x89ull << 40 | (lim >> 16 & 0xf) << 48 | (b >> 24 & 0xff) << 56;
     kgdt_tss[1] = b >> 32;
-    __asm__ volatile("ltr %w0" : : "r"(0x28));
+    __asm__ volatile("ltr %w0" : : "r"(0x40));
     for (int i = 0; i < 256; i++) {
-        uint64_t h = i < 32 ? ktrap_stubs[i] : i == 0x20 ? (uint64_t)(uintptr_t)ktimer_stub : i == 0x21 ? (uint64_t)(uintptr_t)kipi_stub : i == 0x22 ? (uint64_t)(uintptr_t)ktlb_stub : (uint64_t)(uintptr_t)kignore_stub;
+        uint64_t h = i < 32 ? ktrap_stubs[i] : i == 0x20 ? (uint64_t)(uintptr_t)ktimer_stub : i == 0x21 ? (uint64_t)(uintptr_t)kipi_stub : i == 0x22 ? (uint64_t)(uintptr_t)ktlb_stub : i == 0x31 ? (uint64_t)(uintptr_t)kirq1_stub : i == 0x34 ? (uint64_t)(uintptr_t)kirq4_stub : i == 0x3c ? (uint64_t)(uintptr_t)kirq12_stub : i == 0x80 ? (uint64_t)(uintptr_t)ksys32_stub : (uint64_t)(uintptr_t)kignore_stub;
         idt[i].lo = (uint16_t)h; idt[i].mid = (uint16_t)(h >> 16); idt[i].hi = (uint32_t)(h >> 32);
         /* int3 / into may be executed by user code (debug breaks, __fastfail checks): as on Linux their gates are
-         * DPL 3, so they arrive as #BP/#OF (SIGTRAP/SIGSEGV with the right trap number) instead of #GP. */
-        idt[i].sel = 0x08; idt[i].attr = (i == 3 || i == 4) ? 0xEE : 0x8E; idt[i].zero = 0;
+         * DPL 3, so they arrive as #BP/#OF (SIGTRAP/SIGSEGV with the right trap number) instead of #GP. So is int 0x80,
+         * the system call of 32-bit code. */
+        idt[i].sel = 0x08; idt[i].attr = (i == 3 || i == 4 || i == 0x80) ? 0xEE : 0x8E; idt[i].zero = 0;
         idt[i].ist = (i == 2 || i == 8 || i == 18) ? 1 : i == 14 ? 2 : 0;
     }
     struct { uint16_t lim; uint64_t base; } __attribute__((packed)) p = { sizeof idt - 1, (uint64_t)(uintptr_t)idt };

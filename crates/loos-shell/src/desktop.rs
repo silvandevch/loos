@@ -147,6 +147,8 @@ pub struct Desktop {
     pub tray_poll: u32,
     /// When the Task Manager next re-reads real processes and sockets.
     pub tm_poll: u32,
+    /// Where on the screen a program's GPU picture is new.
+    pub gpu_news: Rect,
     /// When the progress of jobs was last looked at.
     pub work_shown: u32,
     /// The low-battery warning was shown for this discharge.
@@ -1288,6 +1290,11 @@ impl Desktop {
         self.sync_look();
     }
 
+    /// The mouse wheel turned by `notches`, towards the user positive.
+    pub fn wheel(&mut self, notches: i32) {
+        self.comp.mouse_wheel(-notches);
+    }
+
     pub fn pointer(&mut self, dx: i32, dy: i32, buttons: u32) {
         let (w, h) = (self.comp.screen_w, self.comp.screen_h);
         self.mx = clampi(self.mx + dx, 0, w - 1);
@@ -2254,25 +2261,38 @@ impl Desktop {
     }
 
     /// Repaints what changed into the back buffer; returns the dirty rectangle (device px), empty if nothing changed.
+    fn has_damage(&self) -> bool {
+        self.comp.damage.n > 0 || self.overlay_damage.n > 0
+    }
+    /// Whether [`Self::render`] has something to draw, or a picture of the GPU's is new.
+    pub fn needs_render(&self) -> bool {
+        self.has_damage() || !self.gpu_news.is_empty()
+    }
     pub fn render(&mut self) -> Rect {
-        let has_scene = self.comp.damage.n > 0;
-        let has_overlay = self.overlay_damage.n > 0;
-        if !has_scene && !has_overlay {
+        if !self.has_damage() {
             return Rect::new(0, 0, 0, 0);
         }
-        let r = if has_scene && has_overlay {
-            self.comp.damage.bounds().union(self.overlay_damage.bounds())
-        } else if has_scene {
-            self.comp.damage.bounds()
-        } else {
-            self.overlay_damage.bounds()
-        };
+        let tinted = self.night != 0 || self.taskbar.brightness < 100;
+        if tinted {
+            // What an overlay is drawn on has its tint already: it is drawn again, to get it once.
+            for i in 0..self.overlay_damage.n as usize {
+                self.comp.damage.add(self.overlay_damage.r[i]);
+            }
+            self.overlay_damage.n = 0;
+        }
+        let drawn = self.comp.damage;
+        let r = drawn.bounds().union(self.overlay_damage.bounds());
         self.comp.render_with_overlay(&mut self.fb, &self.overlay_damage);
         self.overlay_damage.n = 0;
-        let r = clip_to_fb(r, &self.fb);
-        crate::look::night_tint(&mut self.fb, r, self.night);
-        crate::look::dim(&mut self.fb, r, self.taskbar.brightness);
-        r
+        if tinted {
+            // Only what was drawn now: between these areas the pixels are tinted.
+            for &d in &drawn.r[..drawn.n as usize] {
+                let d = clip_to_fb(d, &self.fb);
+                crate::look::night_tint(&mut self.fb, d, self.night);
+                crate::look::dim(&mut self.fb, d, self.taskbar.brightness);
+            }
+        }
+        clip_to_fb(r, &self.fb)
     }
     pub fn render_all(&mut self) {
         self.comp.render_full(&mut self.fb);
@@ -2656,6 +2676,22 @@ pub(crate) mod tests {
         d.tick(1000, 9, 41);
         d.render_all();
         (d, back)
+    }
+
+    #[test]
+    fn night_light_tints_every_pixel_once() {
+        let _g = crate::test_lock();
+        let (mut d, fb) = desk(1024, 768);
+        (d.night, d.taskbar.brightness) = (70, 60);
+        d.render_all();
+        let whole = fb.clone();
+        for _ in 0..3 {
+            d.comp.damage.add(Rect::new(400, 10, 200, 100));
+            d.comp.damage.add(Rect::new(600, 500, 100, 200));
+            d.overlay_damage.add(Rect::new(300, 300, 64, 64));
+            d.render();
+        }
+        assert!(whole == fb, "drawing parts again changes nothing");
     }
 
     static SETUP_CFG: std::sync::Mutex<Option<crate::installer::InstConfig>> = std::sync::Mutex::new(None);

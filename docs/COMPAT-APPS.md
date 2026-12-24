@@ -96,7 +96,8 @@ Test programs in `tests/win/*.c` are bring-up harnesses, not compatibility targe
 "most apps and games", so third-party Windows programs run the way Proton runs them on Linux: **Wine on the LoOS
 Linux layer** (`loos-lin`), which already runs Firefox, VS Code and Discord. Wine supplies the Win32/NT API
 (user32, gdi32, ole, the registry, services, WoW64 for 32-bit programs); DXVK and vkd3d turn Direct3D 8-12 into
-Vulkan, drawn by Mesa's software Vulkan (lavapipe) into Wine's Wayland driver, which shows up as a LoOS window.
+Vulkan, drawn by the host's GPU in a virtual machine that has one ([GPU.md](GPU.md)), else by Mesa's software Vulkan (lavapipe), into
+Wine's Wayland driver, which shows up as a LoOS window.
 
 | Piece | Where | Notes |
 |---|---|---|
@@ -123,7 +124,7 @@ Linux-layer fixes Wine needed (each has a test in `crates/loos-lin/tests/lin.rs`
   `preadv`/`pwritev`, and the `sched_getattr` surface that Wine, DXVK and
   vkd3d-proton probe at startup.
 
-Game limits today: Mesa is still software (lavapipe), which caps the frame rate, and there is no sound or gamepad input for
+Game limits today: on real hardware Mesa is still software (lavapipe), which caps the frame rate, and there is no sound or gamepad input for
 programs yet. Threads of every process run on all application processors ([LINUX-COMPAT.md](LINUX-COMPAT.md)).
 
 Wine uses the kernel's `/dev/ntsync` objects for fast synchronization when available and

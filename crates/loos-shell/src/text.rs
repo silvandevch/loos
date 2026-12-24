@@ -142,6 +142,8 @@ mod tests {
         let mut px = [0u32; 400 * 80];
         let mut canvas = Canvas { px: &mut px, w: 400, h: 80, stride: 400, scale };
         let adv = draw(&mut canvas, clip, x, y, s, color, font, size);
+        // C knew no holes: whatever it drew on was opaque afterwards.
+        canvas.px.iter_mut().filter(|p| **p != 0).for_each(|p| *p |= 0xFF00_0000);
         (adv, fnv(canvas.px))
     }
 

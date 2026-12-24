@@ -1,7 +1,7 @@
 //! Ring 3: what every program runtime (Linux, Windows) shares. Entering and leaving user mode is in
 //! `src/kernel/boot/usermode.S` and `user.c`; whose code runs, and what its system calls do, is up to a module.
 use core::arch::asm;
-use loos_khal::user::{fx_normalize, fx_sanitize, set_xstate, FX_SIZE, USER_CS, USER_SS};
+use loos_khal::user::{fx_normalize, fx_sanitize, set_xstate, Segments, FX_SIZE, USER_CS, USER_SS};
 
 /// A user thread's registers, as `usermode.S` loads and saves them.
 #[derive(Clone, Copy)]
@@ -23,7 +23,11 @@ const _: () = assert!(core::mem::offset_of!(UFrame, fx) == 192, "UFrame.fx must 
 
 /// Vector [`run_user`] returns when the time-slice timer ended the user thread's run.
 pub const VEC_TICK: u64 = 0x20;
+/// Vector [`run_user`] returns for `int 0x80`, the system call of 32-bit code.
+pub const VEC_SYSCALL32: u64 = 0x80;
 pub const MSR_FS_BASE: u32 = 0xC000_0100;
+/// The GS base of ring 3 while the kernel runs.
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 /// `mmap` protection bits, as [`map_page`] takes them.
 pub const PROT_WRITE: u32 = 2;
 /// See [`PROT_WRITE`].
@@ -82,6 +86,45 @@ pub unsafe fn run_user(f: &mut UFrame) -> u64 {
     let v = unsafe { run_user_raw(f) };
     fx_normalize(&mut f.fx);
     v
+}
+
+/// The selectors in DS, ES, FS and GS. The kernel does not touch them: right after [`run_user`] they are the thread's.
+pub fn segments() -> [u16; 4] {
+    let (ds, es, fs, gs): (u16, u16, u16, u16);
+    // SAFETY: only reads the registers.
+    unsafe { asm!("mov {0:x}, ds", "mov {1:x}, es", "mov {2:x}, fs", "mov {3:x}, gs", out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs, options(nomem, nostack, preserves_flags)) };
+    [ds, es, fs, gs]
+}
+
+/// Gives this processor a thread's segments, for the next [`run_user`]. FS and GS begin at the bases unless a selector
+/// says where.
+///
+/// # Safety
+/// The bases are canonical addresses.
+pub unsafe fn load_segments(s: &Segments, fs_base: u64, gs_base: u64) {
+    let [ds, es, fs, gs] = [s.ds, s.es, s.fs, s.gs].map(|v| s.allowed(v));
+    // SAFETY: the table is this processor's own and has these slots (entry.S, cpu.c); every selector loaded is 0 or
+    // names a present data segment of ring 3. GS is the kernel's until `run_user`: the thread's goes in behind `swapgs`,
+    // where no interrupt may look.
+    unsafe {
+        // The thread's own segments are there before it loads one, and those of the last thread are not.
+        let mut table = [0u16; 5];
+        asm!("sgdt [{}]", in(reg) &mut table, options(nostack, preserves_flags));
+        let base = u64::from(table[1]) | u64::from(table[2]) << 16 | u64::from(table[3]) << 32 | u64::from(table[4]) << 48;
+        let own = (base as *mut u64).add(loos_khal::gdt::sel::TLS_SLOT).cast::<[u64; 3]>();
+        if own.read_volatile() != s.own {
+            own.write_volatile(s.own);
+        }
+        if [ds, es, fs, gs] != [0; 4] || segments() != [0; 4] {
+            asm!("mov ds, {0:x}", "mov es, {1:x}", "mov fs, {2:x}", "pushfq", "cli", "swapgs", "mov gs, {3:x}", "swapgs", "popfq", in(reg) ds, in(reg) es, in(reg) fs, in(reg) gs);
+        }
+        if fs == 0 {
+            wrmsr(MSR_FS_BASE, fs_base);
+        }
+        if gs == 0 {
+            wrmsr(MSR_KERNEL_GS_BASE, gs_base);
+        }
+    }
 }
 
 const TABLE: core::alloc::Layout = match core::alloc::Layout::from_size_align(4096, 4096) {
@@ -151,6 +194,33 @@ pub fn protect_user(pml4: u64) {
     unsafe { level(pml4 as *mut u64, 0, 256) };
 }
 
+/// Calls `f` with the address of every page of the user half that was not used since the last call, and forgets which were.
+/// No processor may be in ring 3 on it.
+pub fn unused_pages(pml4: u64, f: &mut dyn FnMut(u64)) {
+    const ACCESSED: u64 = 1 << 5;
+    unsafe fn level(t: *mut u64, depth: u32, entries: usize, base: u64, f: &mut dyn FnMut(u64)) {
+        // SAFETY: as in `free_level`.
+        unsafe {
+            for i in 0..entries {
+                let e = *t.add(i);
+                let va = base + ((i as u64) << (39 - 9 * depth));
+                if e & P == 0 {
+                    continue;
+                }
+                if depth < 3 {
+                    level((e & ADDR) as *mut u64, depth + 1, 512, va, f);
+                } else if e & ACCESSED == 0 {
+                    f(va);
+                } else {
+                    *t.add(i) = e & !ACCESSED;
+                }
+            }
+        }
+    }
+    // SAFETY: the user half of a table from `new_pml4`.
+    unsafe { level(pml4 as *mut u64, 0, 256, 0, f) };
+}
+
 /// Frees table `t` at `depth` (1: below the top) and all below it, not the pages they map.
 unsafe fn free_level(t: *mut u64, depth: u32) {
     // SAFETY: `t` is a table from new_table; present non-leaf entries point at tables we allocated.
@@ -211,6 +281,14 @@ pub fn read_cr2() -> u64 {
     // SAFETY: reading CR2 is side-effect free.
     unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack)) };
     v
+}
+/// # Safety
+/// `msr` exists.
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: per contract.
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    u64::from(hi) << 32 | u64::from(lo)
 }
 /// # Safety
 /// `msr` exists and takes `v`.

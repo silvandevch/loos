@@ -146,6 +146,10 @@ pub struct Mixer {
 }
 
 impl Mixer {
+    /// Whether it has nothing to play, and the meter has fallen.
+    pub fn silent(&self) -> bool {
+        self.pcm.is_empty() && self.tones.is_empty() && self.peak == 0
+    }
     /// Queues interleaved stereo samples; returns how many frames were taken (the queue holds about two seconds).
     pub fn queue(&mut self, stereo: &[i16]) -> usize {
         let room = (2 * RATE as usize * 2).saturating_sub(self.pcm.len()) / 2;
@@ -234,6 +238,8 @@ pub struct Hda<M: Mmio, D: DmaArena> {
     sd: usize,
     /// Where the next mixed bytes go in the ring.
     wpos: usize,
+    /// Bytes of silence written since the last sound.
+    silence: usize,
     pub mixer: Mixer,
     /// Codec vendor/device id and the path's pin and DAC, for the log and the tray.
     pub codec_id: u32,
@@ -263,7 +269,7 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
         if oss == 0 {
             return Err(DriverError::Protocol);
         }
-        let mut h = Hda { m, dma, cad, corb_wp: 0, rirb_rp: 0, sd: 0x80 + 0x20 * iss, wpos: 0, mixer: Mixer::default(), codec_id: 0, pin: 0, dac: 0, device: 0 };
+        let mut h = Hda { m, dma, cad, corb_wp: 0, rirb_rp: 0, sd: 0x80 + 0x20 * iss, wpos: 0, silence: 0, mixer: Mixer::default(), codec_id: 0, pin: 0, dac: 0, device: 0 };
         h.mixer.volume = 50;
         h.rings()?;
         h.codec()?;
@@ -426,6 +432,13 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
 
     /// Tops the ring up to [`LEAD`] bytes ahead of the play position and silences the stretch after that.
     pub fn poll(&mut self) {
+        // The whole ring is silent and nothing is to be played: leave the card alone. Asking it for its position takes long
+        // in a virtual machine.
+        if !self.mixer.silent() {
+            self.silence = 0;
+        } else if self.silence > RING + LEAD {
+            return;
+        }
         let pos = self.position() & !3;
         let target = (pos + LEAD) % RING;
         let ahead = (self.wpos + RING - pos) % RING;
@@ -441,6 +454,7 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
             let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.dma.write(DATA + self.wpos, &bytes);
             self.wpos = (self.wpos + chunk) % RING;
+            self.silence += chunk;
             n -= chunk;
         }
         // whatever the hardware reaches before the next poll is silence, not old sound

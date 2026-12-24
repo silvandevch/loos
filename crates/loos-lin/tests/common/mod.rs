@@ -127,3 +127,40 @@ pub fn new_sys() -> LinSystem<MemFs> {
     }
     LinSystem::new(fs)
 }
+
+pub fn put(sys: &mut LinSystem<loos_lin::fs::MemFs>, pid: u32, s: &str) -> u64 {
+    // scratch area in the process heap-less data page at a fixed address (map once)
+    let mem = &mut sys.process_mut(pid).unwrap().mem;
+    if mem.prot_at(0x10_0000).is_none() {
+        mem.map_fixed(0x10_0000, 0x10000, 3, &[], "scratch").unwrap();
+    }
+    let off = mem.read_u64(0x10_0000).unwrap().max(64);
+    let mut b = s.as_bytes().to_vec();
+    b.push(0);
+    mem.write(0x10_0000 + off, &b).unwrap();
+    mem.write_u64(0x10_0000, off + b.len() as u64 + 8).unwrap();
+    0x10_0000 + off
+}
+
+pub fn put_bytes(sys: &mut LinSystem<loos_lin::fs::MemFs>, pid: u32, b: &[u8]) -> u64 {
+    let mem = &mut sys.process_mut(pid).unwrap().mem;
+    if mem.prot_at(0x20_0000).is_none() {
+        mem.map_fixed(0x20_0000, 0x1000, 3, &[], "bin").unwrap();
+    }
+    mem.write(0x20_0000, b).unwrap();
+    0x20_0000
+}
+
+pub fn sc(sys: &mut LinSystem<loos_lin::fs::MemFs>, tid: u32, nr: u64, a: &[u64]) -> i64 {
+    let mut args = [0u64; 6];
+    args[..a.len()].copy_from_slice(a);
+    match sys.syscall(tid, nr, args) {
+        Sys::Ret(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn spawn_nop(sys: &mut LinSystem<loos_lin::fs::MemFs>) -> u32 {
+    sys.fs.add_file("/bin/nop", &elf_exec(&[0x0F, 0x05], 0x4000), 0o755);
+    sys.spawn("/bin/nop", &[sh("nop")], &[]).unwrap()
+}

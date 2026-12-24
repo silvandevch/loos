@@ -108,6 +108,7 @@ impl MemBackend {
                 fp!(media_get), fp!(media_cmd), fp!(sound),
                 core::ptr::null_mut(), core::ptr::null_mut(), // drivers query/fix: only the kernel backend has a scan
                 fp!(fs_symlink),
+                core::ptr::null_mut(), // processors: only the kernel knows
             ],
         }
     }

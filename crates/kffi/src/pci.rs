@@ -25,6 +25,12 @@ extern "C" {
     fn vm_map_mmio(phys: u64, len: u64) -> i32;
 }
 
+/// Maps memory of a device where it is. False if there is no room for the tables.
+pub fn map_memory(phys: u64, len: u64) -> bool {
+    // SAFETY: maps device memory; RAM mappings are left alone.
+    unsafe { vm_map_mmio(phys, len) == 0 }
+}
+
 /// Every function on the buses.
 pub fn scan() -> Vec<PciDev> {
     let mut v = alloc::vec![PciDev::default(); 128];
@@ -62,6 +68,25 @@ impl PciDev {
         let cmd = self.read32(4);
         // SAFETY: clears bus mastering and masks the legacy interrupt; the upper half is write-1-to-clear status.
         unsafe { pci_write32(self, 4, cmd & 0xffff & !4 | 0x400) };
+    }
+    /// The window of shared memory number `which` of a virtio device: physical address and size. Not mapped.
+    pub fn virtio_memory(&self, which: u8) -> Option<(u64, u64)> {
+        let mut p = self.read32(0x34) as u8;
+        for _ in 0..32 {
+            if p == 0 {
+                break;
+            }
+            let (h, b) = (self.read32(p), self.read32(p + 4));
+            // cfg_type 8: offset and length are 64 bits wide, their upper halves behind the lower ones.
+            if h as u8 == 9 && h >> 24 == 8 && (b >> 8) as u8 == which {
+                let wide = |at: u8| u64::from(self.read32(p + at)) | u64::from(self.read32(p + at + 8)) << 32;
+                let (offset, len) = (wide(8), wide(12));
+                let (base, size) = self.bar((b & 0xff) as i32)?;
+                return (len > 0 && offset + len <= size).then_some((base + offset, len));
+            }
+            p = (h >> 8) as u8;
+        }
+        None
     }
     /// Offsets of a modern virtio device's register blocks inside one BAR:
     /// `(bar, common, notify, notify multiplier, device)`; `device` is 0 without that block.

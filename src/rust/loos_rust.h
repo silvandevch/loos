@@ -140,7 +140,7 @@ int64_t  loos_hive_get(const loos_hive *h, const char *key_path, const char *nam
 int      loos_hive_delete_value(loos_hive *h, const char *key_path, const char *name);
 
 void loos_idt_gate(uint64_t handler, uint16_t selector, bool trap, uint8_t dpl, uint8_t ist, uint8_t out16[16]);
-void loos_gdt_build(uint64_t tss_base, uint8_t out56[56]);
+void loos_gdt_build(uint64_t tss_base, uint8_t out128[128]);
 typedef struct { uint32_t key, ch; uint8_t down, mods; } loos_key_event;
 typedef struct { int32_t dx, dy, wheel; uint8_t buttons; } loos_mouse_event;
 typedef struct loos_kbd loos_kbd;

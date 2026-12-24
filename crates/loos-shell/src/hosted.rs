@@ -7,13 +7,12 @@
 //! Coordinates are device pixels, the same as the program's buffers.
 #![allow(missing_docs)]
 
-use crate::compositor::{ev, ShellEvent, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR, WF_OPAQUE};
+use crate::compositor::{ev, ShellEvent, WF_HOLES, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR};
 use crate::desktop::Desktop;
 use crate::draw::Rect;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 use crate::bands::Shared;
 
 /// Window owner tag of hosted windows (the built-in apps use small numbers).
@@ -26,6 +25,8 @@ pub enum HostEvent {
     Motion { x: i32, y: i32 },
     /// Linux evdev button (`BTN_LEFT` 0x110, `BTN_RIGHT` 0x111, `BTN_MIDDLE` 0x112) at (x, y).
     Button { x: i32, y: i32, code: u32, down: bool },
+    /// The mouse wheel turned at (x, y), in notches towards the user.
+    Wheel { x: i32, y: i32, notches: i32 },
     /// Linux evdev key code.
     Key { code: u32, down: bool },
     /// The modifiers held (`MOD_*`) from the next key on. Keys may wait in the queue: what is held when they are read says
@@ -39,6 +40,20 @@ pub enum HostEvent {
     Close,
 }
 
+/// A picture of the GPU's in a window, or on the screen. The window's own pixels are 0 there: a hole. It never comes to the
+/// processor; who shows the screen lays it under what the desktop drew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPiece {
+    /// The host's number for the picture.
+    pub resource: u32,
+    /// Where in the picture this part starts.
+    pub from: (i32, i32),
+    /// Where it goes.
+    pub at: Rect,
+    /// If it is plain memory: width, height, bytes per row, where it starts, whether it has alpha.
+    pub memory: Option<(u32, u32, u32, u32, bool)>,
+}
+
 pub struct Hosted {
     pub win: i32,
     /// The shell draws the title bar and borders.
@@ -47,6 +62,10 @@ pub struct Hosted {
     px: Vec<u32>,
     w: i32,
     h: i32,
+    /// Rows without a see-through pixel. Holes count as pixels.
+    solid: Vec<bool>,
+    /// What the GPU drew into it, bottom to top.
+    gpu: Vec<GpuPiece>,
     /// Modifiers as last told.
     mods: u32,
     /// Keys go straight here (the compositor's queue only knows shell key codes).
@@ -109,7 +128,7 @@ impl Desktop {
             wd.min_h = 1;
         }
         self.comp.set_rect(win, Rect::new(x, y, w, h));
-        let mut hw = Hosted { win, framed, mods: 0, px: alloc::vec![0; (cw * ch) as usize], w: cw, h: ch, keys: VecDeque::new() };
+        let mut hw = Hosted { win, framed, mods: 0, px: alloc::vec![0; (cw * ch) as usize], w: cw, h: ch, solid: alloc::vec![false; ch as usize], gpu: Vec::new(), keys: VecDeque::new() };
         self.comp.set_client(win, hw.px.as_mut_ptr(), cw, ch, cw);
         while self.comp.pop_event(win, &mut ShellEvent::default()) {} // creation's own resize/move/focus
         if toplevel {
@@ -127,9 +146,22 @@ impl Desktop {
     /// The program drew into its `w x h` window: `px` are the pixels of `area`, which is all of it after a change of size.
     /// A size change follows the program (it owns its size).
     pub fn host_frame(&mut self, win: i32, w: i32, h: i32, area: Rect, px: &[u32]) {
+        if area.w <= 0 || px.len() < (area.w * area.h) as usize {
+            return;
+        }
+        self.host_draw(win, w, h, area, &|x, y, out| {
+            let from = ((y - area.y) * area.w + x - area.x) as usize;
+            out.copy_from_slice(&px[from..from + out.len()]);
+            opaque(out)
+        });
+    }
+
+    /// [`Self::host_frame`] with pixels from `row`: it gets a place in the window and fills the slice with the pixels from
+    /// there to the right, on whatever processor, and says whether all of them are opaque.
+    pub fn host_draw(&mut self, win: i32, w: i32, h: i32, area: Rect, row: &(dyn Fn(i32, i32, &mut [u32]) -> bool + Sync)) {
         let (w, h) = (w.max(1), h.max(1));
         let area = area.intersect(Rect::new(0, 0, w, h));
-        if area.is_empty() || px.len() < (area.w * area.h) as usize {
+        if area.is_empty() {
             return;
         }
         let whole = area == Rect::new(0, 0, w, h);
@@ -137,28 +169,25 @@ impl Desktop {
         let resized = hw.w != w || hw.h != h;
         if resized {
             hw.px = alloc::vec![0; (w * h) as usize];
+            hw.solid = alloc::vec![false; h as usize];
             hw.w = w;
             hw.h = h;
         }
         // Rows of the area, in parts of their own: large pictures come in on several processors.
-        let clear = AtomicBool::new(false);
-        let to = Shared(hw.px.as_mut_ptr());
+        let (to, solid) = (Shared(hw.px.as_mut_ptr()), Shared(hw.solid.as_mut_ptr()));
         crate::bands::rows(area.w, area.h, &|from, end| {
-            let mut all = u32::MAX;
-            for y in from..end {
-                let row = &px[(y * area.w) as usize..][..area.w as usize];
+            for y in area.y + from..area.y + end {
                 // SAFETY: the area lies in the window's `w * h` pixels, and each row is written by one processor.
-                unsafe { core::slice::from_raw_parts_mut(to.at(((area.y + y) * w + area.x) as usize), row.len()) }.copy_from_slice(row);
-                all = row.iter().fold(all, |a, &p| a & p);
-            }
-            if all >> 24 != 255 {
-                clear.store(true, Ordering::Relaxed);
+                unsafe {
+                    let opaque = row(area.x, y, core::slice::from_raw_parts_mut(to.at((y * w + area.x) as usize), area.w as usize));
+                    // See-through pixels beside the area stay: only a whole row makes it opaque again.
+                    let s = solid.at(y as usize);
+                    *s = opaque && (*s || area.w == w);
+                }
             }
         });
-        // See-through pixels elsewhere stay: only a whole picture makes a window opaque again.
-        let part_opaque = !clear.load(Ordering::Relaxed);
         let (ptr, framed) = (hw.px.as_mut_ptr(), hw.framed);
-        let opaque = part_opaque && (whole || self.comp.get(win).is_some_and(|wd| wd.flags & WF_OPAQUE != 0));
+        let solid = solid_rows(&hw.solid);
         if resized && !framed {
             let r = self.comp.get(win).map_or(Rect::new(0, 0, 0, 0), |wd| wd.rect);
             // A window that grew (a program maximizing itself) stays inside the work area where it fits.
@@ -175,9 +204,40 @@ impl Desktop {
         } else {
             self.comp.invalidate(win, area);
         }
-        if let Some(wd) = self.comp.get_mut(win).filter(|_| !framed) {
-            wd.flags = if opaque { wd.flags | WF_OPAQUE } else { wd.flags & !WF_OPAQUE };
+        if let Some(wd) = self.comp.get_mut(win) {
+            wd.solid = Rect::new(0, solid.0 as i32, w, solid.1 as i32);
         }
+    }
+
+    /// The GPU's pictures in the window, bottom to top, whose pixels are 0 where they are; `news` of them has changed.
+    pub fn host_gpu(&mut self, win: i32, pieces: &[GpuPiece], news: Rect) {
+        let Some(hw) = self.hosted_get(win) else { return };
+        hw.gpu.clear();
+        hw.gpu.extend_from_slice(pieces);
+        let Some(w) = self.comp.get_mut(win) else { return };
+        w.flags = if pieces.is_empty() { w.flags & !WF_HOLES } else { w.flags | WF_HOLES };
+        let r = w.rect;
+        self.gpu_news = self.gpu_news.union(Rect::new(r.x + news.x, r.y + news.y, news.w, news.h).intersect(r));
+    }
+
+    /// The GPU's pictures on the screen, bottom to top. With them, the part of the screen in which one is new since the last
+    /// call.
+    pub fn gpu_pieces(&mut self) -> (Vec<GpuPiece>, Rect) {
+        let mut out = Vec::new();
+        let screen = Rect::new(0, 0, self.comp.screen_w, self.comp.screen_h);
+        let hidden = crate::taskbar::dash_covers(&self.comp);
+        for i in 0..self.comp.nwin as usize {
+            let Some(w) = self.comp.get(self.comp.order[i]).filter(|w| w.flags & WF_HOLES != 0 && self.comp.is_shown(w) && !hidden) else { continue };
+            let Some(hw) = self.hosted.as_ref().and_then(|l| l.iter().find(|h| h.win == w.id)) else { continue };
+            for p in &hw.gpu {
+                let all = Rect::new(w.rect.x + p.at.x, w.rect.y + p.at.y, p.at.w, p.at.h);
+                let at = all.intersect(w.rect).intersect(screen);
+                if !at.is_empty() {
+                    out.push(GpuPiece { from: (p.from.0 + at.x - all.x, p.from.1 + at.y - all.y), at, ..*p });
+                }
+            }
+        }
+        (out, core::mem::take(&mut self.gpu_news).intersect(screen))
     }
 
     /// Sets the title shown on the taskbar and in Alt+Tab.
@@ -237,6 +297,7 @@ impl Desktop {
             out.push(match e.ev_type {
                 ev::MOUSE_MOVE => HostEvent::Motion { x: e.x, y: e.y },
                 ev::MOUSE_DOWN | ev::MOUSE_UP => HostEvent::Button { x: e.x, y: e.y, code: button(e.button), down: e.ev_type == ev::MOUSE_DOWN },
+                ev::MOUSE_WHEEL => HostEvent::Wheel { x: e.x, y: e.y, notches: -e.button },
                 ev::FOCUS | ev::BLUR => HostEvent::Focus(e.ev_type == ev::FOCUS),
                 ev::RESIZE => HostEvent::Resize { w: e.x, h: e.y },
                 ev::CLOSE_REQUEST => HostEvent::Close,
@@ -267,6 +328,25 @@ impl Desktop {
             None => false,
         }
     }
+}
+
+/// Whether no pixel of `row` lets anything through.
+fn opaque(row: &[u32]) -> bool {
+    row.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 255
+}
+
+/// The longest run of opaque rows: the first and how many. Windows with round corners have it between them.
+fn solid_rows(rows: &[bool]) -> (usize, usize) {
+    let (mut best, mut from) = ((0, 0), 0);
+    for (i, solid) in rows.iter().chain([&false]).enumerate() {
+        if !solid {
+            if i - from > best.1 {
+                best = (from, i - from);
+            }
+            from = i + 1;
+        }
+    }
+    best
 }
 
 /// Linux evdev key code (scancode set 1 make code, extended keys remapped as the kernel's `ps2_poll_raw` does) to
@@ -335,7 +415,7 @@ pub fn evdev_to_shell(code: u32, shift: bool) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::{WF_MAXIMIZED, WF_NOTASKBAR, WF_OPAQUE, WF_VISIBLE};
+    use crate::compositor::{WF_MAXIMIZED, WF_NOTASKBAR, WF_VISIBLE};
     use crate::desktop::tests::desk;
 
     fn drain(d: &mut Desktop, win: i32) -> Vec<HostEvent> {
@@ -357,17 +437,32 @@ mod tests {
         d.render_all();
         let frame = |alpha: u32| alloc::vec![alpha << 24 | 0x336699; 400 * 300];
         d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &frame(0xFF));
-        assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE != 0));
+        assert_eq!(d.comp.get(win).map(|w| w.solid), Some(Rect::new(0, 0, 400, 300)));
         let before = d.comp.stat_culled;
         d.render();
         assert!(d.comp.stat_culled > before, "an opaque client's frame repaints only itself");
-        let mut half = frame(0xFF);
-        half[5] = 0x80336699; // one translucent pixel: what is beneath shows through
-        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &half);
-        assert!(d.comp.get(win).is_some_and(|w| w.flags & WF_OPAQUE == 0));
+        // See-through corners, as programs that draw their own frame have: the rest still hides what is beneath, and the
+        // picture is the same as when everything is drawn.
+        let mut round = frame(0xFF);
+        for i in [0, 1, 399, 400, 400 * 299, 400 * 300 - 1] {
+            round[i] = 0x80336699;
+        }
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &round);
+        assert_eq!(d.comp.get(win).map(|w| w.solid), Some(Rect::new(0, 2, 400, 297)));
         let before = d.comp.stat_culled;
         d.render();
-        assert_eq!(d.comp.stat_culled, before);
+        assert!(d.comp.stat_culled > before);
+        let fast = _fb.clone();
+        d.comp.no_cull = true;
+        d.comp.damage_all();
+        d.render();
+        assert!(fast == _fb, "culling changes no pixel");
+        d.comp.no_cull = false;
+        // A part of a row does not make it opaque, a hole in it ends that.
+        d.host_frame(win, 400, 300, Rect::new(10, 0, 20, 1), &frame(0xFF));
+        assert_eq!(d.comp.get(win).map(|w| w.solid.y), Some(2));
+        d.host_frame(win, 400, 300, Rect::new(10, 200, 20, 1), &frame(0x10));
+        assert_eq!(d.comp.get(win).map(|w| w.solid), Some(Rect::new(0, 2, 400, 198)));
     }
 
     #[test]

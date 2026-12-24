@@ -8,10 +8,10 @@ loos_syscall_entry:
     swapgs
     movq %rsp, %gs:8
     movq %gs:0, %rsp
-    pushq $0x1b                       /* ss  (USER_DS) */
+    pushq $0x2b                       /* ss  (USER_DS) */
     pushq %gs:8                       /* user rsp */
     pushq %r11                        /* rflags */
-    pushq $0x23                       /* cs  (USER_CS) */
+    pushq $0x33                       /* cs  (USER_CS) */
     pushq %rcx                        /* rip */
     pushq $0                          /* error */
     pushq $0x100                      /* vector: syscall */

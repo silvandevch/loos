@@ -25,12 +25,15 @@ pub(super) struct Shm {
     attached: usize,
     removed: bool,
     uid: u32,
+    /// The namespace it is in.
+    ns: u32,
 }
 
 pub(super) struct SemSet {
     key: i32,
     vals: Vec<u16>,
     removed: bool,
+    ns: u32,
 }
 
 impl<F: LinFs> LinSystem<F> {
@@ -169,9 +172,9 @@ impl<F: LinFs> LinSystem<F> {
                 let found = if key == 0 {
                     None
                 } else if nr == 29 {
-                    self.shms.iter().position(|s| s.key == key && !s.removed)
+                    self.shms.iter().position(|s| s.key == key && !s.removed && s.ns == p.ipc_ns)
                 } else {
-                    self.sems.iter().position(|s| s.key == key && !s.removed)
+                    self.sems.iter().position(|s| s.key == key && !s.removed && s.ns == p.ipc_ns)
                 };
                 if let Some(i) = found {
                     return if flags & 0o3000 == 0o3000 { err(EEXIST) } else { ok(i) };
@@ -184,15 +187,15 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 if nr == 29 {
                     let buf = Rc::new(RefCell::new(PageBuf::zeroed(ceil(n))));
-                    self.shms.push(Shm { key, buf, size: n, attached: 0, removed: false, uid: p.uid });
+                    self.shms.push(Shm { key, buf, size: n, attached: 0, removed: false, uid: p.uid, ns: p.ipc_ns });
                     return ok(self.shms.len() - 1);
                 }
-                self.sems.push(SemSet { key, vals: vec![0; n as usize], removed: false });
+                self.sems.push(SemSet { key, vals: vec![0; n as usize], removed: false, ns: p.ipc_ns });
                 ok(self.sems.len() - 1)
             }
             30 => {
                 // shmat(id, addr, flags)
-                let s = self.shms.get_mut(a[0] as usize).filter(|s| !s.removed || s.attached > 0).ok_or(EINVAL)?;
+                let s = self.shms.get_mut(a[0] as usize).filter(|s| s.ns == p.ipc_ns && (!s.removed || s.attached > 0)).ok_or(EINVAL)?;
                 let at = if a[1] == 0 { None } else { Some(if a[2] & 0o20000 != 0 { crate::mem::floor(a[1]) } else { a[1] }) };
                 let prot = if a[2] & 0o10000 != 0 { PROT_READ } else { PROT_READ | PROT_WRITE };
                 let at = p.mem.map_shared_buf(at, ceil(s.size), prot, s.buf.clone(), 0, &format!("/SYSV{:08x}", s.key))?;
@@ -209,7 +212,7 @@ impl<F: LinFs> LinSystem<F> {
             }
             31 => {
                 // shmctl(id, cmd, struct shmid_ds *)
-                let s = self.shms.get_mut(a[0] as usize).ok_or(EINVAL)?;
+                let s = self.shms.get_mut(a[0] as usize).filter(|s| s.ns == p.ipc_ns).ok_or(EINVAL)?;
                 match a[1] & 0xff {
                     0 => {
                         s.removed = true;
@@ -233,7 +236,7 @@ impl<F: LinFs> LinSystem<F> {
             65 | 220 => {
                 // semop / semtimedop: struct sembuf { u16 num; i16 op; i16 flags }, all or nothing
                 let id = a[0] as usize;
-                let set = self.sems.get(id).filter(|s| !s.removed).ok_or(if self.threads[&tid].resume_deadline.is_some() { 43 } else { EINVAL })?;
+                let set = self.sems.get(id).filter(|s| !s.removed && s.ns == p.ipc_ns).ok_or(if self.threads[&tid].resume_deadline.is_some() { 43 } else { EINVAL })?;
                 let mut vals = set.vals.clone();
                 let mut wait = None;
                 for i in 0..a[2].min(500) {
@@ -263,7 +266,7 @@ impl<F: LinFs> LinSystem<F> {
             66 => {
                 // semctl(id, num, cmd, arg)
                 let id = a[0] as usize;
-                let s = self.sems.get_mut(id).filter(|s| !s.removed).ok_or(EINVAL)?;
+                let s = self.sems.get_mut(id).filter(|s| !s.removed && s.ns == p.ipc_ns).ok_or(EINVAL)?;
                 let n = a[1] as usize;
                 let r = match a[2] & 0xff {
                     0 => {

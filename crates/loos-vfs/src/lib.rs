@@ -19,13 +19,14 @@ pub mod squashfs;
 pub use ramfs::RamFs;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
-use loos_fs::{Entry, FsError};
+use loos_fs::{Entry, FileKind, FsError};
 
 /// A 128-bit volume identity, suitable for a filesystem GUID or a generated volume identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +217,19 @@ pub trait FileSystem {
     fn flush(&mut self) -> Result<(), VfsError> {
         Ok(())
     }
+    /// Begins a [`Self::flush`]: what has to be written, to be run without this file system, which others may use
+    /// meanwhile; then [`Self::flush_end`]. None: it is done.
+    fn flush_begin(&mut self) -> Result<Option<Flush>, VfsError> {
+        self.flush().map(|()| None)
+    }
+    /// The result of what [`Self::flush_begin`] returned, after it has run.
+    fn flush_end(&mut self) -> Result<(), VfsError> {
+        Ok(())
+    }
+    /// So much waits to be written that writers should flush before they go on.
+    fn behind(&self) -> bool {
+        false
+    }
     /// [`Self::flush`] for the file system `path` is on.
     fn flush_file(&mut self, _path: &str) -> Result<(), VfsError> {
         self.flush()
@@ -228,6 +242,14 @@ pub trait FileSystem {
     fn is_read_only(&self) -> bool {
         false
     }
+}
+
+/// The writing part of a flush.
+pub struct Flush {
+    /// Does it.
+    pub run: Box<dyn FnOnce() + Send>,
+    /// False: this only waited for an earlier flush, and [`FileSystem::flush_begin`] has to be asked again.
+    pub last: bool,
 }
 
 /// Normalizes an absolute path using `/` separators.
@@ -298,7 +320,13 @@ pub struct MountManager {
     volumes: Vec<Volume>,
     mounts: Vec<Mount>,
     next_mount_id: u64,
+    /// What [`Self::stat`] found lately, by normalized path: directories, symbolic links, and names nothing has. Not
+    /// files: one can change through another name.
+    names: BTreeMap<String, Option<Entry>>,
 }
+
+/// Names kept.
+const MAX_NAMES: usize = 8192;
 
 impl Default for MountManager {
     fn default() -> Self {
@@ -313,6 +341,7 @@ impl MountManager {
             volumes: Vec::new(),
             mounts: Vec::new(),
             next_mount_id: 1,
+            names: BTreeMap::new(),
         }
     }
 
@@ -394,6 +423,7 @@ impl MountManager {
         let id = self.next_mount_id;
         self.next_mount_id = self.next_mount_id.checked_add(1).unwrap_or(1);
         self.volumes[volume_index].mounted = true;
+        self.names.clear();
         self.mounts.push(Mount {
             info: MountInfo {
                 id,
@@ -422,15 +452,49 @@ impl MountManager {
         let volume_index = self.mounts[index].volume_index;
         self.volumes[volume_index].backend.flush()?;
         self.volumes[volume_index].mounted = false;
+        self.names.clear();
         self.mounts.remove(index);
         Ok(())
     }
 
     /// Returns metadata for a path.
     pub fn stat(&mut self, path: &str) -> Result<Entry, VfsError> {
-        let (index, subpath) = self.resolve(path)?;
-        let volume_index = self.mounts[index].volume_index;
-        self.volumes[volume_index].backend.stat(&subpath)
+        if let Some(known) = self.names.get(path) {
+            return known.clone().ok_or(VfsError::Fs(FsError::NotFound));
+        }
+        let canonical = self.canonicalize(path)?;
+        let (index, subpath) = self.locate(&canonical)?;
+        let r = self.volumes[self.mounts[index].volume_index].backend.stat(&subpath);
+        let known = match &r {
+            Ok(e) if e.kind != FileKind::File => Some(Some(e.clone())),
+            Err(VfsError::Fs(FsError::NotFound)) => Some(None),
+            _ => None,
+        };
+        // Other spellings of the path are not worth a place, and changes could not find them.
+        if let Some(known) = known.filter(|_| canonical == path) {
+            if self.names.len() >= MAX_NAMES {
+                self.names.clear();
+            }
+            self.names.insert(canonical, known);
+        }
+        r
+    }
+
+    /// Forgets what is known about `path`, everything below it, and the directory it is in.
+    fn forget(&mut self, path: &str) {
+        let Ok(p) = self.canonicalize(path) else { return self.names.clear() };
+        if p == "/" {
+            return self.names.clear();
+        }
+        if let Some((dir, _)) = p.rsplit_once('/') {
+            self.names.remove(if dir.is_empty() { "/" } else { dir });
+        }
+        // Names that only begin alike ("a.b" after "a") lie between those below it.
+        let below = |k: &str| k.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        let gone: Vec<String> = self.names.range(p.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(p.as_str())).filter(|k| below(k)).cloned().collect();
+        for k in gone {
+            self.names.remove(&k);
+        }
     }
 
     /// Lists a directory.
@@ -463,12 +527,8 @@ impl MountManager {
 
     /// Creates or truncates a regular file, enforcing the mount's read-only state.
     pub fn create_file(&mut self, path: &str) -> Result<(), VfsError> {
-        let (index, subpath) = self.resolve(path)?;
-        if self.mounts[index].info.read_only {
-            return Err(VfsError::Fs(FsError::ReadOnly));
-        }
-        let vi = self.mounts[index].volume_index;
-        self.volumes[vi].backend.create_file(&subpath)
+        let (fs, p) = self.writable(path)?;
+        fs.create_file(&p)
     }
 
     /// Resizes a regular file while enforcing the mount's read-only state.
@@ -483,32 +543,20 @@ impl MountManager {
 
     /// Creates a directory while enforcing the mount's read-only state.
     pub fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), VfsError> {
-        let (index, subpath) = self.resolve(path)?;
-        if self.mounts[index].info.read_only {
-            return Err(VfsError::Fs(FsError::ReadOnly));
-        }
-        let vi = self.mounts[index].volume_index;
-        self.volumes[vi].backend.mkdir(&subpath, mode)
+        let (fs, p) = self.writable(path)?;
+        fs.mkdir(&p, mode)
     }
 
     /// Removes a regular file or empty directory while enforcing mount policy.
     pub fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
-        let (index, subpath) = self.resolve(path)?;
-        if self.mounts[index].info.read_only {
-            return Err(VfsError::Fs(FsError::ReadOnly));
-        }
-        let vi = self.mounts[index].volume_index;
-        self.volumes[vi].backend.remove(&subpath, directory)
+        let (fs, p) = self.writable(path)?;
+        fs.remove(&p, directory)
     }
 
     /// Creates a symbolic link while enforcing the mount's read-only state.
     pub fn symlink(&mut self, target: &str, path: &str) -> Result<(), VfsError> {
-        let (index, subpath) = self.resolve(path)?;
-        if self.mounts[index].info.read_only {
-            return Err(VfsError::Fs(FsError::ReadOnly));
-        }
-        let vi = self.mounts[index].volume_index;
-        self.volumes[vi].backend.symlink(target, &subpath)
+        let (fs, p) = self.writable(path)?;
+        fs.symlink(target, &p)
     }
 
     /// Renames within one mount (replacing the destination atomically).
@@ -521,16 +569,19 @@ impl MountManager {
         if self.mounts[i1].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
+        self.forget(from);
+        self.forget(to);
         let vi = self.mounts[i1].volume_index;
         self.volumes[vi].backend.rename(&s1, &s2)
     }
 
-    /// The backend and inner path for a change to `path`, unless its mount is read-only.
+    /// The backend and inner path for a change to the entry `path`, unless its mount is read-only.
     fn writable(&mut self, path: &str) -> Result<(&mut dyn FileSystem, String), VfsError> {
         let (index, subpath) = self.resolve(path)?;
         if self.mounts[index].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
+        self.forget(path);
         let vi = self.mounts[index].volume_index;
         Ok((self.volumes[vi].backend.as_mut(), subpath))
     }
@@ -581,6 +632,14 @@ impl MountManager {
         self.volumes[vi].backend.flush()
     }
 
+    /// The volumes a flush of `path`, or of everything, is about.
+    fn flushed(&self, path: Option<&str>) -> Result<core::ops::Range<usize>, VfsError> {
+        match path {
+            None => Ok(0..self.volumes.len()),
+            Some(p) => self.resolve(p).map(|(i, _)| self.mounts[i].volume_index).map(|v| v..v + 1),
+        }
+    }
+
     /// Opens a path and records a busy handle against its mount.
     pub fn open(&mut self, path: &str) -> Result<Handle, VfsError> {
         let (index, subpath) = self.resolve(path)?;
@@ -602,14 +661,18 @@ impl MountManager {
     }
 
     fn resolve(&self, path: &str) -> Result<(usize, String), VfsError> {
-        let canonical = self.canonicalize(path)?;
+        self.locate(&self.canonicalize(path)?)
+    }
+
+    /// The mount of a canonical path, and the path in it.
+    fn locate(&self, canonical: &str) -> Result<(usize, String), VfsError> {
         let index = self
-            .longest_mount(&canonical)
+            .longest_mount(canonical)
             .ok_or(VfsError::MountNotFound)?;
         let mountpoint = &self.mounts[index].info.mountpoint;
         let suffix = if mountpoint == "/" {
-            canonical.clone()
-        } else if canonical == *mountpoint {
+            canonical.to_string()
+        } else if canonical == mountpoint {
             String::from("/")
         } else {
             canonical[mountpoint.len()..].to_string()
@@ -700,6 +763,33 @@ impl Vfs {
         let _ = m.register_volume(VolumeId::new([0; 16]), root).and_then(|()| m.mount(VolumeId::new([0; 16]), "/", &["/programs"], false));
         Self::new(m)
     }
+    /// Makes completed writes durable: of the volume `path` is on, or of all. `outside` gets the slow part, to run it while
+    /// others use the tree. The first error is returned after all volumes were tried.
+    pub fn flush_beside(&self, path: Option<&str>, outside: &mut dyn FnMut(Box<dyn FnOnce() + Send>)) -> Result<(), VfsError> {
+        let mut result = Ok(());
+        let volumes = self.manager().flushed(path)?;
+        for v in volumes {
+            loop {
+                let begun = self.manager().volumes[v].backend.flush_begin();
+                match begun {
+                    Ok(Some(f)) => {
+                        outside(f.run);
+                        if f.last {
+                            result = result.and(self.manager().volumes[v].backend.flush_end());
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        result = result.and(Err(e));
+                        break;
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// The mount table. Must be dropped before the next call on any clone.
     pub fn manager(&self) -> core::cell::RefMut<'_, MountManager> {
         self.0.borrow_mut()
@@ -766,6 +856,9 @@ impl FileSystem for Vfs {
     }
     fn flush(&mut self) -> Result<(), VfsError> {
         self.manager().flush_all()
+    }
+    fn behind(&self) -> bool {
+        self.manager().volumes.iter().any(|v| v.backend.behind())
     }
 }
 
@@ -1053,7 +1146,6 @@ mod tests {
     use super::adapters::IsoAdapter;
     use super::*;
     use alloc::vec;
-    use loos_fs::FileKind;
     use loos_fs::MemDev;
 
     struct TestFs;
@@ -1233,5 +1325,40 @@ mod fat_create_rename_tests {
         let n = a.read("/hive", 0, &mut b).unwrap();
         assert_eq!(&b[..n], b"new-image");
         assert!(a.stat("/hive.new").is_err());
+    }
+
+    /// Every kind of change shows at once, although directories, links and missing names are remembered.
+    #[test]
+    fn remembered_names_never_hide_a_change() {
+        let mut v = Vfs::with_root(crate::ramfs::RamFs::new());
+        let there = |v: &mut Vfs, p: &str| v.stat(p).map(|e| e.kind).ok();
+        assert_eq!(there(&mut v, "/a"), None);
+        v.mkdir("/a", 0o755).unwrap();
+        assert_eq!(there(&mut v, "/a"), Some(FileKind::Dir));
+        assert_eq!((there(&mut v, "/a/x"), there(&mut v, "/a.b"), there(&mut v, "/a/y")), (None, None, None));
+        v.create_file("/a/x").unwrap();
+        v.symlink("x", "/a/y").unwrap();
+        v.mkdir("/a.b", 0o700).unwrap();
+        assert_eq!((there(&mut v, "/a/x"), there(&mut v, "/a.b"), there(&mut v, "/a/y")), (Some(FileKind::File), Some(FileKind::Dir), Some(FileKind::Symlink)));
+        // Through the alias, and by another spelling.
+        assert_eq!(there(&mut v, "/programs/n"), None);
+        assert_eq!(there(&mut v, "/n"), None);
+        v.mkdir("/programs/n", 0o755).unwrap();
+        assert_eq!((there(&mut v, "/n"), there(&mut v, "//n/."), there(&mut v, "/programs/n")), (Some(FileKind::Dir), Some(FileKind::Dir), Some(FileKind::Dir)));
+        v.chmod("/n", 0o711).unwrap();
+        assert_eq!(v.stat("/n").unwrap().mode & 0o777, 0o711);
+        // A renamed directory takes along what is below it, and what was missing in it is there now.
+        assert_eq!((there(&mut v, "/n/sub"), there(&mut v, "/b/y")), (None, None));
+        v.rename("/a", "/b").unwrap();
+        assert_eq!((there(&mut v, "/a"), there(&mut v, "/a/y"), there(&mut v, "/a.b"), there(&mut v, "/b/y")), (None, None, Some(FileKind::Dir), Some(FileKind::Symlink)));
+        v.remove("/b/y", false).unwrap();
+        v.remove("/b/x", false).unwrap();
+        v.remove("/b", true).unwrap();
+        assert_eq!((there(&mut v, "/b"), there(&mut v, "/b/x")), (None, None));
+        // Sizes are always read.
+        v.create_file("/f").unwrap();
+        assert_eq!(v.stat("/f").unwrap().size, 0);
+        v.write("/f", 0, b"123").unwrap();
+        assert_eq!(v.stat("/f").unwrap().size, 3);
     }
 }

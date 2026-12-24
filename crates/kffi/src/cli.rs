@@ -3,7 +3,7 @@
 use crate::input::{self, KEY};
 use crate::log::{now_ms, say, serial_read};
 use crate::modules::{self, Info};
-use crate::{auth, block, console, power, signing, tree};
+use crate::{auth, block, console, klock, power, signing, smp, stat, thread, tree};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -22,6 +22,7 @@ loos gui stop                        close the desktop
 loos run <name> [arguments]          run a module that works in the foreground
 loos signing                         whether modules must be signed
 loos signing disable | enable        for this session only; every start requires signatures
+loos threads                         processors, kernel threads, and how quick the desktop is
 loos log                             the kernel log of this session
 loos restart | off                   restart or turn off the machine
 loos logout                          sign out of this console";
@@ -37,6 +38,36 @@ pub struct Caller {
 
 const ADMIN: &str = "Only an administrator can do that.";
 
+/// What the processors and the kernel's threads did since the last call.
+fn threads() -> String {
+    /// When that was, and each processor's idle time then.
+    struct Last(UnsafeCell<(u64, [u64; smp::MAX_CPU])>);
+    // SAFETY: accessed with the kernel lock held.
+    unsafe impl Sync for Last {}
+    static LAST: Last = Last(UnsafeCell::new((0, [0; smp::MAX_CPU])));
+    extern "C" {
+        fn time_us() -> u64;
+        fn time_cycles_per_us() -> u64;
+    }
+    // SAFETY: monotonic clock; see the Sync impl.
+    let (now, (then, idle)) = unsafe { (time_us(), &mut *LAST.0.get()) };
+    let took = (now - core::mem::replace(then, now)).max(1);
+    // SAFETY: plain C accessor.
+    let per_us = unsafe { time_cycles_per_us() }.max(1);
+    let busy: Vec<String> = (0..smp::online()).map(|c| {
+        let was = core::mem::replace(&mut idle[c], smp::idle_time_us(c));
+        format!("{}%", 100 - ((idle[c] - was) * 100 / took).min(100))
+    }).collect();
+    let (steps, us, longest) = stat::main_loop();
+    let mut out = format!("processors: {} busy\nmain loop: {steps} steps, {} us on average, longest {longest} us\n", busy.join(" "), us / steps.max(1));
+    let [desktop, threads, programs] = klock::held().map(|(all, longest)| format!("{} ms, longest {} us", all / per_us / 1000, longest / per_us));
+    out += &format!("kernel lock: desktop {desktop}; threads {threads}; programs {programs}\n");
+    for t in thread::list() {
+        out += &format!("thread {:<18} {:<11} {:>8} ms, stack {:>3} KiB\n", t.name, format!("{:?}", t.class).to_lowercase(), t.cpu_us / 1000, t.stack.div_ceil(1024));
+    }
+    out
+}
+
 /// Runs one command line and returns what to print.
 pub fn command(line: &str, caller: Caller) -> String {
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -47,6 +78,7 @@ pub fn command(line: &str, caller: Caller) -> String {
     match args {
         [] | ["help"] => HELP.into(),
         ["status"] => status(),
+        ["threads"] => threads(),
         ["module" | "modules"] | ["module" | "modules", "list"] => list(|_| true),
         ["driver" | "drivers"] | ["driver" | "drivers", "list"] => list(|i| i.manifest.is_driver()),
         ["module" | "driver", "info", name] => info(name),

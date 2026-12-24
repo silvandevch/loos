@@ -111,14 +111,14 @@ fn shm_pool_is_live_and_frames_crop_to_window_geometry() {
     s.receive(&req(31, 1, u32s(&[21, 0, 0]))).unwrap();
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
-    assert_eq!(f[0].pixels, vec![0xff112233, 0xff445566]);
+    assert_eq!(f[0].pixels(), vec![0xff112233, 0xff445566]);
     // The client draws again into the same mapping: the next commit shows it.
     buf.borrow_mut().write_at(0, &[0, 0, 0xff, 0xff]);
     s.receive(&req(41, 3, u32s(&[1, 0, 1, 1]))).unwrap(); // geometry: right pixel only
     s.receive(&req(31, 1, u32s(&[21, 0, 0]))).unwrap();
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
-    assert_eq!((f[0].width, f[0].height, f[0].pixels.clone()), (1, 1, vec![0xff445566]));
+    assert_eq!((f[0].width, f[0].height, f[0].pixels()), (1, 1, vec![0xff445566]));
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn subsurface_content_is_composited_into_its_window() {
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
     assert_eq!(f.len(), 1, "one frame per window");
-    assert_eq!((f[0].surface, f[0].pixels.clone()), (31, vec![0, 0xffff0000]), "transparent window with the red content on top at x=1");
+    assert_eq!((f[0].surface, f[0].pixels()), (31, vec![0, 0xffff0000]), "transparent window with the red content on top at x=1");
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn maximize_and_fullscreen_configure_a_real_size() {
     s.receive(&req(14, 9, vec![])).unwrap(); // set_maximized
     assert_eq!(cfg(&mut s), u32s(&[1000, 700, 8, 1, 4]), "work area, maximized + activated");
     s.receive(&req(14, 10, vec![])).unwrap(); // unset_maximized
-    assert_eq!(cfg(&mut s), u32s(&[0, 0, 4, 4]));
+    assert_eq!(cfg(&mut s), u32s(&[0, 0, 20, 4, 5, 6, 7, 8]), "activated + tiled on all sides: no shadow, no round corners");
     s.receive(&req(14, 11, u32s(&[0]))).unwrap(); // set_fullscreen(nil)
     assert_eq!(cfg(&mut s), u32s(&[1024, 768, 8, 2, 4]));
 }
@@ -297,14 +297,14 @@ fn viewport_scales_and_crops_the_committed_buffer() {
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
     assert_eq!((f[0].width, f[0].height), (4, 2));
-    assert_eq!(f[0].pixels, vec![0xff000001, 0xff000001, 0xff000002, 0xff000002, 0xff000001, 0xff000001, 0xff000002, 0xff000002]);
+    assert_eq!(f[0].pixels(), vec![0xff000001, 0xff000001, 0xff000002, 0xff000002, 0xff000001, 0xff000001, 0xff000002, 0xff000002]);
     // Source: the right pixel only (wl_fixed), destination unset.
     s.receive(&req(51, 2, u32s(&[u32::MAX, u32::MAX]))).unwrap();
     s.receive(&req(51, 1, u32s(&[256, 0, 256, 256]))).unwrap();
     s.receive(&req(31, 1, u32s(&[21, 0, 0]))).unwrap();
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
-    assert_eq!((f[0].width, f[0].height, f[0].pixels.clone()), (1, 1, vec![0xff000002]));
+    assert_eq!((f[0].width, f[0].height, f[0].pixels()), (1, 1, vec![0xff000002]));
     // Destroyed: the buffer as it is.
     s.receive(&req(51, 0, vec![])).unwrap();
     s.receive(&req(31, 1, u32s(&[21, 0, 0]))).unwrap();
@@ -465,7 +465,7 @@ fn only_damaged_pixels_are_copied_and_subsurfaces_move_them() {
     };
     commit(&mut s, 31, 21, Some([0, 0, u32::MAX >> 1, u32::MAX >> 1]));
     let f = s.take_frames();
-    assert_eq!((f[0].area, f[0].pixels.len()), ((0, 0, 4, 4), 16));
+    assert_eq!((f[0].area, f[0].pixels().len()), ((0, 0, 4, 4), 16));
     assert!(!s.has_news() && s.take_frames().is_empty());
 
     buf.borrow_mut().write_at(0, &px(&[0xff00_0002; 16]));
@@ -473,7 +473,7 @@ fn only_damaged_pixels_are_copied_and_subsurfaces_move_them() {
     commit(&mut s, 31, 21, Some([1, 3, 1, 9])); // two commits, one frame
     let f = s.take_frames();
     assert_eq!((f.len(), f[0].width, f[0].area), (1, 4, (1, 2, 2, 2)));
-    assert_eq!(f[0].pixels, [0xff00_0002, 0xff00_0002, 0xff00_0002, 0xff00_0001], "what was not said to have changed is not copied");
+    assert_eq!(f[0].pixels(), [0xff00_0002, 0xff00_0002, 0xff00_0002, 0xff00_0001], "what was not said to have changed is not copied");
 
     // A subsurface at (2, 1): its damage is where it is in the window.
     s.receive(&req(30, 0, u32s(&[32]))).unwrap();
@@ -486,14 +486,21 @@ fn only_damaged_pixels_are_copied_and_subsurfaces_move_them() {
     buf.borrow_mut().write_at(256, &px(&[0xff00_0005, 0xff00_0006]));
     commit(&mut s, 32, 22, Some([1, 0, 1, 1]));
     let f = s.take_frames();
-    assert_eq!((f[0].area, &f[0].pixels[..]), ((3, 1, 1, 1), &[0xff00_0006][..]));
+    assert_eq!((f[0].area, &f[0].pixels()[..]), ((3, 1, 1, 1), &[0xff00_0006][..]));
     // Moving it shows what was below; a commit without news shows nothing.
     s.receive(&req(51, 1, u32s(&[0, 0]))).unwrap();
     s.receive(&req(31, 6, vec![])).unwrap();
     let f = s.take_frames();
-    assert_eq!((f[0].area, f[0].pixels[0], f[0].pixels[7]), ((0, 0, 4, 4), 0xff00_0003, 0xff00_0001));
+    assert_eq!((f[0].area, f[0].pixels()[0], f[0].pixels()[7]), ((0, 0, 4, 4), 0xff00_0003, 0xff00_0001));
     s.receive(&req(31, 6, vec![])).unwrap();
     assert!(s.take_frames().is_empty());
     s.redraw(31);
     assert_eq!(s.take_frames()[0].area, (0, 0, 4, 4));
+
+    // A viewport of the buffer's own size changes nothing about that.
+    bind(&mut s, "wp_viewporter", 1, 60);
+    s.receive(&req(60, 1, u32s(&[61, 31]))).unwrap();
+    s.receive(&req(61, 2, u32s(&[4, 4]))).unwrap();
+    commit(&mut s, 31, 21, Some([2, 3, 1, 1]));
+    assert_eq!(s.take_frames()[0].area, (2, 3, 1, 1));
 }

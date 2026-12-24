@@ -103,7 +103,6 @@ pub fn command(op: Opener, path: &str) -> Vec<String> {
             "WINEFSYNC=1".into(),
             // DXVK/vkd3d-proton write their own logs; keep them off the serial console.
             "DXVK_LOG_LEVEL=none".into(),
-            "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json".into(),
             "/usr/bin/wine64".into(),
             "start".into(),
             "/wait".into(),
@@ -186,9 +185,9 @@ mod tests {
     #[test]
     fn commands_per_layer() {
         let w = command(Opener::Windows, "/home/user/Downloads/game.exe");
-        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(6));
-        assert_eq!(&w[7..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
-        assert!(w[..6].iter().all(|e| e.contains('=')), "environment first");
+        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(5));
+        assert_eq!(&w[6..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
+        assert!(w[..5].iter().all(|e| e.contains('=')), "environment first");
         assert_eq!(command(Opener::Linux, "/home/user/a.out"), ["/home/user/a.out"]);
         assert_eq!(command(Opener::Mac, "/Applications/X.app"), ["/Applications/X.app"]);
         assert!(command(Opener::Document, "/x.txt").is_empty());

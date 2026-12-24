@@ -21,6 +21,7 @@ void time_init(void)
 }
 
 uint64_t time_us(void) { return rdtsc() / tsc_per_us; }
+uint64_t time_cycles_per_us(void) { return tsc_per_us; }
 uint32_t time_ms(void) { return (uint32_t)(time_us() / 1000); }
 void udelay(uint64_t us) { uint64_t t = time_us() + us; while (time_us() < t) __asm__ volatile("pause"); }
 
@@ -59,7 +60,7 @@ void krandom(uint8_t *out, size_t n)
     }
 }
 
-uint64_t rtc_unix(void)
+static uint64_t rtc_read(void)
 {
     while (cmos(0x0a) & 0x80) {}
     uint8_t s = cmos(0), mi = cmos(2), h = cmos(4), d = cmos(7), mo = cmos(8), y = cmos(9), c = cmos(0x32), b = cmos(0x0b);
@@ -72,4 +73,14 @@ uint64_t rtc_unix(void)
     unsigned yoe = (unsigned)(yy - era * 400), doy = (153u * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     int64_t days = era * 146097 + (int64_t)doe - 719468;
     return (uint64_t)days * 86400 + (uint64_t)h * 3600 + (uint64_t)mi * 60 + s;
+}
+
+/* Reading the chip takes a dozen slow port accesses, each a trip to the hypervisor in a virtual machine: it is asked every
+ * ten minutes, and the TSC counts in between. */
+uint64_t rtc_unix(void)
+{
+    static uint64_t base, at;
+    uint64_t now = time_us();
+    if (!base || now - at > 600000000ull) { base = rtc_read(); at = now; }
+    return base + (now - at) / 1000000;
 }

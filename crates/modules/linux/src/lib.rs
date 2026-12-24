@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod engine;
+mod relief;
 mod session;
 mod term;
 mod windows;

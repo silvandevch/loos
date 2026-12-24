@@ -88,7 +88,7 @@ struct tss64 {
     uint16_t iomap;
 } __attribute__((packed));
 struct cpu_local {
-    uint8_t gdt[64] __attribute__((aligned(16)));
+    uint8_t gdt[128] __attribute__((aligned(16)));
     struct tss64 tss;
     uint8_t ist[2][8192] __attribute__((aligned(16)));
     uint8_t utrap[8192] __attribute__((aligned(16)));   /* ring-3 trap stack (TSS.rsp0) */

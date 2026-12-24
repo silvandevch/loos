@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::fs::{name_hash, parse_dir_items, parse_file_extent, ExtentKind, FileExtent};
 use crate::store::Store;
 use crate::volume::*;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -17,7 +18,7 @@ use alloc::vec::Vec;
 use loos_btrfs::crc32c;
 use loos_fs::{Entry, FileKind, FsError};
 use loos_vfs::overlay::UpperFs;
-use loos_vfs::{FileSystem, Space, VfsError};
+use loos_vfs::{FileSystem, Flush, Space, VfsError};
 
 const SECTOR: u64 = 4096;
 const FS: u64 = FS_TREE_OBJECTID;
@@ -26,8 +27,12 @@ const MAX_EXTENT: u64 = 1 << 20;
 /// Data is read and checked in pieces of this size.
 const WINDOW: u64 = 64 << 10;
 const CACHED_WINDOWS: usize = 256;
-/// Sectors of unwritten data that make a write give them space at once.
-const MAX_PAGES: usize = 8192;
+/// Sectors of unwritten data that make the next write give them space and checksums: whoever writes much does that work,
+/// in portions that keep nobody waiting, and little is left for the commit.
+const MAX_PAGES: usize = 1024;
+/// Bytes of data in memory that make the next operation commit first; at a quarter of that writers are asked to
+/// ([`FileSystem::behind`]).
+const MAX_WAITING: usize = 256 << 20;
 /// Changed blocks that make the next operation commit first.
 const MAX_BLOCKS: usize = 8192;
 const S_IFMT: u32 = 0o170000;
@@ -118,7 +123,7 @@ impl<D: Dev> BtrfsFs<D> {
     }
     /// Number of the last durable commit.
     pub fn generation(&self) -> u64 {
-        self.store.gen - 1
+        self.store.vol.sb.generation
     }
     /// The device, for tests.
     pub fn device(&mut self) -> Option<&mut D> {
@@ -130,7 +135,28 @@ impl<D: Dev> BtrfsFs<D> {
         if self.store.read_only.is_some() {
             return Ok(());
         }
+        self.settle()?;
         let r = self.write_back().and_then(|()| if self.store.is_dirty() { self.store.commit(self.now) } else { Ok(()) });
+        self.done(r)
+    }
+
+    /// Begins to make every change so far durable. What is returned does the writing and needs nothing of the volume, which
+    /// can be used meanwhile; [`Self::settle`] takes in the result.
+    fn begin_commit(&mut self) -> Result<Option<Flush>> {
+        if let Some(wait) = self.store.flight_wait() {
+            return Ok(Some(Flush { run: wait, last: false })); // one at a time: then ask again
+        }
+        self.settle()?;
+        if self.store.read_only.is_some() {
+            return Ok(None);
+        }
+        let Some(mut dev) = self.store.writer() else { return self.commit().map(|()| None) };
+        let r = self.write_back().and_then(|()| if self.store.is_dirty() { self.store.prepare(self.now).map(Some) } else { Ok(None) });
+        Ok(self.done(r)?.map(|w| Flush { run: Box::new(move || w.run(&mut *dev)), last: true }))
+    }
+    /// Takes in the result of the commit under way, waiting for it if need be.
+    fn settle(&mut self) -> Result<()> {
+        let r = self.store.settle_flight();
         self.done(r)
     }
 
@@ -157,6 +183,9 @@ impl<D: Dev> BtrfsFs<D> {
         if self.pages.len() > MAX_PAGES {
             let r = self.write_back();
             self.done(r)?;
+        }
+        if self.store.waiting_bytes() > MAX_WAITING {
+            self.commit()?;
         }
         for last in [false, true] {
             let (waiting, add) = (self.pages.len() as u64, sectors.unwrap_or(0));
@@ -411,7 +440,7 @@ impl<D: Dev> BtrfsFs<D> {
                 old.map(|k| self.windows.remove(&k));
             }
             let mut b = vec![0u8; up(len) as usize];
-            self.store.vol.read_logical(at, &mut b)?;
+            self.store.read_data(at, &mut b)?;
             if checked {
                 let sums = self.store.csums(at, b.len() as u64)?;
                 for (i, s) in b.chunks(SECTOR as usize).enumerate() {
@@ -644,7 +673,7 @@ impl<D: Dev> BtrfsFs<D> {
                 for w in old {
                     self.windows.remove(&w);
                 }
-                self.store.write_data(at, part)?;
+                self.store.write_data(at, part);
                 let from = first * SECTOR + done as u64;
                 self.punch(&mut i, from, from + len)?;
                 self.store.put(FS, Key::new(ino, EXTENT_DATA_KEY, from), extent_item(self.store.gen, at, len))?;
@@ -920,6 +949,15 @@ impl<D: Dev> FileSystem for BtrfsFs<D> {
     }
     fn flush(&mut self) -> core::result::Result<(), VfsError> {
         vfs(self.commit())
+    }
+    fn flush_begin(&mut self) -> core::result::Result<Option<Flush>, VfsError> {
+        vfs(self.begin_commit())
+    }
+    fn flush_end(&mut self) -> core::result::Result<(), VfsError> {
+        vfs(self.settle())
+    }
+    fn behind(&self) -> bool {
+        self.store.waiting_bytes() + self.pages.len() * SECTOR as usize > MAX_WAITING / 4 || self.store.changed_blocks() > MAX_BLOCKS / 2
     }
     fn is_read_only(&self) -> bool {
         self.store.read_only.is_some()

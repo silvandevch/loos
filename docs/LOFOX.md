@@ -69,6 +69,8 @@ LoOS now guarantees this in the Lin compositor boundary:
 
 LoFox therefore ships with stock frame-callback vsync
 (`widget.wayland.vsync.enabled=true` in `ports/lofox/defaults/pref/lofox.js`).
+It does not start spare content processes in advance (`dom.ipc.processPrelaunch.enabled=false`): without a GPU they made the
+first seconds of a page stutter.
 The timer fallback remains a documented one-line pref change if a future
 regression reappears; it is not the shipped configuration.
 Proof: `boot/lofox_test.sh test` (below) runs with it enabled.

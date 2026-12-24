@@ -7,7 +7,9 @@ use super::*;
 pub struct SigInfo {
     /// Signal number.
     pub signo: u32,
-    /// `si_code`: `SI_USER` 0, `SI_QUEUE` -1, `SI_TIMER` -2, `SI_TKILL` -6, `SI_KERNEL` 0x80, `CLD_*`.
+    /// `si_errno`: what a seccomp filter says about the call it caught.
+    pub errno: i32,
+    /// `si_code`: `SI_USER` 0, `SI_QUEUE` -1, `SI_TIMER` -2, `SI_TKILL` -6, `SI_KERNEL` 0x80, `CLD_*`, `SYS_SECCOMP` 1.
     pub code: i32,
     /// Sender (or timer id).
     pub pid: u32,
@@ -26,6 +28,7 @@ impl SigInfo {
     pub(super) fn bytes(&self) -> [u8; 128] {
         let mut b = [0u8; 128];
         b[0..4].copy_from_slice(&self.signo.to_le_bytes());
+        b[4..8].copy_from_slice(&self.errno.to_le_bytes());
         b[8..12].copy_from_slice(&self.code.to_le_bytes());
         b[16..20].copy_from_slice(&self.pid.to_le_bytes());
         b[20..24].copy_from_slice(&self.uid.to_le_bytes());
@@ -137,7 +140,7 @@ impl<F: LinFs> LinSystem<F> {
             if core::mem::take(&mut p.stopped) {
                 let threads = p.threads.clone();
                 p.report = Some((CLD_CONTINUED, SIGCONT));
-                self.ready.extend(threads);
+                threads.into_iter().for_each(|t| self.enqueue(t));
                 if sig == SIGCONT {
                     self.tell_parent(pid, CLD_CONTINUED, SIGCONT);
                 }
@@ -183,6 +186,14 @@ impl<F: LinFs> LinSystem<F> {
         true
     }
 
+    /// A signal that came while `tid` was on its way to sleep, on another processor, ends that sleep as well.
+    pub(super) fn interrupt_if_pending(&mut self, tid: Pid) {
+        let mask = self.threads.get(&tid).map_or(0, |t| !t.sigmask | UNBLOCKABLE);
+        if self.takeable(tid, mask) != 0 {
+            self.interrupt(tid);
+        }
+    }
+
     /// Ends `tid`'s sleep because of a signal: the call returns EINTR, or starts again ([`Self::deliver_signal`]).
     fn interrupt(&mut self, tid: Pid) {
         let Some(t) = self.threads.get_mut(&tid) else { return };
@@ -215,6 +226,9 @@ impl<F: LinFs> LinSystem<F> {
                 if let Wait::FutexSet(id) = wait {
                     self.futex_sets.remove(&id);
                 }
+                if let Wait::Fifo(_) = wait {
+                    self.drop_fifo_open(tid);
+                }
                 if let Wait::NtSync(id) = wait {
                     self.ntsync_waits.remove(&id);
                 }
@@ -243,7 +257,7 @@ impl<F: LinFs> LinSystem<F> {
         if parent.acts[SIGCHLD as usize].flags & SA_NOCLDSTOP != 0 && matches!(code, CLD_STOPPED | CLD_CONTINUED) {
             return;
         }
-        self.deferred.push((ppid, None, SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status) }));
+        self.deferred.push((ppid, None, SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status), errno: 0 }));
     }
 
     /// Deliver one pending, unblocked signal to `tid` (call when the thread returns to user mode).
@@ -326,9 +340,8 @@ impl<F: LinFs> LinSystem<F> {
         // sigcontext tail: cs/gs/fs/ss, err, trapno, oldmask, cr2, fpstate pointer
         let fault = t.fault.take();
         let (vector, error, cr2) = fault.unwrap_or((0, 0, 0));
-        // The selectors the thread really runs with (LoOS's GDT: user code 0x23, user data 0x1b), not Linux's
-        // 0x33/0x2b: Wine compares them with its own %cs/%ss and treats a mismatch as 16-bit code.
-        put(&mut buf, mc + 18 * 8, (USER_SS as u64) << 48 | USER_CS as u64);
+        let cs = if r.code32 { USER_CS32 } else { USER_CS };
+        put(&mut buf, mc + 18 * 8, u64::from(USER_SS) << 48 | u64::from(cs));
         put(&mut buf, mc + 19 * 8, error);
         put(&mut buf, mc + 20 * 8, vector);
         put(&mut buf, mc + 21 * 8, old_mask);
@@ -375,6 +388,7 @@ impl<F: LinFs> LinSystem<F> {
             p.acts[sig as usize] = SigAct::default(); // SA_RESETHAND: one-shot handler
         }
         t.fx = fx_default(); // handlers start with a clean FPU state, as on Linux
+        t.regs.code32 = false; // handlers are 64-bit code
         t.regs.rsp = frame;
         t.regs.rip = act.handler;
         t.regs.rdi = sig as u64;
@@ -450,6 +464,10 @@ impl<F: LinFs> LinSystem<F> {
             if c.pdeath != 0 && c.exit.is_none() {
                 hup.push((c.pid, c.pdeath));
             }
+        }
+        if p.local_pid == 1 && !Rc::ptr_eq(&p.pid_ns, &self.root_pid_ns) {
+            // Process 1 takes its namespace with it.
+            hup.extend(self.procs.values().filter(|q| q.exit.is_none() && Rc::ptr_eq(&q.pid_ns, &p.pid_ns)).map(|q| (q.pid, SIGKILL)));
         }
         self.deferred.extend(hup.into_iter().map(|(c, s)| (c, None, SigInfo { signo: s, code: 0, pid, ..SigInfo::default() })));
         // A waiting parent's process is briefly absent from `procs` while its own syscall is being
@@ -572,7 +590,7 @@ impl<F: LinFs> LinSystem<F> {
         };
         if info != 0 {
             let uid = p.uid;
-            p.mem.write(info, &SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status) }.bytes())?;
+            p.mem.write(info, &SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status), errno: 0 }.bytes())?;
         }
         if opts & 0x0100_0000 == 0 {
             self.news_read(p, pid);
@@ -591,7 +609,7 @@ impl<F: LinFs> LinSystem<F> {
 
     pub(super) fn sys_signal(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
         let ok = |v: i64| Ok(Sys::Ret(v));
-        let from = |sig: u64, code: i32| SigInfo { signo: sig as u32, code, pid: p.local_pid, uid: p.uid, value: 0 };
+        let from = |sig: u64, code: i32| SigInfo { signo: sig as u32, code, pid: p.local_pid, uid: p.uid, value: 0, errno: 0 };
         match nr {
             62 => {
                 // kill(pid, sig): a process, our group (0), everything (-1), a group (-pgid)
@@ -601,17 +619,14 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 let info = from(sig, 0);
                 if to > 0 {
-                    let to = to as u32;
-                    if to != p.pid && !self.procs.contains_key(&to) {
-                        return err(ESRCH);
-                    }
+                    let to = self.pid_seen(p, to as u32).ok_or(ESRCH)?;
                     if sig != 0 {
                         self.deferred.push((to, None, info));
                     }
                     return ok(0);
                 }
                 if to == -1 {
-                    let all: Vec<Pid> = self.procs.values().filter(|q| q.exit.is_none()).map(|q| q.pid).collect();
+                    let all: Vec<Pid> = self.procs.values().filter(|q| q.exit.is_none() && self.sees(p, q)).map(|q| q.pid).collect();
                     self.deferred.extend(all.into_iter().filter(|_| sig != 0).map(|q| (q, None, info)));
                     return ok(0);
                 }
@@ -634,6 +649,8 @@ impl<F: LinFs> LinSystem<F> {
                         _ => return err(EBADF),
                     },
                 };
+                let to = to.map(|t| if t == p.local_pid { p.pid } else { t });
+                let pid = if nr == 424 { pid } else { pid.map(|n| self.pid_seen(p, n).ok_or(ESRCH)).transpose()? };
                 let mut info = from(sig, if to.is_some() { -6 } else { 0 });
                 if at != 0 {
                     info.code = p.mem.read_u32(at + 8)? as i32;
@@ -645,7 +662,7 @@ impl<F: LinFs> LinSystem<F> {
                 if sig > 64 || a[0] as i32 <= 0 && nr != 424 {
                     return err(EINVAL);
                 }
-                if !alive || to.is_some_and(|t| owner(t) != Some(pid)) {
+                if !alive || self.procs.get(&pid).is_some_and(|q| !self.sees(p, q)) || to.is_some_and(|t| owner(t) != Some(pid)) {
                     return err(ESRCH);
                 }
                 if sig != 0 {
@@ -832,7 +849,7 @@ impl<F: LinFs> LinSystem<F> {
                 let missed = if t.interval == 0 { 0 } else { (now - t.next) / t.interval };
                 t.overrun = missed as u32;
                 t.next = if t.interval == 0 { 0 } else { t.next + (missed + 1) * t.interval };
-                let info = if id < 0 { SigInfo::kernel(t.signo) } else { SigInfo { signo: t.signo, code: -2, pid: id as u32, uid: t.overrun, value: t.value } };
+                let info = if id < 0 { SigInfo::kernel(t.signo) } else { SigInfo { signo: t.signo, code: -2, pid: id as u32, uid: t.overrun, value: t.value, errno: 0 } };
                 if t.signo != 0 {
                     self.deferred.push((p.pid, t.tid, info));
                 }

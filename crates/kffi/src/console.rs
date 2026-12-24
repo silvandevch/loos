@@ -45,11 +45,21 @@ impl Video {
         (!back.is_null()).then_some(Video { screen: b.fb_phys as *mut u32, pitch: pitch as usize, w: w as i32, h: h as i32, rgbx: format == 1, back })
     }
 
-    /// Copies a rectangle of `back` to the screen; parts outside it are left out.
+    /// [`Self::present`] on a GPU: `drawn` (left, top, right, bottom) of `back` is new; `parts` are programs' pictures, to be
+    /// drawn again in `redraw`. False without a GPU.
+    pub fn present_parts(&self, drawn: [i32; 4], redraw: [i32; 4], parts: &[crate::services::GpuPart]) -> bool {
+        let cut = |r: [i32; 4]| [r[0].clamp(0, self.w), r[1].clamp(0, self.h), r[2].clamp(0, self.w), r[3].clamp(0, self.h)];
+        crate::services::GPU.get().is_some_and(|g| g.present(self, cut(drawn), cut(redraw), parts))
+    }
+
+    /// Copies a rectangle of `back` to the screen; parts outside it are left out. With the kernel lock.
     pub fn present(&self, x: i32, y: i32, w: i32, h: i32) {
         let (x0, y0) = (x.max(0), y.max(0));
         let (x1, y1) = (x.saturating_add(w).min(self.w), y.saturating_add(h).min(self.h));
-        if x0 >= x1 {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if crate::services::GPU.get().is_some_and(|g| g.present(self, [x0, y0, x1, y1], [0; 4], &[])) {
             return;
         }
         let n = (x1 - x0) as usize;
@@ -69,7 +79,7 @@ impl Video {
             if self.rgbx {
                 dst.iter_mut().zip(src).for_each(|(d, &p)| *d = p & 0xff00 | p >> 16 & 0xff | (p & 0xff) << 16);
             } else {
-                dst.iter_mut().zip(src).for_each(|(d, &p)| *d = p & 0xff_ffff);
+                dst.copy_from_slice(src); // the screen ignores the top byte
             }
         }
     }
@@ -311,6 +321,10 @@ pub unsafe extern "C" fn loos_stop_screen(name: *const u8, code: u32, addr: u64,
         }
     }
     let Some(v) = con().video else { return };
+    if let Some(g) = crate::services::GPU.get() {
+        crate::services::GPU.set(None);
+        g.abandon_screen();
+    }
     const BLUE: u32 = 0x0a5bc4;
     let s = con().scale();
     // SAFETY: per contract.

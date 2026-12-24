@@ -157,13 +157,13 @@ fn ahci_identify_read_write() {
     assert_eq!(big, d.borrow()[100 * 512..400 * 512]);
     let w = pattern(512 * 200, 99);
     dev.write(1000, &w).unwrap();
-    assert_eq!(FLUSHES.with(|f| f.get()), 1, "write ends with FLUSH CACHE EXT");
+    assert_eq!(FLUSHES.with(|f| f.get()), 0, "a write alone does not wait for the medium");
     assert_eq!(w, d.borrow()[1000 * 512..1200 * 512]);
     let mut back = vec![0u8; w.len()];
     dev.read(1000, &mut back).unwrap();
     assert_eq!(back, w);
     dev.flush().unwrap();
-    assert_eq!(FLUSHES.with(|f| f.get()), 2, "explicit BlockDev::flush");
+    assert_eq!(FLUSHES.with(|f| f.get()), 1, "FLUSH CACHE EXT");
     assert_eq!(dev.read(u64::MAX, &mut [0u8; 512]), Err(DriverError::Invalid), "LBA overflow rejected");
 }
 

@@ -336,6 +336,7 @@ dependencies = [
  "loos-net",
  "loos-vfs",
  "loos-win32k",
+ "miniz_oxide",
 ]
 
 [[package]]

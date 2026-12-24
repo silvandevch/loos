@@ -113,7 +113,8 @@ fn div255(v: u32) -> u32 {
     (v + (v >> 8)) >> 8
 }
 
-/// Src-over: `s` carries alpha.
+/// Src-over: `s` carries alpha. `d` is opaque, or a hole through which a picture of the GPU's shows
+/// ([`crate::hosted::GpuPiece`]): then it is premultiplied, and so is the result.
 #[inline(always)]
 pub fn blend(d: u32, s: u32) -> u32 {
     let a = s >> 24;
@@ -123,9 +124,16 @@ pub fn blend(d: u32, s: u32) -> u32 {
         _ => {
             let ia = 255 - a;
             let ch = |sh: u32| div255(((s >> sh) & 255) * a + ((d >> sh) & 255) * ia);
-            0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
+            (a + div255((d >> 24) * ia)) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
         }
     }
+}
+
+/// `d` as far as `cov` (of 255) leaves it: the rest becomes a hole.
+#[inline(always)]
+pub(crate) fn pierce(d: u32, cov: u32) -> u32 {
+    let ch = |sh: u32| div255(((d >> sh) & 255) * (255 - cov)) << sh;
+    ch(24) | ch(16) | ch(8) | ch(0)
 }
 
 /// Opaque mix: `t` 0 -> a, 256 -> b.
@@ -496,7 +504,7 @@ impl Canvas<'_> {
         for y in vis.y..vis.y + vis.h {
             let so = ((sr.y + (y - dy)) * sstride + sr.x + (vis.x - dx)) as usize;
             let s = &src[so..so + vis.w as usize];
-            let corner_row = rad > 0 && y >= round.y + round.h - rad;
+            let corner_row = rad > 0 && (y < round.y + rad || y >= round.y + round.h - rad);
             let row = &mut self.row(y)[vis.x as usize..(vis.x + vis.w) as usize];
             for (i, (d, &sp)) in row.iter_mut().zip(s).enumerate() {
                 let x = vis.x + i as i32;
@@ -625,6 +633,8 @@ mod tests {
         assert!(a.intersect(Rect::new(20, 0, 5, 5)).is_empty());
         assert_eq!(a.union(Rect::new(20, 0, 5, 5)), Rect::new(0, 0, 25, 10));
         assert_eq!(blend(0xFF00_0000, 0x80FF_FFFF), 0xFF80_8080);
+        assert_eq!(blend(0, 0x80FF_FFFF), 0x8080_8080, "over a hole: premultiplied");
+        assert_eq!((pierce(0xFF20_4060, 255), pierce(0xFF20_4060, 0)), (0, 0xFF20_4060));
         assert_eq!(mix(0xFF00_0000, 0xFFFF_FFFF, 256), 0xFFFF_FFFF);
     }
 

@@ -75,7 +75,7 @@ pub unsafe fn enable_syscalls() {
     // SAFETY: caller guarantees the environment; values follow the layout in `gdt::sel`.
     unsafe {
         wrmsr(crate::msr::EFER, rdmsr(crate::msr::EFER) | crate::msr::EFER_SCE | crate::msr::EFER_NXE);
-        wrmsr(crate::msr::STAR, crate::msr::star(crate::gdt::sel::KERNEL_CS, 0x10));
+        wrmsr(crate::msr::STAR, crate::msr::star(crate::gdt::sel::KERNEL_CS, crate::gdt::sel::USER_CS32));
         wrmsr(crate::msr::LSTAR, loos_syscall_entry as usize as u64);
         wrmsr(crate::msr::FMASK, 0x4_0700);          // clear IF, TF, DF, AC on entry
     }

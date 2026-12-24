@@ -5,7 +5,43 @@ use alloc::boxed::Box;
 /// User-mode code and stack selectors of the LoOS GDT (shown in signal frames).
 pub const USER_CS: u16 = crate::gdt::sel::USER_CS;
 /// See [`USER_CS`].
-pub const USER_SS: u16 = 0x1b;
+pub const USER_SS: u16 = crate::gdt::sel::USER_DS;
+/// Code selector of 32-bit programs.
+pub const USER_CS32: u16 = crate::gdt::sel::USER_CS32;
+
+/// The data segments a thread has loaded, and the ones it defined (`set_thread_area`): 32-bit code finds its thread's data
+/// through FS. In 64-bit code they are 0, and FS and GS have only a base.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segments {
+    /// Selectors.
+    pub ds: u16,
+    /// See `ds`.
+    pub es: u16,
+    /// See `ds`.
+    pub fs: u16,
+    /// See `ds`.
+    pub gs: u16,
+    /// Descriptors for the slots from [`TLS_SLOT`](crate::gdt::sel::TLS_SLOT), 0 where there is none.
+    pub own: [u64; 3],
+}
+
+impl Segments {
+    /// The descriptor of the thread's own segment that `sel` names.
+    fn descriptor(&self, sel: u16) -> Option<u64> {
+        let slot = usize::from(sel >> 3).checked_sub(crate::gdt::sel::TLS_SLOT)?;
+        self.own.get(slot).copied().filter(|d| *d != 0 && sel & 4 == 0)
+    }
+
+    /// `sel` if the thread may load it as a data segment, else 0: loading a wrong one would fault in the kernel.
+    pub fn allowed(&self, sel: u16) -> u16 {
+        if sel | 3 == USER_SS || self.descriptor(sel).is_some() { sel | 3 } else { 0 }
+    }
+
+    /// Where the segment `sel` begins.
+    pub fn base(&self, sel: u16) -> u64 {
+        self.descriptor(sel).map_or(0, |d| d >> 16 & 0xff_ffff | d >> 32 & 0xff00_0000)
+    }
+}
 
 /// Size of a thread's saved FPU area: an XSAVE image for x87 | SSE | AVX (832 bytes) with room to spare.
 pub const FX_SIZE: usize = 1024;

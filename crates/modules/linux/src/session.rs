@@ -5,9 +5,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use kernel::console::Video;
-use kernel::services::Process;
+use kernel::services::{Process, GPU};
 use kernel::{kprintln, smp, tree};
 use loos_lin::fs::LinFs;
+use loos_lin::mem::{DevicePage, Page};
 use loos_lin::sys::{LinSystem, Pid};
 use loos_shell::desktop::Desktop;
 use loos_vfs::Vfs;
@@ -54,6 +55,30 @@ impl loos_lin::sys::LinNet for KLinNet {
     }
 }
 
+/// The host's GPU, through the driver module.
+struct KLinGpu;
+impl loos_lin::sys::LinGpu for KLinGpu {
+    fn info(&self) -> loos_lin::sys::GpuInfo {
+        GPU.get().map_or_else(Default::default, |g| {
+            let i = g.info();
+            loos_lin::sys::GpuInfo { blob: i.blob, contexts: i.contexts, capsets: i.capsets.clone(), window: i.window }
+        })
+    }
+    fn send(&mut self, message: &[u8], data: &[u8], fence: Option<u64>) -> bool {
+        GPU.get().is_some_and(|g| g.send(message, data, fence))
+    }
+    fn ask(&mut self, message: &[u8], answer: &mut [u8]) -> Option<u32> {
+        GPU.get()?.ask(message, answer)
+    }
+    fn finished(&mut self) -> Vec<u64> {
+        GPU.get().map_or_else(Vec::new, |g| g.finished())
+    }
+    fn window_pages(&mut self, at: u64, n: usize) -> Vec<DevicePage> {
+        // SAFETY: pages of the device's window, which the driver has mapped where they are.
+        (0..n as u64).map(|i| unsafe { DevicePage::new((at + i * 4096) as *mut Page) }).collect()
+    }
+}
+
 /// The desktop, if it is on the screen.
 pub(crate) fn desktop() -> Option<&'static mut Desktop> {
     // SAFETY: the kernel's one desktop object, valid when all zero; the main loop is not inside it when it calls here.
@@ -93,11 +118,15 @@ fn cpu_text() -> String {
 fn new_system() -> LinSystem<Vfs> {
     let mut sys = LinSystem::new(tree::tree());
     sys.cpus = smp::online().min(smp::MAX_CPU) as u32;
+    sys.flush_later = true;
     sys.stdin_eof = true; // nobody types on the console
     // SAFETY: plain C accessor (CMOS clock as Unix seconds).
     sys.epoch_base_s = unsafe { rtc_unix() };
     sys.cpu_text = cpu_text();
     sys.attach_net(KLinNet);
+    if GPU.get().is_some() {
+        sys.attach_gpu(KLinGpu);
+    }
     sys
 }
 
@@ -146,15 +175,15 @@ pub(crate) fn start(mut argv: Vec<String>) -> Result<Pid, String> {
         "WAYLAND_DISPLAY=wayland-0",
         "GDK_BACKEND=wayland",
         "QT_QPA_PLATFORM=wayland",
-        // No GPU driver yet: toolkits render in software into wl_shm buffers.
-        "GSK_RENDERER=cairo",
-        "GDK_DISABLE=gl,vulkan,dmabuf",
-        "LIBGL_ALWAYS_SOFTWARE=1",
         "MOZ_ENABLE_WAYLAND=1",
         "NO_AT_BRIDGE=1",
         "GTK_A11Y=none",
         "LANG=C.UTF-8",
     ].map(String::from).to_vec();
+    if GPU.get().is_none() {
+        // Toolkits draw with the processor, into memory they share with the desktop.
+        env.extend(["GSK_RENDERER=cairo", "GDK_DISABLE=gl,vulkan,dmabuf", "LIBGL_ALWAYS_SOFTWARE=1"].map(String::from));
+    }
     // Leading `VAR=value` entries are extra environment: FOO=1,/usr/bin/app,arg
     while argv.first().is_some_and(|a| a.contains('=') && !a.starts_with('/')) {
         let var = argv.remove(0);
@@ -229,12 +258,18 @@ pub(crate) fn pump() {
     }
     let mut desk = desktop();
     let pictures = st.windows.pump(&mut e.sys, desk.as_deref_mut());
+    st.windows.follow_focus(&mut e.sys, desk.as_deref().map_or(0, |d| d.comp.focus));
     let now = kernel::log::now_ms();
     if let (Some(d), Some((w32, size))) = (desk.filter(|_| now.wrapping_sub(st.bridge_at) >= 50), &st.bridge) {
         st.bridge_at = now;
         st.windows.bridge(&mut w32.borrow_mut(), d, *size);
     }
     e.sys.sweep_wayland();
+    for (name, bytes) in core::mem::take(&mut e.sys.ended_for_memory) {
+        if let Some(d) = desktop() {
+            d.tell("Memory was full", &alloc::format!("LoOS closed {name}, which used {} MB, so that everything else goes on.", bytes / 1_000_000));
+        }
+    }
     for (pid, status) in core::mem::take(&mut e.sys.ended) {
         if st.running.contains(&pid) {
             st.running.retain(|p| *p != pid);
@@ -247,8 +282,12 @@ pub(crate) fn pump() {
         }
     }
     if let Some(d) = desktop().filter(|_| !pictures.is_empty()) {
-        // SAFETY: only the desktop's own memory and the pixels fetched above; nothing of the engine's is used any more.
-        unsafe { kernel::klock::outside(|| pictures.iter().for_each(|p| d.host_frame(p.win, p.w, p.h, p.area, &p.pixels))) };
+        // SAFETY: only the desktop's own memory and the pixels fetched above; of the engine's things only the pixels are used.
+        unsafe { kernel::klock::outside(|| pictures.iter().for_each(|p| p.show(d))) };
+    }
+    drop(pictures); // programs may have the surfaces again
+    if let Some(e) = engine::get() {
+        st.windows.vsync(&mut e.sys);
     }
 }
 
@@ -312,6 +351,10 @@ fn report() {
     let (procs, threads) = e.sys.counts();
     let cpu: u64 = e.sys.live_processes().map(|p| p.cpu_ns).sum();
     kprintln!("lin: {}s running, {procs} processes, {threads} threads, {} ms of processor time in programs; {}", e.sys.now_ns / 1_000_000_000, cpu / 1_000_000, e.report());
+    let gpu = e.sys.gpu_report();
+    if !gpu.is_empty() {
+        kprintln!("lin: {gpu}");
+    }
     let (steps, us, longest) = kernel::stat::main_loop();
     kprintln!("lin: desktop: {steps} steps, {} ms, longest {longest} us", us / 1000);
 }

@@ -29,6 +29,9 @@ impl block::Driver for Disk {
     fn write(&mut self, lba: u64, data: &[u8]) -> bool {
         self.0.borrow_mut().ahci.disk(self.1).is_some_and(|mut d| d.write(lba, data).is_ok())
     }
+    fn flush(&mut self) -> bool {
+        self.0.borrow_mut().ahci.disk(self.1).is_some_and(|mut d| d.flush().is_ok())
+    }
 }
 
 /// Numbers of the disks registered.

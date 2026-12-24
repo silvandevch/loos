@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -15,7 +16,7 @@ class Vm:
         self.dir = tempfile.mkdtemp(prefix="loos-vm.")
         self.log = os.path.join(self.dir, "serial.log")
         self.sock = os.path.join(self.dir, "mon.sock")
-        cmd = ["qemu-system-x86_64", "-display", os.environ.get("QEMU_DISPLAY", "gtk"),"-serial", "file:" + self.log, "-monitor", "unix:%s,server,nowait" % self.sock]
+        cmd = ["qemu-system-x86_64", "-display", os.environ.get("QEMU_DISPLAY", "gtk"),"-chardev", "socket,id=vmser,path=%s/serial.sock,server=on,wait=off,logfile=%s" % (self.dir, self.log), "-serial", "chardev:vmser", "-monitor", "unix:%s,server,nowait" % self.sock]
         cmd += (accel or os.environ.get("QEMU_ACCEL", "")).split() + args
         self.p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
@@ -62,6 +63,21 @@ class Vm:
                 return needle in self.serial()
             time.sleep(0.25)
         return False
+
+    def console(self):
+        """The serial console as a socket to type into; what it says is in the log."""
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(os.path.join(self.dir, "serial.sock"))
+
+        def drain():
+            try:
+                while c.recv(65536):
+                    pass
+            except OSError:
+                pass
+
+        threading.Thread(target=drain, daemon=True).start()
+        return c
 
     def shot(self, path):
         self.hmp("screendump " + path, delay=1.0)

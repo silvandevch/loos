@@ -355,14 +355,26 @@ impl<F: LinFs> LinSystem<F> {
         Ok(Sys::Ret(0))
     }
 
-    /// Opens the FIFO `abs`, waiting for the other side unless O_NONBLOCK. `Err(EAGAIN)` with a block already set up means
-    /// the call sleeps.
+    /// Of pipe `i`, whose one side is `f`: how many have the other side open, and how often it was opened.
+    pub(super) fn other_side(&self, f: &FileRef, i: usize) -> (usize, u64) {
+        let q = &self.pipes[i];
+        if matches!(f.borrow().kind, FKind::PipeR(_)) { (q.writers, q.opened.1) } else { (q.readers, q.opened.0) }
+    }
+    /// `tid` no longer waits for the other side of a FIFO.
+    pub(super) fn drop_fifo_open(&mut self, tid: Pid) {
+        if let Some((f, ..)) = self.fifo_opens.remove(&tid) {
+            self.release(f);
+        }
+    }
+
+    /// Opens one side of a FIFO, pipe `i`. [`Self::open_fd`] waits for the other.
     pub(super) fn open_fifo(&mut self, i: usize, flags: u32) -> Result<FileRef, i64> {
         match flags & 3 {
             0 => Ok(self.new_fd(FKind::PipeR(i), flags)),
             1 if flags & 0o4000 != 0 && self.pipes[i].readers == 0 => err(6), // ENXIO
             1 => Ok(self.new_fd(FKind::PipeW(i), flags)),
             _ => {
+                self.pipes[i].opened.0 += 1;
                 self.pipes[i].readers += 1; // both ends in one descriptor: it never sees end of file
                 Ok(self.new_fd(FKind::PipeW(i), flags))
             }
@@ -374,6 +386,9 @@ impl<F: LinFs> LinSystem<F> {
     /// The contents of a folder that no file system has: (name, inode, `d_type`).
     pub(super) fn virtual_dir(&mut self, p: &Process, path: &str) -> Option<Vec<(String, u64, u8)>> {
         let list = |names: &[&str], ty: u8| names.iter().enumerate().map(|(i, n)| (n.to_string(), 0x2_0000 + i as u64, ty)).collect::<Vec<_>>();
+        if let Some(entries) = self.gpu_dir(path) {
+            return Some(entries.iter().enumerate().map(|(i, (n, ty))| (n.to_string(), 0x5_0000 + i as u64, *ty)).collect());
+        }
         match path {
             "/dev/pts" => {
                 let mut v: Vec<_> = self.pts().into_iter().map(|i| (i.to_string(), 0x3_0000 + i as u64, 2)).collect();
@@ -391,7 +406,7 @@ impl<F: LinFs> LinSystem<F> {
                 let mut v = list(&["cpuinfo", "meminfo", "stat", "uptime", "loadavg", "version", "filesystems", "cmdline"], 8);
                 v.extend(list(&["sys", "net"], 4));
                 v.extend(list(&["self", "thread-self", "mounts"], 10));
-                let pids = self.procs.keys().copied().chain(core::iter::once(p.pid)).collect::<alloc::collections::BTreeSet<_>>();
+                let pids = self.procs.values().filter(|q| self.sees(p, q)).map(|q| q.pid).chain(core::iter::once(p.pid)).collect::<alloc::collections::BTreeSet<_>>();
                 v.extend(pids.into_iter().map(|q| (q.to_string(), u64::from(q), 4)));
                 return Some(v);
             }
@@ -400,7 +415,7 @@ impl<F: LinFs> LinSystem<F> {
                 v.extend((0..self.cpus.max(1)).map(|c| (format!("cpu{c}"), 0x4_0000 + u64::from(c), 4)));
                 return Some(v);
             }
-            "/sys" => return Some(list(&["devices", "class", "fs"], 4)),
+            "/sys" => return Some(list(if self.has_gpu() { &["devices", "class", "fs", "dev", "bus"] } else { &["devices", "class", "fs"] }, 4)),
             _ => {}
         }
         let (q, rest) = self.proc_of(p, path)?;
@@ -408,12 +423,13 @@ impl<F: LinFs> LinSystem<F> {
         match rest {
             "" => {
                 let mut v = list(&files, 8);
-                v.extend(list(&["fd", "task", "ns"], 4));
+                v.extend(list(&["fd", "fdinfo", "task", "ns"], 4));
                 v.extend(list(&["exe", "cwd", "root"], 10));
                 Some(v)
             }
             "fd" => Some(q.fds.keys().map(|n| (n.to_string(), 0x1_0000 + *n as u64, 10)).collect()),
-            "ns" => Some(list(&["mnt", "user", "pid", "ipc", "uts"], 10)),
+            "fdinfo" => Some(q.fds.keys().map(|n| (n.to_string(), 0x1_0000 + *n as u64, 8)).collect()),
+            "ns" => Some(list(&["mnt", "user", "pid", "ipc", "uts", "net"], 10)),
             "task" => Some(q.threads.iter().map(|t| (t.to_string(), u64::from(*t), 4)).collect()),
             _ => {
                 let tid: Pid = rest.strip_prefix("task/")?.parse().ok()?;

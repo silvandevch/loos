@@ -385,14 +385,14 @@ pub unsafe extern "C" fn loos_idt_gate(handler: u64, selector: u16, trap: bool, 
     // SAFETY: Gate is repr(C), 16 bytes; `out16` has 16 bytes.
     unsafe { std::ptr::copy_nonoverlapping(&g as *const Gate as *const u8, out16, std::mem::size_of::<Gate>()) }
 }
-/// Builds the 7-entry (56 byte) kernel GDT: null, kernel code/data, user data/code, 16-byte TSS descriptor.
+/// Builds the 16-entry (128 byte) kernel GDT, laid out as `loos_khal::gdt::sel` says.
 #[no_mangle]
-pub unsafe extern "C" fn loos_gdt_build(tss_base: u64, out56: *mut u8) {
+pub unsafe extern "C" fn loos_gdt_build(tss_base: u64, out128: *mut u8) {
     let g = loos_khal::gdt::Gdt::new(tss_base);
-    // SAFETY: `out56` has 56 bytes.
+    // SAFETY: `out128` has 128 bytes.
     unsafe {
         for (i, e) in g.entries.iter().enumerate() {
-            std::ptr::copy_nonoverlapping(e.to_le_bytes().as_ptr(), out56.add(i * 8), 8);
+            std::ptr::copy_nonoverlapping(e.to_le_bytes().as_ptr(), out128.add(i * 8), 8);
         }
     }
 }

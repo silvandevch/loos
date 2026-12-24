@@ -11,13 +11,10 @@ pub trait BlockDev {
     fn sectors(&self) -> u64;
     /// Reads `buf.len() / sector_size` sectors starting at `lba`; `buf.len()` must be a sector multiple.
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError>;
-    /// Writes whole sectors starting at `lba`.
+    /// Writes whole sectors starting at `lba`. They may be lost with the power until [`Self::flush`].
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), DriverError>;
-    /// Ensures data written before this call is on the medium. Drivers that
-    /// already flush inside `write` may leave the default no-op.
-    fn flush(&mut self) -> Result<(), DriverError> {
-        Ok(())
-    }
+    /// Ensures data written before this call is on the medium.
+    fn flush(&mut self) -> Result<(), DriverError>;
 }
 
 /// Polling budget for device completion. Real and virtual controllers (VMware, hardware) take milliseconds per command; the

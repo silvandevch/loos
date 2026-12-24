@@ -137,7 +137,7 @@ The differentiator: Linux apps can use the **LoOS/Win32 API**.
 
 Linux apps bring their own Mesa stack from the rootfs — the stock
 `libvulkan.so.1` loader, lavapipe/llvmpipe ICDs and EGL/GLX all run unmodified on the
-LoOS kernel, presenting through Wayland `wl_shm`. Two kernel pieces make Mesa's driver
+LoOS kernel, presenting through Wayland `wl_shm`. With a 3D virtio GPU they use that instead: see [GPU.md](GPU.md). Without, two kernel pieces make Mesa's driver
 discovery succeed without real GPU hardware:
 
 - a synthesised DRM render node: `/dev/dri/card0` and `/dev/dri/renderD128`
@@ -220,14 +220,10 @@ Any number of programs run at the same time beside the desktop, each until it en
 
 ### Processors and the kernel lock
 
-Every application processor does the same: it takes the kernel lock (`crates/kffi/src/klock.rs`), serves what its program
-trapped for, picks the next thread from the one ready queue, and returns to ring 3 without the lock. The boot processor keeps
-the desktop, the network card and the disks; it runs programs only on a machine with a single processor. A processor with
-nothing to do looks around for 30 us, then halts until somebody has work for it or a timer is due.
-
-"The boot CPU's main loop only" in older comments means "while holding the kernel lock". The main loop holds it except while it
-sleeps (`idle_us`) and while it draws (`klock::outside`): drawing works on the desktop's own memory. Code on the drawing path
-must therefore not touch files, the network or processes.
+Programs run on every processor, on the boot processor while the desktop has nothing to do. A processor takes the kernel lock
+(`crates/kffi/src/klock.rs`), serves what its program trapped for, picks the next thread, and returns to ring 3 without the
+lock. [SMP.md](SMP.md) has the rest: the lock's rules, the order threads run in, kernel threads, and what happens when memory
+runs out.
 
 Before pages of a process go away or change, the other processors running it are made to leave ring 3 (`Engine::evict`). They
 come back in only after the change, with fresh translations. This replaces TLB shootdown for programs.
@@ -250,6 +246,20 @@ Wayland surfaces are windows of the shell. A program started with `LOOS_CONSOLE=
 terminal window; it is the master of a pseudo-terminal, so job control, Ctrl+C, resizing and full-screen programs work. From the
 console or the desktop's terminal: `loos run linux [VAR=value...] <program> [arguments]`.
 
+What a frame goes through: the program draws into shared memory and commits the area it changed; LoOS copies that area into the
+surface (under the kernel lock), puts the surfaces of the window together in the window's own pixels, paints that part of the
+screen, and copies it to the screen (these three without the lock, large areas on several processors). Then
+`wl_surface.frame` tells the program to draw the next one, at most 60 times a second; a program that needed longer is told at
+once. To keep this cheap:
+
+- Only what changed goes through. A viewport of the buffer's own size counts as none, because Firefox always sets one.
+- Rows without see-through pixels are known all the way (`Pixels::solid`, `Window::solid`). They are copied, and nothing
+  beneath them is drawn, even if the corners of the window are round.
+- Windows are told that they are tiled on all sides. Toolkits then draw no shadow and square corners, and the window is opaque:
+  for a browser that draws without a GPU this is up to 1.7 times faster. The desktop makes the corners round.
+- Keyboard, mouse and serial port report with interrupts (`kernel::irq`). Asking them all the time stalled everything for up to
+  50 ms in a virtual machine, where a port access waits for the hypervisor's own drawing.
+
 ### Speed
 
 `boot/lin_conform_test.sh bench`, 4 processors in QEMU/KVM on an i7-10610U, on 2026-12-24. "Before" is the best of three runs of the
@@ -257,17 +267,33 @@ version that served every call on the boot processor; the host is the same machi
 
 | | before | now | host |
 |---|--:|--:|--:|
-| system calls /s, one thread | 39,000 | 292,000 | 3,198,000 |
-| system calls /s, all processors | 109,000 | 334,000 | 21,292,000 |
-| page faults /s | 33,000 | 239,000 | 332,000 |
-| start a dynamic program /s | 13 | 720 | 1,060 |
-| fork and exit with 80 MB /s | 295 | 798 | 149 |
+| system calls /s, one thread | 39,000 | 267,000 | 3,198,000 |
+| system calls /s, all processors | 109,000 | 264,000 | 21,292,000 |
+| page faults /s | 33,000 | 398,000 | 332,000 |
+| start a dynamic program /s | 13 | 698 | 1,060 |
+| fork and exit with 80 MB /s | 295 | 754 | 149 |
 | thread create and join /s | 4,200 | 9,100 | 22,000 |
-| futex round trips /s | 32,000 | 178,000 | 104,000 |
-| Firefox: start to first window | 30.9 s | 4.7 s | |
-| VS Code: start to first window | 7.9 s, then stuck | 3.4 s | |
+| futex round trips /s | 32,000 | 149,000 | 104,000 |
+| Firefox: start to first window | 30.9 s | 5.8 s | |
+| VS Code: start to first window | 7.9 s, then stuck | 3.2 s | |
 
-One lock for all system calls is what limits "all processors": programs that compute scale (2.9 times on 3 processors), programs
+Firefox at 1920x1080 in QEMU, frames per second (`boot/firefox_smooth_test.sh`), measured one after the other on the same
+machine while its processor ran at only 0.9 to 1.6 GHz. "Native" is the same Firefox without LoOS or a virtual machine, also
+drawing without a GPU:
+
+| | before | now | native |
+|---|--:|--:|--:|
+| scrolling | 24 | 54 | 59 |
+| mouse wheel | did nothing | 59 | 60 |
+| typing and moving the mouse | 52 | 55 | 60 |
+| 30 moving discs over the whole page | 17 | 28 | 41 |
+| a canvas over the whole page | 20 | 42 | 60 |
+| 720p video | 42 | 57 | 60 |
+
+With the GPU (`LOOS_GPU=vulkan`), on the same machine at 1.0 to 1.1 GHz, the same test ran at 57 to 59 frames per second in every
+row but the discs, which ran at 54 to 56.
+
+One lock for all system calls is what limits "all processors": programs that compute scale (3.4 to 3.9 times on 4 processors), programs
 that do nothing but system calls do not.
 
 ## What is there, and what is not
@@ -278,14 +304,16 @@ robust mutexes, files, links, locks, `inotify`, FIFOs, pipes, Unix and loopback 
 
 Known gaps:
 
-- **No GPU.** OpenGL and Vulkan run on the processor (llvmpipe, lavapipe). This is the frame rate limit of games.
-- **No sound** for programs, and no scroll wheel events.
+- **A GPU only in a virtual machine** with a 3D virtio GPU ([GPU.md](GPU.md)). On real hardware there is no driver for the graphics chip:
+  OpenGL and Vulkan run on the processor there (llvmpipe, lavapipe), which is the frame rate limit of games.
+- **No sound** for programs.
 - **No sandboxing**: no seccomp, no enforcement by namespaces (see [FLATPAK-SNAP.md](FLATPAK-SNAP.md)). Browsers run with their sandbox off.
 - Every file belongs to the desktop user; `chown` is accepted and forgotten. Extended attributes answer `EOPNOTSUPP`. Of the file
   times only the modification time is kept, in seconds.
 - Hard links on the RAM file system (`/tmp`) are copies that show the same inode; what is written later through one name does not
   show under the other. FIFOs and socket names do not survive a restart.
-- No netlink, `io_uring`, `ptrace`, `mq_*`, `execveat` or `rseq`; `mlock` and scheduling policies are accepted without effect.
+- No netlink, `io_uring`, `ptrace`, `mq_*`, `execveat` or `rseq`; `mlock` and scheduling policies are accepted without
+  effect (`nice` and processor affinity work).
 - IPv6 beyond loopback, and System V message queues.
 - `inotify` does not see changes made by the desktop's own Files.
 
@@ -298,6 +326,8 @@ Known gaps:
 | `boot/lin_conform_test.sh [bench] [name...]` | the 83 checks, first on this machine's Linux, then on LoOS; or the speed |
 | `boot/lin_desktop_test.sh` | KCalc, a GTK dialog and a shell in a terminal at once beside the desktop; typing reaches the shell |
 | `boot/lin_app_test.sh <app>` | one real program draws and reacts: `firefox`, `vscode`, `kcalc`, `kwrite`, `win-notepad` (Wine), ... |
+| `boot/firefox_smooth_test.sh [phase,...]` | how smoothly Firefox runs: frames per second, frame times and input delay while it scrolls, animates and plays a video at 1920x1080 |
+| `LOOS_GPU=1` or `vulkan` before most of these | the same with the host's GPU |
 | `boot/lofox_test.sh` | LoFox loads a page over HTTP through LoOS's network and paints it |
 | `boot/lin_test.sh` | ring 3 without any libraries, and the `liblooswin` bridge |
 | `cargo test -p loos-lin` | the system interface on the host |

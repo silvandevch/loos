@@ -1,0 +1,44 @@
+<!doctype html><html><head><meta charset="utf-8"><title>LoOS smoothness</title><style>
+body{margin:0;font:17px/1.55 sans-serif;color:#222;background:#fff}
+header{position:sticky;top:0;background:#fffc;border-bottom:1px solid #ccc;padding:10px 24px;box-shadow:0 2px 8px #0003;z-index:2}
+main{max-width:1100px;margin:auto;padding:24px}
+.card{display:inline-block;width:240px;height:150px;margin:8px;border-radius:12px;box-shadow:0 4px 14px #0004;color:#fff;padding:12px;box-sizing:border-box}
+img{float:right;margin:0 0 12px 18px;border-radius:8px}
+#stage{position:fixed;inset:0;background:#102030;display:none;z-index:3;overflow:hidden}
+#stage.on{display:block}.ball{position:absolute;width:90px;height:90px;border-radius:50%;will-change:transform}
+canvas,video{position:absolute;left:0;top:0}
+</style></head><body><header><b>LoOS smoothness test</b> <span id="now">loading</span></header><main id="m"></main><div id="stage"></div>
+<script>
+// Runs one phase after the other and reports each as GET /report?json. The times between animation frames say how many
+// frames were made and how evenly; `late` counts frames that missed at least one 60 Hz refresh.
+const P=new URLSearchParams(location.search),SEC=+(P.get('sec')||6),$=i=>document.getElementById(i),stage=$('stage');
+const words='the quick brown fox jumps over a lazy dog while seventeen engineers measure how evenly pages scroll on this desktop and write down every frame that came late'.split(' ');
+let seed=7;const rnd=n=>(seed=(seed*1103515245+12345)&0x7fffffff)%n;
+function text(n){let s='';for(let i=0;i<n;i++)s+=words[rnd(words.length)]+(rnd(9)?' ':'. ');return s}
+function pic(){const c=document.createElement('canvas');c.width=320;c.height=200;const g=c.getContext('2d');for(let i=0;i<60;i++){g.fillStyle=`hsl(${rnd(360)} 70% 55%)`;g.beginPath();g.arc(rnd(320),rnd(200),10+rnd(40),0,7);g.fill()}return c.toDataURL()}
+const pics=[pic(),pic(),pic(),pic()];
+{let h='';for(let i=0;i<90;i++){h+=`<h2>Section ${i+1}</h2>`;if(i%3==0)h+=`<img src="${pics[i/3%4]}" width=320 height=200>`;h+=`<p>${text(110)}</p><p>${text(70)}</p>`;if(i%5==2)for(let k=0;k<4;k++)h+=`<div class=card style="background:linear-gradient(${rnd(360)}deg,hsl(${rnd(360)} 70% 45%),hsl(${rnd(360)} 70% 35%))">Card ${k+1}</div>`}$('m').innerHTML=h}
+const raf=()=>new Promise(r=>requestAnimationFrame(r)),wait=ms=>new Promise(r=>setTimeout(r,ms));
+function stats(name,t,extra){const d=[];for(let i=1;i<t.length;i++)d.push(t[i]-t[i-1]);const s=[...d].sort((a,b)=>a-b),q=p=>+(s[Math.min(s.length-1,Math.floor(s.length*p))]||0).toFixed(1);
+ const span=t[t.length-1]-t[0];return Object.assign({name,fps:+(d.length*1000/span).toFixed(1),p50:q(.5),p95:q(.95),p99:q(.99),max:q(1),late:d.filter(x=>x>25).length,frames:d.length},extra)}
+async function say(o){$('now').textContent=JSON.stringify(o);try{await fetch('/report?'+encodeURIComponent(JSON.stringify(o)))}catch(e){}}
+async function run(name,step,extra){await fetch('/phase?'+name);const t=[];const end=performance.now()+SEC*1000;let n=0;while(performance.now()<end){const at=await raf();t.push(performance.now());step(at,n++)}await say(stats(name,t,extra?extra():{}))}
+const phases={
+ async idle(){let x=0;await run('idle',()=>{$('now').textContent='frame '+(++x)})},
+ async scroll(){scrollTo(0,0);await run('scroll',()=>scrollBy({top:12,behavior:'instant'}))},
+ async jump(){scrollTo(0,0);await run('jump',(a,n)=>{scrollBy({top:n%60<30?90:-60,behavior:'instant'})})},
+ // Scrolled by the test machine's mouse wheel. `moved`: frames in which the page was somewhere else; `delay`: from a
+ // wheel event to the frame after it.
+ async wheel(){scrollTo(0,0);await wait(300);let ev=0,moved=0,last=scrollY,at=0,lag=[];const f=()=>{ev++;if(!at)at=performance.now()};addEventListener('wheel',f,{passive:true});
+  await run('wheel',()=>{if(at){lag.push(performance.now()-at);at=0}if(scrollY!=last){moved++;last=scrollY}},()=>{lag.sort((a,b)=>a-b);return{events:ev,moved,y:Math.round(scrollY),delay:+(lag[lag.length>>1]||0).toFixed(1)}});removeEventListener('wheel',f)},
+ async keys(){document.activeElement.blur();let n=0,lag=[],at=0;const f=e=>{n++;lag.push(performance.now()-e.timeStamp);};addEventListener('keydown',f);addEventListener('mousemove',f);
+  await run('keys',()=>{},()=>{lag.sort((a,b)=>a-b);return{events:n,delay:+(lag[lag.length>>1]||0).toFixed(1),worst:+(lag[lag.length-1]||0).toFixed(1)}});removeEventListener('keydown',f);removeEventListener('mousemove',f)},
+ async css(){stage.className='on';stage.innerHTML='';const b=[];for(let i=0;i<30;i++){const e=document.createElement('div');e.className='ball';e.style.background=`hsl(${i*12} 80% 60%)`;stage.append(e);b.push(e)}
+  await run('css',a=>b.forEach((e,i)=>e.style.transform=`translate(${(Math.sin(a/900+i)*.45+.45)*innerWidth|0}px,${(Math.cos(a/700+i*2)*.42+.42)*innerHeight|0}px)`));stage.className=''},
+ async canvas(){stage.className='on';stage.innerHTML='<canvas></canvas>';const c=stage.firstChild;c.width=innerWidth;c.height=innerHeight;const g=c.getContext('2d');
+  await run('canvas',a=>{g.fillStyle='#0b1622';g.fillRect(0,0,c.width,c.height);for(let i=0;i<150;i++){g.fillStyle=`hsl(${i*3} 80% 60%)`;g.fillRect((Math.sin(a/800+i)*.5+.5)*c.width,(Math.cos(a/600+i*3)*.5+.5)*c.height,40,40)}});stage.className=''},
+ async video(){stage.className='on';stage.innerHTML='<video src="video.webm" muted loop></video>';const v=stage.firstChild;v.style.width='100%';try{await v.play()}catch(e){await say({name:'video',error:String(e)});return}
+  const q0=v.getVideoPlaybackQuality();await run('video',()=>{},()=>{const q=v.getVideoPlaybackQuality();return{shown:q.totalVideoFrames-q0.totalVideoFrames,dropped:q.droppedVideoFrames-q0.droppedVideoFrames}});stage.className='';stage.innerHTML=''},
+};
+(async()=>{await wait(+(P.get('settle')||3000));await fetch('/hello?'+encodeURIComponent(innerWidth+'x'+innerHeight+'@'+devicePixelRatio));for(const p of (P.get('run')||Object.keys(phases).join()).split(','))await phases[p]();await fetch('/done')})()
+</script></body></html>

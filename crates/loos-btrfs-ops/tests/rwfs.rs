@@ -7,6 +7,7 @@ use loos_btrfs_ops::rwfs::BtrfsFs;
 use loos_fs::{FileKind, FsError};
 use loos_vfs::overlay::{Overlay, UpperFs};
 use loos_vfs::{ops, FileSystem, RamFs, VfsError};
+use std::sync::{Arc, Mutex};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -388,48 +389,115 @@ enum Event {
     Flush,
 }
 /// Passes everything on and keeps a record.
-struct Recorder {
+struct Record {
     dev: FileDev,
     log: Vec<Event>,
     /// Fails every write from this one on.
     fail_at: usize,
 }
+struct Recorder {
+    record: Arc<Mutex<Record>>,
+    /// Commits may be written beside other work.
+    beside: bool,
+}
+impl Recorder {
+    fn new(img: &Path, beside: bool) -> Self {
+        Recorder { record: Arc::new(Mutex::new(Record { dev: FileDev::open_rw(img).unwrap(), log: Vec::new(), fail_at: usize::MAX })), beside }
+    }
+}
 impl Dev for Recorder {
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<(), DevError> {
-        self.dev.read_at(at, buf)
+        self.record.lock().unwrap().dev.read_at(at, buf)
     }
     fn write_at(&mut self, at: u64, buf: &[u8]) -> Result<(), DevError> {
-        if self.log.len() >= self.fail_at {
+        let mut r = self.record.lock().unwrap();
+        if r.log.len() >= r.fail_at {
             return Err(DevError::Io);
         }
-        self.log.push(Event::Write(at, buf.to_vec()));
-        self.dev.write_at(at, buf)
+        r.log.push(Event::Write(at, buf.to_vec()));
+        r.dev.write_at(at, buf)
     }
     fn flush(&mut self) -> Result<(), DevError> {
-        self.log.push(Event::Flush);
+        self.record.lock().unwrap().log.push(Event::Flush);
         Ok(())
     }
     fn len(&self) -> u64 {
-        self.dev.len()
+        self.record.lock().unwrap().dev.len()
+    }
+    fn handle(&self) -> Option<Box<dyn Dev + Send>> {
+        self.beside.then(|| Box::new(Recorder { record: self.record.clone(), beside: true }) as _)
     }
 }
 
-/// Does random work with commits. Returns the record and, for each commit, the record's length and the files.
-fn worked(img: &Path, seed: u64, commits: usize) -> (Vec<Event>, Vec<(usize, Vec<String>)>) {
-    let mut fs = BtrfsFs::open(Recorder { dev: FileDev::open_rw(img).unwrap(), log: Vec::new(), fail_at: usize::MAX }).unwrap();
+#[test]
+fn a_second_flush_waits_for_the_first_and_writes_nobody_ran_have_failed() {
+    let dir = Dir::new("second");
+    let img = loos_image(&dir, 200);
+    let mut fs = BtrfsFs::open(Recorder::new(&img, true)).unwrap();
+    fs.create_file("/a").unwrap();
+    let first = fs.flush_begin().unwrap().unwrap();
+    fs.create_file("/b").unwrap();
+    let wait = fs.flush_begin().unwrap().unwrap();
+    assert!(!wait.last, "it only waits");
+    std::thread::scope(|s| {
+        let waiting = s.spawn(move || (wait.run)());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        (first.run)();
+    });
+    let second = fs.flush_begin().unwrap().unwrap();
+    assert!(second.last);
+    (second.run)();
+    fs.flush_end().unwrap();
+    assert!(fs.flush_begin().unwrap().is_none(), "nothing is left");
+    assert_clean(&img, "two commits");
+    assert!(open(&img).stat("/b").is_ok());
+    fs.create_file("/c").unwrap();
+    drop(fs.flush_begin().unwrap());
+    assert!(fs.flush_end().is_err() && fs.why_read_only().is_some());
+}
+
+/// Does random work with commits. Returns the record and, for each commit, the record's length and the files. With
+/// `beside`, the work goes on between the parts of a commit, and a tree in memory says what must be there.
+fn worked(img: &Path, seed: u64, commits: usize, beside: bool) -> (Vec<Event>, Vec<(usize, Vec<String>)>) {
+    let dev = Recorder::new(img, beside);
+    let record = dev.record.clone();
+    let mut fs = BtrfsFs::open(dev).unwrap();
+    let mut ram = RamFs::new();
     let mut r = Rng::new(seed);
     let mut states = vec![(0, dump(&mut fs))];
     for c in 0..commits {
-        for i in 0..1 + r.below(12) {
-            fs.set_now(1_700_000_000 + 100 * c as u64 + i);
-            step(&mut r, &mut [&mut fs], 120_000);
+        let mut work = |fs: &mut BtrfsFs<Recorder>, r: &mut Rng, most: u64| {
+            for i in 0..1 + r.below(most) {
+                let now = 1_700_000_000 + 100 * c as u64 + i;
+                fs.set_now(now);
+                ram.set_now(now);
+                step(r, &mut [&mut ram, fs], 120_000);
+            }
+            dump(fs) == dump(&mut ram)
+        };
+        assert!(work(&mut fs, &mut r, 12));
+        if beside {
+            let state = dump(&mut fs);
+            if let Some(f) = fs.flush_begin().unwrap() {
+                assert!(f.last);
+                assert!(work(&mut fs, &mut r, 8), "commit {c}: with nothing of it on the disk yet");
+                (f.run)();
+                assert!(work(&mut fs, &mut r, 4), "commit {c}: written, not taken in");
+                states.push((record.lock().unwrap().log.len(), state));
+                fs.flush_end().unwrap();
+                assert!(work(&mut fs, &mut r, 4), "commit {c}: after it");
+            }
+        } else {
+            fs.flush().unwrap();
+            let state = dump(&mut fs);
+            states.push((record.lock().unwrap().log.len(), state));
         }
-        fs.flush().unwrap();
         assert_eq!(fs.why_read_only(), None);
-        let state = dump(&mut fs);
-        states.push((fs.device().unwrap().log.len(), state));
     }
-    (std::mem::take(&mut fs.device().unwrap().log), states)
+    drop(fs);
+    let log = std::mem::take(&mut record.lock().unwrap().log);
+    (log, states)
 }
 
 const CUTS: u64 = 1000;
@@ -437,11 +505,19 @@ const THREADS: u64 = 6;
 
 #[test]
 fn power_cuts_leave_a_committed_state() {
-    let dir = Dir::new("cuts");
+    cut_power("cuts", false);
+}
+#[test]
+fn power_cuts_leave_a_committed_state_with_work_beside_the_commits() {
+    cut_power("cuts-beside", true);
+}
+
+fn cut_power(name: &str, beside: bool) {
+    let dir = Dir::new(name);
     let base = loos_image(&dir, 200);
     let work = dir.file("work");
     must("cp", &["--sparse=always", base.to_str().unwrap(), work.to_str().unwrap()]);
-    let (log, states) = worked(&work, 77, 150);
+    let (log, states) = worked(&work, 77, 150, beside);
     let (dir, log, states) = (&dir, &log, &states);
     let mut mid_commit = 0;
     std::thread::scope(|s| {
@@ -526,23 +602,38 @@ fn power_cuts_leave_a_committed_state() {
 fn a_failing_disk_makes_it_read_only() {
     let dir = Dir::new("failing");
     let img = loos_image(&dir, 200);
-    for fail_at in [0, 1, 2, 3, 5, 8] {
-        let mut fs = BtrfsFs::open(Recorder { dev: FileDev::open_rw(&img).unwrap(), log: Vec::new(), fail_at: usize::MAX }).unwrap();
-        fs.create_file("/kept").unwrap();
+    for (fail_at, beside) in [0, 1, 2, 3, 5, 8].into_iter().flat_map(|n| [(n, false), (n, true)]) {
+        let dev = Recorder::new(&img, beside);
+        let record = dev.record.clone();
+        let mut fs = BtrfsFs::open(dev).unwrap();
+        let _ = fs.create_file("/kept");
         fs.flush().unwrap();
         let before = dump(&mut fs);
-        let d = fs.device().unwrap();
-        d.fail_at = d.log.len() + fail_at;
+        {
+            let mut r = record.lock().unwrap();
+            r.fail_at = r.log.len() + fail_at;
+        }
         fs.write("/kept", 0, &payload(1, 100_000)).unwrap();
-        let failed = fs.flush().is_err();
+        let failed = if beside {
+            let f = fs.flush_begin().unwrap().unwrap();
+            fs.create_file("/meanwhile").unwrap();
+            (f.run)();
+            fs.flush_end().is_err()
+        } else {
+            fs.flush().is_err()
+        };
         assert_eq!(failed, fs.why_read_only().is_some());
         assert_eq!(fs.create_file("/more").is_err(), failed);
+        if failed {
+            assert!(dump(&mut fs) == before, "what is on the disk can still be read");
+        }
         drop(fs);
         assert_clean(&img, "after an I/O error");
         let mut fs = open(&img);
         let now = dump(&mut fs);
         assert!(now == before || fs.stat("/kept").unwrap().size == 100_000);
         fs.truncate("/kept", 0).unwrap();
+        let _ = fs.remove("/more", false);
         fs.flush().unwrap();
     }
 }

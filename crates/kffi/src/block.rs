@@ -4,12 +4,15 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use core::cell::UnsafeCell;
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
+use loos_ksync::SpinLock;
 use loos_fs::{BlockDev, FsError};
 
-/// A disk driver's half: whole 512-byte sectors, and a write is on the medium when it returns.
+/// A disk driver's half: whole 512-byte sectors. What was written may be lost with the power until [`Driver::flush`].
 pub trait Driver {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool;
     fn write(&mut self, lba: u64, data: &[u8]) -> bool;
+    fn flush(&mut self) -> bool;
 }
 
 struct Entry {
@@ -23,8 +26,17 @@ struct Entry {
 const MAX_DISKS: usize = 16;
 
 struct Registry(UnsafeCell<[Option<Entry>; MAX_DISKS]>);
-// SAFETY: the boot CPU's main loop (or its crash path) only.
+// SAFETY: changed with the kernel lock held. A driver is used under [`TALKING`], also by a commit that is
+// written beside other work ([`Later`]); its disk holds the root volume and is not removed meanwhile.
 unsafe impl Sync for Registry {}
+/// One processor at a time talks to the disks: two of them can be on one controller. The crash path does not ask: whoever
+/// has the lock never gives it back.
+static TALKING: SpinLock<()> = SpinLock::new(());
+static CRASHED: AtomicBool = AtomicBool::new(false);
+/// From here on only the caller runs.
+pub(crate) fn crashed() {
+    CRASHED.store(true, Ordering::Relaxed);
+}
 static DISKS: Registry = Registry(UnsafeCell::new([const { None }; MAX_DISKS]));
 fn slots() -> &'static mut [Option<Entry>; MAX_DISKS] {
     // SAFETY: see the Sync impl; references are not kept.
@@ -94,16 +106,26 @@ fn sector_of(offset: u64, len: usize) -> loos_fs::Result<u64> {
     if offset % 512 == 0 && len % 512 == 0 { Ok(offset / 512) } else { Err(FsError::Io) }
 }
 
+impl Disk {
+    /// Runs `f` with the driver, for nobody else at the same time.
+    fn with(&self, f: impl FnOnce(&mut dyn Driver) -> bool) -> loos_fs::Result<()> {
+        let e = self.entry().ok_or(FsError::Io)?;
+        let _held = (!CRASHED.load(Ordering::Relaxed)).then(|| TALKING.lock());
+        if f(&mut *e.driver) { Ok(()) } else { Err(FsError::Io) }
+    }
+}
+
+/// Writes are on the medium when they return.
 impl BlockDev for Disk {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> loos_fs::Result<()> {
         let lba = sector_of(offset, buf.len())?;
-        if self.entry().is_some_and(|e| e.driver.read(lba, buf)) { Ok(()) } else { Err(FsError::Io) }
+        self.with(|d| d.read(lba, buf))
     }
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> loos_fs::Result<()> {
         let lba = sector_of(offset, buf.len())?;
-        if self.entry().is_some_and(|e| e.driver.write(lba, buf)) { Ok(()) } else { Err(FsError::Io) }
+        self.with(|d| d.write(lba, buf) && d.flush())
     }
-    /// Every disk driver flushes the drive's cache before `write` returns.
+    /// Nothing is left to do.
     fn flush(&mut self) -> loos_fs::Result<()> {
         Ok(())
     }
@@ -144,6 +166,27 @@ impl BlockDev for Part {
     }
     fn len(&self) -> u64 {
         self.len
+    }
+}
+
+/// A partition for a file system that says itself when its writes have to be on the medium: they may not be before
+/// [`Later::flush`]. It can be used beside other work, without the kernel lock.
+#[derive(Clone, Copy)]
+pub struct Later(pub Part);
+
+impl Later {
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> loos_fs::Result<()> {
+        let lba = sector_of(self.0.at(offset, buf.len())?, buf.len())?;
+        self.0.disk.with(|d| d.read(lba, buf))
+    }
+    /// In pieces, between which others get at the disk.
+    pub fn write_at(&self, offset: u64, buf: &[u8]) -> loos_fs::Result<()> {
+        let lba = sector_of(self.0.at(offset, buf.len())?, buf.len())?;
+        const PIECE: usize = 256 << 10;
+        buf.chunks(PIECE).enumerate().try_for_each(|(i, c)| self.0.disk.with(|d| d.write(lba + (i * PIECE / 512) as u64, c)))
+    }
+    pub fn flush(&self) -> loos_fs::Result<()> {
+        self.0.disk.with(|d| d.flush())
     }
 }
 

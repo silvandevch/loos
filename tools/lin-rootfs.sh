@@ -8,7 +8,7 @@ out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
 # Rebuilding a multi-GB rootfs takes minutes: skip it when the arguments, every source file (path, size, mtime)
 # and this script are what the existing tar was built from.
-key=$( { printf '%s\n' "$@"; for b in "$@"; do case $b in ln:*) ;; *) find -L "${b%%=/*}" -printf '%p %s %T@\n' 2>/dev/null || true ;; esac; done
+key=$( { printf '%s\n' "$@" "${LIN_MESA:-}"; for b in "$@"; do case $b in ln:*) ;; *) find -L "${b%%=/*}" -printf '%p %s %T@\n' 2>/dev/null || true ;; esac; done
          cat "$0" "$here/xkb-keymap.py" "$here/bwrap-shim.sh" 2>/dev/null; } | md5sum | cut -d' ' -f1)
 if [ -s "$out" ] && [ "$(cat "$out.key" 2>/dev/null)" = "$key" ]; then echo "$out: unchanged (cached)"; exit 0; fi
 rm -f "$out.key"
@@ -38,8 +38,19 @@ for b in "$@"; do
         add "$b"; deps "$b"
     fi
 done
+# Mesa's drivers for the GPU LoOS offers (LIN_MESA=1): loaded by name, so no program lists them.
+if [ -n "${LIN_MESA:-}" ]; then
+    for f in /usr/lib64/{dri/virtio_gpu_dri.so,dri/libdril_dri.so,dri/swrast_dri.so,dri/kms_swrast_dri.so,libEGL.so.1,libEGL_mesa.so.0,libGL.so.1,libGLX.so.0,libGLX_mesa.so.0,libGLESv2.so.2,libgbm.so.1,gbm/dri_gbm.so,libdrm.so.2,libvulkan.so.1,libvulkan_virtio.so} \
+             /usr/share/glvnd/egl_vendor.d/50_mesa.json /usr/share/vulkan/icd.d/virtio_icd.x86_64.json /usr/share/drirc.d/00-mesa-defaults.conf; do
+        [ -e "$f" ] && { add "$f"; deps "$f"; }
+    done
+fi
 add /lib64/ld-linux-x86-64.so.2
 for l in bin sbin lib; do [ -e "$stage/$l" ] || ln -s "usr/$l" "$stage/$l"; done   # merged-/usr layout
+# Files staged below /bin itself make it a folder of its own: what is in /usr/bin is there too (scripts want /bin/sh).
+if [ -d "$stage/bin" ] && [ ! -L "$stage/bin" ]; then
+    for f in "$stage"/usr/bin/*; do n=$(basename "$f"); [ -e "$stage/bin/$n" ] || ln -s "../usr/bin/$n" "$stage/bin/$n"; done
+fi
 mkdir -p "$stage/usr/bin"; [ -e "$stage/usr/sbin" ] || ln -s bin "$stage/usr/sbin"
 mkdir -p "$stage/usr/share/loos"
 if [ -e "$stage/usr/bin/bash" ] || [ -e "$stage/bin/bash" ]; then   # bwrap stand-in (no namespaces yet: runs unsandboxed)

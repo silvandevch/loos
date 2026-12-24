@@ -6,7 +6,7 @@
 #   ./loos qemu bios --look tiler   is shorthand for loos.look=tiler.
 #   loos.verbose shows the kernel log on the screen; loos.modules=none|a,b chooses the modules that load by themselves;
 #   loos.cli starts without the desktop (docs/MODULES.md). This terminal is LoOS's serial console: type `loos help`.
-# Env: LOOS_DATA_DISK=<size> of a new data disk (16G); LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend.
+# Env: LOOS_DATA_DISK=<size> of a new data disk (16G); LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend; LOOS_GPU=0 draws without the graphics chip.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$here/../out/boot
 mode=${1:-bios}; shift || true
@@ -18,6 +18,13 @@ if [ ! -e "$data" ]; then
     truncate -s "${LOOS_DATA_DISK:-16G}" "$data.new"; bash "$here/modtool.sh" mkfs "$data.new" $data_id; mv "$data.new" "$data"
 fi
 cmdline="console=ttyS0 loos.data=$data_id ${args[*]:-}"
+# This machine's graphics chip for LoOS: OpenGL and Vulkan for programs, and it puts the screen together.
+gpu=(-vga std -display gtk)
+if [ "${LOOS_GPU:-1}" != 0 ] && compgen -G "/dev/dri/renderD*" >/dev/null && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then
+    gpu=(-vga none -device virtio-vga-gl,hostmem=4G,blob=true,venus=true -display gtk,gl=on)
+    export LIN_MESA=1
+    echo "LoOS: 3D with this machine's graphics chip (LOOS_GPU=0 without)." >&2
+fi
 # Windows, Linux and macOS compatibility file systems (boot menu entries + apps). LOOS_COMPAT=0 boots without them.
 modargs=()
 if [ "${LOOS_COMPAT:-1}" != 0 ]; then
@@ -68,7 +75,7 @@ disk_args=(-device ich9-ahci,id=ahci0 -drive "file=$data,format=raw,if=none,id=d
 # Apps installed before 2026-12-23 are on a disk of their own; the first start moves them to the data disk.
 [ -e "$out/apps.img" ] && disk_args+=(-drive "file=$out/apps.img,format=raw,if=none,id=apps" -device ide-hd,drive=apps,bus=ahci0.1)
 # The boot disk is only read by the firmware, for which virtio is many times faster than IDE.
-qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem -vga std -display gtk -serial stdio \
+qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem "${gpu[@]}" -serial stdio \
     -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-pci,drive=boot,bootindex=0 "${web_args[@]}" "${disk_args[@]}" "${audio_args[@]}" "${fw[@]}"
 rc=$?
 cleanup

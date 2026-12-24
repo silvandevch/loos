@@ -111,6 +111,17 @@ fn alloc_in(arena: &mut Arena, order: usize) -> *mut u8 {
     }
 }
 
+/// Memory below 4 GiB that the heap leaves alone: drivers and the desktop's surfaces need some whatever programs do.
+fn low_reserve(low: &Arena) -> u64 {
+    ((low.pool_last - low.pool_first) / 16).min((64 << 20) / PAGE)
+}
+
+/// [`low_reserve`] in bytes, as far as it is still free.
+pub(crate) fn reserved() -> u64 {
+    let _irq = crate::IrqOff::new();
+    PMM.lock().as_ref().map_or(0, |p| low_reserve(&p.low).min(p.low.buddy.free_frames()) * PAGE)
+}
+
 /// Allocates `size` bytes with `align` (power of two, validated by the C
 /// caller). `prefer_high` tries the >4 GiB arena first and falls back to
 /// the low arena; otherwise only the low arena is used (DMA32 users).
@@ -126,6 +137,9 @@ pub extern "C" fn loos_pmm_alloc(size: u64, align: u64, prefer_high: i32) -> *mu
             if !p.is_null() {
                 return p;
             }
+        }
+        if pmm.low.buddy.free_frames() < low_reserve(&pmm.low) + (1 << order) {
+            return null_mut();
         }
     }
     alloc_in(&mut pmm.low, order)

@@ -19,6 +19,10 @@ mod smp {
     }
     pub fn kick(_: usize) {}
     pub fn due_at(_: u64) {}
+    pub fn take_owed() -> u32 {
+        0
+    }
+    pub fn wake_all(_: u32) {}
 }
 fn idle_us(us: u32) {
     // SAFETY: the test's main thread holds the lock here and keeps nothing.

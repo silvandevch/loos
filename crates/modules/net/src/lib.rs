@@ -123,6 +123,8 @@ struct NetState {
     tx: u32,
     rx: u32,
     link: bool,
+    /// When that was looked at.
+    link_at: u64,
     /// The driver's name, for the log.
     name: &'static str,
     /// The address was announced; the gateway's answer to a ping is awaited until this time.
@@ -174,7 +176,7 @@ pub fn attach(name: &'static str, nic: Box<dyn Nic>) -> Option<u32> {
     let iface = stack.add_iface(mac, &[]);
     let xid = u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x4c6f_4f53;
     let dhcp = Some(loos_net::dhcp::Dhcp::new(mac, xid));
-    *NET.get() = Some(NetState { stack, nic: Gate(nic), iface, dhcp, cfg: NetConfig::default(), since: None, tx: 0, rx: 0, link: false, name, ping_until: None, announced: false });
+    *NET.get() = Some(NetState { stack, nic: Gate(nic), iface, dhcp, cfg: NetConfig::default(), since: None, tx: 0, rx: 0, link: false, link_at: 0, name, ping_until: None, announced: false });
     let id = *NEXT.get();
     *NEXT.get() += 1;
     *CARD.get() = id;
@@ -234,7 +236,10 @@ pub fn poll(now_ms: u64) {
     if n.dhcp.is_some() && n.since.is_none() {
         n.since = Some(now_ms);
     }
-    n.link = n.nic.link_up();
+    // Asking the card takes long, above all a virtual one.
+    if now_ms.wrapping_sub(n.link_at) >= 250 {
+        (n.link, n.link_at) = (n.nic.link_up(), now_ms);
+    }
     let mut buf = [0u8; 2048];
     for _ in 0..32 {
         let Some(len) = n.nic.recv(&mut buf) else { break };
@@ -301,16 +306,20 @@ static PUMP: Global<Option<Job<()>>> = Global::new(None);
 
 /// Looks for packets: every millisecond while there are connections or something came in lately, else now and then.
 fn pump() {
-    let (mut frames, mut busy_until) = (0, 0);
+    let (mut frames, mut busy_until, mut told) = (0, 0, 0);
     while !thread::cancelled() {
         let now = u64::from(now_ms());
         poll(now);
         let (seen, active) = NET.get().as_ref().map_or((0, false), |n| (n.rx, n.stack.has_sockets()));
+        // Programs that wait for the network look again when something came, and now and then for its timers.
+        if seen != frames || now.wrapping_sub(told) >= 10 {
+            told = now;
+            if let Some(p) = PROGRAMS.get() {
+                p.network();
+            }
+        }
         if seen != frames || active {
             (frames, busy_until) = (seen, now + 200);
-        }
-        if let Some(p) = PROGRAMS.get() {
-            p.network();
         }
         thread::sleep_us(if now < busy_until { 1_000 } else { 10_000 });
     }

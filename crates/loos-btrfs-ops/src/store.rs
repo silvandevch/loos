@@ -5,6 +5,10 @@
 //! superblock that points at them. Space given up in a transaction stays untouched until its commit is durable,
 //! so a power cut at any moment leaves either the old state or the new one.
 //!
+//! The writing itself needs nothing of the store: [`Store::prepare`] ends the transaction and hands out what is to be
+//! written ([`Writes`]), the next one can begin at once, and [`Store::finish`] takes in what came of it. Until then the
+//! blocks on their way are found in memory, and the space they replace stays untouched.
+//!
 //! The extent tree describes its own blocks. Changes to it are therefore queued ([`Store::refs`],
 //! [`Store::data`]) and applied by the commit, in a loop that ends when applying them moves no more blocks.
 use crate::consts::*;
@@ -12,9 +16,12 @@ use crate::dev::Dev;
 use crate::error::{Error, Result};
 use crate::raid::{ChunkMap, Stripe};
 use crate::volume::*;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 use loos_btrfs::{crc32c, ChecksumAlgorithm};
 
 const SECTOR: u64 = 4096;
@@ -176,6 +183,64 @@ struct DataRef {
     delta: BTreeMap<(u64, u64), i64>,
 }
 
+/// Everything one commit writes, in order: the pieces (address on the device, bytes), then the superblock copies.
+pub struct Writes {
+    pieces: Vec<(u64, Arc<Vec<u8>>)>,
+    supers: Vec<(u64, Vec<u8>)>,
+    state: Arc<AtomicU8>,
+}
+const WRITING: u8 = 0;
+const WRITTEN: u8 = 1;
+const FAILED: u8 = 2;
+
+impl Writes {
+    /// Writes it all to `dev`. The second and later flushes come before any block of the previous state is reused, and
+    /// one superblock copy goes at a time, so that a torn write leaves the other.
+    pub fn run(self, dev: &mut dyn Dev) {
+        let mut write = || {
+            // Blocks next to each other go in one transfer.
+            let mut run: (u64, Vec<u8>) = (0, Vec::new());
+            for (at, d) in &self.pieces {
+                if run.0 + run.1.len() as u64 != *at || run.1.len() + d.len() > MIB as usize {
+                    if !run.1.is_empty() {
+                        dev.write_at(run.0, &run.1)?;
+                    }
+                    run = (*at, Vec::new());
+                }
+                run.1.extend_from_slice(d);
+            }
+            if !run.1.is_empty() {
+                dev.write_at(run.0, &run.1)?;
+            }
+            dev.flush()?;
+            for (at, s) in &self.supers {
+                dev.write_at(*at, s)?;
+                dev.flush()?;
+            }
+            Ok::<_, crate::dev::DevError>(())
+        };
+        let state = if write().is_ok() { WRITTEN } else { FAILED };
+        self.state.store(state, Ordering::Release);
+    }
+}
+impl Drop for Writes {
+    /// Writes nobody ran did not happen.
+    fn drop(&mut self) {
+        let _ = self.state.compare_exchange(WRITING, FAILED, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+/// A commit on its way to the disk.
+struct Flight {
+    state: Arc<AtomicU8>,
+    gen: u64,
+    roots: BTreeMap<u64, Root>,
+    /// Space it gave up: free once it is durable.
+    pinned: Vec<(u64, u64)>,
+    /// File data on its way, by address.
+    data: BTreeMap<u64, Arc<Vec<u8>>>,
+}
+
 /// See the module text.
 pub(crate) struct Store<D: Dev> {
     pub vol: Volume<D>,
@@ -193,6 +258,10 @@ pub(crate) struct Store<D: Dev> {
     data: BTreeMap<u64, DataRef>,
     /// Given up in this transaction.
     pinned: Vec<(u64, u64)>,
+    /// File data of this transaction, by address: the commit writes it.
+    waiting: BTreeMap<u64, Arc<Vec<u8>>>,
+    waiting_bytes: usize,
+    flight: Option<Flight>,
     raw_super: Vec<u8>,
     chunk_tree_uuid: [u8; 16],
     tick: u64,
@@ -215,6 +284,9 @@ impl<D: Dev> Store<D> {
             refs: BTreeMap::new(),
             data: BTreeMap::new(),
             pinned: Vec::new(),
+            waiting: BTreeMap::new(),
+            waiting_bytes: 0,
+            flight: None,
             raw_super: Vec::new(),
             chunk_tree_uuid: [0; 16],
             tick: 0,
@@ -789,7 +861,9 @@ impl<D: Dev> Store<D> {
     pub fn trim_cache(&mut self) {
         if self.nodes.len() > 2 * CACHED_NODES + self.refs.len() {
             let (gen, old) = (self.gen, self.tick.saturating_sub(CACHED_NODES as u64));
-            self.nodes.retain(|_, n| n.gen == gen || n.used > old);
+            // What is on its way to the disk is not there yet.
+            let flying = self.flight.as_ref().map(|f| f.gen);
+            self.nodes.retain(|_, n| n.gen == gen || Some(n.gen) == flying || n.used > old);
         }
     }
     /// Forgets everything since the last commit and refuses further changes.
@@ -798,6 +872,8 @@ impl<D: Dev> Store<D> {
         self.nodes.clear();
         self.refs.clear();
         self.data.clear();
+        self.waiting.clear();
+        self.waiting_bytes = 0;
         self.roots = self.durable.clone();
     }
 
@@ -867,6 +943,56 @@ impl<D: Dev> Store<D> {
 
     /// Makes everything changed so far durable, all of it or (on a power cut) none.
     pub fn commit(&mut self, now: u64) -> Result<()> {
+        self.settle_flight()?;
+        let w = self.prepare(now)?;
+        let devid = self.devid();
+        w.run(self.vol.dev_mut(devid).ok_or(Error::Io)?);
+        self.settle_flight()
+    }
+    fn devid(&self) -> u64 {
+        le64(&self.raw_super, 201)
+    }
+    /// The device for writing beside the store, if it has such handles.
+    pub fn writer(&mut self) -> Option<Box<dyn Dev + Send>> {
+        let devid = self.devid();
+        self.vol.dev_mut(devid)?.handle()
+    }
+
+    /// If a commit is still being written: what waits for that, without the store.
+    pub fn flight_wait(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let state = self.flight.as_ref().map(|f| f.state.clone()).filter(|s| s.load(Ordering::Acquire) == WRITING)?;
+        Some(Box::new(move || {
+            while state.load(Ordering::Acquire) == WRITING {
+                core::hint::spin_loop();
+            }
+        }))
+    }
+    /// Waits for the commit under way, if there is one, and takes in its result.
+    pub fn settle_flight(&mut self) -> Result<()> {
+        let Some(f) = self.flight.take() else { return Ok(()) };
+        while f.state.load(Ordering::Acquire) == WRITING {
+            core::hint::spin_loop();
+        }
+        if f.state.load(Ordering::Acquire) != WRITTEN {
+            return Err(Error::Io);
+        }
+        let (root, chunk) = (f.roots[&ROOT_TREE_OBJECTID], f.roots[&CHUNK_TREE_OBJECTID]);
+        let sb = &mut self.vol.sb;
+        sb.generation = f.gen;
+        sb.root = TreeRef { bytenr: root.at, level: root.level };
+        sb.chunk_root = TreeRef { bytenr: chunk.at, level: chunk.level };
+        self.durable = f.roots;
+        if self.read_only.is_some() {
+            self.roots = self.durable.clone(); // a later change failed; this state is on the disk all the same
+        }
+        for (at, len) in f.pinned {
+            self.group_mut(at)?.give(at, len);
+        }
+        Ok(())
+    }
+
+    /// Ends the transaction: returns what to write, and begins the next one. No other commit may be under way.
+    pub fn prepare(&mut self, now: u64) -> Result<Writes> {
         loop {
             while let Some((at, r)) = self.data.pop_first() {
                 self.apply_data_ref(at, r)?;
@@ -893,8 +1019,13 @@ impl<D: Dev> Store<D> {
                 break;
             }
         }
-        self.write_blocks()?;
-        self.vol.flush()?;
+        let mut pieces = Vec::new();
+        let data = core::mem::take(&mut self.waiting);
+        self.waiting_bytes = 0;
+        for (at, d) in &data {
+            pieces.push((self.physical(*at, d.len())?, d.clone()));
+        }
+        self.blocks(&mut pieces)?;
         let (root, chunk) = (self.root(ROOT_TREE_OBJECTID)?, self.root(CHUNK_TREE_OBJECTID)?);
         let s = &mut self.raw_super;
         put64(s, 72, self.gen);
@@ -904,26 +1035,16 @@ impl<D: Dev> Store<D> {
         put64(s, 164, chunk.gen);
         s[198] = root.level;
         s[199] = chunk.level;
-        // One copy at a time, so that a torn write leaves the other. The second flush comes before any block of
-        // the previous state is reused.
-        for at in Volume::<D>::super_offsets(self.vol.sb.total_bytes) {
+        let supers = Volume::<D>::super_offsets(self.vol.sb.total_bytes).into_iter().map(|at| {
             put64(s, 48, at);
             let sum = crc32c(&s[32..]);
             put32(s, 0, sum);
-            let dev = self.vol.dev_mut(le64(s, 201)).ok_or(Error::Io)?;
-            dev.write_at(at, s)?;
-            dev.flush()?;
-        }
-        let sb = &mut self.vol.sb;
-        sb.generation = self.gen;
-        sb.root = TreeRef { bytenr: root.at, level: root.level };
-        sb.chunk_root = TreeRef { bytenr: chunk.at, level: chunk.level };
-        self.durable = self.roots.clone();
+            (at, s.clone())
+        }).collect();
+        let state = Arc::new(AtomicU8::new(WRITING));
+        self.flight = Some(Flight { state: state.clone(), gen: self.gen, roots: self.roots.clone(), pinned: core::mem::take(&mut self.pinned), data });
         self.gen += 1;
-        for (at, len) in core::mem::take(&mut self.pinned) {
-            self.group_mut(at)?.give(at, len);
-        }
-        Ok(())
+        Ok(Writes { pieces, supers, state })
     }
 
     /// Brings the tree's record in the root tree up to date.
@@ -948,18 +1069,13 @@ impl<D: Dev> Store<D> {
         self.put(ROOT_TREE_OBJECTID, key, d)
     }
 
-    fn write_blocks(&mut self) -> Result<()> {
+    /// The blocks this transaction changed, as they go to the disk.
+    fn blocks(&self, out: &mut Vec<(u64, Arc<Vec<u8>>)>) -> Result<()> {
         let ns = self.vol.nodesize() as usize;
         let fsid = self.vol.sb.metadata_uuid;
-        let mut run: (u64, Vec<u8>) = (0, Vec::new());
         for (&at, n) in self.nodes.iter().filter(|(_, n)| n.gen == self.gen) {
-            if run.0 + run.1.len() as u64 != at || run.1.len() as u64 >= MIB {
-                let (to, data) = core::mem::replace(&mut run, (at, Vec::new()));
-                write_logical(&mut self.vol, to, &data)?;
-            }
-            let from = run.1.len();
-            run.1.resize(from + ns, 0);
-            let b = &mut run.1[from..];
+            let mut block = vec![0; ns];
+            let b = &mut block[..];
             b[32..48].copy_from_slice(&fsid);
             put64(b, 48, at);
             put64(b, 56, 1 | 1 << 56); // written; back references of the current kind
@@ -991,24 +1107,43 @@ impl<D: Dev> Store<D> {
             }
             let sum = crc32c(&b[32..]);
             put32(b, 0, sum);
+            out.push((self.physical(at, ns)?, Arc::new(block)));
         }
-        write_logical(&mut self.vol, run.0, &run.1)
+        Ok(())
     }
 
-    /// Writes file data to space from [`Self::alloc_data`].
-    pub fn write_data(&mut self, at: u64, data: &[u8]) -> Result<()> {
-        write_logical(&mut self.vol, at, data)
+    /// Where `len` bytes at `at` are on the device.
+    fn physical(&self, at: u64, len: usize) -> Result<u64> {
+        let c = self.vol.chunk_for(at).filter(|c| at + len as u64 <= c.logical + c.length).ok_or(Error::Corrupt("address outside every chunk"))?;
+        Ok(c.stripes[0].physical + (at - c.logical))
     }
-}
 
-fn write_logical<D: Dev>(vol: &mut Volume<D>, at: u64, data: &[u8]) -> Result<()> {
-    if data.is_empty() {
-        return Ok(());
+    /// Gives file data to space from [`Self::alloc_data`]; the commit writes it.
+    pub fn write_data(&mut self, at: u64, data: &[u8]) {
+        self.waiting_bytes += data.len();
+        self.waiting.insert(at, Arc::new(data.to_vec()));
     }
-    let c = vol.chunk_for(at).filter(|c| at + data.len() as u64 <= c.logical + c.length).ok_or(Error::Corrupt("address outside every chunk"))?;
-    let (dev, to) = (c.stripes[0].devid, c.stripes[0].physical + (at - c.logical));
-    vol.dev_mut(dev).ok_or(Error::MissingDevice(dev))?.write_at(to, data)?;
-    Ok(())
+    /// Bytes of file data that wait for a commit.
+    pub fn waiting_bytes(&self) -> usize {
+        self.waiting_bytes
+    }
+    /// Reads file data, wherever it is.
+    pub fn read_data(&mut self, at: u64, buf: &mut [u8]) -> Result<()> {
+        // The space of a deleted file can have new data: that of the running transaction is the newer.
+        for held in [Some(&self.waiting), self.flight.as_ref().map(|f| &f.data)].into_iter().flatten() {
+            if let Some((from, d)) = held.range(..=at).next_back() {
+                let skip = (at - from) as usize;
+                if skip < d.len() {
+                    let part = d.get(skip..).ok_or(Error::Corrupt("extent range"))?;
+                    let n = part.len().min(buf.len());
+                    buf[..n].copy_from_slice(&part[..n]);
+                    buf[n..].fill(0);
+                    return Ok(());
+                }
+            }
+        }
+        self.vol.read_logical(at, buf)
+    }
 }
 
 /// Keeps the superblock copies out of the free space of a group that lies at `phys` on the device.

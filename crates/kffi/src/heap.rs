@@ -265,6 +265,15 @@ impl Heap {
         }
     }
 
+    /// Adds whole pages to the free ones.
+    ///
+    /// # Safety
+    /// `p` is page aligned, `bytes` long and nobody else's.
+    pub unsafe fn give(&mut self, p: *mut u8, bytes: usize) {
+        // SAFETY: per contract.
+        unsafe { self.free_pages(p, bytes / PAGE) };
+    }
+
     /// Bytes on the large-run free list (diagnostics and tests).
     pub fn free_run_bytes(&self) -> usize {
         (self.free_pages + self.singles).saturating_mul(PAGE)

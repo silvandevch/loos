@@ -5,6 +5,8 @@
 //! is none of these. The boot processor has the main loop (the desktop), and runs programs while that sleeps.
 
 use crate::{klock, thread};
+use alloc::format;
+use alloc::string::String;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use loos_ksync::SpinLock;
@@ -103,9 +105,13 @@ pub unsafe extern "C" fn loos_ap_main(cpu: u32) -> ! {
         if let Some(t) = task {
             (t.func)(t.arg);
         } else if !help() {
-            if thread::waiting() || PROGRAMS_READY.load(Ordering::Acquire) > 0 || programs_due() {
-                klock::enter();
-                thread::run_one(me);
+            let shared = || thread::waiting() || programs_wait(me) || programs_due();
+            // Whoever has the lock may be waiting for this processor to help, and others may be faster.
+            let other = || JOB.open.load(Ordering::Acquire) || QUEUES[me].lock().pending() || !shared();
+            if shared() && klock::enter_unless(other) {
+                if thread::waiting() {
+                    thread::run_one(me);
+                }
                 run_programs(me, None);
                 // SAFETY: held, nothing kept.
                 unsafe { klock::leave() };
@@ -131,6 +137,8 @@ static RUNNER: RunnerSlot = RunnerSlot(UnsafeCell::new(None));
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// Program threads without a processor, and when a program next wants one for the passing of time.
 static PROGRAMS_READY: AtomicU32 = AtomicU32::new(0);
+/// Processors, as bits, that threads wait for which can have no other.
+static PROGRAMS_BOUND: AtomicU32 = AtomicU32::new(0);
 static PROGRAMS_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Sets or removes what runs programs. After a removal, wait until [`runner_busy`] says no.
@@ -138,16 +146,29 @@ pub fn set_runner(r: Option<&'static dyn Runner>) {
     // SAFETY: the caller holds the kernel lock, like all kernel code.
     unsafe { *RUNNER.0.get() = r };
     PROGRAMS_READY.store(0, Ordering::Release);
+    PROGRAMS_BOUND.store(0, Ordering::Release);
     PROGRAMS_DUE.store(u64::MAX, Ordering::Release);
+}
+/// Whether a program thread waits that processor `me` could run.
+fn programs_wait(me: usize) -> bool {
+    PROGRAMS_READY.load(Ordering::Acquire) > 0 || PROGRAMS_BOUND.load(Ordering::Acquire) >> me & 1 != 0
+}
+/// Whether a processor other than the boot one has nothing to do.
+pub fn somebody_idle() -> bool {
+    ASLEEP.load(Ordering::Acquire) != 0 || LOOKING.load(Ordering::Acquire) != 0
 }
 pub fn runner_busy() -> bool {
     RUNNING.load(Ordering::Acquire) > 0
 }
 
-/// For the runner, before it lets go of the kernel lock: how many threads wait for a processor, and when the next one has
-/// something to do. Sleeping processors come.
-pub fn programs(ready: usize, due_us: u64) {
+/// For the runner, before it lets go of the kernel lock: how many threads wait for a processor, the processors (as bits)
+/// that others are bound to, and when the next one has something to do. Sleeping processors come.
+pub fn programs(ready: usize, bound: u32, due_us: u64) {
     PROGRAMS_READY.store(ready as u32, Ordering::Release);
+    let new = bound & !PROGRAMS_BOUND.swap(bound, Ordering::AcqRel);
+    if new & !1 != 0 {
+        OWED[this_cpu()].fetch_or(new & !1, Ordering::Relaxed);
+    }
     PROGRAMS_DUE.store(due_us, Ordering::Release);
     due_at(due_us);
     if ready > 0 {
@@ -194,29 +215,55 @@ fn next_due() -> u64 {
     thread::next_due().min(PROGRAMS_DUE.load(Ordering::Acquire))
 }
 
+/// Processors, as bits, that each processor will wake once it lets go of the kernel lock: sending an interrupt takes longer
+/// than most of what is done with the lock.
+static OWED: [AtomicU32; MAX_CPU] = [const { AtomicU32::new(0) }; MAX_CPU];
+/// Wakes `cpu` when this processor, which holds the kernel lock, lets go of it.
+pub fn wake_later(cpu: usize) {
+    OWED[this_cpu()].fetch_or(1 << cpu, Ordering::Relaxed);
+}
+pub(crate) fn take_owed() -> u32 {
+    let owed = &OWED[this_cpu()];
+    if owed.load(Ordering::Relaxed) == 0 { 0 } else { owed.swap(0, Ordering::Relaxed) }
+}
+pub(crate) fn wake_all(mut cpus: u32) {
+    while cpus != 0 {
+        wake(cpus.trailing_zeros() as usize);
+        cpus &= cpus - 1;
+    }
+}
+
 /// Something is due at `us` on the microsecond clock: whoever sleeps longer than that for all has to know.
 pub(crate) fn due_at(us: u64) {
     let keeper = KEEPER.load(Ordering::SeqCst);
     if keeper != 0 && us < KEEPER_DUE.load(Ordering::SeqCst) {
-        wake(keeper - 1);
+        wake_later(keeper - 1);
     }
 }
 
-/// Wakes sleeping processors for `n` pieces of work, as far as there are not enough looking for some already.
-pub(crate) fn kick(n: usize) {
-    let n = n.saturating_sub(LOOKING.load(Ordering::Acquire) as usize);
-    if n == 0 {
-        return;
+/// Sleeping processors for `n` pieces of work, as bits, as far as there are not enough looking for some already.
+fn sleepers(n: usize) -> u32 {
+    let mut n = n.saturating_sub(LOOKING.load(Ordering::Acquire) as usize);
+    let mut asleep = ASLEEP.load(Ordering::SeqCst);
+    let mut chosen = 0;
+    while n > 0 && asleep != 0 {
+        chosen |= asleep & asleep.wrapping_neg();
+        asleep &= asleep - 1;
+        n -= 1;
     }
-    let asleep = ASLEEP.load(Ordering::SeqCst);
-    for c in (0..MAX_CPU).filter(|c| asleep >> c & 1 != 0).take(n) {
-        ASLEEP.fetch_and(!(1 << c), Ordering::SeqCst); // once is enough
-        wake(c);
+    ASLEEP.fetch_and(!chosen, Ordering::SeqCst); // once is enough
+    chosen
+}
+/// Wakes sleeping processors for `n` pieces of work, once this one lets go of the kernel lock.
+pub(crate) fn kick(n: usize) {
+    let chosen = sleepers(n);
+    if chosen != 0 {
+        OWED[this_cpu()].fetch_or(chosen, Ordering::Relaxed);
     }
 }
 
 fn idle(me: usize) {
-    let work = || JOB.open.load(Ordering::Acquire) || thread::waiting() || PROGRAMS_READY.load(Ordering::Acquire) > 0 || programs_due() || QUEUES[me].lock().pending();
+    let work = || programs_wait(me) || JOB.open.load(Ordering::Acquire) || thread::waiting() || programs_due() || QUEUES[me].lock().pending();
     let start = now();
     LOOKING.fetch_add(1, Ordering::AcqRel);
     while !work() && now() < start + SPIN_US {
@@ -250,14 +297,16 @@ pub fn idle_time_us(cpu: usize) -> u64 {
 }
 
 /// The main loop, on the boot processor, has nothing to do for `us` microseconds. It holds the kernel lock and nothing
-/// else. Programs may have the time, and on a machine with one processor also threads; the rest is slept.
-pub(crate) fn boot_idle(us: u32) {
+/// else. Programs may have the time, and on a machine with one processor also threads; the rest is slept. Returns when the
+/// main loop could go on: it may have waited for the lock after that.
+pub(crate) fn boot_idle(us: u32) -> u64 {
     extern "C" {
         fn cpu_idle_us(us: u32);
     }
     let alone = online() <= 1;
+    let wanted = now() + u64::from(us);
     // With nobody else to run programs they get a fair share, however busy the desktop is.
-    let until = now() + u64::from(if alone && PROGRAMS_READY.load(Ordering::Acquire) > 0 { us.max(4_000) } else { us });
+    let until = now() + u64::from(if alone && programs_wait(0) { us.max(4_000) } else { us });
     if alone {
         let mut turns = thread::list_len();
         while turns > 0 && thread::waiting() && thread::run_one(0) {
@@ -267,10 +316,10 @@ pub(crate) fn boot_idle(us: u32) {
         kick(1); // everybody who could have seen to it was busy
     }
     // A thread switch is not worth it for less than half a millisecond.
-    if alone || until > now() + 500 && ASLEEP.load(Ordering::Acquire) == 0 && LOOKING.load(Ordering::Acquire) == 0 {
-        while now() < until && (PROGRAMS_READY.load(Ordering::Acquire) > 0 || programs_due()) && !(alone && thread::waiting()) {
+    if alone || until > now() + 500 && (!somebody_idle() || PROGRAMS_BOUND.load(Ordering::Acquire) & 1 != 0) {
+        while now() < until && (programs_wait(0) || programs_due()) && !(alone && thread::waiting()) {
             run_programs(0, Some(until));
-            if PROGRAMS_READY.load(Ordering::Acquire) > 0 {
+            if programs_wait(0) {
                 break; // the desktop's turn
             }
         }
@@ -285,8 +334,10 @@ pub(crate) fn boot_idle(us: u32) {
             cpu_idle_us((until - start).min(1_000_000) as u32);
         }
     }
-    add_idle(0, now() - start);
+    let woke = now();
+    add_idle(0, woke - start);
     klock::enter();
+    woke.min(wanted)
 }
 
 // ---------------------------------------------------------------- one job, many processors
@@ -320,7 +371,7 @@ pub fn parallel(pieces: usize, f: &(dyn Fn(usize) + Sync)) {
     JOB.pieces.store(pieces, Ordering::Relaxed);
     JOB.next.store(0, Ordering::Relaxed);
     JOB.open.store(true, Ordering::SeqCst);
-    kick(pieces - 1);
+    wake_all(sleepers(pieces - 1)); // now: the caller may keep the lock
     take_pieces(f);
     JOB.open.store(false, Ordering::SeqCst);
     while JOB.inside.load(Ordering::SeqCst) > 0 {
@@ -443,10 +494,10 @@ fn task_cpu(cpu: u32) {
 }
 
 /// Boot self-test: put one task on every AP queue and check that all of them ran.
-pub(crate) fn selftest(cpus: u32) -> bool {
+pub(crate) fn selftest(cpus: u32) -> Result<(), String> {
     let n = (cpus as usize).min(MAX_CPU);
     if n <= 1 {
-        return true; // one CPU is trivially "online"
+        return Ok(()); // one CPU is trivially "online"
     }
     for c in 0..MAX_CPU {
         DONE[c].store(0, Ordering::SeqCst);
@@ -454,17 +505,16 @@ pub(crate) fn selftest(cpus: u32) -> bool {
     TOTAL.store(0, Ordering::SeqCst);
     for c in 1..n {
         if !push(c, task_cpu, c as u32) {
-            return false;
+            return Err(format!("the queue of processor {c} is full"));
         }
     }
     // SAFETY: sends a fixed IPI through the BSP's local APIC; no memory is touched.
     unsafe { smp_wake_aps() };
-    let mut spins = 0;
+    let until = now() + 2_000_000;
     while TOTAL.load(Ordering::SeqCst) as usize != n - 1 {
-        core::hint::spin_loop();
-        spins += 1;
-        if spins == 20_000_000 {
-            return false;
+        crate::idle_us(100); // they may be waiting for the kernel lock already, for a thread that is ready
+        if now() > until {
+            return Err(format!("{} of {} answer", TOTAL.load(Ordering::SeqCst), n - 1));
         }
     }
     // Every piece of a shared job is done once, and a thread runs, sleeps and gives its result.
@@ -484,7 +534,14 @@ pub(crate) fn selftest(cpus: u32) -> bool {
         crate::idle_us(200);
         ran_on = job.take();
     }
-    HITS.iter().all(|h| h.load(Ordering::Relaxed) == 20) && ran_on.is_some_and(|c| c > 0 && c < n)
+    if let Some(i) = HITS.iter().position(|h| h.load(Ordering::Relaxed) != 20) {
+        return Err(format!("piece {i} of a job was done {} times instead of 20", HITS[i].load(Ordering::Relaxed)));
+    }
+    match ran_on {
+        Some(c) if c > 0 && c < n => Ok(()),
+        Some(c) => Err(format!("a thread ran on processor {c}")),
+        None => Err("a thread does not end".into()),
+    }
 }
 
 // ---------------------------------------------------------------------------

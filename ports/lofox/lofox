@@ -22,14 +22,7 @@ export GTK_THEME="${GTK_THEME:-Adwaita:dark}"
 prof=${LOFOX_PROFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/lofox/profile}
 mkdir -p "$prof"
 
-# Sandboxes: the Lin layer has no seccomp/namespaces yet, so Firefox's own
-# sandboxes cannot start. Disable them explicitly (documented in LOFOX.md)
-# rather than letting Firefox fail obscurely, and never phone home about it.
-export MOZ_DISABLE_CONTENT_SANDBOX=1
-export MOZ_DISABLE_RDD_SANDBOX=1
-export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
-export MOZ_DISABLE_GMP_SANDBOX=1
-export MOZ_DISABLE_UTILITY_SANDBOX=1
+# Never phone home about crashes.
 export MOZ_CRASHREPORTER_DISABLE=1
 
 # One explicit profile, no profile manager, no remote-control surprises:

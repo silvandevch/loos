@@ -141,8 +141,13 @@ impl Drive {
             }
             self.ready(30_000)?;
         }
-        outb(self.io + 7, if self.lba48 { 0xea } else { 0xe7 }); // flush the drive's write cache
-        self.ready(5000).map(drop)
+        Some(())
+    }
+    /// Empties the drive's write cache onto the medium.
+    fn flush(&self) -> Option<()> {
+        self.ready(30_000)?;
+        outb(self.io + 7, if self.lba48 { 0xea } else { 0xe7 });
+        self.ready(30_000).map(drop)
     }
 }
 
@@ -152,6 +157,9 @@ impl block::Driver for Drive {
     }
     fn write(&mut self, lba: u64, data: &[u8]) -> bool {
         Drive::write(self, lba, data).is_some()
+    }
+    fn flush(&mut self) -> bool {
+        Drive::flush(self).is_some()
     }
 }
 

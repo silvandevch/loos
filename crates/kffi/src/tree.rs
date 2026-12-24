@@ -8,7 +8,7 @@
 //! The volume also holds the system itself: `/modules`, `/drivers` and `/system` (see [`crate::modules`]).
 use crate::block::{self, Part};
 use crate::conf::{self, Volume};
-use crate::{kprintln, ramdisk};
+use crate::{kprintln, ramdisk, thread};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -460,8 +460,16 @@ pub fn save() {
     let mut t = tree();
     // SAFETY: CMOS clock as Unix seconds.
     t.set_now(unsafe { rtc_unix() });
-    if t.flush().is_err() {
+    // Others use the tree while the disk is written.
+    if t.flush_beside(None, &mut |write| thread::outside(write)).is_err() {
         kprintln!("vfs: changes could not be written to the disk");
+    }
+}
+
+/// For a thread that writes a lot: makes changes durable when too many wait in memory, so that nobody else has to.
+pub fn keep_up() {
+    if tree().behind() {
+        save();
     }
 }
 
@@ -493,6 +501,9 @@ macro_rules! forward {
             fn space(&mut self) -> Option<Space> { self.0.space() }
             fn mount_of(&mut self, p: &str) -> String { self.0.mount_of(p) }
             fn flush(&mut self) -> R<()> { self.0.flush() }
+            fn flush_begin(&mut self) -> R<Option<loos_vfs::Flush>> { self.0.flush_begin() }
+            fn flush_end(&mut self) -> R<()> { self.0.flush_end() }
+            fn behind(&self) -> bool { self.0.behind() }
             fn is_read_only(&self) -> bool { self.0.is_read_only() }
         }
     };

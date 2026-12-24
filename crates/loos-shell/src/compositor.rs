@@ -26,9 +26,10 @@ pub const WF_SNAPPED: u32 = 256;
 pub const WF_NOTASKBAR: u32 = 512;
 /// Minimized by Show desktop; the next Show desktop restores it.
 pub const WF_PEEKED: u32 = 1024;
+/// Its pixels that are 0 are holes, through which the GPU's pictures show.
+pub const WF_HOLES: u32 = 2048;
 /// A chromeless client whose every pixel is opaque (set by the host that owns the buffer): it hides what is
 /// beneath it, so painting can start above it.
-pub const WF_OPAQUE: u32 = 2048;
 
 pub type Zone = i32;
 pub mod zone {
@@ -164,6 +165,8 @@ pub struct Window {
     pub dpi: u32,
     /// [`Compositor::use_seq`] when the window last got the focus: Alt+Tab lists windows by it, most recent first.
     pub used: u32,
+    /// The part of the client's pixels known to be opaque: what lies beneath it need not be drawn, and it is copied as it is.
+    pub solid: Rect,
 }
 
 impl Window {
@@ -181,6 +184,7 @@ impl Window {
         client_w: 0,
         client_h: 0,
         client_stride: 0,
+        solid: Rect::new(0, 0, 0, 0),
         q: [ShellEvent { ev_type: 0, x: 0, y: 0, button: 0, key: 0, mods: 0 }; SHELL_EVQ],
         q_head: 0,
         q_count: 0,
@@ -675,6 +679,7 @@ impl Compositor {
             w.client_w = cw;
             w.client_h = ch;
             w.client_stride = stride;
+            w.solid = Rect::new(0, 0, 0, 0);
         }
         if let Some(w) = self.get(id).copied() {
             let cr = self.client_rect(&w);
@@ -1579,6 +1584,36 @@ fn blit_client(fb: *mut Fb, clip: Rect, cr: Rect, w: &Window, outer: Rect, rad: 
     }
 }
 
+/// Draws a window without a frame: the opaque part as it is, the rest and the corners with what is beneath.
+///
+/// # Safety
+/// `fb` is the live screen, and the window's client pixels are there.
+unsafe fn blit_bare(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window) {
+    let (cr, rad) = (w.rect, bare_radius(c, w));
+    // SAFETY: the solid part lies in the client's pixels, and what is left of it here on the screen.
+    unsafe {
+        let clip = clip.intersect(cr).intersect(Rect::new(0, 0, (*fb).w, (*fb).h));
+        let solid = solid_part(c, w).intersect(clip);
+        for y in solid.y..solid.y + if solid.is_empty() { 0 } else { solid.h } {
+            let from = w.client.offset(((y - cr.y) * w.client_stride + solid.x - cr.x) as isize);
+            core::ptr::copy_nonoverlapping(from, (*fb).px.offset((y * (*fb).stride + solid.x) as isize), solid.w as usize);
+        }
+        for r in around(clip, solid) {
+            blit_client(fb, r, cr, w, cr, rad);
+            if w.flags & WF_HOLES != 0 {
+                for y in r.y..r.y + r.h.max(0) {
+                    for x in r.x..r.x + r.w.max(0) {
+                        if *w.client.offset(((y - cr.y) * w.client_stride + x - cr.x) as isize) == 0 {
+                            let d = (*fb).px.offset((y * (*fb).stride + x) as isize);
+                            *d = crate::draw::pierce(*d, if rad > 0 { crate::draw::rr_cov(cr, rad, x, y) as u32 } else { 255 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn window_title(w: &Window) -> &[u8] {
     let n = w.title.iter().position(|&b| b == 0).unwrap_or(SHELL_TITLE_MAX);
     &w.title[..n]
@@ -1592,7 +1627,7 @@ fn draw_window(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window, hover_zone: 
         let cr = w.rect;
         unsafe {
             if !w.client.is_null() {
-                blit_client(fb, clip, cr, w, cr, 0);
+                blit_bare(c, fb, clip, w);
             } else {
                 ffi::fb_fill(fb, clip, cr, t.surface);
             }
@@ -1691,27 +1726,42 @@ fn draw_window(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window, hover_zone: 
     unsafe { ffi::fb_stroke_round(fb, clip, w.rect, rad, b, if focused { t.accent } else { t.border }) };
 }
 
-fn window_hides(c: &Compositor, w: &Window, clip: Rect) -> bool {
+/// The radius of the corners the desktop gives a window without a frame. Menus have none, nor have windows that fill the
+/// screen.
+fn bare_radius(c: &Compositor, w: &Window) -> i32 {
+    let fills = |r: Rect| w.rect.w >= r.w && w.rect.h >= r.h;
+    let square = w.flags & (WF_MAXIMIZED | WF_NOTASKBAR) != 0 || fills(c.work_area) || w.rect.h < 4 * c.m.corner_r;
+    if square { 0 } else { c.m.corner_r }
+}
+
+/// The part of the screen that `w` covers with pixels copied from its program as they are. A window without a frame.
+fn solid_part(c: &Compositor, w: &Window) -> Rect {
+    let rad = bare_radius(c, w);
+    Rect::new(w.rect.x + w.solid.x, w.rect.y + w.solid.y, w.solid.w, w.solid.h).intersect(Rect::new(w.rect.x, w.rect.y + rad, w.rect.w, w.rect.h - 2 * rad))
+}
+
+/// The part of the screen where nothing beneath `w` shows.
+fn hidden_by(c: &Compositor, w: &Window) -> Rect {
     if (w.flags & WF_NOCHROME) != 0 {
-        let r = w.rect;
-        return w.flags & WF_OPAQUE != 0
-            && !w.client.is_null()
-            && w.client_w >= r.w
-            && w.client_h >= r.h
-            && !clip.is_empty()
-            && clip.x >= r.x
-            && clip.y >= r.y
-            && clip.x + clip.w <= r.x + r.w
-            && clip.y + clip.h <= r.y + r.h;
+        return if w.client.is_null() { Rect::new(0, 0, 0, 0) } else { solid_part(c, w) };
     }
     let rad = if (w.flags & WF_MAXIMIZED) != 0 { 0 } else { c.m.corner_r };
-    let inside = Rect::new(w.rect.x + rad, w.rect.y + rad, w.rect.w - 2 * rad, w.rect.h - 2 * rad);
-    !inside.is_empty()
-        && !clip.is_empty()
-        && clip.x >= inside.x
-        && clip.y >= inside.y
-        && clip.x + clip.w <= inside.x + inside.w
-        && clip.y + clip.h <= inside.y + inside.h
+    Rect::new(w.rect.x + rad, w.rect.y + rad, w.rect.w - 2 * rad, w.rect.h - 2 * rad)
+}
+
+/// What is left of `r` without `hole`, which lies in it (or is empty): above, below, left and right of it.
+fn around(r: Rect, hole: Rect) -> [Rect; 4] {
+    let none = Rect::new(0, 0, 0, 0);
+    if hole.is_empty() {
+        return [r, none, none, none];
+    }
+    let (right, bottom) = (hole.x + hole.w, hole.y + hole.h);
+    [
+        Rect::new(r.x, r.y, r.w, hole.y - r.y),
+        Rect::new(r.x, bottom, r.w, r.y + r.h - bottom),
+        Rect::new(r.x, hole.y, hole.x - r.x, hole.h),
+        Rect::new(right, hole.y, r.x + r.w - right, hole.h),
+    ]
 }
 
 /// The compositor as several processors see it while they draw: nobody changes it.
@@ -1734,18 +1784,27 @@ fn paint_scene(c: &mut Compositor, fb: *mut Fb, clip: Rect, dash: bool, hz: Zone
         return;
     }
     let screen = crate::bands::Shared(fb);
-    let mut start = 0;
+    let mut covered = None;
     if !c.no_cull && !dash {
         for i in (0..c.nwin as usize).rev() {
-            if let Some(w) = c.get(c.order[i]) {
-                if c.is_shown(w) && window_hides(c, w, clip) {
-                    start = i;
-                    break;
+            let Some(w) = c.get(c.order[i]).filter(|w| c.is_shown(w)) else { continue };
+            let hidden = hidden_by(c, w).intersect(clip);
+            if hidden == clip {
+                covered = Some(i);
+                break;
+            }
+            // Most of a window is opaque even if its corners are not: that part is drawn without what is beneath.
+            let area = |r: Rect| i64::from(r.w) * i64::from(r.h);
+            if !hidden.is_empty() && area(hidden) >= 16 << 10 && area(hidden) * 4 >= area(clip) {
+                for r in around(clip, hidden) {
+                    paint_scene(c, fb, r, dash, hz, hz_win);
                 }
+                return paint_scene(c, fb, hidden, dash, hz, hz_win);
             }
         }
     }
-    if start > 0 {
+    let start = covered.unwrap_or(0);
+    if covered.is_some() {
         c.stat_culled += 1;
     } else {
         prepare_wallpaper(c, fb);
@@ -2149,36 +2208,36 @@ mod tests {
     #[test]
     fn layout_matches_c() {
         assert_eq!(size_of::<ShellEvent>(), 24);
-        assert_eq!(size_of::<Window>(), 1728);
+        assert_eq!(size_of::<Window>(), 1744);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 222352);
+        assert_eq!(size_of::<Compositor>(), 224400);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);
         assert_eq!(offset_of!(Window, q), 172);
         assert_eq!(offset_of!(Window, dpi), 1716);
         assert_eq!(offset_of!(Compositor, win), 8);
-        assert_eq!(offset_of!(Compositor, order), 221192);
-        assert_eq!(offset_of!(Compositor, nwin), 221704);
-        assert_eq!(offset_of!(Compositor, theme), 221720);
-        assert_eq!(offset_of!(Compositor, m), 221768);
-        assert_eq!(offset_of!(Compositor, style), 221788);
-        assert_eq!(offset_of!(Compositor, work_area), 221820);
-        assert_eq!(offset_of!(Compositor, taskbar), 221848);
-        assert_eq!(offset_of!(Compositor, wall_cache), 221856);
-        assert_eq!(offset_of!(Compositor, damage), 221868);
-        assert_eq!(offset_of!(Compositor, mouse_x), 222128);
-        assert_eq!(offset_of!(Compositor, hover), 222140);
-        assert_eq!(offset_of!(Compositor, grab_win), 222144);
-        assert_eq!(offset_of!(Compositor, capture), 222176);
-        assert_eq!(offset_of!(Compositor, on_change), 222184);
-        assert_eq!(offset_of!(Compositor, overlay), 222200);
-        assert_eq!(offset_of!(Compositor, scale_pct), 222264);
-        assert_eq!(offset_of!(Compositor, reduce_motion), 222268);
-        assert_eq!(offset_of!(Compositor, kbd_mods), 222272);
-        assert_eq!(offset_of!(Compositor, no_cull), 222284);
-        assert_eq!(offset_of!(Compositor, now_ms), 222300);
+        assert_eq!(offset_of!(Compositor, order), 223240);
+        assert_eq!(offset_of!(Compositor, nwin), 223752);
+        assert_eq!(offset_of!(Compositor, theme), 223768);
+        assert_eq!(offset_of!(Compositor, m), 223816);
+        assert_eq!(offset_of!(Compositor, style), 223836);
+        assert_eq!(offset_of!(Compositor, work_area), 223868);
+        assert_eq!(offset_of!(Compositor, taskbar), 223896);
+        assert_eq!(offset_of!(Compositor, wall_cache), 223904);
+        assert_eq!(offset_of!(Compositor, damage), 223916);
+        assert_eq!(offset_of!(Compositor, mouse_x), 224176);
+        assert_eq!(offset_of!(Compositor, hover), 224188);
+        assert_eq!(offset_of!(Compositor, grab_win), 224192);
+        assert_eq!(offset_of!(Compositor, capture), 224224);
+        assert_eq!(offset_of!(Compositor, on_change), 224232);
+        assert_eq!(offset_of!(Compositor, overlay), 224248);
+        assert_eq!(offset_of!(Compositor, scale_pct), 224312);
+        assert_eq!(offset_of!(Compositor, reduce_motion), 224316);
+        assert_eq!(offset_of!(Compositor, kbd_mods), 224320);
+        assert_eq!(offset_of!(Compositor, no_cull), 224332);
+        assert_eq!(offset_of!(Compositor, now_ms), 224348);
     }
 
     #[test]

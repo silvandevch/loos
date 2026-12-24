@@ -51,6 +51,9 @@ pub struct ShellTaskmon {
     pub confirm_kill: bool,
     pub status: [u8; 96],
     pub total_cpu_x10: u32,
+    /// How busy each processor is, in tenths of a percent, and how many there are (0: the host does not say).
+    pub cores: [u32; 32],
+    pub ncores: i32,
     pub total_mem: u64,
     pub total_sockets: u32,
     /// Real total kernel-allocator memory when the host provides it; 0 means unknown.
@@ -407,6 +410,11 @@ pub fn refresh_at(t: &mut ShellTaskmon, now_ms: u32) {
         t.io_last_total = t.total_io;
         t.io_last_ms = now_ms;
         t.io_rate_seen = true;
+    }
+    // What the processors say counts everything, also what belongs to no process.
+    t.ncores = be.cpus(&mut t.cores).clamp(0, 32);
+    if t.ncores > 0 {
+        t.total_cpu_x10 = t.cores[..t.ncores as usize].iter().sum::<u32>() / t.ncores as u32;
     }
     // Real histories, sampled once per refresh.
     if t.mem_total != 0 {
@@ -838,6 +846,22 @@ fn render_spark(u: &mut UiCtx, r: Rect, samples: &[u32], n: u32, c: u32) {
     }
 }
 
+/// Rows from here on are the kernel's own threads; the number says nothing to anybody.
+pub const KERNEL_THREAD: u32 = 1 << 31;
+
+/// One bar for each processor, as high as it is busy.
+fn render_cores(u: &mut UiCtx, r: Rect, cores: &[u32], accent: u32) {
+    let n = cores.len() as i32;
+    let gap = if n > 16 { 1 } else { 3 };
+    let w = ((r.w - gap * (n - 1)) / n).max(1);
+    for (i, &busy) in cores.iter().enumerate() {
+        let x = r.x + i as i32 * (w + gap);
+        fill(u, Rect::new(x, r.y, w, r.h), 0xFF1A_1A1A);
+        let h = ((busy.min(1000) as i32 * r.h + 999) / 1000).max(1); // an idle one is a line
+        fill(u, Rect::new(x, r.y + r.h - h, w, h), accent);
+    }
+}
+
 fn render_metric(
     u: &mut UiCtx,
     r: Rect,
@@ -847,6 +871,7 @@ fn render_metric(
     chart: i32,
     samples: &[u32],
     samples_n: u32,
+    cores: &[u32],
 ) {
     panel(u, r, TM_BORDER);
     fill_round(u, Rect::new(r.x + 14, r.y + 13, 22, 22), 11, 0xFF24_2424);
@@ -872,6 +897,9 @@ fn render_metric(
     );
     let _ = chart;
     let chart_r = Rect::new(r.x + 14, r.y + r.h - 27, r.w - 28, 17);
+    if cores.len() > 1 {
+        return render_cores(u, chart_r, cores, accent);
+    }
     render_spark(u, chart_r, samples, samples_n, accent);
 }
 
@@ -1028,6 +1056,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         1,
         &t.cpu_history,
         t.cpu_history_n,
+        &t.cores[..t.ncores.clamp(0, 32) as usize],
     );
     mx += card_w + card_gap;
     render_metric(
@@ -1039,6 +1068,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         2,
         &t.mem_history,
         t.mem_history_n,
+        &[],
     );
     mx += card_w + card_gap;
     let any_gpu = (0..t.n.max(0) as usize).any(|i| t.p[i].gpu_x10 != GPU_UNKNOWN);
@@ -1057,6 +1087,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         3,
         &t.gpu_history,
         t.gpu_history_n,
+        &[],
     );
     mx += card_w + card_gap;
     let mut disk_val = [0u8; 32];
@@ -1085,6 +1116,7 @@ pub fn frame(t: &mut ShellTaskmon, u: &mut UiCtx, w: i32, h: i32) {
         4,
         &disk_scaled,
         t.disk_history_n,
+        &[],
     );
 
     // ---- main process list + details
@@ -1627,7 +1659,9 @@ unsafe extern "C" fn render_row_proc(
     );
     cx += cols[4];
     let mut pid = [0u8; 12];
-    num_str(&mut pid, p.pid);
+    if p.pid < KERNEL_THREAD {
+        num_str(&mut pid, p.pid);
+    }
     let px = cx + (cols[5] - text_w(bytes0(&pid), 12, false)) / 2;
     draw(u, px, row.y + 8, bytes0(&pid), TM_DIM, 12, false);
 }
@@ -1709,7 +1743,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellTaskmon>(), 12304);
+        assert_eq!(size_of::<ShellTaskmon>(), 12432);
         assert_eq!(offset_of!(ShellTaskmon, p), 8);
         assert_eq!(offset_of!(ShellTaskmon, n), 6152);
         assert_eq!(offset_of!(ShellTaskmon, view), 6156);

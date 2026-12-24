@@ -8,43 +8,6 @@ use loos_lin::loader;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn put(sys: &mut LinSystem<loos_lin::fs::MemFs>, pid: u32, s: &str) -> u64 {
-    // scratch area in the process heap-less data page at a fixed address (map once)
-    let mem = &mut sys.process_mut(pid).unwrap().mem;
-    if mem.prot_at(0x10_0000).is_none() {
-        mem.map_fixed(0x10_0000, 0x10000, 3, &[], "scratch").unwrap();
-    }
-    let off = mem.read_u64(0x10_0000).unwrap().max(64);
-    let mut b = s.as_bytes().to_vec();
-    b.push(0);
-    mem.write(0x10_0000 + off, &b).unwrap();
-    mem.write_u64(0x10_0000, off + b.len() as u64 + 8).unwrap();
-    0x10_0000 + off
-}
-
-fn put_bytes(sys: &mut LinSystem<loos_lin::fs::MemFs>, pid: u32, b: &[u8]) -> u64 {
-    let mem = &mut sys.process_mut(pid).unwrap().mem;
-    if mem.prot_at(0x20_0000).is_none() {
-        mem.map_fixed(0x20_0000, 0x1000, 3, &[], "bin").unwrap();
-    }
-    mem.write(0x20_0000, b).unwrap();
-    0x20_0000
-}
-
-fn sc(sys: &mut LinSystem<loos_lin::fs::MemFs>, tid: u32, nr: u64, a: &[u64]) -> i64 {
-    let mut args = [0u64; 6];
-    args[..a.len()].copy_from_slice(a);
-    match sys.syscall(tid, nr, args) {
-        Sys::Ret(v) => v,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn spawn_nop(sys: &mut LinSystem<loos_lin::fs::MemFs>) -> u32 {
-    sys.fs.add_file("/bin/nop", &elf_exec(&[0x0F, 0x05], 0x4000), 0o755);
-    sys.spawn("/bin/nop", &[sh("nop")], &[]).unwrap()
-}
-
 #[test]
 fn l2_static_echo_runs_and_exits() {
     let mut sys = new_sys();
@@ -237,6 +200,41 @@ fn l5_threads_futex_and_exit_clears_tid() {
     assert_eq!(sys.thread(pid).unwrap().state, TState::Runnable);
     assert!(sys.thread(t2).is_none());
     assert_eq!(sys.process(pid).unwrap().threads, vec![pid]);
+}
+
+#[test]
+fn a_signal_on_the_way_to_sleep_ends_the_sleep() {
+    let mut sys = new_sys();
+    let pid = spawn_nop(&mut sys);
+    assert_eq!(sys.take_ready(0), Some(pid));
+    // It computes on processor 0 and is about to call pause() when another processor sends SIGTERM.
+    assert!(sys.send_signal(pid, None, 15));
+    sys.syscall(pid, 34, [0; 6]);
+    assert_eq!(sys.deliver_signal(pid), Delivery::Killed(15));
+}
+
+#[test]
+fn opening_a_fifo_waits_for_the_other_side() {
+    let mut sys = new_sys();
+    let (w, r) = (spawn_nop(&mut sys), spawn_nop(&mut sys));
+    let (pw, pr) = (put(&mut sys, w, "/ff"), put(&mut sys, r, "/ff"));
+    assert_eq!(sc(&mut sys, w, 133, &[pw, 0o010600, 0]), 0);
+    assert_eq!(sc(&mut sys, w, 2, &[pw, 0o4001, 0]), -6, "ENXIO: nobody reads");
+    // The writer comes first and waits, so what it writes cannot get lost before anybody reads.
+    assert_eq!(sys.syscall(w, 2, [pw, 1, 0, 0, 0, 0]), Sys::Blocked);
+    let fr = sc(&mut sys, r, 2, &[pr, 0]) as u64;
+    assert_eq!(sys.thread(w).unwrap().state, TState::Runnable);
+    let fw = sys.thread(w).unwrap().regs.rax;
+    assert_eq!(sc(&mut sys, w, 1, &[fw, pw, 3]), 3);
+    assert_eq!(sc(&mut sys, w, 3, &[fw]), 0);
+    let to = pr + 64;
+    assert_eq!((sc(&mut sys, r, 0, &[fr, to, 8]), sc(&mut sys, r, 0, &[fr, to, 8])), (3, 0));
+    assert_eq!(sc(&mut sys, r, 3, &[fr]), 0);
+    // A signal ends the wait, and the side it had opened is gone again.
+    assert_eq!(sys.syscall(r, 2, [pr, 0, 0, 0, 0, 0]), Sys::Blocked);
+    assert!(sys.send_signal(r, None, 15));
+    assert_eq!(sys.deliver_signal(r), Delivery::Killed(15));
+    assert_eq!(sc(&mut sys, w, 2, &[pw, 0o4001, 0]), -6);
 }
 
 #[test]
@@ -1557,12 +1555,11 @@ fn kernel_side_copy_mincore_and_cpu_queries() {
         assert_eq!(mem.read_u64(offs + 8).unwrap(), 11);
     }
     assert_eq!(sys.fs.file("/tmp/dst").unwrap(), b"hello world");
-    // mincore: the data page is resident, the unused one is not.
+    // mincore: the data page is resident, and nothing is where nothing is mapped.
     let vec = put(&mut sys, pid, &"\0".repeat(8));
     assert_eq!(sc(&mut sys, pid, 27, &[0x20_0000, 4096, vec]), 0);
     assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(vec, 1).unwrap(), [1]);
-    assert_eq!(sc(&mut sys, pid, 27, &[0x1000_0000, 4096, vec]), 0);
-    assert_eq!(sys.process_mut(pid).unwrap().mem.read_vec(vec, 1).unwrap(), [0]);
+    assert_eq!(sc(&mut sys, pid, 27, &[0x1000_0000, 4096, vec]), -12);
     // membarrier advertises only what the single-CPU kernel implements; getcpu is always 0.
     assert_eq!(sc(&mut sys, pid, 324, &[0, 0, 0, 0]), 0x1a);
     assert_eq!(sc(&mut sys, pid, 324, &[0x10, 0, 0, 0]), 0);
@@ -1745,7 +1742,8 @@ fn pid_namespace_renumbers_children_and_grandchildren() {
     let mut sys = new_sys();
     let pid = spawn_nop(&mut sys);
     let parent_pid = sc(&mut sys, pid, 39, &[]) as u32;
-    assert_eq!(sc(&mut sys, pid, 272, &[0x2000_0000]), 0, "unshare(CLONE_NEWPID)");
+    assert_eq!(sc(&mut sys, pid, 272, &[0x2000_0000]), -1, "only with rights over the namespace");
+    assert_eq!(sc(&mut sys, pid, 272, &[0x3000_0000]), 0, "unshare(CLONE_NEWUSER | CLONE_NEWPID)");
     let child = sc(&mut sys, pid, 57, &[]) as u32;
     assert!(child > 1);
     assert_eq!(sc(&mut sys, child, 39, &[]), 1, "namespace init");
@@ -1771,13 +1769,14 @@ fn user_namespace_reports_zero_and_accepts_maps() {
     let pid = spawn_nop(&mut sys);
     assert_eq!(sc(&mut sys, pid, 102, &[]), 1000, "uid outside");
     assert_eq!(sc(&mut sys, pid, 272, &[0x1000_0000]), 0, "unshare(CLONE_NEWUSER)");
-    assert_eq!(sc(&mut sys, pid, 102, &[]), 0, "uid inside the namespace");
-    assert_eq!(sc(&mut sys, pid, 104, &[]), 0, "gid inside the namespace");
+    assert_eq!(sc(&mut sys, pid, 102, &[]), 65534, "nobody until the map is written");
+    assert_eq!(sc(&mut sys, pid, 104, &[]), 65534);
     let path = put(&mut sys, pid, "/proc/self/uid_map");
     let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 1]);
     assert!(fd >= 3, "open uid_map -> {fd}");
     let map = put(&mut sys, pid, "0 1000 1\n");
     assert_eq!(sc(&mut sys, pid, 1, &[fd as u64, map, 9]), 9);
+    assert_eq!(sc(&mut sys, pid, 1, &[fd as u64, map, 9]), -1, "once");
     let fd = sc(&mut sys, pid, 257, &[(-100i64) as u64, path, 0]);
     let buf = put_bytes(&mut sys, pid, &[0u8; 32]);
     let n = sc(&mut sys, pid, 0, &[fd as u64, buf, 32]);

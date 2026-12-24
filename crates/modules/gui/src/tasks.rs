@@ -1,15 +1,16 @@
-//! The Task Manager's view of the system, measured where this kernel runs code: PID 1 is the kernel and its modules on the
-//! boot CPU; processes of the executive that never ran report real zeros; processes of a running program report what its
+//! The Task Manager's view of the system, measured where this kernel runs code: PID 1 is the kernel and the desktop's main
+//! loop, and its threads are listed below it; processes of the executive that never ran report real zeros; processes of a running program report what its
 //! runtime counted. Percentages are over the interval since the previous snapshot.
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use kernel::services::PROGRAMS;
-use kernel::stat;
-use loos_shell::backend::{NetConn, PsProc, F_NET_QUERY, F_PS_KILL, F_PS_SNAPSHOT};
+use kernel::{smp, stat, thread};
+use loos_shell::backend::{NetConn, PsProc, F_CPUS, F_NET_QUERY, F_PS_KILL, F_PS_SNAPSHOT};
 use loos_shell::backend_mem::MemBackend;
 use loos_shell::desktop::Desktop;
+use loos_shell::taskmon::KERNEL_THREAD;
 
 extern "C" {
     fn kalloc_used() -> u64;
@@ -25,18 +26,18 @@ struct Sample {
     rate: (u32, u32),
 }
 struct Samples(UnsafeCell<(Vec<Sample>, u64)>);
-// SAFETY: modules run on the boot CPU's main loop only.
+// SAFETY: accessed with the kernel lock held.
 unsafe impl Sync for Samples {}
 static SAMPLES: Samples = Samples(UnsafeCell::new((Vec::new(), 0)));
 
-/// Tenths of a percent of one CPU, and of display work, since the last snapshot.
+/// Tenths of a percent of all processors together, and of display work, since the last snapshot.
 fn rates(old: &[Sample], took_us: u64, pid: u32, cpu_ns: u64, gpu_ns: u64) -> (u32, u32) {
     let Some(o) = old.iter().find(|o| o.pid == pid) else { return (0, 0) };
     if took_us < 1000 {
         return o.rate;
     }
     let rate = |now: u64, before: u64| (now.saturating_sub(before) / took_us).min(u32::MAX.into()) as u32; // ns per us = tenths of a percent
-    (rate(cpu_ns, o.cpu_ns), rate(gpu_ns, o.gpu_ns))
+    (rate(cpu_ns, o.cpu_ns) / smp::online().max(1) as u32, rate(gpu_ns, o.gpu_ns))
 }
 
 fn fill(dst: &mut [u8], src: &str) {
@@ -45,6 +46,24 @@ fn fill(dst: &mut [u8], src: &str) {
 }
 
 const KERNEL: &str = "loos-kernel";
+
+/// How busy each processor was since the last call.
+unsafe extern "C" fn cpus(_: *mut c_void, out: *mut u32, max: i32) -> i32 {
+    struct Last(UnsafeCell<(u64, [u64; smp::MAX_CPU])>);
+    // SAFETY: accessed with the kernel lock held.
+    unsafe impl Sync for Last {}
+    static LAST: Last = Last(UnsafeCell::new((0, [0; smp::MAX_CPU])));
+    // SAFETY: monotonic clock; see the Sync impl.
+    let (now, (then, idle)) = unsafe { (time_us(), &mut *LAST.0.get()) };
+    let took = now.saturating_sub(core::mem::replace(then, now)).max(1);
+    let n = smp::online().min(smp::MAX_CPU).min(max.max(0) as usize);
+    for c in 0..n {
+        let was = core::mem::replace(&mut idle[c], smp::idle_time_us(c));
+        // SAFETY: the caller has room for `max`.
+        unsafe { out.add(c).write(1000 - ((idle[c] - was) * 1000 / took).min(1000) as u32) };
+    }
+    n as i32
+}
 
 unsafe extern "C" fn snapshot(user: *mut c_void, out: *mut PsProc, max: i32) -> i32 {
     if out.is_null() || max <= 0 {
@@ -61,6 +80,11 @@ unsafe extern "C" fn snapshot(user: *mut c_void, out: *mut PsProc, max: i32) -> 
     own.mem = unsafe { kalloc_used() };
     fill(&mut own.name, KERNEL);
     rows.push((own, cpu, gpu));
+    for t in thread::list() {
+        let mut r = PsProc { threads: 1, mem: t.stack as u64, ..row(KERNEL_THREAD | t.id, 1) };
+        fill(&mut r.name, &t.name);
+        rows.push((r, t.cpu_us * 1000, 0));
+    }
     for i in exec.map(|m| m.live_processes()).into_iter().flatten().filter(|i| i.id != 1) {
         let Ok(pid) = u32::try_from(i.id) else { continue };
         rows.push((PsProc { threads: i.thread_count as u32, ..row(pid, i.parent.unwrap_or(0) as u32) }, 0, 0));
@@ -125,6 +149,7 @@ pub(crate) fn install(d: &mut Desktop) {
     d.be.funcs[F_PS_SNAPSHOT] = f(snapshot as *const ());
     d.be.funcs[F_NET_QUERY] = f(connections as *const ());
     d.be.funcs[F_PS_KILL] = f(kill as *const ());
+    d.be.funcs[F_CPUS] = f(cpus as *const ());
     // SAFETY: plain C accessor.
     d.tasks.mem_total = unsafe { kalloc_total() };
 }
