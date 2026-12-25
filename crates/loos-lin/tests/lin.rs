@@ -1523,9 +1523,11 @@ fn openat2_and_creat_read_the_right_structures() {
     let fd = sc(&mut sys, pid, 437, &[(-100i64) as u64, path, how, 24]);
     assert!(fd >= 3, "openat2 -> {fd}");
     sc(&mut sys, pid, 3, &[fd as u64]);
-    // RESOLVE_* is not modelled and must be rejected instead of silently ignored.
-    sys.process_mut(pid).unwrap().mem.write_u64(how + 16, 1).unwrap();
-    assert_eq!(sc(&mut sys, pid, 437, &[(-100i64) as u64, path, how, 24]), -EINVAL);
+    // RESOLVE_BENEATH does not take a path from the root, and what is not known is refused rather than ignored.
+    for (resolve, want) in [(8, -18), (0x100, -EINVAL)] {
+        sys.process_mut(pid).unwrap().mem.write_u64(how + 16, resolve).unwrap();
+        assert_eq!(sc(&mut sys, pid, 437, &[(-100i64) as u64, path, how, 24]), want, "{resolve:#x}");
+    }
     // creat() is open(O_CREAT|O_WRONLY|O_TRUNC).
     let created = put(&mut sys, pid, "/tmp/new");
     let cfd = sc(&mut sys, pid, 85, &[created, 0o644]);
@@ -1751,7 +1753,8 @@ fn pid_namespace_renumbers_children_and_grandchildren() {
     // The unshare caller stays in the old namespace with its old pid.
     assert_eq!(sc(&mut sys, pid, 39, &[]), parent_pid as i64);
     // A grandchild is pid 2 and sees its parent as 1.
-    let grand = sc(&mut sys, child, 57, &[]) as u32;
+    assert_eq!(sc(&mut sys, child, 57, &[]), 2, "its parent knows it by the same number");
+    let grand = sys.live_processes().map(|p| p.pid).max().unwrap();
     assert_eq!(sc(&mut sys, grand, 39, &[]), 2);
     assert_eq!(sc(&mut sys, grand, 110, &[]), 1);
     // /proc/<local>/ns/pid is addressable from inside the namespace.
@@ -1861,7 +1864,7 @@ fn task_manager_counters_track_io_fds_and_socket_owners() {
     let owners = sys.socket_owners();
     assert!(owners.values().any(|&o| o == pid), "udp socket owned by pid {pid}: {owners:?}");
     assert!(owners.keys().all(|&(tcp, _)| !tcp), "udp handle keyed as udp: {owners:?}");
-    assert_eq!(sys.sock_owner(1), Some(pid), "first created socket is this one");
+    assert_eq!(sys.sock_owner(5), Some(pid), "first created socket is this one");
     let cli = spawn_nop(&mut sys);
     let csa = put_bytes(&mut sys, cli, &sockaddr_in(18081));
     let c = sc(&mut sys, cli, 41, &[2, 2, 0]) as u64;
@@ -1891,3 +1894,72 @@ fn mprotect_refuses_to_make_read_only_shared_file_mapping_writable() {
     assert_eq!(sys.process(pid).unwrap().mem.prot_at(a), Some(PROT_READ));
     assert_eq!(sc(&mut sys, pid, 10, &[a, PAGE, PROT_READ as u64]), 0);
 }
+
+/// The calls bubblewrap makes to give a program a root of its own.
+#[test]
+fn a_sandbox_like_bubblewraps() {
+    let mut sys = new_sys();
+    let p = spawn_nop(&mut sys);
+    for d in ["/usr", "/usr/bin", "/tmp", "/run"] {
+        let _ = sys.fs.mkdir(d, 0o755);
+    }
+    sys.fs.create("/usr/bin/tool", 0o755).unwrap();
+    sys.fs.create("/secret", 0o644).unwrap();
+    fn s(sys: &mut LinSystem<loos_lin::fs::MemFs>, p: u32, t: &str) -> u64 {
+        if t.is_empty() { 0 } else { put(sys, p, t) }
+    }
+    macro_rules! call { ($nr:expr, $($a:expr),*) => {{ let a = [$($a),*]; sc(&mut sys, p, $nr, &a) }} }
+    macro_rules! mount { ($from:expr, $to:expr, $ty:expr, $fl:expr) => {{ let a = [s(&mut sys, p, $from), s(&mut sys, p, $to), s(&mut sys, p, $ty), $fl, 0]; assert_eq!(sc(&mut sys, p, 165, &a), 0, "mount {} {}", $from, $to) }} }
+    macro_rules! path { ($nr:expr, $t:expr $(, $a:expr)*) => {{ let t = s(&mut sys, p, $t); call!($nr, t $(, $a)*) }} }
+    let cwd = (-100i64) as u64;
+    let proc_fd = { let t = s(&mut sys, p, "/proc"); call!(257, cwd, t, 0o10000000) } as u64;
+    assert_eq!(call!(272, 0x7802_0000 | 0x1000_0000), 0, "unshare");
+    mount!("", "/", "", 0x8c000);
+    mount!("tmpfs", "/tmp", "tmpfs", 6);
+    assert_eq!(path!(80, "/tmp"), 0);
+    for d in ["newroot", "oldroot"] {
+        assert_eq!(path!(83, d, 0o755), 0, "{d}");
+    }
+    mount!("newroot", "newroot", "", 0xc0ed_d000);
+    let (a, b) = (s(&mut sys, p, "/tmp"), s(&mut sys, p, "oldroot"));
+    assert_eq!(call!(155, a, b), 0, "first pivot");
+    assert_eq!(path!(80, "/"), 0);
+    assert_eq!(path!(83, "/newroot/usr", 0o755), 0);
+    let root = path!(2, "/newroot", 0o10000000) as u64;
+    let usr = { let t = s(&mut sys, p, "usr"); call!(257, root, t, 0o10000000) };
+    mount!("/oldroot/usr", &format!("/oldroot/proc/self/fd/{usr}"), "", 0xd000);
+    let info = { let t = s(&mut sys, p, "self/mountinfo"); call!(257, proc_fd, t, 0) } as u64;
+    let buf = put_bytes(&mut sys, p, &[0; 1500]);
+    let n = call!(0, info, buf, 1500);
+    let text = String::from_utf8(sys.process_mut(p).unwrap().mem.read_vec(buf, n as usize).unwrap()).unwrap();
+    assert!(text.contains(" /newroot/usr rw"), "{text}");
+    mount!("none", "/newroot/usr", "", 0x20_9027);
+    mount!("oldroot", "oldroot", "", 0x4_c000);
+    assert_eq!(path!(166, "oldroot", 2), 0);
+    let old = path!(2, "/", 0o200000) as u64;
+    assert_eq!(path!(80, "/newroot"), 0);
+    // --ro-bind-data: a file that only the mount keeps.
+    for (at, text) in [("/data", "[Application]"), ("/newroot/.info", "")] {
+        let f = path!(2, at, 0o101, 0o644) as u64;
+        let b = put_bytes(&mut sys, p, text.as_bytes());
+        assert_eq!((call!(1, f, b, text.len() as u64), call!(3, f)), (text.len() as i64, 0));
+    }
+    mount!("/data", "/newroot/.info", "", 0x1000);
+    assert_eq!((path!(87, "/data"), path!(21, "/data", 0)), (0, -2));
+    let dot = s(&mut sys, p, ".");
+    assert_eq!(call!(155, dot, dot), 0, "second pivot");
+    assert_eq!(call!(81, old), 0);
+    assert_eq!(call!(166, dot, 2), 0, "umount the old root");
+    assert_eq!(path!(80, "/"), 0);
+    assert!(path!(2, "/usr/bin/tool", 0) > 2);
+    assert_eq!(path!(2, "/usr/bin/tool", 1), -30, "read-only");
+    assert_eq!(path!(2, "/usr/bin/tool", 0o301), -17, "there already");
+    assert_eq!((path!(83, "/usr/new", 0o755), path!(83, "/usr/bin", 0o755)), (-30, -17));
+    assert_eq!((path!(2, "/secret", 0), path!(2, "/../secret", 0), path!(2, "/oldroot", 0)), (-2, -2, -2));
+    let info = path!(2, "/.info", 0) as u64;
+    assert_eq!((call!(0, info, buf, 100), call!(3, info)), (13, 0), "the mount keeps the file");
+    assert_eq!(path!(21, "/.info", 0), 0);
+    assert_eq!(path!(83, "/own", 0o755), 0, "the rest is its own");
+    assert!(sys.fs.lstat("/own").is_err());
+}
+

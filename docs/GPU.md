@@ -2,7 +2,8 @@
 
 In a virtual machine with a 3D virtio GPU, programs on LoOS draw with the host's graphics chip: OpenGL 4.3 and OpenGL ES 3.2 through
 Mesa's `virgl`, Vulkan 1.4 through Mesa's `venus`, and Direct3D of Windows programs through Wine and DXVK on top of Vulkan. These are the
-unmodified drivers of a Linux distribution. `boot/run-desktop.sh` turns it on by itself if this machine has a graphics chip and
+unmodified drivers of a Linux distribution. 32-bit Windows programs use them as well: Wine passes their calls on to the 64-bit driver
+(`boot/win32_3d_test.sh` draws with Direct3D 9, 11 and OpenGL from one). `boot/run-desktop.sh` turns it on by itself if this machine has a graphics chip and
 QEMU has `virtio-vga-gl` (`LOOS_GPU=0`: off).
 
 There is **no driver for real graphics chips**. On real hardware everything is drawn by the processor, as before.
@@ -21,6 +22,9 @@ the device (Vulkan). Programs map either.
 
 Somebody who waits for the GPU is woken by whoever looks at the queue next: every system call does, and the clock every 100 us while
 somebody waits.
+
+In QEMU, give the device `ioeventfd=on` (`-device virtio-vga-gl,ioeventfd=on,...`), as the scripts in `boot/` do. It is off by default for
+this device, and then the processor that hands work to the GPU stands still until QEMU has done it, with the kernel lock held.
 
 ## The screen
 
@@ -51,4 +55,3 @@ If the kernel crashes, it resets the device, and the screen is the firmware's ag
 - Drivers for real graphics chips.
 - Explicit synchronisation (`wp_linux_drm_syncobj`), timeline semaphores between processes, video decoding on the GPU.
 - Previews of windows on the taskbar are black where a program's GPU picture is.
-- 32-bit Windows games need 32-bit Mesa drivers, which are not staged.

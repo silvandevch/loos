@@ -41,7 +41,9 @@ const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
 extern "C" {
     #[link_name = "run_user"]
-    fn run_user_raw(f: *mut UFrame) -> u64;
+    fn run_user_raw(f: *mut UFrame, how: u64) -> u64;
+    fn user_fpu_save(f: *mut UFrame);
+    fn user_tags() -> i32;
     #[link_name = "user_init"]
     fn user_init_raw();
     fn user_xstate_features() -> u32;
@@ -83,9 +85,38 @@ pub unsafe fn run_user(f: &mut UFrame) -> u64 {
     assert!(core::ptr::from_ref(f) as usize >= KERNEL_BASE, "a user frame outside the kernel image");
     fx_sanitize(&mut f.fx);
     // SAFETY: per contract; the image was just sanitised.
-    let v = unsafe { run_user_raw(f) };
+    let v = unsafe { run_user_raw(f, 0) };
     fx_normalize(&mut f.fx);
     v
+}
+
+/// [`run_user`] for a runtime that goes in and out all the time: the FPU state stays in the processor afterwards, until
+/// [`save_fpu`]. With `loaded` it is still there from the last time, and `f.fx` is not looked at.
+///
+/// # Safety
+/// As [`run_user`]. With `loaded`, nothing else was in ring 3 on this processor since.
+pub unsafe fn run_user_keep(f: &mut UFrame, loaded: bool) -> u64 {
+    assert!(core::ptr::from_ref(f) as usize >= KERNEL_BASE, "a user frame outside the kernel image");
+    if !loaded {
+        fx_sanitize(&mut f.fx);
+    }
+    // SAFETY: per contract; what is loaded was just sanitised.
+    unsafe { run_user_raw(f, 2 | u64::from(loaded)) }
+}
+/// Gets the FPU state that [`run_user_keep`] left in the processor into `f.fx`.
+pub fn save_fpu(f: &mut UFrame) {
+    // SAFETY: a frame with an aligned area of the right size.
+    unsafe { user_fpu_save(f) };
+    fx_normalize(&mut f.fx);
+}
+
+/// In `UFrame::cr3` with a [`tag`](tags): the TLB still has what it had with that tag, and it is right.
+pub const KEEP_TLB: u64 = 1 << 63;
+/// Whether the low 12 bits of `UFrame::cr3` can be a tag: a number, not 0, of the address space on this processor. Its
+/// translations then stay in the TLB until the tag is used without [`KEEP_TLB`].
+pub fn tags() -> bool {
+    // SAFETY: reads a variable.
+    unsafe { user_tags() != 0 }
 }
 
 /// The selectors in DS, ES, FS and GS. The kernel does not touch them: right after [`run_user`] they are the thread's.

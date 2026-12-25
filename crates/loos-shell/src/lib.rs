@@ -48,6 +48,7 @@ pub mod menu;
 pub mod notify;
 pub mod openwith;
 pub mod perms;
+pub mod place;
 pub mod popups;
 pub mod preview;
 pub mod pkgd;

@@ -1,7 +1,7 @@
 //! The package service state machine: refresh, resolve, download, verify, unpack.
 
 use crate::index::{gunzip, Entry, Index};
-use crate::openpgp::{verify_clearsigned, Keyring};
+use crate::openpgp::verify_clearsigned;
 use crate::release::{verify, HashEntry, Release};
 use crate::sources::Source;
 use crate::Error;
@@ -16,6 +16,11 @@ pub trait Transport {
     /// GET with extra request headers. Transports that cannot set headers use [`Transport::get`].
     fn get_headers(&mut self, url: &str, max: usize, _headers: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
         self.get(url, max)
+    }
+
+    /// POSTs a JSON text and returns the answer. Transports that only fetch say so.
+    fn post_json(&mut self, _url: &str, _max: usize, _json: &str) -> Result<Vec<u8>, Error> {
+        Err(Error::Transport)
     }
 }
 
@@ -91,22 +96,18 @@ impl Service {
 
     /// Refreshes every enabled source: clearsigned InRelease, then each component's `Packages.gz`.
     pub fn refresh(&mut self, t: &mut dyn Transport, now: i64) -> Result<RefreshReport, Error> {
-        let ring = Keyring::ubuntu_archive();
-        if ring.is_empty() {
-            return Err(Error::Signature("no trusted Release keyring is built in"));
-        }
-        self.refresh_with(t, now, Some(&ring))
+        self.refresh_with(t, now, true)
     }
 
     /// Test-only path for fixtures that do not carry a signature.
     #[cfg(test)]
     pub(crate) fn refresh_unsigned(&mut self, t: &mut dyn Transport, now: i64) -> Result<RefreshReport, Error> {
-        self.refresh_with(t, now, None)
+        self.refresh_with(t, now, false)
     }
 
-    fn refresh_with(&mut self, t: &mut dyn Transport, now: i64, ring: Option<&Keyring>) -> Result<RefreshReport, Error> {
+    fn refresh_with(&mut self, t: &mut dyn Transport, now: i64, signed: bool) -> Result<RefreshReport, Error> {
         let mut out = RefreshReport::default();
-        out.signed = ring.is_some();
+        out.signed = signed;
         let mut index = Index::default();
         let mut first_release = None;
         let mut used = 0;
@@ -115,16 +116,19 @@ impl Service {
                 continue;
             }
             source.acceptable()?;
-            let signed;
-            let bytes = if let Some(ring) = ring {
-                let url = source.inrelease_url()?;
-                let raw = t.get(&url, 32 << 20)?;
+            let bytes = if signed {
+                let ring = source.keyring();
+                if ring.is_empty() {
+                    return Err(Error::Signature("no trusted Release keyring is built in"));
+                }
+                let raw = match t.get(&source.inrelease_url()?, 32 << 20) {
+                    Err(_) if source.optional() => continue, // not there today; the rest works without it
+                    r => r?,
+                };
                 out.bytes += raw.len();
-                signed = verify_clearsigned(&raw, ring)?;
-                signed
+                verify_clearsigned(&raw, &ring)?
             } else {
-                let url = source.release_url()?;
-                let raw = t.get(&url, 32 << 20)?;
+                let raw = t.get(&source.release_url()?, 32 << 20)?;
                 out.bytes += raw.len();
                 raw
             };
@@ -155,7 +159,8 @@ impl Service {
                 verify(ent, &gz)?;
                 let text = gunzip(&gz, 192 << 20)?;
                 let text = core::str::from_utf8(&text).map_err(|_| Error::Parse)?;
-                let part = Index::parse(text, si)?;
+                let mut part = Index::parse(text, si)?;
+                part.entries.retain(|e| source.may_have(&e.package));
                 out.packages += part.entries.len();
                 out.components += 1;
                 out.bytes += gz.len();
@@ -169,7 +174,7 @@ impl Service {
         self.index = index;
         self.release = first_release;
         self.refreshed_at = now;
-        self.signed = ring.is_some();
+        self.signed = signed;
         out.release = self.label.clone();
         Ok(out)
     }
@@ -215,7 +220,8 @@ impl Service {
         }
         // The Linux layer already provides these; treat them as installed at a high version so
         // the planner does not try to download a second libc into the user's tree.
-        for name in BASE_PACKAGES {
+        let spare: &[&str] = if name.starts_with("wine-") { &WINE_SPARE } else { &[] };
+        for name in BASE_PACKAGES.iter().chain(spare) {
             if let Some(v) = loos_dpkg::version::Version::parse("999:999") {
                 u.installed.insert(name.to_string(), loos_dpkg::resolver::Pkg { name: name.to_string(), version: v, depends: Vec::new(), conflicts: Vec::new(), provides: Vec::new(), size_kib: 0 });
             }
@@ -233,6 +239,9 @@ pub const BASE_PACKAGES: [&str; 15] = [
     "libc6", "libgcc-s1", "libstdc++6", "zlib1g", "libssl3", "libcrypt1", "libselinux1", "libpcre2-8-0",
     "libacl1", "libattr1", "libcap2", "libcom-err2", "libkeyutils1", "liblz4-1", "libzstd1",
 ];
+
+/// What Wine's packages name that LoOS needs no Wine for: other sound servers, scanners, cameras, network capture. Each brings many others.
+const WINE_SPARE: [&str; 6] = ["libasound2-plugins", "libsane1", "libgphoto2-6t64", "libgphoto2-port12t64", "libpcap0.8t64", "dpkg"];
 
 /// Convenience: verify a downloaded `.deb` against an index entry.
 pub fn verify_deb(entry: &Entry, data: &[u8]) -> Result<(), Error> {

@@ -99,6 +99,8 @@ pub struct BtrfsFs<D: Dev> {
     tick: u64,
     next_ino: u64,
     now: u64,
+    /// Hears why the volume takes no more changes, when that happens.
+    pub on_trouble: Option<fn(&'static str)>,
 }
 
 impl<D: Dev> BtrfsFs<D> {
@@ -107,7 +109,7 @@ impl<D: Dev> BtrfsFs<D> {
         let mut store = Store::open(dev)?;
         let last = store.floor(FS, Key::max(LAST_FREE_OBJECTID))?.map_or(FIRST_FREE_OBJECTID, |i| i.0.objectid);
         let now = store.get(FS, inode_key(FIRST_FREE_OBJECTID))?.filter(|d| d.len() >= 160).ok_or(Error::Corrupt("no root directory")).map(|d| le64(&d, 136))?;
-        Ok(BtrfsFs { store, pages: BTreeMap::new(), windows: BTreeMap::new(), tick: 0, next_ino: last + 1, now })
+        Ok(BtrfsFs { store, pages: BTreeMap::new(), windows: BTreeMap::new(), tick: 0, next_ino: last + 1, now, on_trouble: None })
     }
     /// The file system's identity.
     pub fn uuid(&self) -> [u8; 16] {
@@ -162,8 +164,21 @@ impl<D: Dev> BtrfsFs<D> {
 
     /// Passes on the result of a change. After one that failed half-way the volume is back at the last commit, for reading.
     fn done<T>(&mut self, r: Result<T>) -> Result<T> {
-        if r.is_err() {
-            self.store.give_up("a change to it failed");
+        if let Err(e) = &r {
+            let why = match e {
+                Error::Corrupt(why) | Error::Invalid(why) | Error::Unsupported(why) => why,
+                Error::Io => "the disk does not work",
+                Error::Csum => "a checksum is wrong",
+                Error::NoSpace => "there was no space in the middle of a change",
+                Error::NotFound => "something is missing",
+                _ => "a change to it failed",
+            };
+            if self.store.read_only.is_none() {
+                if let Some(tell) = self.on_trouble {
+                    tell(why);
+                }
+            }
+            self.store.give_up(why);
             self.pages.clear();
             self.windows.clear();
         }

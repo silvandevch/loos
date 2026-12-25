@@ -12,7 +12,7 @@ timeout 60 qemu-system-x86_64 ${QEMU_ACCEL-$(LOOS_KVM=${LOOS_KVM:-off} "$(dirnam
 rc=$?
 for want in "LoOS BIOS loader" "LoOS kernel: entered at 0xffffffff" "boot: BIOS, KASLR on" "blob: 3145728 bytes" \
             "module: initrd 40000 bytes, crc32 $crc" "cmdline: console=ttyS0 loos.test=1" "W^X: text r-x, rodata r--, data rw- ok" \
-            "ACPI: RSDP 0x" "MADT lists 4 CPUs" "SMP: 4 CPUs online" "framebuffer 1920x1080x32" "desktop: 3 windows at 1920x1080, UI scale 100%" "stage 0 done"; do
+            "ACPI: RSDP 0x" "MADT lists 4 CPUs" "SMP: 4 CPUs online" "framebuffer 1920x1080x32" "desktop: 0 windows at 1920x1080, UI scale 100%" "stage 0 done"; do
     grep -qF -- "$want" "$log" || { echo "missing: $want"; cat "$log"; exit 1; }
 done
 [ $rc -eq 33 ] || { echo "unexpected qemu exit $rc"; cat "$log"; exit 1; }

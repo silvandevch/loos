@@ -1,6 +1,6 @@
-//! AES-128/256 (table-free byte implementation), XTS, GCM and RFC 3394 key wrap.
+//! AES-128/256, XTS, GCM and RFC 3394 key wrap.
 //!
-//! Byte-oriented and not constant-time against cache attacks; acceptable for the software
+//! AES looks things up in tables and is not constant-time against cache attacks (GHASH is); acceptable for the software
 //! fallback (AES-NI backends can replace [`Aes`] behind the same API).
 
 use crate::{Error, Result};
@@ -51,10 +51,25 @@ fn mul(mut a: u8, mut b: u8) -> u8 {
     r
 }
 
+/// What SubBytes and MixColumns make of the first byte of a column; for the others it is turned by 8 bits each.
+const ROUND: [u32; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = SBOX[i];
+        let two = (b << 1) ^ if b & 0x80 != 0 { 0x1b } else { 0 };
+        t[i] = u32::from_be_bytes([two, b, b, two ^ b]);
+        i += 1;
+    }
+    t
+};
+
 /// An expanded AES key (128 or 256 bit).
 #[derive(Clone)]
 pub struct Aes {
     rk: [[u8; 16]; 15],
+    /// The same in columns.
+    columns: [[u32; 4]; 15],
     rounds: usize,
 }
 
@@ -90,32 +105,27 @@ impl Aes {
                 rk[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
             }
         }
-        Ok(Aes { rk, rounds })
+        let columns = rk.map(columns);
+        Ok(Aes { rk, columns, rounds })
     }
 
     /// Encrypt one block in place.
     pub fn encrypt(&self, b: &mut [u8; 16]) {
-        xor(b, &self.rk[0]);
-        for r in 1..=self.rounds {
-            for x in b.iter_mut() {
-                *x = SBOX[*x as usize];
-            }
-            let t = *b;
-            for c in 0..4 {
-                for row in 0..4 {
-                    b[c * 4 + row] = t[((c + row) % 4) * 4 + row];
-                }
-            }
-            if r != self.rounds {
-                for c in 0..4 {
-                    let a = [b[c * 4], b[c * 4 + 1], b[c * 4 + 2], b[c * 4 + 3]];
-                    b[c * 4] = xt(a[0]) ^ (xt(a[1]) ^ a[1]) ^ a[2] ^ a[3];
-                    b[c * 4 + 1] = a[0] ^ xt(a[1]) ^ (xt(a[2]) ^ a[2]) ^ a[3];
-                    b[c * 4 + 2] = a[0] ^ a[1] ^ xt(a[2]) ^ (xt(a[3]) ^ a[3]);
-                    b[c * 4 + 3] = (xt(a[0]) ^ a[0]) ^ a[1] ^ a[2] ^ xt(a[3]);
-                }
-            }
-            xor(b, &self.rk[r]);
+        let mut s = columns(*b);
+        for (c, k) in s.iter_mut().zip(self.columns[0]) {
+            *c ^= k;
+        }
+        for k in &self.columns[1..self.rounds] {
+            let t = |c: usize| {
+                let at = |c: usize, shift: u32| ROUND[(s[c & 3] >> shift & 0xff) as usize];
+                at(c, 24) ^ at(c + 1, 16).rotate_right(8) ^ at(c + 2, 8).rotate_right(16) ^ at(c + 3, 0).rotate_right(24) ^ k[c]
+            };
+            s = [t(0), t(1), t(2), t(3)];
+        }
+        for c in 0..4 {
+            let at = |c: usize, shift: u32| SBOX[(s[c & 3] >> shift & 0xff) as usize];
+            let last = u32::from_be_bytes([at(c, 24), at(c + 1, 16), at(c + 2, 8), at(c + 3, 0)]) ^ self.columns[self.rounds][c];
+            b[c * 4..c * 4 + 4].copy_from_slice(&last.to_be_bytes());
         }
     }
 
@@ -144,6 +154,11 @@ impl Aes {
             }
         }
     }
+}
+
+fn columns(b: [u8; 16]) -> [u32; 4] {
+    let c = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    [c(0), c(4), c(8), c(12)]
 }
 
 fn xor(a: &mut [u8; 16], b: &[u8; 16]) {
@@ -213,19 +228,46 @@ impl Xts {
 
 // ---------- GCM ----------
 
-fn gmul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        if (x >> (127 - i)) & 1 == 1 {
-            z ^= v;
-        }
-        v = if v & 1 == 1 { (v >> 1) ^ (0xe1u128 << 120) } else { v >> 1 };
-    }
-    z
+/// The lower half of a product without carries. Every fourth bit is taken at a time, so that the carries of an ordinary
+/// product end in the gaps; no table, and no branch that depends on the numbers (T. Pornin's method, as in BearSSL).
+fn mul_low(x: u64, y: u64) -> u64 {
+    const M: [u64; 4] = [0x1111_1111_1111_1111, 0x2222_2222_2222_2222, 0x4444_4444_4444_4444, 0x8888_8888_8888_8888];
+    let (x, y) = (M.map(|m| x & m), M.map(|m| y & m));
+    let part = |n: usize| (0..4).fold(0, |z, i| z ^ x[i].wrapping_mul(y[(n + 4 - i) & 3])) & M[n];
+    part(0) | part(1) | part(2) | part(3)
 }
 
-fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
+/// A factor for [`gmul`], prepared: both halves and their sum, as they are and with their bits the other way round.
+#[derive(Clone, Copy)]
+struct Factor([u64; 3], [u64; 3]);
+impl Factor {
+    fn new(v: u128) -> Self {
+        let (h, l) = ((v >> 64) as u64, v as u64);
+        let (hr, lr) = (h.reverse_bits(), l.reverse_bits());
+        Factor([l, h, l ^ h], [lr, hr, lr ^ hr])
+    }
+}
+
+/// The product in GCM's field.
+fn gmul(x: u128, h: &Factor) -> u128 {
+    let x = Factor::new(x);
+    // Three products make the whole (Karatsuba); the upper half of each is the lower half of the reversed one.
+    let z = |i: usize| mul_low(x.0[i], h.0[i]);
+    let u = |i: usize| mul_low(x.1[i], h.1[i]);
+    let (z0, z1, u0, u1) = (z(0), z(1), u(0), u(1));
+    let (zm, um) = (z(2) ^ z0 ^ z1, u(2) ^ u0 ^ u1);
+    let up = |v: u64| v.reverse_bits() >> 1;
+    let (v0, v1, v2, v3) = (z0, up(u0) ^ zm, z1 ^ up(um), up(u1));
+    // GCM counts bits from the other end, which puts the product one bit off.
+    let (v0, mut v1, mut v2, mut v3) = (v0 << 1, v1 << 1 | v0 >> 63, v2 << 1 | v1 >> 63, v3 << 1 | v2 >> 63);
+    v2 ^= v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+    v1 ^= v0 << 63 ^ v0 << 62 ^ v0 << 57;
+    v3 ^= v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+    v2 ^= v1 << 63 ^ v1 << 62 ^ v1 << 57;
+    u128::from(v3) << 64 | u128::from(v2)
+}
+
+fn ghash(h: &Factor, aad: &[u8], ct: &[u8]) -> u128 {
     let mut y = 0u128;
     for data in [aad, ct] {
         for c in data.chunks(16) {
@@ -240,7 +282,7 @@ fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
 /// AES-GCM with a 96-bit nonce and 128-bit tag.
 pub struct Gcm {
     aes: Aes,
-    h: u128,
+    h: Factor,
 }
 
 impl Gcm {
@@ -249,7 +291,7 @@ impl Gcm {
         let aes = Aes::new(key)?;
         let mut z = [0u8; 16];
         aes.encrypt(&mut z);
-        Ok(Gcm { aes, h: u128::from_be_bytes(z) })
+        Ok(Gcm { aes, h: Factor::new(u128::from_be_bytes(z)) })
     }
 
     fn ctr(&self, nonce: &[u8; 12], data: &mut [u8]) {
@@ -269,7 +311,7 @@ impl Gcm {
         j0[..12].copy_from_slice(nonce);
         j0[15] = 1;
         self.aes.encrypt(&mut j0);
-        (ghash(self.h, aad, ct) ^ u128::from_be_bytes(j0)).to_be_bytes()
+        (ghash(&self.h, aad, ct) ^ u128::from_be_bytes(j0)).to_be_bytes()
     }
 
     /// Encrypt `data` in place and return the tag.
@@ -349,6 +391,23 @@ pub fn key_unwrap(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::hash::hex;
+
+    /// The product as the standard writes it down: bit by bit.
+    #[test]
+    fn the_product_is_the_standards() {
+        let slow = |x: u128, y: u128| {
+            (0..128).fold((0u128, y), |(z, v), i| (if x >> (127 - i) & 1 == 1 { z ^ v } else { z }, v >> 1 ^ if v & 1 == 1 { 0xe1 << 120 } else { 0 })).0
+        };
+        let mut r = 88172645463325252u64;
+        let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+        for _ in 0..2000 {
+            let (x, y) = (u128::from(next()) << 64 | u128::from(next()), u128::from(next()) << 64 | u128::from(next()));
+            assert_eq!(gmul(x, &Factor::new(y)), slow(x, y));
+        }
+        for (x, y) in [(0, 5), (1, 1), (u128::MAX, u128::MAX), (1 << 127, 77)] {
+            assert_eq!(gmul(x, &Factor::new(y)), slow(x, y));
+        }
+    }
 
     #[test]
     fn fips197() {

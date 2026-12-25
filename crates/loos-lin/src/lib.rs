@@ -14,7 +14,9 @@ extern crate alloc;
 #[allow(unused_imports)]
 use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 
+pub mod apis;
 pub mod bridge;
+pub mod dbus;
 pub mod elf;
 pub mod errno;
 pub mod fs;
@@ -31,5 +33,6 @@ pub mod syscalls_generated {
 }
 pub mod vdso;
 pub mod wayland;
+pub mod xwm;
 
 pub use sys::{Delivery, LinSystem, Regs, Sys};

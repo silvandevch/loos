@@ -3,7 +3,7 @@
 
 use crate::ffi;
 
-pub const SHELL_MAX_APPS: usize = 128;
+pub const SHELL_MAX_APPS: usize = 1024;
 pub const ITEM_APP: i32 = 0;
 pub const ITEM_FILE: i32 = 1;
 pub const ITEM_SETTING: i32 = 2;
@@ -185,8 +185,8 @@ mod tests {
         assert_eq!(offset_of!(ShellItem, keywords), 176);
         assert_eq!(offset_of!(ShellItem, color), 272);
         assert_eq!(offset_of!(ShellItem, kind), 276);
-        assert_eq!(size_of::<ShellInventory>(), 35844);
-        assert_eq!(offset_of!(ShellInventory, n), 35840);
+        assert_eq!(size_of::<ShellInventory>(), SHELL_MAX_APPS * 280 + 4);
+        assert_eq!(offset_of!(ShellInventory, n), SHELL_MAX_APPS * 280);
     }
 
     #[test]

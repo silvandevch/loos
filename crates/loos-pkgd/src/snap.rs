@@ -8,7 +8,7 @@ use crate::Error;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use loos_fs::squashfs::{Sink, Squashfs};
-use loos_fs::MemDev;
+use loos_fs::{BlockDev, FsError};
 
 /// One installed app command inside a snap.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,16 +19,46 @@ pub struct SnapApp {
     pub command: String,
 }
 
+/// An image in pieces, all of the length of the first but the last: big ones find no place in one.
+struct Pieces(Vec<Vec<u8>>);
+impl BlockDev for Pieces {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> loos_fs::Result<()> {
+        let one = self.0.first().map_or(0, Vec::len).max(1);
+        let (mut at, mut done) = (usize::try_from(offset).map_err(|_| FsError::Io)?, 0);
+        while done < buf.len() {
+            let piece = self.0.get(at / one).and_then(|p| p.get(at % one..)).filter(|p| !p.is_empty()).ok_or(FsError::Io)?;
+            let n = piece.len().min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&piece[..n]);
+            (at, done) = (at + n, done + n);
+        }
+        Ok(())
+    }
+    fn write_at(&mut self, _: u64, _: &[u8]) -> loos_fs::Result<()> {
+        Err(FsError::ReadOnly)
+    }
+    fn flush(&mut self) -> loos_fs::Result<()> {
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.0.iter().map(|p| p.len() as u64).sum()
+    }
+}
+
 /// A parsed Snap package.
 pub struct Snap {
-    fs: Squashfs<MemDev>,
+    fs: Squashfs<Pieces>,
     meta: String,
 }
 
 impl Snap {
     /// Opens a `.snap` image held in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        let mut fs = Squashfs::new(MemDev::from_image(bytes)).map_err(|e| match e {
+        Self::from_pieces(alloc::vec![bytes])
+    }
+
+    /// The same for an image in pieces, all of the length of the first but the last.
+    pub fn from_pieces(pieces: Vec<Vec<u8>>) -> Result<Self, Error> {
+        let mut fs = Squashfs::new(Pieces(pieces)).map_err(|e| match e {
             loos_fs::FsError::Unsupported => Error::Compression,
             _ => Error::Archive,
         })?;

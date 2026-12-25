@@ -17,14 +17,16 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::smp::{self, MAX_CPU};
 use kernel::{klock, thread};
-use kernel::user::{frame_of, free_pml4, load_segments, map_page, new_pml4, protect_user, rdmsr, rdtsc, read_cr2, reset_user, run_user, segments, MSR_FS_BASE, MSR_KERNEL_GS_BASE, VEC_SYSCALL32, VEC_TICK};
-use loos_lin::sys::{Delivery, LinSystem, Pid, Sys, USER_CS, USER_CS32};
+use kernel::user::{frame_of, free_pml4, load_segments, map_page, new_pml4, protect_user, rdmsr, rdtsc, read_cr2, reset_user, run_user_keep, save_fpu, segments, tags, KEEP_TLB, MSR_FS_BASE, MSR_KERNEL_GS_BASE, VEC_SYSCALL32, VEC_TICK};
+use loos_lin::sys::{Delivery, LinSystem, Pid, Seccomp, Segments, Sys, USER_CS, USER_CS32};
 use loos_prism::Prism;
 use loos_vfs::Vfs;
 
 /// Time slice of a thread (Linux's desktop scheduler granularity is a few milliseconds).
 const SLICE_US: u32 = 4000;
 const SYSCALL: u64 = 0x100;
+const SCHED_YIELD: u64 = 24;
+const IOCTL: u64 = 16;
 /// Pages mapped around a read fault, if they are in memory.
 const AROUND: u64 = 16;
 
@@ -63,6 +65,18 @@ enum Next {
     Pause,
 }
 
+/// Address spaces a processor keeps in its TLB.
+const TAGS: usize = 6;
+
+/// The page tables of an address space.
+struct Tables {
+    cr3: u64,
+    /// The `UserMem::version` they are for.
+    version: u64,
+    /// How often something that was there changed: what a TLB has from before is wrong.
+    changes: u64,
+}
+
 /// What a processor is doing.
 #[derive(Clone, Copy, Default)]
 struct Cpu {
@@ -70,10 +84,18 @@ struct Cpu {
     thread: Option<(Pid, Pid)>,
     /// The address space it last went to ring 3 in.
     space: u64,
-    /// The frame holds the newest FPU state (it is copied only when somebody else needs it).
+    /// The thread's FPU state is in the processor's registers (it is saved only when somebody else needs them, or it).
     fpu: bool,
+    /// The segments and bases of FS and GS that are loaded, if they are its thread's.
+    segments: Option<(Segments, u64, u64)>,
+    /// The address spaces whose translations are in the TLB, with their [`Tables::changes`], by tag - 1; and the next to go.
+    tlb: [(u64, u64); TAGS],
+    next_tag: usize,
     /// When the thread's slice ends, on the Linux clock.
     slice_end: u64,
+    /// Microseconds to set the timer to before the thread runs, if it is a new slice. In a virtual machine that takes longer
+    /// than most of what is done with the lock, so it waits until that is free.
+    arm: u32,
     /// TSC when it entered ring 3.
     entered: u64,
     /// When the processor is wanted for something else, on the Linux clock.
@@ -92,14 +114,18 @@ pub(crate) struct Counters {
     /// Time processors waited for the kernel lock, and time in evictions, TSC cycles.
     waited: u64,
     evicting: u64,
+    /// Time for bringing the clock up to date, choosing the next thread, and telling the others, TSC cycles.
+    ticking: u64,
+    choosing: u64,
+    publishing: u64,
 }
 
 pub(crate) struct Engine {
     pub(crate) sys: LinSystem<Vfs>,
     /// LoOS Prism: macOS (Mach-O) processes living in `sys`.
     pub(crate) prism: Prism,
-    /// Page tables by address space (`UserMem::id`), and the `UserMem::version` they are for.
-    tables: BTreeMap<u64, (u64, u64)>,
+    /// By address space (`UserMem::id`).
+    tables: BTreeMap<u64, Tables>,
     cpus: [Cpu; MAX_CPU],
     /// Processors there are.
     online: usize,
@@ -107,8 +133,10 @@ pub(crate) struct Engine {
     mult: u64,
     tsc0: u64,
     pub(crate) counters: Counters,
-    /// Calls and TSC cycles by system call number.
-    calls: Box<[(u32, u64); 512]>,
+    /// Calls by system call number, their TSC cycles, and those of the longest.
+    calls: Box<[(u32, u64, u64); 512]>,
+    /// The same for `ioctl` by request.
+    ioctls: BTreeMap<u32, (u32, u64, u64)>,
     /// Since the last look at how much memory is left.
     events: u32,
     /// When a program was last ended for its memory, on the Linux clock.
@@ -149,7 +177,7 @@ impl Engine {
         let slot = unsafe { &mut *ENGINE.0.get() };
         if slot.is_none() {
             kernel::user::init();
-            let mut e = Box::new(Engine { sys: make(), prism: Prism::new(), tables: BTreeMap::new(), cpus: [Cpu::default(); MAX_CPU], online: smp::online().min(MAX_CPU), mult: tsc_mult(), tsc0: rdtsc(), counters: Counters::default(), calls: Box::new([(0, 0); 512]), samples: BTreeMap::new(), events: 0, ended_ns: 0, relief: None });
+            let mut e = Box::new(Engine { sys: make(), prism: Prism::new(), tables: BTreeMap::new(), cpus: [Cpu::default(); MAX_CPU], online: smp::online().min(MAX_CPU), mult: tsc_mult(), tsc0: rdtsc(), counters: Counters::default(), calls: Box::new([(0, 0, 0); 512]), ioctls: BTreeMap::new(), samples: BTreeMap::new(), events: 0, ended_ns: 0, relief: None });
             // Programs read the clock without a system call: one formula for as long as the system runs.
             e.sys.set_clock_page(e.tsc0, e.mult);
             *slot = Some(e);
@@ -165,7 +193,8 @@ impl Engine {
     pub(crate) fn report(&mut self) -> String {
         let text = self.summary();
         self.counters = Counters::default();
-        self.calls.fill((0, 0));
+        self.calls.fill((0, 0, 0));
+        self.ioctls.clear();
         let mut hot: Vec<(String, u32)> = core::mem::take(&mut self.samples).into_iter().collect();
         hot.sort_by_key(|h| core::cmp::Reverse(h.1));
         let hot: Vec<String> = hot.iter().take(6).map(|(at, n)| alloc::format!("{at} {n}x")).collect();
@@ -175,11 +204,14 @@ impl Engine {
     fn summary(&self) -> String {
         let c = &self.counters;
         let ms = |cycles| self.ns(cycles) / 1_000_000;
-        let mut top: Vec<(usize, u32, u64)> = self.calls.iter().enumerate().filter(|(_, c)| c.0 > 0).map(|(nr, c)| (nr, c.0, c.1)).collect();
+        let mut top: Vec<(usize, u32, u64, u64)> = self.calls.iter().enumerate().filter(|(_, c)| c.0 > 0).map(|(nr, c)| (nr, c.0, c.1, c.2)).collect();
         top.sort_by_key(|t| core::cmp::Reverse(t.2));
-        let top: Vec<String> = top.iter().take(8).map(|(nr, n, cycles)| alloc::format!("{}#{nr} {n}x {} ms", loos_lin::syscalls_generated::syscall_name(*nr as u64), ms(*cycles))).collect();
+        let top: Vec<String> = top.iter().take(8).map(|(nr, n, cycles, longest)| alloc::format!("{}#{nr} {n}x {} ms (longest {} us)", loos_lin::syscalls_generated::syscall_name(*nr as u64), ms(*cycles), self.ns(*longest) / 1000)).collect();
+        let mut ioctls: Vec<(&u32, &(u32, u64, u64))> = self.ioctls.iter().collect();
+        ioctls.sort_by_key(|t| core::cmp::Reverse(t.1 .1));
+        let ioctls: Vec<String> = ioctls.iter().take(6).map(|(nr, (n, cycles, longest))| alloc::format!("{nr:#x} {n}x {} ms (longest {} us)", ms(*cycles), self.ns(*longest) / 1000)).collect();
         let held = klock::held().map(|(all, longest)| alloc::format!("{} ms (longest {})", ms(all), ms(longest)));
-        alloc::format!("lock held for the desktop {}, threads {}, programs {}, of that {} ms evicting; {} system calls, {} faults in {} ms, {} switches, {} evictions, {} ms waiting for the kernel; {}", held[0], held[1], held[2], ms(c.evicting), c.syscalls, c.faults, ms(c.fault_cycles), c.switches, c.evictions, ms(c.waited), top.join(", "))
+        alloc::format!("lock held for the desktop {}, threads {}, programs {}, of that {} ms evicting; {} system calls, {} faults in {} ms, {} switches, {} evictions, {} ms waiting for the kernel; clock {} ms, choosing {} ms, publishing {} ms; {}; ioctls {}", held[0], held[1], held[2], ms(c.evicting), c.syscalls, c.faults, ms(c.fault_cycles), c.switches, c.evictions, ms(c.waited), ms(c.ticking), ms(c.choosing), ms(c.publishing), top.join(", "), ioctls.join(", "))
     }
 
     fn ns(&self, cycles: u64) -> u64 {
@@ -188,8 +220,10 @@ impl Engine {
 
     /// Brings the Linux clock up to date and fires what is due.
     pub(crate) fn tick(&mut self) -> u64 {
+        let t0 = rdtsc();
         let now = self.ns(rdtsc().wrapping_sub(self.tsc0));
         self.sys.advance(now.saturating_sub(self.sys.now_ns));
+        self.counters.ticking += rdtsc().wrapping_sub(t0);
         now
     }
 
@@ -230,7 +264,7 @@ impl Engine {
             let Some((_, pid)) = self.cpus[c].thread.filter(|_| c != me) else { continue };
             let space = self.cpus[c].space;
             let changed = match self.sys.process(pid) {
-                Some(p) => p.mem.stale || p.mem.id != space || self.tables.get(&space).is_some_and(|t| t.1 != p.mem.version),
+                Some(p) => p.mem.stale || p.mem.id != space || self.tables.get(&space).is_some_and(|t| t.version != p.mem.version),
                 None => true,
             };
             if changed {
@@ -273,14 +307,14 @@ impl Engine {
 
     /// The page tables of an address space, as they are.
     pub(crate) fn table(&self, space: u64) -> Option<u64> {
-        self.tables.get(&space).map(|t| t.0)
+        self.tables.get(&space).map(|t| t.cr3)
     }
 
     /// The page tables of `pid`, up to date. 0 when out of memory.
     fn tables_of(&mut self, me: usize, pid: Pid) -> u64 {
         let Some(p) = self.sys.process(pid) else { return 0 };
         let (space, version) = (p.mem.id, p.mem.version);
-        if p.mem.stale || self.tables.get(&space).is_some_and(|t| t.1 != version) {
+        if p.mem.stale || self.tables.get(&space).is_some_and(|t| t.version != version) {
             self.evict(me, pid); // before anything they may be using changes
         }
         let p = self.sys.process_mut(pid).unwrap();
@@ -293,13 +327,14 @@ impl Engine {
                 if cr3 == 0 {
                     return 0;
                 }
-                self.tables.entry(space).or_insert((cr3, version))
+                self.tables.entry(space).or_insert(Tables { cr3, version, changes: 0 })
             }
         };
-        let cr3 = t.0;
-        if t.1 != version {
+        let cr3 = t.cr3;
+        t.changes += u64::from(t.version != version || protect || !remap.is_empty());
+        if t.version != version {
             // Another program, or too much changed to follow: pages come back as they are used.
-            t.1 = version;
+            t.version = version;
             reset_user(cr3);
             return cr3;
         }
@@ -315,13 +350,25 @@ impl Engine {
         cr3
     }
 
+    /// CR3 for the address space `space` on processor `me`, with a tag if there are such.
+    fn tagged(&mut self, me: usize, space: u64, cr3: u64) -> u64 {
+        let Some(changes) = self.tables.get(&space).map(|t| t.changes).filter(|_| tags()) else { return cr3 };
+        let c = &mut self.cpus[me];
+        let tag = c.tlb.iter().position(|t| t.0 == space).unwrap_or_else(|| {
+            c.next_tag = (c.next_tag + 1) % TAGS;
+            c.next_tag
+        });
+        let same = core::mem::replace(&mut c.tlb[tag], (space, changes)) == (space, changes);
+        cr3 | (tag as u64 + 1) | if same { KEEP_TLB } else { 0 }
+    }
+
     /// Frees the tables of address spaces that nobody has any more.
     fn sweep_tables(&mut self) {
         let used: BTreeSet<u64> = self.sys.live_processes().map(|p| p.mem.id).collect();
         self.tables.retain(|space, t| {
             let alive = used.contains(space);
             if !alive {
-                free_pml4(t.0);
+                free_pml4(t.cr3);
             }
             alive
         });
@@ -349,6 +396,9 @@ impl Engine {
         }
         if replaced {
             self.evict(me, pid);
+            if let Some(t) = self.sys.process(pid).map(|p| p.mem.id).and_then(|space| self.tables.get_mut(&space)) {
+                t.changes += 1;
+            }
         }
         ok
     }
@@ -375,6 +425,7 @@ impl Engine {
                 r.gs_base = rdmsr(MSR_KERNEL_GS_BASE);
             }
         }
+        self.cpus[me].segments = Some((r.seg, r.fs_base, r.gs_base));
         if fpu {
             self.save_fpu(me, tid);
         }
@@ -384,7 +435,9 @@ impl Engine {
         if core::mem::take(&mut self.cpus[me].fpu) {
             if let Some(t) = self.sys.thread_mut(tid) {
                 // SAFETY: as above.
-                *t.fx = unsafe { (*frame_of(me)).fx };
+                let f = unsafe { &mut *frame_of(me) };
+                save_fpu(f);
+                *t.fx = f.fx;
             }
         }
     }
@@ -393,7 +446,7 @@ impl Engine {
     fn drop_thread(&mut self, me: usize) {
         if let Some((tid, _)) = self.cpus[me].thread {
             self.save_fpu(me, tid);
-            self.cpus[me].thread = None;
+            (self.cpus[me].thread, self.cpus[me].segments) = (None, None);
             self.sys.give_back(tid);
         }
     }
@@ -418,6 +471,8 @@ impl Engine {
         let (g, error) = unsafe { ((*frame_of(me)).gpr, (*frame_of(me)).error) };
         match vector {
             VEC_TICK => {
+                // The timer may have been set for an earlier slice.
+                self.cpus[me].arm = self.cpus[me].slice_end.saturating_sub(self.sys.now_ns).div_ceil(1000) as u32;
                 // Where programs compute, for the report.
                 // SAFETY: this processor's frame.
                 let rip = unsafe { (*frame_of(me)).rip };
@@ -438,7 +493,16 @@ impl Engine {
                 let t0 = rdtsc();
                 self.syscall(tid, pid, nr, a);
                 if let Some(c) = self.calls.get_mut(nr as usize) {
-                    *c = (c.0 + 1, c.1 + rdtsc().wrapping_sub(t0));
+                    let took = rdtsc().wrapping_sub(t0);
+                    *c = (c.0 + 1, c.1 + took, c.2.max(took));
+                }
+                if nr == IOCTL {
+                    let c = self.ioctls.entry(a[1] as u32).or_default();
+                    let took = rdtsc().wrapping_sub(t0);
+                    *c = (c.0 + 1, c.1 + took, c.2.max(took));
+                }
+                if nr == SCHED_YIELD {
+                    self.cpus[me].slice_end = 0; // whoever waits and had less goes first
                 }
             }
             VEC_SYSCALL32 => {
@@ -517,7 +581,9 @@ impl Engine {
             self.sys.send_signal(pid, None, 9);
             return Next::Another;
         }
-        self.cpus[me].space = self.sys.process(pid).map_or(0, |p| p.mem.id);
+        let space = self.sys.process(pid).map_or(0, |p| p.mem.id);
+        self.cpus[me].space = space;
+        let cr3 = self.tagged(me, space, cr3);
         let Some(t) = self.sys.thread(tid) else { return Next::Another };
         let r = t.regs;
         // SAFETY: this processor's frame.
@@ -530,8 +596,10 @@ impl Engine {
         if !self.cpus[me].fpu {
             f.fx = *t.fx;
         }
-        // SAFETY: the thread's own bases, which arch_prctl checked.
-        unsafe { load_segments(&r.seg, r.fs_base, r.gs_base) };
+        if self.cpus[me].segments != Some((r.seg, r.fs_base, r.gs_base)) {
+            // SAFETY: the thread's own bases, which arch_prctl checked.
+            unsafe { load_segments(&r.seg, r.fs_base, r.gs_base) };
+        }
         Next::Go
     }
 
@@ -561,17 +629,25 @@ impl Engine {
             let Some(tid) = self.sys.take_ready(me as u8) else { return false };
             let Some(pid) = self.sys.thread(tid).map(|t| t.pid) else { continue };
             self.counters.switches += 1;
-            self.cpus[me].thread = Some((tid, pid));
+            (self.cpus[me].thread, self.cpus[me].segments) = (Some((tid, pid)), None);
             self.cpus[me].fpu = false;
             self.new_slice(me, now);
         }
     }
 
+    /// What `gettid` answers the thread on this processor, if [`at_once`] may answer its calls: nobody watches them, and no
+    /// filter of its own decides about them.
+    fn quick(&self, me: usize) -> Option<Pid> {
+        let (tid, pid) = self.cpus[me].thread?;
+        let plain = !self.sys.trace && !self.prism.owns(pid) && matches!(self.sys.thread(tid)?.seccomp, Seccomp::Off);
+        // In a PID namespace the first thread has the number the process has there.
+        plain.then_some(if tid == pid { self.sys.process(pid)?.local_pid } else { tid })
+    }
+
     fn new_slice(&mut self, me: usize, now: u64) {
         let us = (self.cpus[me].until.saturating_sub(now) / 1000).clamp(1, u64::from(SLICE_US));
         self.cpus[me].slice_end = now + us * 1000;
-        // SAFETY: this processor's timer.
-        unsafe { user_timer_arm_cpu(me as u32, us as u32) };
+        self.cpus[me].arm = us as u32;
     }
 
     // ---------------------------------------------------------------- crash reports
@@ -622,6 +698,17 @@ fn flush(me: usize) {
     }
 }
 
+/// System calls that need nothing but the thread's own number. Games make them by the thousand while they wait for the GPU.
+fn at_once(f: &mut kernel::user::UFrame, tid: Pid) -> bool {
+    const GETTID: u64 = 186;
+    f.gpr[0] = match f.gpr[0] {
+        GETTID => u64::from(tid),
+        SCHED_YIELD if !smp::programs_waiting() => 0, // nobody to yield to
+        _ => return false,
+    };
+    true
+}
+
 struct Processors;
 static PROCESSORS: Processors = Processors;
 impl smp::Runner for Processors {
@@ -654,18 +741,34 @@ fn run(me: usize, until: Option<u64>) {
         }
         let Some(e) = get() else { return };
         let wanted = e.sys.now_ns >= e.cpus[me].until || me == 0 && (DESKTOP_TOLD.load(Ordering::Relaxed) || kernel::irq::waiting());
-        if STOP.load(Ordering::Acquire) || wanted || !e.choose(me) {
+        let t0 = rdtsc();
+        let chosen = !STOP.load(Ordering::Acquire) && !wanted && e.choose(me);
+        let t1 = rdtsc();
+        e.counters.choosing += t1.wrapping_sub(t0);
+        if !chosen {
             e.drop_thread(me);
             e.publish(me);
             return;
         }
         e.publish(me);
+        e.counters.publishing += rdtsc().wrapping_sub(t1);
         e.cpus[me].entered = rdtsc();
+        let (arm, tid, loaded) = (core::mem::take(&mut e.cpus[me].arm), e.quick(me), e.cpus[me].fpu);
         IN_USER[me].store(true, Ordering::Release);
         // SAFETY: the frame is complete, its page tables hold the kernel's half, and nothing the lock protects is kept.
         let (vector, cr2, left) = unsafe {
             klock::leave();
-            let v = run_user(&mut *frame_of(me));
+            if arm != 0 {
+                user_timer_arm_cpu(me as u32, arm);
+            }
+            let mut v = run_user_keep(&mut *frame_of(me), loaded);
+            // Answered here and now. For everybody else the processor is still in ring 3: nothing the lock protects is
+            // touched, and an interrupt that is to get it out arrives as soon as the program goes on.
+            while v == SYSCALL && tid.is_some_and(|tid| at_once(&mut *frame_of(me), tid)) {
+                let f = &mut *frame_of(me);
+                f.cr3 |= if f.cr3 & 0xfff != 0 { KEEP_TLB } else { 0 };
+                v = run_user_keep(f, true);
+            }
             let (cr2, left) = (read_cr2(), rdtsc());
             IN_USER[me].store(false, Ordering::Release);
             if v == VEC_TICK {
@@ -691,6 +794,18 @@ pub(crate) fn network() {
     let Some(e) = get().filter(|e| e.sys.io_waiters() || e.sys.net_dirty()) else { return };
     let now = e.tick();
     e.sys.poll_net(now / 1_000_000);
+    e.publish(smp::this_cpu());
+}
+
+/// How much sound programs that play some have ready.
+pub(crate) fn sound_ready() -> Option<usize> {
+    get()?.sys.sound_ready()
+}
+/// The sound card needs the next frames.
+pub(crate) fn play(out: &mut [i32]) {
+    let Some(e) = get() else { return };
+    e.tick();
+    e.sys.play(out);
     e.publish(smp::this_cpu());
 }
 

@@ -28,11 +28,10 @@ pub const PG_COUNT: usize = 11;
 const MEM_MAX_APPS: usize = 32;
 const MEM_MAX_RULES: usize = 64;
 const MEM_DRIVERS: usize = 16;
-const RES_COUNT: i32 = 5;
 /// Honesty labels for the pages whose stored rules nothing enforces yet
 /// (see docs/SETTINGS-AUDIT.md). Kept as constants so the tests pin the wording.
 pub(crate) const FW_NOTICE: &[u8] = b"Not enforced yet: firewall rules are stored only. They do not allow or block any connection.";
-pub(crate) const PERM_NOTICE: &[u8] = b"Not enforced yet: app grants are stored only. They do not allow or deny access to the camera, microphone, files, notifications or location.";
+pub(crate) const PERM_NOTICE: &[u8] = b"You are asked before a program shows notifications, learns where this computer is, or uses Bluetooth. Programs outside a Flatpak sandbox can open all of your files. LoOS gives no program a camera or microphone.";
 const NET_IDLE: i32 = 0;
 const NET_ACTIVE: i32 = 1;
 const NET_BLOCKED: i32 = 2;
@@ -143,6 +142,9 @@ pub struct ShellSettings {
     pub drv_summary: [u8; 160],
     pub drv_msg: [u8; 128],
     pub update: UpdateUi,
+    /// Privacy: the place being typed.
+    pub place: [u8; 64],
+    pub place_caret: i32,
 }
 
 pub(crate) fn bytes0(a: &[u8]) -> &[u8] {
@@ -245,6 +247,8 @@ pub fn init(s: &mut ShellSettings, b: *const ShellBackend, c: *mut crate::compos
     s.drv_scroll = 0;
     s.drv_summary = [0; 160];
     s.drv_msg = [0; 128];
+    s.place = [0; 64];
+    s.place_caret = 0;
     s.update = UpdateUi { request: 0, offer: false, staged: false, status: [0; 160] };
     let b = be(s);
     show_wall_path(s, crate::config::get(b, "ui.wallpaper_image").as_bytes());
@@ -316,12 +320,12 @@ unsafe extern "C" fn row_app(u: *mut UiCtx, row: Rect, i: i32, _sel: bool, user:
     let (Some(u), Some(s)) = (unsafe { u.as_mut() }, unsafe { (user as *mut ShellSettings).as_mut() }) else { return };
     let b = be(s);
     let mut granted = 0;
-    for r in 0..RES_COUNT {
+    for (_, r) in ASKED {
         if b.perm_get(s.apps[i as usize].as_ptr() as *const c_char, r) { granted += 1; }
     }
     let mut buf = [0u8; 24];
     let k = num_str(&mut buf, granted);
-    for &c in b" granted" { buf[k] = c; }
+    for &c in b" allowed" { buf[k] = c; }
     let th = unsafe { *u.theme };
     ui::label(u, row.x + 8, row.y + 4, bytes0(&s.apps[i as usize]), th.text);
     ui::label_right(u, row.x + row.w - 8, row.y + 4, bytes0(&buf[..k + 8]), th.text_dim);
@@ -345,7 +349,7 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let nr = be.fw_list(rules.as_mut_ptr(), MEM_MAX_RULES as i32).max(0).min(MEM_MAX_RULES as i32);
     let mut grants = 0u32;
     for a in 0..s.napps as usize {
-        for r in 0..RES_COUNT {
+        for (_, r) in ASKED {
             if be.perm_get(s.apps[a].as_ptr() as *const c_char, r) { grants += 1; }
         }
     }
@@ -360,7 +364,7 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let k = num_str(&mut num, nr as u32);
     ui::stat(u, at(1), &num[..k], b"Firewall rules (not enforced)");
     let k = num_str(&mut num, grants);
-    ui::stat(u, at(2), &num[..k], b"App grants (not enforced)");
+    ui::stat(u, at(2), &num[..k], b"App permissions given");
     let row_w = if across { 3 * tw + 2 * gap } else { tw };
     y = at(2).y + at(2).h - 80;
     y += 80 + 28;
@@ -370,7 +374,8 @@ fn page_privacy(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
         changed(s);
     }
     y += 36;
-    ui::paragraph(u, c.x, y, c.w - 8, if off { b"Every connection is refused until you turn this off." } else { b"Updates are opt-in; see the Updates page." }, t.text_dim);
+    y += ui::paragraph(u, c.x, y, c.w - 8, if off { b"Every connection is refused until you turn this off." } else { b"Updates are opt-in; see the Updates page." }, t.text_dim) + 24;
+    privacy_services(s, u, c, y);
 }
 
 fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
@@ -414,40 +419,83 @@ fn page_network(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     }
 }
 
-const RES_NAMES: [&[u8]; 5] = [b"Camera\0", b"Microphone\0", b"Files\0", b"Notifications\0", b"Location\0"];
+/// What programs are asked about, and where that is in the backend's list (`perms::RES_*`).
+const ASKED: [(&[u8], i32); 3] = [(b"Notifications", 3), (b"Location", crate::perms::RES_LOCATION), (b"Bluetooth", crate::perms::RES_BLUETOOTH)];
 
 fn page_permissions(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
     let t = unsafe { *u.theme };
     ui::heading(u, c.x, c.y, b"App permissions");
-    // The page stays (search links here), but grants below are read-only stored
-    // values: nothing enforces them yet, so there are no toggles to flip.
     let ly = c.y + 28 + ui::paragraph(u, c.x, c.y + 28, c.w - 8, PERM_NOTICE, t.text_dim) + 10;
-    let be = be(s);
-    s.napps = be.perm_apps(s.apps.as_mut_ptr() as *mut u8, MEM_MAX_APPS as i32).max(0).min(MEM_MAX_APPS as i32);
+    let b = be(s);
+    s.napps = b.perm_apps(s.apps.as_mut_ptr() as *mut u8, MEM_MAX_APPS as i32).max(0).min(MEM_MAX_APPS as i32);
     let lr = Rect::new(c.x, ly, 240, ((c.y + 330) - ly).max(60));
     ui::list(u, lr, b"perm_apps", s.napps, 26, Some(row_app), s as *mut ShellSettings as *mut c_void, &mut s.app_sel, &mut s.app_scroll);
     if s.napps == 0 {
-        ui::label(u, lr.x + 10, lr.y + 10, b"No apps registered.", t.text_dim);
+        ui::label(u, lr.x + 10, lr.y + 10, b"No program asked yet.", t.text_dim);
     }
-    if s.app_sel >= 0 && s.app_sel < s.napps {
-        let app = s.apps[s.app_sel as usize];
-        let x = c.x + 270;
-        let mut y = ly + 6;
-        ui::label(u, x, y, bytes0(&app), t.text);
-        y += 32;
-        for r in 0..RES_COUNT {
-            let granted = be.perm_get(app.as_ptr() as *const c_char, r);
-            let mut buf = [0u8; 64];
-            let name = bytes0(RES_NAMES[r as usize]);
-            let n = name.len().min(buf.len() - 16);
-            buf[..n].copy_from_slice(&name[..n]);
-            let suffix: &[u8] = if granted { b": granted" } else { b": not granted" };
-            buf[n..n + suffix.len()].copy_from_slice(suffix);
-            ui::label(u, x, y, bytes0(&buf[..n + suffix.len()]), t.text_dim);
-            y += 36;
+    if s.app_sel < 0 || s.app_sel >= s.napps {
+        return;
+    }
+    let app = s.apps[s.app_sel as usize];
+    let (x, w) = (c.x + 270, (c.w - 278).max(120));
+    let mut y = ly + 6;
+    ui::label(u, x, y, bytes0(&app), t.text);
+    y += 32;
+    let mut said = false;
+    for (name, r) in ASKED {
+        let state = b.perm_state_get(&app, r);
+        said |= state != crate::perms::PERM_ASK;
+        let mut on = state == crate::perms::PERM_ALLOW;
+        if ui::toggle(u, Rect::new(x, y, w.min(300), 28), name, &mut on) {
+            b.perm_set(&app, r, on);
         }
-        ui::label(u, x, y + 8, b"Stored only: not enforced yet.", t.text_dim);
+        y += 36;
     }
+    if said && ui::button(u, Rect::new(x, y + 4, w.min(200), 30), b"Ask again") {
+        ASKED.iter().for_each(|a| drop(b.perm_reset(&app, a.1)));
+    }
+}
+
+/// Where the computer is, and Bluetooth: what programs can be allowed to know and use.
+fn privacy_services(s: &mut ShellSettings, u: &mut UiCtx, c: Rect, mut y: i32) {
+    let t = unsafe { *u.theme };
+    let w = (c.w - 8).min(420);
+    ui::label(u, c.x, y, b"Location", t.text);
+    y += 26;
+    let set = crate::config::get(be(s), "location.place");
+    let told: &[u8] = if set.is_empty() {
+        b"LoOS has no GPS and does not guess where you are. Programs are told nothing until you choose a city here (or type coordinates, like 47.38, 8.54), and then only those you allow."
+    } else {
+        b"Programs that you allow are told this place:"
+    };
+    y += ui::paragraph(u, c.x, y, c.w - 8, told, t.text_dim) + 8;
+    if !set.is_empty() {
+        ui::label(u, c.x, y + 7, set.as_bytes(), t.accent);
+        if ui::button(u, Rect::new(c.x + w - 90, y, 90, 30), b"Remove") {
+            crate::config::set(be(s), "location.place", "");
+            changed(s);
+        }
+        y += 40;
+    }
+    ui::textfield(u, Rect::new(c.x, y, w, 30), &mut s.place, &mut s.place_caret, b"City or coordinates");
+    y += 36;
+    let typed = alloc::string::String::from_utf8_lossy(bytes0(&s.place)).into_owned();
+    let mut hits: alloc::vec::Vec<&str> = crate::place::search(&typed, 4);
+    if hits.is_empty() && crate::place::of(typed.trim()).is_some() {
+        hits.push(typed.trim());
+    }
+    for h in hits {
+        if ui::button(u, Rect::new(c.x, y, w, 28), h.as_bytes()) {
+            crate::config::set(be(s), "location.place", h);
+            s.place = [0; 64];
+            s.place_caret = 0;
+            changed(s);
+        }
+        y += 32;
+    }
+    y += 12;
+    cfg_toggle(s, u, Rect::new(c.x, y, w, 28), b"Bluetooth for programs", "bluetooth.on");
+    ui::paragraph(u, c.x, y + 34, c.w - 8, b"Each program is asked about before it may find or use devices. For Bluetooth Low Energy devices without pairing; not for keyboards or headphones yet.", t.text_dim);
 }
 
 fn page_updates(s: &mut ShellSettings, u: &mut UiCtx, c: Rect) {
@@ -1001,7 +1049,7 @@ mod tests {
 
     #[test]
     fn layout_matches_c() {
-        assert_eq!(size_of::<ShellSettings>(), 12136); // + boot_scale, p_wall, drv_rows (no C code uses this struct any more)
+        assert_eq!(size_of::<ShellSettings>(), 12200); // + boot_scale, p_wall, drv_rows (no C code uses this struct any more)
         assert_eq!(offset_of!(ShellSettings, be), 0);
         assert_eq!(offset_of!(ShellSettings, comp), 8);
         assert_eq!(offset_of!(ShellSettings, taskbar), 16);
@@ -1037,9 +1085,7 @@ mod tests {
         assert_eq!(page_by_id(b"settings:firewall"), Some(PG_NETWORK));
         assert_eq!(page_by_id(b"settings:permissions"), Some(PG_PERMISSIONS));
         assert_eq!(page_by_id(b"settings:updates"), Some(PG_UPDATES));
-        for notice in [FW_NOTICE, PERM_NOTICE] {
-            assert!(notice.starts_with(b"Not enforced yet"), "{notice:?}");
-        }
+        assert!(FW_NOTICE.starts_with(b"Not enforced yet"));
     }
 
     unsafe extern "C" fn no_cfg(_u: *mut c_void, _k: *const c_char, _o: *mut c_char, _c: usize) -> bool {

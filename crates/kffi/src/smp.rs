@@ -153,6 +153,10 @@ pub fn set_runner(r: Option<&'static dyn Runner>) {
 fn programs_wait(me: usize) -> bool {
     PROGRAMS_READY.load(Ordering::Acquire) > 0 || PROGRAMS_BOUND.load(Ordering::Acquire) >> me & 1 != 0
 }
+/// Whether any program thread waits for a processor.
+pub fn programs_waiting() -> bool {
+    PROGRAMS_READY.load(Ordering::Acquire) > 0 || PROGRAMS_BOUND.load(Ordering::Acquire) != 0
+}
 /// Whether a processor other than the boot one has nothing to do.
 pub fn somebody_idle() -> bool {
     ASLEEP.load(Ordering::Acquire) != 0 || LOOKING.load(Ordering::Acquire) != 0

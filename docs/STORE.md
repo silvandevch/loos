@@ -7,39 +7,58 @@ The graphical app shelf (`crates/loos-shell/src/apps/store.rs`) and its catalog/
 
 ## What it is
 
-A catalogue front-end. The curated shelf is local and offline; the **Ubuntu, Snap, Flathub
-and Winget views are live searches over those projects' own indexes**, so the app list is not
-hardcoded. Opening the store creates no account and reports no usage; a source is contacted
-only when you search it.
+A front-end to the app catalogues of others. Nothing listed is compiled in, except LoOS's own apps and the small shelf that
+Discover shows until the sources have answered. Opening the Store asks three of them for what is popular; no account, no usage
+reports.
 
-| Source | Entries | Runs on |
-|---|---|---|
-| LoOS | 7 native built-ins | Native Rust SDK (`loos.h`) |
-| Windows | 11 | Wine on the Linux layer / `loos-winrt` |
-| Linux | 17 curated + every Ubuntu package | Native ELF through `loos-lin` (apt) |
-| macOS | 7 | Mach-O through Prism |
+| Source | What there is | Without a search | Installs |
+|---|---|---|---|
+| **Winget** | Microsoft's own index (`source.msix`, 17,672 apps on 2026-12-25; 23 MB, fetched once per start) | everything, by name | the manifest's installer, SHA-256 |
+| **Chocolatey** | `community.chocolatey.org/api/v2` (about 10,000 packages) | the most downloaded first | the package (SHA-512) and the installer it names (SHA-256 or SHA-512) |
+| **Flathub** | `flathub.org/api/v2` (3,439 apps) | the most installed first | with the real Flatpak, in its sandbox |
+| **Snap Store** | `api.snapcraft.io` | featured, then its 20 categories; it has no full list | SHA3-384, unpacked with the base and runtimes it names; not confined |
+| **Ubuntu** | the signed index (73,000 packages, 20 MB) | programs, without libraries | the `.deb` files and what they need |
 
-Live views:
+Lists are endless: the next page is fetched when the end comes near (at most 5,000 rows; a search finds the rest). Searching in
+Discover asks one source after the other and shows each answer at once; apps called like the search come first. The filters
+*Windows*, *Linux* and *LoOS* choose sources, and the categories are translated into each source's own (`loos_pkgd::catalog`).
 
-| View | Index | Install |
-|---|---|---|
-| **Ubuntu packages** | signed apt index, ≈70k packages (noble `main` + `universe`) | verified `.deb` + dependency closure |
-| **Snap Store** | `api.snapcraft.io/v2/snaps/find` search | SHA3-384 + SquashFS extraction (non-sandboxed) |
-| **Flathub** | `flathub.org/api/v2/appstream` id list + per-app metadata | `flatpakref`, Ubuntu `flatpak` closure when missing, CLI install + run (non-sandboxed shim) |
-| **Winget** | Microsoft's own `source.msix` → `Public/index.db` (16,709 packages) | manifest + SHA-256 installer; archives extracted, installers staged for Wine |
+## Windows apps
 
-The Winget view reads the same SQLite index the Winget client uses (`loos-pkgd::sqlite` +
-`wingetidx`), not a scraped page. Snap and Flathub use their public JSON APIs. Nothing in the
-live paths contains a hardcoded app list; the curated shelf remains for the LoOS-native,
-Windows, Linux and macOS entries that ship with the system.
+`crates/loos-shell/src/pkgd.rs` (`install_windows` to `installed`):
 
-The curated shelf lives in [`crates/loos-store/src/catalog.rs`](../crates/loos-store/src/catalog.rs);
-the live clients are [`crates/loos-pkgd/src/catalog.rs`](../crates/loos-pkgd/src/catalog.rs),
-[`sqlite.rs`](../crates/loos-pkgd/src/sqlite.rs) and
-[`wingetidx.rs`](../crates/loos-pkgd/src/wingetidx.rs). A curated entry names its source,
-execution runtime, category, version, size, package id, license and search tags. A source filter, category filter, free-text search and the
-`Discover / Your library / Updates` views are pure logic in
-[`model.rs`](../crates/loos-store/src/model.rs).
+1. The download is checked. A program or an archive is there at once and goes to Start.
+2. An installer runs in Wine without questions: with the manifest's switches, or the usual ones of its kind (`Installer::command`).
+   If nobody knows them, it opens and asks.
+3. A script (`var/lib/loos-apps/<app>.job.sh`) runs it and notes how it ended. The Store then looks for what is new: shortcuts in
+   Wine's Start menu and on its desktop, or a program in a new folder. The one called like the app becomes its Start entry; other
+   shortcuts are listed too, except uninstallers.
+4. *Remove* runs the app's own uninstaller, which Wine listed as new after the installation.
+
+*Updates* compares the versions of these apps with what Winget and Chocolatey have now.
+
+**Chocolatey without PowerShell.** Its packages install with PowerShell scripts, and LoOS has no PowerShell. Nearly all of them fill
+in a table and call one helper. `crates/loos-pkgd/src/pwsh.rs` reads that much of the language and runs nothing. If the address, the
+checksum or the switches depend on something it does not know, the package is refused with the reason. So are MD5 and SHA-1
+checksums. Of 29 popular packages 24 could be installed; not Firefox, Edge and the Visual C++ runtimes, for example.
+`cargo run -p loos-pkgd --example choco -- 1` tries the first page. Not more at once: the server then refuses for a while.
+
+**Wine** comes from the Wine project's Ubuntu repository when it is missing (`Source::winehq`, its key is built in, and it may only
+supply packages called `wine-...`). Ubuntu's own Wine cannot run 32-bit programs, which most installers are. LoOS takes the 64-bit
+package and the Windows half of the 32-bit one, so no 32-bit Linux libraries are needed, and leaves out debug data
+(`loos_pkgd::pe`): 364 MB instead of 1.4 GB. This takes 3 to 4 minutes, once; an app after that about 20 seconds.
+
+## Tests
+
+- `cargo test -p loos-pkgd -p loos-shell -p loos-store`
+- `cargo run -p loos-pkgd --example live [word]` asks every source once and says what it understood.
+- `cargo run -p loos-pkgd --example plan -- wine-stable` shows what a package brings along.
+
+Seen in LoOS on 2026-12-25, from an empty disk: 7-Zip from Winget and Notepad++ from Chocolatey, installed, opened from Start, and
+7-Zip still there after a restart.
+
+Known: an app opened in the seconds after an installation can fail to show its window, because Wine is still ending its session;
+opening it again works.
 
 ## Layout
 
@@ -77,56 +96,32 @@ hero: large icon, source/runtime badges, description, facts and one primary acti
 6. Record file ownership in `/var/lib/loos-pkg/owned.tsv`; the Store can then Open a discovered
    `/usr/bin/<name>` through the Linux compatibility session.
 
-The Updates page refreshes the same index and shows the release label and package count.
-One mirror operation runs at a time; the Store paints “Contacting the mirror...” first.
+One installation runs at a time.
 
 ![Updates and the package index](../shots/store-updates.png)
 
-The Snap view is also a real installer: Snap Store metadata, SHA3-384 verification, SquashFS
-extraction into `/programs/snap/<name>` and the default app command. It is non-sandboxed until
-AppArmor and full confinement exist.
+The Snap view is also a real installer: Snap Store metadata, SHA3-384 verification, extraction into `/snap/<name>`, and the
+base and runtimes that the snap names. Snaps are not confined.
 
-**Flathub installs run the real Flatpak client.** Pressing Install downloads the app's
-`https://dl.flathub.org/repo/appstream/<id>.flatpakref`; if the Flatpak CLI is not in the
-Programs volume yet, the Store first installs its Ubuntu dependency closure (verified `.debs`
-from the apt index) and only then writes the launcher. The launcher adds the `flathub` remote,
-runs `flatpak install --user` on the saved ref and `flatpak run` on the app id. Flatpak performs
-the OSTree deployment itself; LoOS' `bwrap` replaces bubblewrap with a shim that performs no
-mount, user or PID isolation, so the app runs **unsandboxed** and with `--no-session-bus`. The
-status line and the detail panel say this rather than implying confinement.
+**Flathub installs run the real Flatpak client**, in a terminal window that shows its progress: `flatpak install --user` with the
+app's `.flatpakref` from `dl.flathub.org`. If Flatpak is missing, the Store first installs Ubuntu's (verified `.debs` from the
+index). The app runs in Flatpak's own sandbox, by the real bubblewrap ([FLATPAK-SNAP.md](FLATPAK-SNAP.md)).
 
-**Winget downloads and verifies the real installer.** The index row carries its repository
-path, so the Store fetches `manifests/.../<Id>.installer.yaml` from `microsoft/winget-pkgs`,
-picks the `x64` entry (`neutral`, then `x86`), downloads `InstallerUrl`, and refuses the
-package unless the bytes match `InstallerSha256`. A zip/MSIX/APPX payload is extracted under
-`/programs/winget/<id>/app` and `run.sh` launches the main executable through Wine. An MSI or
-EXE installer is kept at `/programs/winget/<id>/` with an `install.sh` that calls
-`msiexec`/`wine` with the manifest's silent switches; if Wine is absent the script says so and
-changes nothing. Windows software therefore lands on disk exactly as verified by Microsoft's
-published hash, but a GUI installer cannot be completed without Wine's runtime.
+Windows apps: see [above](#windows-apps). LoOS's own apps are always there, and `Open` starts them.
 
-Native built-ins are preinstalled and `Open` launches them through the desktop.
-Windows and macOS entries are still local-library transactions until their runtime launch
-paths are wired. Removing an installed Linux entry removes it from the library; the files
-remain in place until the ownership database is persisted.
-
-There is no account and no telemetry. The only network traffic is the configured mirror,
-and the shell shows the fetch state before it starts.
+There is no account and no telemetry. The only network traffic is to the sources,
+and the shell shows what it contacts.
 
 **Trust today:** HTTPS + OpenPGP-verified `InRelease` + Release/Index/Package SHA-256 and size
-checks. A key that is not in the bundled Ubuntu archive keyring is refused; unsigned
+checks. Ubuntu's packages need a key of the bundled Ubuntu archive keyring, Wine's the Wine project's; unsigned
 `Release` is not accepted by the production path.
 
 **Transport:** package traffic uses a separate raw fetch path (64 MiB cap), so `universe`
 (~19 MiB `Packages.gz`) and ordinary `.deb` files are supported. The browser's 4 MiB page
 cap does not apply to `pkgd`.
 
-**Runtimes:** A Flathub action installs `flatpak` from the Ubuntu index when it is missing.
-`boot/flatpak_test.sh` proves a real Flatpak runtime and app launching inside LoOS through the
-non-sandboxed `bwrap` shim; the Store's launcher drives the same CLI, fetches the app ref and
-writes the deployment under `~/.local/share/flatpak`. Snaps are extracted and their binaries
-run directly. Neither runtime is confined: there is no seccomp filter, AppArmor profile,
-mount/user/PID namespace, portal or session bus. See [PACKAGING.md](PACKAGING.md).
+**Runtimes:** Flatpak and Snap fetch the runtimes an app needs, once each: the first GNOME app from Flathub is a download of
+about 900 MB, the first one from the Snap Store of 1.1 GB. See [FLATPAK-SNAP.md](FLATPAK-SNAP.md).
 
 ## Adding an app
 
@@ -180,10 +175,8 @@ cargo run -p loos-pkgd --example verify -- /tmp/ubuntu/dists/noble/InRelease
 
 ## Not done yet
 
-- Flatpak and Snap **runtimes**; their package managers install from the Ubuntu index, but the
-  kernel lacks squashfs mounts, OSTree and user/mount namespaces. See [PACKAGING.md](PACKAGING.md).
-- Windows/macOS entries still add to the local library without an installer download; their
-  launch path exists for programs copied into the Programs volume.
+- Confinement and updates of snaps.
+- Updates for Linux apps; macOS apps from a source.
 - No maintainer scripts, conffiles, triggers, or multiarch co-install policy.
 - The ownership DB records installed files; upgrade/rollback is not transactional across a
   power loss yet.

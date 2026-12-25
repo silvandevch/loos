@@ -76,7 +76,7 @@ The former C implementation (`src/shell`, `tests/shell`, `tools/shell`) is gone.
 
 `cargo +1.97.1 test -p loos-shell` (153 tests: compositor, wm, taskbar, ui, settings, session, notify, theme, looks, store, pkgd, desktop boot,
 backend). `cargo run -p loos-shell --example snap -- <dir> [w h]` writes one PPM per Look; add `--pages` for the new Settings pages.
-Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920x1080, UI scale 100%`.
+Kernel integration: `boot/bios/boot_test.sh` expects `desktop: 0 windows at 1920x1080, UI scale 100%`.
 
 ## Installer and login
 

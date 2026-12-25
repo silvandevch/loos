@@ -924,7 +924,16 @@ fn draw_flyout(t: &ShellTaskbar, c: &Compositor, fb: *mut Fb, clip: Rect) {
     }
 }
 
+/// Whether the bar is out of the way of a program that has the whole screen. What the user opens from it still shows, and
+/// brings it back meanwhile.
+fn away(t: &ShellTaskbar, c: &Compositor) -> bool {
+    c.fullscreen() && !start_open(t) && t.flyout == 0
+}
+
 pub fn mouse(t: &mut ShellTaskbar, c: &mut Compositor, x: i32, y: i32, button: i32, down: bool) -> bool {
+    if away(t, c) && !t.menu.open {
+        return false;
+    }
     let x = c.logical(x);
     let y = c.logical(y);
     if t.style != 0 {
@@ -1333,7 +1342,9 @@ unsafe extern "C" fn overlay(c: *mut Compositor, fb: *mut Fb, clip: Rect, u: *mu
     if t.style != 0 {
         crate::dash::draw(t, c, &mut view, lc);
     }
-    draw(t, c, &mut view, lc);
+    if !away(t, c) {
+        draw(t, c, &mut view, lc);
+    }
     crate::preview::draw(t, c, &mut view, lc);
     if t.style != 0 && t.flyout == 1 {
         crate::quick::draw(t, c, &mut view, lc);

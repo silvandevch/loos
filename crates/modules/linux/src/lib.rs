@@ -3,6 +3,7 @@
 #![no_std]
 extern crate alloc;
 
+mod apis;
 mod engine;
 mod relief;
 mod session;
@@ -11,7 +12,7 @@ mod windows;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use kernel::services::{self, Process, Programs, Task, PROGRAMS};
+use kernel::services::{self, Player, Process, Programs, Task, PLAYER, PROGRAMS};
 use kernel::{conf, console, kprintln, tree};
 
 struct Runtime;
@@ -45,6 +46,14 @@ impl Programs for Runtime {
         session::has(pid)
     }
 }
+impl Player for Runtime {
+    fn ready(&self) -> Option<usize> {
+        engine::sound_ready()
+    }
+    fn play(&self, out: &mut [i32]) {
+        engine::play(out);
+    }
+}
 impl Task for Runtime {
     fn run(&self) {
         session::pump();
@@ -58,6 +67,7 @@ pub(crate) fn say(s: &str) {
 
 fn init() -> Result<(), String> {
     PROGRAMS.set(Some(&RUNTIME));
+    PLAYER.set(Some(&RUNTIME));
     services::add_task(&RUNTIME);
     Ok(())
 }
@@ -70,6 +80,7 @@ fn exit() -> Result<(), String> {
         return Err("another processor is still running a program".into());
     }
     services::remove_task(&RUNTIME);
+    PLAYER.set(None);
     PROGRAMS.set(None);
     Ok(())
 }

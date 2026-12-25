@@ -14,7 +14,7 @@ timeout 120 qemu-system-x86_64 ${QEMU_ACCEL:-} -display ${QEMU_DISPLAY:-none} -v
 rc=$?
 for want in "LoOS kernel: entered at 0xffffffff" "boot: UEFI, KASLR on" "blob: 3145728 bytes" "module: initrd 40000 bytes, crc32 $crc" \
             "cmdline: console=ttyS0 loos.test=1" "W^X: text r-x, rodata r--, data rw- ok" "ACPI: RSDP 0x" "MADT lists 4 CPUs" \
-            "SMP: 4 CPUs online" "desktop: 3 windows at 1920x1080" "stage 0 done"; do
+            "SMP: 4 CPUs online" "desktop: 0 windows at 1920x1080" "stage 0 done"; do
     grep -qF -- "$want" "$log" || { echo "missing: $want"; cat "$log"; exit 1; }
 done
 grep -qE "framebuffer [0-9]+x[0-9]+x32" "$log" || { echo "missing framebuffer"; cat "$log"; exit 1; }

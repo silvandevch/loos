@@ -70,6 +70,6 @@ persistence of settings, per-user config.
   The existing `key=value` line format is already flat, diffable and AI-friendly; keeping it costs nothing.
 - Fixed-size arrays and C ABI structs throughout; zero is a valid initial `Desktop` (lives in `.bss`).
 - Toolchain: `cargo +1.97.1` from `crates/` (the pinned 1.63 breaks the workspace).
-- Boot tests: `boot/bios/boot_test.sh` expects `desktop: 3 windows at 1920x1080, UI scale 100%`.
+- Boot tests: `boot/bios/boot_test.sh` expects `desktop: 0 windows at 1920x1080, UI scale 100%`.
 - Every QEMU launch shows a GTK window; do not use `QEMU_DISPLAY=none`.
 - Unrelated uncommitted work exists in `nsns/` (film tooling). Leave it alone; commit only shell files.

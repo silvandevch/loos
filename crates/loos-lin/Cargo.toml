@@ -10,6 +10,7 @@ publish.workspace = true
 loos-win32k = { path = "../loos-win32k" }
 loos-vfs = { path = "../loos-vfs" }
 loos-net = { path = "../loos-net" }
+loos-bluetooth = { path = "../loos-bluetooth" }
 loos-fs = { path = "../loos-fs" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 loos-khal = { path = "../khal", default-features = false }

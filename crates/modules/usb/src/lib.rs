@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use kernel::input::{self, Event, Source};
 use kernel::kprintln;
+use kernel::services::{Radio, RADIO};
 use loos_drivers::storage::BlockDev;
 use loos_drivers::usb::usage_set1;
 use loos_drivers::xhci::{HidEvent, Kind, Xhci, ARENA_BYTES};
@@ -44,6 +45,25 @@ impl Source for Input {
     }
 }
 
+/// The Bluetooth adapter, on whichever controller it is.
+struct Bluetooth;
+fn radio() -> Option<&'static mut Xhci<Regs, Dma>> {
+    USB.get().controllers.iter_mut().map(|c| &mut c.xhci).find(|x| x.has_radio())
+}
+impl Radio for Bluetooth {
+    fn command(&self, packet: &[u8]) -> bool {
+        radio().is_some_and(|x| x.radio_command(packet).is_ok())
+    }
+    fn data(&self, packet: &[u8]) -> bool {
+        radio().is_some_and(|x| x.radio_data(packet).is_ok())
+    }
+    fn receive(&self, got: &mut dyn FnMut(bool, &[u8])) {
+        if let Some(x) = radio() {
+            x.radio_receive(got);
+        }
+    }
+}
+
 fn start(dev: kernel::pci::PciDev) -> Result<(), String> {
     let (device, regs, dma) = Device::claim(dev, 0, 0, ARENA_BYTES)?;
     let mut xhci = Xhci::new(regs, dma).map_err(|e| alloc::format!("it did not start ({e:?})"))?;
@@ -51,8 +71,8 @@ fn start(dev: kernel::pci::PciDev) -> Result<(), String> {
     let count = |k| found.iter().filter(|d| d.kind == k).count();
     let sectors = xhci.storage(0).map_or(0, |d| d.sectors());
     kprintln!(
-        "usb: xHCI {:04x}:{:04x}, devices {} (keyboards {}, mice {}, storage {}, sectors {sectors})",
-        dev.vendor, dev.device, found.len(), count(Kind::Keyboard), count(Kind::Mouse), count(Kind::MassStorage),
+        "usb: xHCI {:04x}:{:04x}, devices {} (keyboards {}, mice {}, storage {}, sectors {sectors}, bluetooth {})",
+        dev.vendor, dev.device, found.len(), count(Kind::Keyboard), count(Kind::Mouse), count(Kind::MassStorage), count(Kind::Bluetooth),
     );
     USB.get().mouse |= count(Kind::Mouse) > 0;
     USB.get().controllers.push(Controller { _device: device, xhci });
@@ -69,11 +89,15 @@ fn init() -> Result<(), String> {
         return Err("there is no usable xHCI controller".into());
     }
     input::add(&Input);
+    if radio().is_some() {
+        RADIO.set(Some(&Bluetooth));
+    }
     Ok(())
 }
 
 fn exit() -> Result<(), String> {
     input::remove(&Input);
+    RADIO.set(None);
     *USB.get() = Usb { controllers: Vec::new(), queue: VecDeque::new(), mouse: false };
     Ok(())
 }

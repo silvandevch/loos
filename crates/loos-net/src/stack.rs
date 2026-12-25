@@ -165,6 +165,11 @@ impl Stack {
         self.routes.add(r);
     }
 
+    /// The interfaces, the loopback first.
+    pub fn ifaces(&self) -> &[Iface] {
+        &self.ifaces
+    }
+
     /// The routing table.
     pub fn routes(&self) -> &RouteTable {
         &self.routes
@@ -309,6 +314,12 @@ impl Stack {
     // ------------------------------------------------------------------ input
     /// Feeds one received Ethernet frame into the stack.
     pub fn rx(&mut self, iface: usize, frame: &[u8]) {
+        self.rx_more(iface, frame);
+        self.pump();
+    }
+
+    /// As [`Self::rx`] when more is coming: answers wait for the [`Self::rx`] or [`Self::pump`] at the end, one for many.
+    pub fn rx_more(&mut self, iface: usize, frame: &[u8]) {
         let Some((dst, src, et, payload)) = parse_eth(frame) else { return };
         let mine = self.ifaces[iface].mac;
         if dst != mine && dst != BCAST && dst[0] & 1 == 0 {
@@ -319,7 +330,6 @@ impl Stack {
             ETH_IPV4 | ETH_IPV6 => self.ip_input(iface, payload, Some(src)),
             _ => {}
         }
-        self.pump();
     }
 
     fn arp_in(&mut self, iface: usize, a: &[u8]) {
@@ -499,7 +509,8 @@ impl Stack {
         self.pump();
     }
 
-    fn pump(&mut self) {
+    /// Sends what there is to send.
+    pub fn pump(&mut self) {
         for _ in 0..256 {
             let mut busy = false;
             while let Some(p) = self.loopq.pop_front() {

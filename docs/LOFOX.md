@@ -95,10 +95,10 @@ off, session restore on crash on, homepage/start page = the LoFox start page
 (`file:///usr/share/lofox/home.html`), software WebRender + no hardware
 video decode on the software desktop.
 
-The launcher (`/usr/bin/lofox`, source `ports/lofox/lofox`) sets the sandbox
--disabling variables explicitly. Lin has no seccomp/namespaces yet, so
-Firefox's sandboxes cannot start; LoFox disables them openly and documents
-the gap (see §7) instead of pretending otherwise.
+Firefox's own sandboxes are on: LoOS enforces seccomp and namespaces (see
+[LINUX-COMPAT.md](LINUX-COMPAT.md)), so the launcher (`/usr/bin/lofox`,
+source `ports/lofox/lofox`) switches none of them off, and Firefox has no
+reason to warn. With `MOZ_SANDBOX_LOGGING=1` it says what it confines.
 
 ## 5. Running and proving it
 
@@ -131,7 +131,10 @@ in `out/lofox/`.
 Staging (`ports/lofox/stage.sh <dest> [host-firefox-dir]`) assembles a
 rootfs-ready tree: the Firefox payload with `distribution.ini` (LoFox
 identity), `distribution/policies.json`, `defaults/pref/lofox.js`, the
-`/usr/bin/lofox` launcher, the start page and a `.desktop` entry. The same
+`/usr/bin/lofox` launcher, the start page and a `.desktop` entry. A tree that
+is there already is brought up to date: LoFox's own files always, Firefox when
+the host's is another version. For HTTPS, `tools/lin-rootfs.sh` adds what NSS
+loads by name: its cryptography and the certificate authorities. The same
 tree is what an ISO/install payload ships once LoOS carries its own Firefox
 build instead of a host-staged one.
 
@@ -143,8 +146,6 @@ Known limits today, stated plainly:
   adapter is the boot root (in progress, see [LINUX-COMPAT.md](LINUX-COMPAT.md)).
   The host-side profile directory under `out/lofox/stage/home-user/` is
   re-seeded each run.
-- **Sandboxing**: Firefox content processes run unsandboxed under Lin (no
-  seccomp/namespaces yet). The LoOS firewall still governs egress.
 - **Media**: software decode only; no hardware video decode, no DRM/EME.
 - **Window identity**: the taskbar shows the page title (as with any
   browser); the `LoFox` name is the distribution/launcher identity, since
@@ -177,9 +178,7 @@ Until that backend exists, Lin is the supported path and is, by the gates in
   ([BROWSER.md](BROWSER.md) §3).
 - Egress goes through the LoOS network stack: the firewall and NetMonitor
   attribute LoFox's sockets to the process, and the hard switch refuses.
-- The unsandboxed-content-process gap (§5) is the main known weakness; it is
-  a Lin-layer gap (no seccomp/namespaces), tracked with the Lin programme,
-  not a LoFox choice.
+- Content processes are confined by Firefox's sandbox, which LoOS enforces.
 - Site data lives in the LoFox profile under the user home and is deletable
   like any other LoOS user data.
 

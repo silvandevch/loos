@@ -51,14 +51,26 @@ img=$out/uefi.img
 mods=0; for m in "${modules[@]}"; do mods=$(( mods + $(stat -c %s "${m#*=}") )); done
 mib=$(( mods / 1048576 + 64 )); [ $mib -lt 192 ] && mib=192
 M="mtools -c"; off=$((2048*512))
-# Copying a GB-sized module into the FAT image takes minutes: when the modules are the ones already in the image,
-# only the loader, kernel and BOOT.CFG are rewritten.
+# Copying a GB-sized module into the FAT image takes minutes: with the same modules as in the image, only those that changed are
+# written again, if together they fit into the room it has left (a file is replaced by writing the new one first).
 stamp=$(for m in "${modules[@]}"; do echo "$m $(stat -c '%s %Y' "${m#*=}")"; done)
-if [ -s "$img" ] && [ "$(cat "$img.mods" 2>/dev/null)" = "$stamp" ]; then
-    mcopy -o -i "$img@@$off" "$out/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI
-    mcopy -o -i "$img@@$off" "$out/kernel.elf" ::LOOS/KERNEL.ELF
-    mcopy -o -i "$img@@$off" "$cfg" ::LOOS/BOOT.CFG
-    echo "$img"; exit 0
+names() { sed 's/=.*//' <<<"$1"; }
+old=$(cat "$img.mods" 2>/dev/null || true)
+if [ -s "$img" ] && [ -n "$old" ] && [ "$(names "$old")" = "$(names "$stamp")" ]; then
+    changed=(); size=0
+    for m in "${modules[@]}"; do
+        grep -qxF "$m $(stat -c '%s %Y' "${m#*=}")" <<<"$old" || { changed+=("$m"); size=$(( size + $(stat -c %s "${m#*=}") )); }
+    done
+    if [ $size -lt $(( 24 << 20 )) ]; then
+        rm -f "$img.mods"   # until it is whole again
+        mdel -i "$img@@$off" ::NvVars 2>/dev/null || true   # OVMF's boot order: wrong once QEMU has other devices
+        mcopy -o -i "$img@@$off" "$out/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI
+        mcopy -o -i "$img@@$off" "$out/kernel.elf" ::LOOS/KERNEL.ELF
+        mcopy -o -i "$img@@$off" "$cfg" ::LOOS/BOOT.CFG
+        for m in "${changed[@]}"; do mcopy -o -i "$img@@$off" "${m#*=}" "::LOOS/$(esp_name "${m%%=*}")"; done
+        echo "$stamp" > "$img.mods"
+        echo "$img"; exit 0
+    fi
 fi
 rm -f "$img" "$img.mods"; truncate -s ${mib}M "$img"
 sgdisk -o -n 1:2048:0 -t 1:ef00 -c 1:LOOS-ESP "$img" >/dev/null

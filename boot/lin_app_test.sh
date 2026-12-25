@@ -95,8 +95,9 @@ drive() {
     hmp "quit"
 }
 drive & driver=$!
+# With a sound card: some games end without one.
 LIN_BOOT=${LIN_BOOT:-uefi} LIN_DISK_IF=${LIN_DISK_IF:-virtio} LOOS_BOOT_OUT=$out LOOS_KVM=${LOOS_KVM:-auto} \
-QEMU_MEM=${QEMU_MEM:-$mem} QEMU_EXTRA="-monitor unix:$mon,server,nowait" TIMEOUT=${TIMEOUT:-60} \
+QEMU_MEM=${QEMU_MEM:-$mem} QEMU_EXTRA="-monitor unix:$mon,server,nowait ${QEMU_EXTRA:--audiodev none,id=snd0 -device intel-hda -device hda-output,audiodev=snd0}" TIMEOUT=${TIMEOUT:-60} \
 LIN_MESA=${LOOS_GPU:-} ROOTFS_BINS="$args $files" "$here/lin_dyn_test.sh" "@$args" > "$out/build.log" 2>&1
 kill $driver 2>/dev/null; wait   # QEMU is gone: stop waiting for a window that never came
 grep -a "^lin: wayland window\|^lin: .*running," "$log" | tail -2

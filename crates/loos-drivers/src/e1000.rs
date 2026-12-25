@@ -40,8 +40,10 @@ const RAH_AV: u32 = 1 << 31;
 
 const DESC: usize = 16;
 /// Descriptors per ring (multiple of 8, as the hardware requires).
-pub const RING: usize = 16;
+pub const RING: usize = 64;
 const BUF: usize = 2048;
+/// Received descriptors go back to the device this many at a time.
+const GIVE_BACK: usize = 8;
 
 /// Arena bytes the driver needs (4-byte aligned rings must be 16-byte aligned on the bus).
 pub const ARENA_BYTES: usize = 2 * RING * DESC + 2 * RING * BUF;
@@ -212,7 +214,10 @@ impl<M: Mmio, D: DmaArena> Nic for E1000<M, D> {
         nd[..8].copy_from_slice(&self.dma.phys(RX_BUF + i * BUF).to_le_bytes());
         self.dma.write(RX_RING + i * DESC, &nd);
         self.dma.barrier();
-        self.regs.write32(RDT, i as u32);
+        // Told in groups: the device has the rest, and in a virtual machine telling it takes longer than the packet did.
+        if i % GIVE_BACK == GIVE_BACK - 1 {
+            self.regs.write32(RDT, i as u32);
+        }
         self.rx_next = (i + 1) % RING;
         n
     }
@@ -366,7 +371,7 @@ pub(crate) mod tests {
         inject(&arena, 0, &[7; 64], RX_DD | RX_EOP, 0);
         assert_eq!(n.recv(&mut buf), Some(64));
         assert_eq!(&buf[..64], &[7; 64]);
-        assert_eq!(n.regs.regs[&RDT], 0);
+        assert_eq!(n.regs.regs[&RDT], (RING - 1) as u32, "one alone is not worth telling");
         inject(&arena, 1, &[1; 64], RX_DD | RX_EOP, 0x01); // CRC error
         assert_eq!(n.recv(&mut buf), None);
         inject(&arena, 2, &[1; 8], RX_DD | RX_EOP, 0); // runt
@@ -376,5 +381,6 @@ pub(crate) mod tests {
             assert_eq!(n.recv(&mut buf), Some(80));
             assert_eq!(buf[0], k as u8);
         }
+        assert_eq!(n.regs.regs[&RDT], (RING - 1) as u32, "the last full group");
     }
 }

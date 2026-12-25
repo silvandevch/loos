@@ -101,27 +101,12 @@ nano`). The Store's **Ubuntu packages** view searches the same index and install
 
 ### Flatpak and Snap
 
-**Snap now installs for real** through `crates/loos-pkgd/src/snapstore.rs`:
+- **Snap** (`crates/loos-pkgd/src/snapstore.rs`, `snap.rs`, `snaprun.rs`): metadata from `v2/snaps/info/<name>`, SHA3-384 and size
+  checked before anything is unpacked, big images in pieces of 64 MB, extraction into `/snap/<name>` with LoOS's own SquashFS
+  reader (gzip, xz, zstd, LZO), then the base and the runtimes the snap names, once each. Not confined.
+- **Flatpak**: the real client with its real sandbox; Ubuntu's `flatpak` is installed from the index when it is missing.
 
-- Snap Store `v2/snaps/info/<name>` metadata (with the required Ubuntu series headers)
-- SHA3-384 and size verification of the download
-- SquashFS extraction (`loos-fs::squashfs`, xz/gzip/zstd) into `/programs/snap/<name>`
-- `meta/snap.yaml` app discovery and a launch command through the Linux compatibility layer
-
-This is a **non-sandboxed** Snap path: it does not yet use `snap-confine`, mount namespaces or
-AppArmor. Simple snaps run; apps that assume a base snap/portal/confinement may not.
-
-**Flatpak now runs, non-sandboxed.** The resolver honours `Provides`, so the noble `flatpak`
-plan resolves end-to-end (112 packages), choosing `dbus` for `default-dbus-system-bus` and
-pulling `bubblewrap`, `libostree`, `xdg-dbus-proxy`, `gpgme`, `fuse3` and the rest. The
-closure installs for real (1350 files, 202 symlinks, 93.7 MiB in the verified run). Inside
-LoOS the `flatpak` CLI opens a user installation, resolves a runtime, and launches the app
-through `tools/bwrap-shim.sh`, which speaks bubblewrap's `--args`/`--info-fd`/`--sync-fd`
-protocol and maps `/usr` and `/app` to the deployment. `boot/flatpak_test.sh` proves it.
-
-**Flatpak still needs for a sandbox**: a real PID namespace and credential translation,
-overlay/propagation, seccomp/AppArmor, a session D-Bus and portals. The shim performs no
-isolation, and `seccomp` still returns `ENOSYS`; LoOS does not claim a Flatpak sandbox.
+What works and what does not: [FLATPAK-SNAP.md](FLATPAK-SNAP.md).
 
 ## Privacy
 

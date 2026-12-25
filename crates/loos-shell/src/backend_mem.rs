@@ -17,9 +17,9 @@ pub const MAX_RULES: usize = 64;
 pub const MAX_APPS: usize = 32;
 pub const MAX_CFG: usize = 256;
 pub const MAX_PROCS: usize = 64;
-pub const RES_COUNT: i32 = 5;
+pub const RES_COUNT: i32 = 6;
 
-pub const PERM_RES_NAMES: [&str; 5] = ["Camera", "Microphone", "Files", "Notifications", "Location"];
+pub const PERM_RES_NAMES: [&str; 6] = ["Camera", "Microphone", "Files", "Notifications", "Location", "Bluetooth"];
 
 /// The reference backend state. `vtable()` hands the shell a [`ShellBackend`] that points back at it.
 pub struct MemBackend {
@@ -427,7 +427,12 @@ unsafe extern "C" fn perm_get(u: *mut c_void, app: *const c_char, r: i32) -> boo
 }
 unsafe extern "C" fn perm_set(u: *mut c_void, app: *const c_char, r: i32, ok: bool) -> bool {
     let m = unsafe { m(u) };
-    let Some(i) = m.app_index(unsafe { c_bytes(app) }) else { return false };
+    let name = unsafe { c_bytes(app) };
+    // A program that is asked about for the first time gets its place here.
+    if (0..RES_COUNT).contains(&r) && m.app_index(name).is_none() {
+        core::str::from_utf8(name).is_ok_and(|n| m.add_app(n));
+    }
+    let Some(i) = m.app_index(name) else { return false };
     if !(0..RES_COUNT).contains(&r) {
         return false;
     }

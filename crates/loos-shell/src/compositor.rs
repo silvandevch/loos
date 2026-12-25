@@ -28,6 +28,8 @@ pub const WF_NOTASKBAR: u32 = 512;
 pub const WF_PEEKED: u32 = 1024;
 /// Its pixels that are 0 are holes, through which the GPU's pictures show.
 pub const WF_HOLES: u32 = 2048;
+/// The window has the whole screen: while it is the topmost one, the bar stays away.
+pub const WF_FULLSCREEN: u32 = 4096;
 /// A chromeless client whose every pixel is opaque (set by the host that owns the buffer): it hides what is
 /// beneath it, so painting can start above it.
 
@@ -267,7 +269,7 @@ pub struct Compositor {
     pub capture: i32,
     pub on_change: Option<ChangeFn>,
     pub on_change_user: *mut c_void,
-    pub overlay: [Overlay; 4],
+    pub overlay: [Overlay; 6],
     pub scale_pct: u32,
     pub reduce_motion: bool,
     pub high_contrast: bool,
@@ -349,7 +351,7 @@ impl Compositor {
         self.capture = 0;
         self.on_change = None;
         self.on_change_user = core::ptr::null_mut();
-        self.overlay = [Overlay::EMPTY; 4];
+        self.overlay = [Overlay::EMPTY; 6];
         self.backdrop = Overlay::EMPTY;
         self.scale_pct = 100;
         self.reduce_motion = false;
@@ -499,6 +501,12 @@ impl Compositor {
         w.q_head = (w.q_head + 1) % SHELL_EVQ as i32;
         w.q_count -= 1;
         true
+    }
+
+    /// Whether a program has the whole screen: the topmost window of those that have a button on the bar.
+    pub fn fullscreen(&self) -> bool {
+        let top = self.order[..self.nwin as usize].iter().rev().filter_map(|&id| self.get(id)).find(|w| self.is_shown(w) && w.flags & WF_NOTASKBAR == 0);
+        top.is_some_and(|w| w.flags & WF_FULLSCREEN != 0)
     }
 
     pub fn is_shown(&self, w: &Window) -> bool {
@@ -1600,14 +1608,28 @@ unsafe fn blit_bare(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window) {
         }
         for r in around(clip, solid) {
             blit_client(fb, r, cr, w, cr, rad);
-            if w.flags & WF_HOLES != 0 {
-                for y in r.y..r.y + r.h.max(0) {
-                    for x in r.x..r.x + r.w.max(0) {
-                        if *w.client.offset(((y - cr.y) * w.client_stride + x - cr.x) as isize) == 0 {
-                            let d = (*fb).px.offset((y * (*fb).stride + x) as isize);
-                            *d = crate::draw::pierce(*d, if rad > 0 { crate::draw::rr_cov(cr, rad, x, y) as u32 } else { 255 });
-                        }
-                    }
+            holes(fb, r, cr, w, cr, rad);
+        }
+    }
+}
+
+/// Leaves the GPU's pictures in a window their place: pixels of 0 in the client, which begins at `cr`, become holes in the
+/// screen, as far as they are in the window's round `outer` shape.
+///
+/// # Safety
+/// As [`blit_bare`].
+unsafe fn holes(fb: *mut Fb, clip: Rect, cr: Rect, w: &Window, outer: Rect, rad: i32) {
+    if w.flags & WF_HOLES == 0 || w.client.is_null() {
+        return;
+    }
+    // SAFETY: only what is both in the client's pixels and on the screen.
+    unsafe {
+        let r = clip.intersect(cr).intersect(Rect::new(cr.x, cr.y, w.client_w, w.client_h)).intersect(Rect::new(0, 0, (*fb).w, (*fb).h));
+        for y in r.y..r.y + r.h.max(0) {
+            for x in r.x..r.x + r.w.max(0) {
+                if *w.client.offset(((y - cr.y) * w.client_stride + x - cr.x) as isize) == 0 {
+                    let d = (*fb).px.offset((y * (*fb).stride + x) as isize);
+                    *d = crate::draw::pierce(*d, if rad > 0 { crate::draw::rr_cov(outer, rad, x, y) as u32 } else { 255 });
                 }
             }
         }
@@ -1722,6 +1744,8 @@ fn draw_window(c: &Compositor, fb: *mut Fb, clip: Rect, w: &Window, hover_zone: 
     }
     if !w.client.is_null() {
         blit_client(fb, clip, c.client_rect(w), w, w.rect, rad);
+        // SAFETY: the window's pixels are there, and `fb` is the live screen.
+        unsafe { holes(fb, clip, c.client_rect(w), w, w.rect, rad) };
     }
     unsafe { ffi::fb_stroke_round(fb, clip, w.rect, rad, b, if focused { t.accent } else { t.border }) };
 }
@@ -1870,10 +1894,10 @@ fn paint_scene_split(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
 }
 
 fn paint_overlays(c: &mut Compositor, fb: *mut Fb, clip: Rect) {
-    for i in 0..4 {
-        if let Some(f) = c.overlay[i].func {
+    for o in c.overlay {
+        if let Some(f) = o.func {
             // SAFETY: overlay callbacks are host-installed and valid for the compositor's lifetime.
-            unsafe { f(c as *mut Compositor, fb, clip, c.overlay[i].user) };
+            unsafe { f(c as *mut Compositor, fb, clip, o.user) };
         }
     }
 }
@@ -2211,7 +2235,7 @@ mod tests {
         assert_eq!(size_of::<Window>(), 1744);
         assert_eq!(size_of::<Metrics>(), 20);
         assert_eq!(size_of::<Style>(), 32);
-        assert_eq!(size_of::<Compositor>(), 224400);
+        assert_eq!(size_of::<Compositor>(), 224432);
         assert_eq!(offset_of!(Window, title), 36);
         assert_eq!(offset_of!(Window, flags), 132);
         assert_eq!(offset_of!(Window, client), 152);
@@ -2233,11 +2257,11 @@ mod tests {
         assert_eq!(offset_of!(Compositor, capture), 224224);
         assert_eq!(offset_of!(Compositor, on_change), 224232);
         assert_eq!(offset_of!(Compositor, overlay), 224248);
-        assert_eq!(offset_of!(Compositor, scale_pct), 224312);
-        assert_eq!(offset_of!(Compositor, reduce_motion), 224316);
-        assert_eq!(offset_of!(Compositor, kbd_mods), 224320);
-        assert_eq!(offset_of!(Compositor, no_cull), 224332);
-        assert_eq!(offset_of!(Compositor, now_ms), 224348);
+        assert_eq!(offset_of!(Compositor, scale_pct), 224344);
+        assert_eq!(offset_of!(Compositor, reduce_motion), 224348);
+        assert_eq!(offset_of!(Compositor, kbd_mods), 224352);
+        assert_eq!(offset_of!(Compositor, no_cull), 224364);
+        assert_eq!(offset_of!(Compositor, now_ms), 224380);
     }
 
     #[test]

@@ -1,59 +1,43 @@
 # Flatpak and Snap on LoOS
 
-This page states the honest boundary. Both formats now **install real payloads and launch apps**;
-neither is sandboxed yet. The remaining gap is confinement (namespaces, seccomp, AppArmor,
-portals), not downloading or deployment.
+Flatpak installs and runs apps in its real sandbox, from the Store too. Snaps install and start with the runtimes they name,
+without a sandbox.
 
 ## What runs today
 
-- **Flatpak** — the Ubuntu `flatpak` package and its full dependency closure install from the
-  signed index (112 packages / 93.7 MiB verified). Inside LoOS the real `flatpak` CLI runs,
-  opens a user installation, resolves a runtime, builds bubblewrap's argument vector and
-  launches the app. `boot/flatpak_test.sh` boots LoOS and prints `hello from flatpak`.
-- **Snap** — the Snap Store client downloads the published `.snap`, verifies SHA3-384 and size,
-  extracts SquashFS, reads `meta/snap.yaml` and launches the default app. It is non-sandboxed.
+- **Flatpak**: the real `flatpak`, `libostree` and bubblewrap. `flatpak install` checks a runtime and an app out of a repository,
+  and `flatpak run` starts the app in namespaces of its own (users, mounts, processes), with Flatpak's seccomp filter, on the
+  session and system bus that LoOS has built in. `tests/lin/sweep/flatpak.sh` proves it with a small runtime and app that it
+  builds itself: `boot/lin_sweep_test.sh flatpak`.
+- **Apps from Flathub**: the Store has the real `flatpak` install them for the user, in a terminal window that shows the progress.
+  GNOME Text Editor was installed (7 parts, 900 MB) and works, with its sandbox, on 2026-12-25. From inside it, a link opens in
+  the LoOS browser.
+- **Snap**: the Snap Store client downloads the published `.snap`, verifies SHA3-384 and size and extracts it, and once each its
+  base and the snaps that it takes libraries from (`plugs` with `interface: content` and a `default-provider`: GNOME, Mesa, KDE).
+  `crates/loos-pkgd/src/snaprun.rs` makes the start script from `meta/snap.yaml`: base and runtimes are shown where the snap
+  expects them (`tools/loos-bind.c`), `layout`, `environment`, `command-chain`, and a `snapctl` that says which plugs are
+  connected. It runs with the user's full access. Theme snaps are left out.
+- `boot/flatpak_test.sh` installs Ubuntu's `flatpak` with all it needs from the signed index (112 packages, 93.7 MiB) and runs
+  an app with it. It needs those downloads; it was not run again since the sandbox is real.
 
-## What is not claimed
+## What is missing
 
-- **No sandbox.** `tools/bwrap-shim.sh` speaks bubblewrap's `--args`/`--info-fd`/`--sync-fd`
-  protocol and resolves `/usr` and `/app` to the deployment directories, but it performs no
-  mount, user, PID or network isolation. The app runs with the user's full access.
-- **No seccomp/AppArmor enforcement** (syscall 317 `seccomp` still returns `ENOSYS`).
-- **No Portals** and no session bus. Flatpak is run with `--no-session-bus --no-a11y-bus
-  --no-documents-portal`; a system bus (`dbus-daemon`) is provided because Flatpak queries the
-  system installation before launch.
-- **No OSTree client of our own.** Flatpak's `libostree` is the Ubuntu build installed from the
-  archive; LoOS does not reimplement the object store.
+- **Portals**: network, location, links, notifications, settings and a few more ([LINUX-COMPAT.md](LINUX-COMPAT.md)). No file
+  chooser and no document portal: an app sees the folders its manifest names.
+- **overlay mounts**, AppArmor, systemd and the control socket of `snapd`.
+- Files belong to the desktop user whatever a namespace says ([LINUX-COMPAT.md](LINUX-COMPAT.md), known gaps).
+- Snaps' own services (`daemon`), hooks, and updates of installed snaps.
 
-## Status by layer
+Where the machine that builds the file system has no bubblewrap, `tools/bwrap-shim.sh` takes its place, and nothing is confined.
 
-| Runtime need | Flatpak | Snap | LoOS today |
+| Runtime need | Flatpak | Snap | LoOS |
 |---|---|---|---|
-| `.deb` download + SHA-256 + dependency closure | yes | – | **implemented**; `Provides` (virtual packages) resolve |
-| squashfs read/extract | – | yes | **implemented** (gzip/xz/zstd, fragments, symlinks) |
-| Snap Store metadata + SHA3-384 | – | yes | **implemented** |
-| real CLI / app launch | yes | yes | **implemented, non-sandboxed** |
-| user + mount namespaces (`unshare`, `setns`) | bubblewrap | snap-confine | **partial**: per-process mount table, `unshare`, `mount`/`umount2`/`pivot_root`, `/proc/self/ns/*` fds, `setns(mnt)`, writable uid/gid maps, `getuid` 0 |
-| overlay/bind mounts | yes | yes | bind/tmpfs/proc/dev/sys in the process mount table; overlay not yet |
-| PID namespace | yes | yes | not implemented (`unshare(CLONE_NEWPID)` → `EINVAL`) |
-| real uid/gid credential mapping | yes | yes | maps accepted; file ownership checks still use the host uid |
-| seccomp-bpf | yes | yes | not implemented |
-| AppArmor-style profiles | – | yes | not implemented |
-| session D-Bus + portals | yes | – | system bus runs; no session bus or portal |
-| systemd/snapd control socket | – | yes | no systemd |
-
-## Correct implementation order
-
-1. ~~squashfs read-only reader + extractor~~ — done.
-2. ~~namespace fds, `setns(mnt)`, writable uid/gid maps, per-process hostname~~ — done.
-3. **PID namespace, real credential translation, overlayfs** — next kernel work. This is what
-   lets `bwrap` itself replace the shim.
-4. **seccomp-bpf and AppArmor-style profiles** — enforced at exec.
-5. **session D-Bus + xdg-desktop-portal** — needed for GUI Flatpak apps and file pickers.
-6. Only then claim a sandbox. Until then the Store and these docs say "non-sandboxed".
-
-## What the Store does now
-
-The **Ubuntu packages** view installs `flatpak`, `snapd` and their dependencies from the signed
-index. The Snap entry installs and launches from the Snap Store. Flatpak apps launch through the
-shim in `boot/flatpak_test.sh`; there is not yet a Flathub remote browser in the Store.
+| `.deb` download, SHA-256, dependencies | yes | | yes; `Provides` (virtual packages) resolve |
+| SquashFS | | yes | gzip/xz/zstd/LZO, fragments, blocks of zeros, symlinks |
+| Snap Store metadata, SHA3-384 | | yes | yes |
+| namespaces, `pivot_root`, bind mounts, capabilities | bubblewrap | snap-confine | yes ([LINUX-COMPAT.md](LINUX-COMPAT.md), Sandboxes) |
+| seccomp | yes | yes | yes |
+| session and system bus | yes | | built in |
+| portals | yes | | some; no file chooser |
+| AppArmor profiles | | yes | no |
+| systemd, `snapd` socket | | yes | no |

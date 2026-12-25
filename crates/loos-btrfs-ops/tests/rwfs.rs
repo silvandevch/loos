@@ -637,3 +637,73 @@ fn a_failing_disk_makes_it_read_only() {
         fs.flush().unwrap();
     }
 }
+
+/// What Flatpak does to a disk: tens of thousands of files written under a passing name, given their size first, renamed into
+/// place, some linked from a second place, while commits are written beside.
+#[test]
+fn a_repository_of_many_objects() {
+    let dir = Dir::new("objects");
+    let img = loos_image(&dir, 6000);
+    let objects: usize = std::env::var("OBJECTS").ok().and_then(|n| n.parse().ok()).unwrap_or(4000);
+    let mut fs = BtrfsFs::open(FileDev::open_rw(&img).unwrap()).unwrap();
+    fs.on_trouble = Some(|why| eprintln!("trouble: {why}"));
+    let mut r = Rng::new(std::env::var("SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(7));
+    for d in ["/t", "/o", "/c"] {
+        fs.mkdir(d, 0o755).unwrap();
+    }
+    for i in 0..256 {
+        fs.mkdir(&format!("/o/{i:02x}"), 0o755).unwrap();
+    }
+    let mut writing: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut made: Vec<(String, usize, u64)> = Vec::new();
+    for i in 0..objects {
+        let size = match r.below(10) {
+            0..=4 => r.below(3000),
+            5..=7 => r.below(60_000),
+            8 => r.below(400_000),
+            _ => r.below(3_000_000),
+        } as usize;
+        let (tmp, name) = (format!("/t/{i}"), format!("/o/{:02x}/{:062x}.file", r.below(256), i));
+        let data = payload(i as u64, size);
+        let at = |what: &str, e: VfsError| -> ! { panic!("object {i} ({size} bytes): {what}: {e:?}") };
+        fs.create_file(&tmp).unwrap_or_else(|e| at("create", e));
+        if r.below(3) > 0 {
+            fs.truncate(&tmp, size as u64).unwrap_or_else(|e| at("size", e));
+        }
+        for (n, c) in data.chunks(32 << 10).enumerate() {
+            fs.write(&tmp, (n << 15) as u64, c).unwrap_or_else(|e| at("write", e));
+        }
+        fs.chmod(&tmp, 0o644).unwrap_or_else(|e| at("chmod", e));
+        fs.set_mtime(&tmp, 0).unwrap_or_else(|e| at("time", e));
+        fs.rename(&tmp, &name).unwrap_or_else(|e| at("rename", e));
+        if r.below(4) == 0 {
+            fs.link(&name, &format!("/c/{i}")).unwrap_or_else(|e| at("link", e));
+        }
+        made.push((name, size, i as u64));
+        if r.below(40) == 0 && made.len() > 10 {
+            let (gone, ..) = made.swap_remove(r.below(made.len() as u64) as usize);
+            fs.remove(&gone, false).unwrap_or_else(|e| at("remove", e));
+        }
+        if r.below(100) == 0 {
+            match fs.flush_begin().unwrap_or_else(|e| at("begin", e)) {
+                Some(f) if f.last => writing.push(std::thread::spawn(f.run)),
+                Some(f) => (f.run)(),
+                None => {}
+            }
+        }
+        if r.below(300) == 0 {
+            writing.drain(..).for_each(|t| t.join().unwrap());
+            fs.flush_end().unwrap_or_else(|e| at("end", e));
+        }
+    }
+    writing.drain(..).for_each(|t| t.join().unwrap());
+    fs.commit().unwrap();
+    assert_eq!(fs.why_read_only(), None);
+    for (name, size, seed) in made.iter().step_by(7) {
+        let mut b = vec![0; *size];
+        assert_eq!(fs.read(name, 0, &mut b).unwrap(), *size, "{name}");
+        assert!(b == payload(*seed, *size), "{name}");
+    }
+    drop(fs);
+    assert_clean(&img, "after the objects");
+}

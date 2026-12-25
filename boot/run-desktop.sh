@@ -6,7 +6,7 @@
 #   ./loos qemu bios --look tiler   is shorthand for loos.look=tiler.
 #   loos.verbose shows the kernel log on the screen; loos.modules=none|a,b chooses the modules that load by themselves;
 #   loos.cli starts without the desktop (docs/MODULES.md). This terminal is LoOS's serial console: type `loos help`.
-# Env: LOOS_DATA_DISK=<size> of a new data disk (16G); LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend; LOOS_GPU=0 draws without the graphics chip.
+# Env: LOOS_DATA_DISK=<size> of a new data disk (16G); LOOS_COMPAT=0 skips the Windows/Linux/macOS app file systems; LOOS_LOFOX=0 skips the pre-installed LoFox browser (in the compat payload by default); LOOS_WEBBRIDGE=0 disables the host HTTPS bridge; LOOS_DISPLAY=none runs headless; LOOS_AUDIO picks the host sound backend; LOOS_GPU=0 draws without the graphics chip; LOOS_BLUETOOTH=fake adds a simulated Bluetooth adapter, LOOS_BLUETOOTH=vendor:product passes one through.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$here/../out/boot
 mode=${1:-bios}; shift || true
@@ -18,10 +18,11 @@ if [ ! -e "$data" ]; then
     truncate -s "${LOOS_DATA_DISK:-16G}" "$data.new"; bash "$here/modtool.sh" mkfs "$data.new" $data_id; mv "$data.new" "$data"
 fi
 cmdline="console=ttyS0 loos.data=$data_id ${args[*]:-}"
-# This machine's graphics chip for LoOS: OpenGL and Vulkan for programs, and it puts the screen together.
+# This machine's graphics chip for LoOS: OpenGL and Vulkan for programs, and it puts the screen together. Without ioeventfd every
+# message to it makes the processor that sends it wait until QEMU has drawn its window.
 gpu=(-vga std -display gtk)
 if [ "${LOOS_GPU:-1}" != 0 ] && compgen -G "/dev/dri/renderD*" >/dev/null && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-vga-gl"'; then
-    gpu=(-vga none -device virtio-vga-gl,hostmem=4G,blob=true,venus=true -display gtk,gl=on)
+    gpu=(-vga none -device virtio-vga-gl,ioeventfd=on,hostmem=4G,blob=true,venus=true -display gtk,gl=on)
     export LIN_MESA=1
     echo "LoOS: 3D with this machine's graphics chip (LOOS_GPU=0 without)." >&2
 fi
@@ -58,11 +59,24 @@ if [ "${LOOS_WEBBRIDGE:-1}" != 0 ]; then
         kill "$web_pid" 2>/dev/null || true; web_pid=""
     fi
 fi
-cleanup() { [ -n "$web_pid" ] && kill "$web_pid" 2>/dev/null || true; [ -n "$web_dir" ] && rm -rf "$web_dir" || true; }
+bt_pid=""
+cleanup() { [ -n "$bt_pid" ] && kill "$bt_pid" 2>/dev/null || true; [ -n "$web_pid" ] && kill "$web_pid" 2>/dev/null || true; [ -n "$web_dir" ] && rm -rf "$web_dir" || true; }
 trap cleanup EXIT INT TERM
 # Sound: an Intel HD Audio card played through the host (LOOS_AUDIO=pa, pipewire, alsa, wav,path=x.wav, or none).
 audio_args=()
 [ "${LOOS_AUDIO:-pa}" != none ] && audio_args=(-audiodev "${LOOS_AUDIO:-pa},id=snd0" -device intel-hda -device hda-output,audiodev=snd0)
+# Bluetooth: LOOS_BLUETOOTH=fake plugs in an adapter in software with two devices near it (tests/bluetooth/fake_dongle.py, no
+# radio); LOOS_BLUETOOTH=vendor:product (from lsusb) gives LoOS that adapter of this machine, which then has none itself.
+bt_args=()
+case ${LOOS_BLUETOOTH:-} in
+    "") ;;
+    fake) sock=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/loos-bt.XXXXXX")
+        python3 "$here/../tests/bluetooth/fake_dongle.py" "$sock" > "$out/bluetooth.txt" 2>&1 & bt_pid=$!
+        for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
+        bt_args=(-device qemu-xhci,id=btx -chardev "socket,id=bt,path=$sock" -device usb-redir,chardev=bt,bus=btx.0) ;;
+    *:*) bt_args=(-device qemu-xhci,id=btx -device "usb-host,bus=btx.0,vendorid=0x${LOOS_BLUETOOTH%:*},productid=0x${LOOS_BLUETOOTH#*:}") ;;
+    *) echo "LOOS_BLUETOOTH is fake or vendor:product" >&2; exit 2 ;;
+esac
 # LoFox is pre-installed in the compat payload (Programs volume + Start menu)
 # unless LOOS_LOFOX=0; its rootfs lives in guest RAM, so give QEMU more room.
 mem=${QEMU_MEM:-4G}
@@ -74,9 +88,10 @@ echo "LoOS: $mode boot. Super opens Start, F8 at boot opens the startup menu, Ct
 disk_args=(-device ich9-ahci,id=ahci0 -drive "file=$data,format=raw,if=none,id=data" -device ide-hd,drive=data,bus=ahci0.0)
 # Apps installed before 2026-12-23 are on a disk of their own; the first start moves them to the data disk.
 [ -e "$out/apps.img" ] && disk_args+=(-drive "file=$out/apps.img,format=raw,if=none,id=apps" -device ide-hd,drive=apps,bus=ahci0.1)
-# The boot disk is only read by the firmware, for which virtio is many times faster than IDE.
+# The boot disk is only read by the firmware, for which virtio is many times faster than IDE. The network card too: QEMU does
+# the work of its other ones on LoOS's own processors, while everything waits.
 qemu-system-x86_64 -name LoOS $accel -smp 4 -m $mem "${gpu[@]}" -serial stdio \
-    -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-pci,drive=boot,bootindex=0 "${web_args[@]}" "${disk_args[@]}" "${audio_args[@]}" "${fw[@]}"
+    -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-pci,drive=boot,bootindex=0 -nic user,model=virtio-net-pci "${web_args[@]}" "${disk_args[@]}" "${audio_args[@]}" "${bt_args[@]}" "${fw[@]}"
 rc=$?
 cleanup
 exit $rc

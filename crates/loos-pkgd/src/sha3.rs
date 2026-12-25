@@ -90,15 +90,32 @@ fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
 
 /// SHA3-384.
 pub fn sha3_384(data: &[u8]) -> [u8; 48] {
+    sha3_384_of([data])
+}
+
+/// SHA3-384 of all `parts` one after the other.
+pub fn sha3_384_of<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 48] {
     let mut state = [0u64; 25];
-    let mut rest = data;
-    while rest.len() >= RATE {
-        absorb_block(&mut state, &rest[..RATE]);
-        rest = &rest[RATE..];
+    // What did not fill a block yet.
+    let (mut tail, mut held) = ([0u8; RATE], 0);
+    for mut rest in parts {
+        while !rest.is_empty() {
+            if held == 0 && rest.len() >= RATE {
+                absorb_block(&mut state, &rest[..RATE]);
+                rest = &rest[RATE..];
+                continue;
+            }
+            let n = rest.len().min(RATE - held);
+            tail[held..held + n].copy_from_slice(&rest[..n]);
+            (held, rest) = (held + n, &rest[n..]);
+            if held == RATE {
+                absorb_block(&mut state, &tail);
+                held = 0;
+            }
+        }
     }
-    let mut tail = [0u8; RATE];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] ^= 0x06;
+    tail[held..].fill(0);
+    tail[held] ^= 0x06;
     tail[RATE - 1] ^= 0x80;
     absorb_block(&mut state, &tail);
 

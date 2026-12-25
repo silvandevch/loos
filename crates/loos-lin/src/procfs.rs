@@ -78,6 +78,7 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 s + &format!("intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n", self.epoch_base_s, self.next_id)
             }
+            "/proc/mounts" | "/etc/mtab" if !p.mnt_ns.borrow().is_empty() => p.mnt_ns.borrow().text(true),
             "/proc/mounts" | "/etc/mtab" => mounts(),
             "/proc/filesystems" => "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\n\tbtrfs\n".into(),
             "/proc/cmdline" => "quiet\n".into(),
@@ -110,7 +111,7 @@ impl<F: LinFs> LinSystem<F> {
             "/proc/sys/fs/inotify/max_user_instances" => "8192\n".into(),
             "/proc/sys/fs/inotify/max_queued_events" => "16384\n".into(),
             "/proc/sys/net/core/somaxconn" => "4096\n".into(),
-            "/proc/sys/user/max_user_namespaces" => "15000\n".into(),
+            "/proc/sys/user/max_user_namespaces" => format!("{}\n", p.user_limit),
             "/proc/sys/kernel/unprivileged_userns_clone" => "1\n".into(),
             "/sys/fs/cgroup/cgroup.controllers" => "\n".into(),
             "/sys/kernel/mm/transparent_hugepage/enabled" => "always madvise [never]\n".into(),
@@ -148,18 +149,18 @@ impl<F: LinFs> LinSystem<F> {
                 let (pend, mask) = self.threads.get(&thread).map_or((0, 0), |t| (t.pending, t.sigmask));
                 let sigs = |h: fn(u64) -> bool| (1..65).filter(|&s| h(q.acts.get(s).map_or(0, |a| a.handler))).fold(0u64, |m, s| m | 1 << (s - 1));
                 format!(
-                    "Name:\t{comm}\nUmask:\t{:04o}\nState:\t{state} ({name})\nTgid:\t{}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t{tracer}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t{}\nGroups:\t{g}\nVmPeak:\t{size:>8} kB\nVmSize:\t{size:>8} kB\nVmHWM:\t{rss:>8} kB\nVmRSS:\t{rss:>8} kB\nRssAnon:\t{rss:>8} kB\nRssFile:\t       0 kB\nVmData:\t{rss:>8} kB\nVmStk:\t     132 kB\nVmSwap:\t       0 kB\nThreads:\t{}\nSigPnd:\t{pend:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{mask:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t{prm:016x}\nCapEff:\t{eff:016x}\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{nnp}\nSeccomp:\t{mode}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-                    q.umask, q.pid, q.ppid, q.fds.len().next_power_of_two().max(64), q.threads.len(), q.pending, sigs(|h| h == 1), sigs(|h| h > 1), (1u128 << self.cpus.clamp(1, 64)) - 1, self.cpus.max(1) - 1, u = q.uid, g = q.gid
+                    "Name:\t{comm}\nUmask:\t{:04o}\nState:\t{state} ({name})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{tracer}\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t{}\nGroups:\t{g}\nVmPeak:\t{size:>8} kB\nVmSize:\t{size:>8} kB\nVmHWM:\t{rss:>8} kB\nVmRSS:\t{rss:>8} kB\nRssAnon:\t{rss:>8} kB\nRssFile:\t       0 kB\nVmData:\t{rss:>8} kB\nVmStk:\t     132 kB\nVmSwap:\t       0 kB\nThreads:\t{}\nSigPnd:\t{pend:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{mask:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t{prm:016x}\nCapEff:\t{eff:016x}\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{nnp}\nSeccomp:\t{mode}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+                    q.umask, self.pid_for(p, q.pid), if thread == q.pid { self.pid_for(p, q.pid) } else { thread }, self.pid_for(p, q.ppid), q.fds.len().next_power_of_two().max(64), q.threads.len(), q.pending, sigs(|h| h == 1), sigs(|h| h > 1), (1u128 << self.cpus.clamp(1, 64)) - 1, self.cpus.max(1) - 1, u = q.uid, g = q.gid
                 )
             }
             "stat" => {
                 // All 52 fields, as proc(5) lists them.
                 let (vsize, rss) = (q.mem.mapped(), q.mem.resident_pages());
                 let cpu = if thread == q.pid { q.cpu_ns } else { self.threads.get(&thread).map_or(0, |t| t.cpu_ns) } / TICKS;
-                let id = if thread == q.pid { q.local_pid } else { thread };
+                let id = if thread == q.pid { self.pid_for(p, q.pid) } else { thread };
                 let f = format!(
                     "{id} ({comm}) {state} {} {} {} {} {} 4194304 0 0 0 0 {cpu} 0 {} 0 {} {} {} 0 {} {vsize} {rss} 18446744073709551615",
-                    q.local_ppid, q.pgid, q.sid, tty.map_or(0, |i| 136 << 8 | i), tty.map_or(-1, |i| i64::from(self.ttys[i].fg)), q.child_ns / TICKS, 20 + q.nice, q.nice, q.threads.len(), q.start_ns / TICKS
+                    self.pid_for(p, q.ppid), self.pid_for(p, q.pgid), self.pid_for(p, q.sid), tty.map_or(0, |i| 136 << 8 | i), tty.map_or(-1, |i| i64::from(self.pid_for(p, self.ttys[i].fg))), q.child_ns / TICKS, 20 + q.nice, q.nice, q.threads.len(), q.start_ns / TICKS
                 );
                 f + &" 0".repeat(52 - 25) + "\n"
             }
@@ -176,6 +177,7 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 s
             }
+            "mounts" | "mountinfo" if !q.mnt_ns.borrow().is_empty() => q.mnt_ns.borrow().text(rest == "mounts"),
             "mounts" => mounts(),
             "mountinfo" => "21 1 0:20 / / rw,relatime shared:1 - btrfs /dev/root rw\n22 21 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n23 21 0:22 / /dev rw,nosuid shared:3 - devtmpfs devtmpfs rw\n24 23 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:4 - devpts devpts rw\n25 23 0:24 / /dev/shm rw,nosuid,nodev shared:5 - tmpfs tmpfs rw\n26 21 0:25 / /tmp rw,nosuid,nodev shared:6 - tmpfs tmpfs rw\n27 21 0:26 / /run rw,nosuid,nodev shared:7 - tmpfs tmpfs rw\n".into(),
             "cgroup" => "0::/\n".into(),

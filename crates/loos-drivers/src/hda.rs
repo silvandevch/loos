@@ -26,6 +26,7 @@ const RINTCNT: usize = 0x5a;
 const RIRBCTL: usize = 0x5c;
 const RIRBSTS: usize = 0x5d;
 const RIRBSIZE: usize = 0x5e;
+const DPLBASE: usize = 0x70;
 // stream descriptor registers (relative)
 const SD_CTL: usize = 0x00;
 const SD_STS: usize = 0x03;
@@ -36,15 +37,20 @@ const SD_FMT: usize = 0x12;
 const SD_BDPL: usize = 0x18;
 const SD_BDPU: usize = 0x1c;
 
-/// Arena layout: CORB (1 KiB), RIRB (2 KiB), the buffer descriptor list, then the sample ring.
+/// Arena layout: CORB (1 KiB), RIRB (2 KiB), the buffer descriptor list, the streams' positions, then the sample ring.
 const CORB: usize = 0x0000;
 const RIRB: usize = 0x0400;
 const BDL: usize = 0x0c00;
+const POSITIONS: usize = 0x0e00;
 const DATA: usize = 0x1000;
 /// The sample ring: 64 KiB, about a third of a second at 48 kHz stereo.
 pub const RING: usize = 0x1_0000;
-/// How far ahead of the play position the mixer writes (about 85 ms).
-pub const LEAD: usize = 0x4000;
+/// How far ahead of the play position the mixer writes (about 43 ms): what a sound takes at least to be heard.
+pub const LEAD: usize = 0x2000;
+/// What is asked for at once after a pause (10 ms).
+const FIRST: usize = 480 * 4;
+/// With less than this ahead (20 ms: two polls) silence is mixed in for whoever has nothing ready.
+const FLOOR: usize = 2 * FIRST;
 /// Minimum arena size.
 pub const ARENA_BYTES: usize = DATA + RING;
 
@@ -171,12 +177,16 @@ impl Mixer {
     }
     /// Fills `out` (interleaved stereo frames).
     pub fn mix(&mut self, out: &mut [i16]) {
+        self.mix_with(out, &[]);
+    }
+    /// [`Self::mix`] together with frames that programs play.
+    pub fn mix_with(&mut self, out: &mut [i16], programs: &[i32]) {
         let vol = if self.muted { 0 } else { self.volume.min(100) as i32 };
         // perceived loudness is roughly logarithmic: square the slider for the gain
         let g = vol * vol; // 0..=10000
         let mut any = false;
         let mut pk: i32 = 0;
-        for f in out.chunks_exact_mut(2) {
+        for (i, f) in out.chunks_exact_mut(2).enumerate() {
             let (mut l, mut r) = match (self.pcm.pop_front(), self.pcm.pop_front()) {
                 (Some(a), Some(b)) => (a as i32, b as i32),
                 _ => (0, 0),
@@ -197,8 +207,13 @@ impl Mixer {
                 l += s;
                 r += s;
             }
-            l = l * g / 10000;
-            r = r * g / 10000;
+            if let Some(p) = programs.get(i * 2..i * 2 + 2) {
+                l += p[0];
+                r += p[1];
+            }
+            // Loud programs together are cut off, not turned into noise.
+            l = l.clamp(-65536, 65535) * g / 10000;
+            r = r.clamp(-65536, 65535) * g / 10000;
             any |= l != 0 || r != 0;
             pk = pk.max(l.abs()).max(r.abs());
             f[0] = l.clamp(-32768, 32767) as i16;
@@ -236,6 +251,9 @@ pub struct Hda<M: Mmio, D: DmaArena> {
     corb_wp: u16,
     rirb_rp: u16,
     sd: usize,
+    /// Where in the arena the card writes the play position, and whether it does.
+    told: usize,
+    tells: bool,
     /// Where the next mixed bytes go in the ring.
     wpos: usize,
     /// Bytes of silence written since the last sound.
@@ -269,7 +287,7 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
         if oss == 0 {
             return Err(DriverError::Protocol);
         }
-        let mut h = Hda { m, dma, cad, corb_wp: 0, rirb_rp: 0, sd: 0x80 + 0x20 * iss, wpos: 0, silence: 0, mixer: Mixer::default(), codec_id: 0, pin: 0, dac: 0, device: 0 };
+        let mut h = Hda { m, dma, cad, corb_wp: 0, rirb_rp: 0, sd: 0x80 + 0x20 * iss, told: POSITIONS + 8 * iss, tells: false, wpos: 0, silence: 0, mixer: Mixer::default(), codec_id: 0, pin: 0, dac: 0, device: 0 };
         h.mixer.volume = 50;
         h.rings()?;
         h.codec()?;
@@ -418,6 +436,10 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
         let bdl = self.dma.phys(BDL);
         m.write32(sd + SD_BDPL, bdl as u32);
         m.write32(sd + SD_BDPU, (bdl >> 32) as u32);
+        // The card keeps its positions in memory (bit 0): reading a register takes long in a virtual machine.
+        let positions = self.dma.phys(POSITIONS);
+        m.write32(DPLBASE + 4, (positions >> 32) as u32);
+        m.write32(DPLBASE, positions as u32 | 1);
         m.write8(sd + SD_STS, 0x1c); // clear status bits
         m.write8(sd + 2, (STREAM_TAG << 4) as u8);
         m.write8(sd + SD_CTL, 2); // run
@@ -427,49 +449,76 @@ impl<M: Mmio, D: DmaArena> Hda<M, D> {
 
     /// The hardware's play position in the ring.
     pub fn position(&mut self) -> usize {
-        self.m.read32(self.sd + SD_LPIB) as usize % RING
+        let mut p = [0u8; 4];
+        self.dma.read(self.told, &mut p);
+        let p = u32::from_le_bytes(p);
+        self.tells |= p != 0;
+        // A card that never writes it is asked.
+        (if self.tells { p } else { self.m.read32(self.sd + SD_LPIB) }) as usize % RING
     }
 
-    /// Tops the ring up to [`LEAD`] bytes ahead of the play position and silences the stretch after that.
-    pub fn poll(&mut self) {
+    /// Tops the ring up to [`LEAD`] bytes ahead of the play position and silences the rest. `programs`, if any play, adds
+    /// their next frames; with it comes how many they have ready.
+    pub fn poll(&mut self, mut programs: Option<(usize, &mut dyn FnMut(&mut [i32]))>) {
         // The whole ring is silent and nothing is to be played: leave the card alone. Asking it for its position takes long
         // in a virtual machine.
-        if !self.mixer.silent() {
+        if programs.is_some() || !self.mixer.silent() {
             self.silence = 0;
         } else if self.silence > RING + LEAD {
             return;
         }
         let pos = self.position() & !3;
-        let target = (pos + LEAD) % RING;
-        let ahead = (self.wpos + RING - pos) % RING;
-        if ahead > LEAD + 4 {
-            self.wpos = pos; // fell behind (no poll for a while): start again just ahead of the hardware
+        if (self.wpos + RING - pos) % RING > LEAD + 4 {
+            // Fell behind (nothing played, or no poll for a while): what lies ahead is silence. Players start behind most
+            // of it, or they would have to have that much ready at once.
+            self.wpos = (pos + LEAD - FIRST) % RING;
         }
-        let mut n = (target + RING - self.wpos) % RING;
-        let mut buf = alloc::vec![0i16; 2048];
+        let mut n = due((self.wpos + RING - pos) % RING, programs.as_ref().map(|p| p.0));
+        let (mut buf, mut more) = (alloc::vec![0i16; 2048], alloc::vec![0i32; 2048]);
         while n > 0 {
             let chunk = n.min(buf.len() * 2).min(RING - self.wpos);
             let s = &mut buf[..chunk / 2];
-            self.mixer.mix(s);
+            more[..chunk / 2].fill(0);
+            if let Some((_, p)) = &mut programs {
+                p(&mut more[..chunk / 2]);
+            }
+            self.mixer.mix_with(s, &more[..chunk / 2]);
             let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.dma.write(DATA + self.wpos, &bytes);
             self.wpos = (self.wpos + chunk) % RING;
             self.silence += chunk;
             n -= chunk;
         }
-        // whatever the hardware reaches before the next poll is silence, not old sound
-        let guard = LEAD.min(RING - LEAD);
-        let zero = alloc::vec![0u8; guard];
-        let first = guard.min(RING - self.wpos);
-        self.dma.write(DATA + self.wpos, &zero[..first]);
-        self.dma.write(DATA, &zero[..guard - first]);
+        // Whatever the hardware reaches before the next poll is silence, not old sound: up to what it plays now.
+        let (mut at, mut left) = (self.wpos, (pos + RING - FIRST - self.wpos) % RING);
+        while left > 0 {
+            let part = left.min(RING - at).min(4096);
+            self.dma.write(DATA + at, &[0; 4096][..part]);
+            (at, left) = ((at + part) % RING, left - part);
+        }
         self.dma.barrier();
     }
+}
+
+/// How many bytes to add to a ring that is filled `ahead` bytes ahead, when programs that play have `ready` frames. No more
+/// than those while it lasts: they may have been held up like the card, and the sound goes on without a gap if they catch up.
+fn due(ahead: usize, ready: Option<usize>) -> usize {
+    let room = LEAD.saturating_sub(ahead);
+    ready.map_or(room, |r| room.min(r.saturating_mul(4).max(FLOOR.saturating_sub(ahead))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_programs_for_what_they_have_while_it_lasts() {
+        assert_eq!((due(0, None), due(LEAD - FIRST, None), due(LEAD + 4, None)), (LEAD, FIRST, 0));
+        assert_eq!(due(LEAD - FIRST, Some(FIRST / 4)), FIRST, "enough");
+        assert_eq!((due(FLOOR + 400, Some(10)), due(FLOOR, Some(0))), (40, 0), "the rest comes later");
+        assert_eq!(due(FLOOR - FIRST, Some(10)), FIRST, "nearly dry: whoever has nothing is silent");
+        assert_eq!(due(FLOOR, Some(usize::MAX)), LEAD - FLOOR);
+    }
 
     #[test]
     fn verbs_encode() {

@@ -51,6 +51,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// Ends a test run in QEMU (`isa-debug-exit`); harmless on other machines.
 fn test_exit(code: u8) -> ! {
+    crate::log::serial_direct();
     crate::log::outb(0xf4, code);
     loop {
         // SAFETY: nothing is left to do.
@@ -189,6 +190,7 @@ pub unsafe extern "C" fn kmain(b: *mut BootInfo) -> ! {
         kprintln!("tlb: ring3 shootdown {}", result(crate::smp::tlb_selftest(online)));
     }
     start_executive(online);
+    crate::log::start();
     if let Some(what) = conf::arg("loos.bugcheck") {
         // SAFETY: a NUL-terminated string; crashes on purpose.
         unsafe { bugcheck_selftest(format!("{what}\0").as_ptr()) };

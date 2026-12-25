@@ -10,7 +10,7 @@ fn main() {
     let idx = loos_pkgd::wingetidx::Index::parse(&data).expect("parse");
     println!("{} packages in {:?}", idx.apps.len(), t.elapsed());
     let t = Instant::now();
-    let hits = idx.search(&q, 10);
+    let hits = idx.search(&q, 0, 10);
     println!("{} hits for {q:?} in {:?}:", hits.len(), t.elapsed());
     for h in hits {
         println!("  {} | {} | {}", h.id, h.name, h.version);

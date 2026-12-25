@@ -7,6 +7,7 @@
 
 /* crates/kffi/src/log.rs: COM1 and the console */
 void serial_putc(char c);
+void serial_direct(void);   /* the machine is about to stop: what is logged is sent at once */
 void serial_puts(const char *s);
 void serial_hex(uint64_t v);
 void serial_dec(uint64_t v);
@@ -92,7 +93,7 @@ struct cpu_local {
     struct tss64 tss;
     uint8_t ist[2][8192] __attribute__((aligned(16)));
     uint8_t utrap[8192] __attribute__((aligned(16)));   /* ring-3 trap stack (TSS.rsp0) */
-    uint8_t ucpu[64] __attribute__((aligned(16)));      /* usermode.S per-CPU block */
+    uint8_t ucpu[80] __attribute__((aligned(16)));      /* usermode.S per-CPU block */
     uint8_t stack[131072] __attribute__((aligned(16))); /* kernel stack: what the processor does between threads */
     uint32_t apic_id;
     volatile uint32_t online;
@@ -115,5 +116,6 @@ int user_timer_ok_cpu(uint32_t cpu);
 void user_timer_arm(uint32_t us), user_timer_stop(void), user_timer_eoi(void);
 void user_timer_arm_cpu(uint32_t cpu, uint32_t us), user_timer_stop_cpu(uint32_t cpu), user_timer_eoi_cpu(uint32_t cpu);
 uint32_t user_xstate_features(void), user_xstate_size(void);
+int user_tags(void);
 void kgdt_load(void);
 #endif

@@ -4,15 +4,16 @@
 //! fetch through the native web client, read `/etc/apt/sources.list`, install into the writable
 //! compat Programs volume when it is mounted, persist ownership, and locate a runnable binary.
 
-use crate::backend::{be_fs_mkdir, be_fs_read, be_fs_remove, be_fs_write, FsEntry, ShellBackend};
+use crate::backend::{be_fs_list, be_fs_mkdir, be_fs_read, be_fs_remove, be_fs_write, FsEntry, ShellBackend};
 use crate::work::inside;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
-use loos_pkgd::catalog::{self, Origin};
-use loos_pkgd::{parse_sources, Error, Service, Source, Transport};
+use core::sync::atomic::{AtomicU32, Ordering};
+use loos_pkgd::catalog::{self, Checksum, Installer, Origin};
+use loos_pkgd::{chocolatey, parse_sources, Error, Service, Source, Transport};
 use loos_pkgstate::ownership::Db;
 
 /// Both live on the volume the files are installed to, so the records and the files cannot disagree.
@@ -21,21 +22,11 @@ const DB_FILE: &str = "var/lib/loos-pkg/owned.tsv";
 /// One launcher script per installed app, and `apps.tsv` listing them for Start (inventory format).
 pub const APPS_DIR: &str = "var/lib/loos-apps";
 pub const APPS_LIST: &str = "var/lib/loos-apps/apps.tsv";
-/// Largest single download (Ubuntu's `libwine` alone is 105 MB).
-const MAX_DOWNLOAD: usize = 192 << 20;
+/// Largest single download (Ubuntu's `libwine` alone is 105 MB, office suites have three times that).
+const MAX_DOWNLOAD: usize = 512 << 20;
 
 extern "C" {
     fn loos_web_last_error(out: *mut c_char, cap: usize) -> usize;
-    fn loos_pkg_fetch(
-        url: *const c_char,
-        out: *mut c_char,
-        cap: usize,
-        out_len: *mut usize,
-        final_url: *mut c_char,
-        final_cap: usize,
-        headers: *const c_char,
-        max_body: usize,
-    ) -> bool;
 }
 
 fn cs(s: &str) -> alloc::ffi::CString {
@@ -47,25 +38,17 @@ fn web_error() -> String {
     // SAFETY: b is writable for its length.
     let n = inside(|| unsafe { loos_web_last_error(b.as_mut_ptr().cast(), b.len()) });
     if n == 0 {
-        "the mirror did not answer (network or TLS failure)".into()
+        "the server did not answer (network or TLS failure)".into()
     } else {
         String::from_utf8_lossy(&b[..n.min(b.len())]).into_owned()
     }
 }
 
-const BWRAP_SHIM: &[u8] = include_bytes!("../../../tools/bwrap-shim.sh");
-/// The smallest system bus Flatpak accepts.
-const SYSTEM_BUS: &[u8] = b"<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"
- \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">
-<busconfig>
-  <type>system</type>
-  <listen>unix:path=/run/dbus/system_bus_socket</listen>
-  <auth>EXTERNAL</auth>
-  <policy context=\"default\">
-    <allow user=\"*\"/><allow own=\"*\"/><allow send_destination=\"*\"/><allow receive_sender=\"*\"/>
-  </policy>
-</busconfig>
-";
+/// The Linux libraries Wine uses.
+const WINE_LIBS: &str = "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib";
+
+/// Surroundings of the Flatpak client: Ubuntu's libraries, and the user's own installation.
+const FLATPAK_ENV: [&str; 3] = ["HOME=/home/user", "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/libexec", "XDG_DATA_DIRS=/home/user/.local/share/flatpak/exports/share:/usr/local/share:/usr/share"];
 
 /// Raw HTTPS transport over the native web client, with a caller-selected body limit.
 pub struct WebTransport;
@@ -76,11 +59,15 @@ impl Transport for WebTransport {
     }
 
     fn get_headers(&mut self, url: &str, max: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
-        let cap = max.saturating_add(1 << 20).clamp(1 << 16, MAX_DOWNLOAD);
-        let mut out = alloc::vec![0u8; cap];
-        let mut out_len = 0usize;
-        let mut final_url = [0u8; 512];
-        let u = cs(url);
+        self.ask(url, max, headers, "")
+    }
+
+    fn post_json(&mut self, url: &str, max: usize, json: &str) -> Result<Vec<u8>, Error> {
+        self.ask(url, max, &[("Accept", "application/json")], json)
+    }
+}
+impl WebTransport {
+    fn ask(&mut self, url: &str, max: usize, headers: &[(&str, &str)], json: &str) -> Result<Vec<u8>, Error> {
         let mut hs = String::new();
         for (k, v) in headers {
             if k.is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
@@ -93,15 +80,8 @@ impl Transport for WebTransport {
             hs.push_str(": ");
             hs.push_str(v);
         }
-        let h = cs(&hs);
-        // SAFETY: buffers are valid for their lengths; url/headers are NUL-terminated. This is
-        // the raw package path: no browser deflate and a caller-selected body cap.
-        let ok = inside(|| unsafe { loos_pkg_fetch(u.as_ptr(), out.as_mut_ptr().cast(), out.len(), &mut out_len, final_url.as_mut_ptr().cast(), final_url.len(), h.as_ptr(), max) });
-        if !ok || out_len == 0 || out_len > out.len() {
-            return Err(Error::Transport);
-        }
-        out.truncate(out_len);
-        Ok(out)
+        let (u, h, j) = (cs(url), cs(&hs), cs(json));
+        inside(|| crate::web::package(&u, &h, &j, max.min(MAX_DOWNLOAD))).filter(|b| !b.is_empty()).ok_or(Error::Transport)
     }
 }
 
@@ -116,12 +96,22 @@ pub struct FsSink {
     pub paths: Vec<(String, bool)>,
     /// Executable files, repository-relative.
     pub execs: Vec<String>,
+    /// Folders that are there already.
+    dirs: alloc::collections::BTreeSet<String>,
+    /// Leave out what LoOS has no use for in Wine's packages: a GB of it.
+    wine: bool,
 }
 
 impl FsSink {
     /// Creates a sink for a backend and install root.
     pub fn new(be: *const c_void, root: &str) -> Self {
-        Self { be: Be(be as *const ShellBackend), root: root.trim_end_matches('/').to_string(), files: 0, skipped_symlinks: 0, paths: Vec::new(), execs: Vec::new() }
+        Self { be: Be(be as *const ShellBackend), root: root.trim_end_matches('/').to_string(), files: 0, skipped_symlinks: 0, paths: Vec::new(), execs: Vec::new(), dirs: Default::default(), wine: false }
+    }
+
+    /// 32-bit programs run with the Windows half of Wine's 32-bit package alone; with the Linux half beside it Wine would
+    /// want a whole 32-bit Linux. The rest is for developers.
+    fn unwanted(&self, path: &str) -> bool {
+        self.wine && (path.contains("/i386-unix") || path.ends_with(".a") || path.contains("/share/man/") || path.contains("/share/doc/") || path.contains("/include/"))
     }
 
     fn full(&self, rel: &str) -> String {
@@ -145,8 +135,11 @@ impl FsSink {
         }
     }
 
-    fn ensure_parent(&self, rel: &str) {
+    fn ensure_parent(&mut self, rel: &str) {
         let Some((dir, _)) = rel.rsplit_once('/') else { return };
+        if !self.dirs.insert(dir.into()) {
+            return;
+        }
         let mut acc = self.root.clone();
         for seg in dir.split('/') {
             if seg.is_empty() {
@@ -199,6 +192,9 @@ impl loos_fs::squashfs::Sink for FsSink {
 
 impl loos_dpkg::archive::Sink for FsSink {
     fn mkdir(&mut self, path: &str, _mode: u32) -> Result<(), ()> {
+        if self.unwanted(path) {
+            return Ok(());
+        }
         let p = cs(&self.full(path));
         // SAFETY: NUL-terminated path; existing directories are fine.
         self.be.with(|b| unsafe { be_fs_mkdir(b, p.as_ptr()) });
@@ -208,6 +204,11 @@ impl loos_dpkg::archive::Sink for FsSink {
     }
 
     fn file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<(), ()> {
+        if self.unwanted(path) {
+            return Ok(());
+        }
+        let lean = if self.wine { loos_pkgd::pe::strip(data) } else { None };
+        let data = lean.as_deref().unwrap_or(data);
         self.ensure_parent(path);
         let p = cs(&self.full(path));
         // SAFETY: path is NUL-terminated; data is valid for its length.
@@ -221,6 +222,21 @@ impl loos_dpkg::archive::Sink for FsSink {
                 self.execs.push(path.trim_start_matches('/').to_string());
             }
         }
+        self.files += 1;
+        self.paths.push((path.trim_start_matches('/').to_string(), false));
+        Ok(())
+    }
+
+    fn again(&mut self, path: &str, mode: u32, first: &str) -> Result<(), ()> {
+        if self.unwanted(path) {
+            return Ok(());
+        }
+        self.ensure_parent(path);
+        let (from, to) = (cs(&self.full(first)), cs(&self.full(path)));
+        if !self.be.with(|b| b.fs_copy(from.as_ptr(), to.as_ptr())) {
+            return Err(());
+        }
+        self.be.with(|b| b.fs_set_exec(to.as_ptr(), mode & 0o111 != 0));
         self.files += 1;
         self.paths.push((path.trim_start_matches('/').to_string(), false));
         Ok(())
@@ -245,6 +261,22 @@ impl Be {
     }
 }
 
+/// A Windows installer or uninstaller that runs.
+#[derive(Clone, Debug)]
+struct Work {
+    key: String,
+    title: String,
+    version: String,
+    removes: bool,
+    /// The shortcuts and program folders there were before.
+    before: Vec<String>,
+    /// How often it was looked at since it ended.
+    looks: u32,
+}
+
+/// Wine's `C:`, from the root of the file system.
+const DRIVE: &str = "home/.wine/drive_c";
+
 /// Package daemon state owned by the Store. A job works on a copy, which then takes the place of the original.
 #[derive(Clone)]
 pub struct Pkgd {
@@ -255,10 +287,26 @@ pub struct Pkgd {
     root: String,
     /// File ownership database.
     db: Db,
-    /// A Windows installer the last install staged, waiting to be run once.
+    /// What the last install or removal needs run once: a script.
     setup: Option<String>,
+    /// Windows installers and uninstallers that run, by the names of their files in [`APPS_DIR`].
+    jobs: Vec<Work>,
+    /// Packages the install under way has done, and all of them; shared with the job's copy.
+    progress: Arc<[AtomicU32; 2]>,
     /// Parsed Winget source index, fetched once from Microsoft's cache.
     winget: Option<Arc<loos_pkgd::wingetidx::Index>>,
+}
+
+impl loos_pkgd::snaprun::Installed for Pkgd {
+    fn yaml(&self, snap: &str) -> Option<String> {
+        self.snap_yaml(snap)
+    }
+    fn folder(&self, path: &str) -> bool {
+        let mut e = FsEntry::EMPTY;
+        let p = cs(&self.root_path(path));
+        // SAFETY: e is writable; path is NUL-terminated.
+        self.be.with(|b| b.fs_stat(p.as_ptr(), &mut e)) && e.is_dir
+    }
 }
 
 impl Pkgd {
@@ -274,12 +322,15 @@ impl Pkgd {
         } else {
             Vec::new()
         };
-        let service = if sources.iter().any(|s| s.enabled) { Service::new(sources) } else { Service::new(alloc::vec![Source::ubuntu("noble")]) };
+        let mut service = if sources.iter().any(|s| s.enabled) { Service::new(sources) } else { Service::new(alloc::vec![Source::ubuntu("noble")]) };
+        if let Some(u) = service.sources.iter().find(|s| s.enabled && s.uri.contains("ubuntu")).cloned() {
+            service.sources.extend(["amd64", "i386"].map(|arch| Source::winehq(&u.suite, arch)));
+        }
         let mut ent = FsEntry::EMPTY;
         // SAFETY: ent is writable; path is NUL-terminated.
         let root = if unsafe { (*be).fs_stat(cs("/programs").as_ptr(), &mut ent) } && ent.is_dir { "/programs".to_string() } else { String::new() };
         let status = if service.sources.iter().any(|s| s.enabled) { "Ubuntu mirror configured" } else { "No package source configured" }.to_string();
-        let mut d = Self { be: Be(be), service: Arc::new(service), status, root, db: Db::default(), setup: None, winget: None };
+        let mut d = Self { be: Be(be), service: Arc::new(service), status, root, db: Db::default(), setup: None, jobs: Vec::new(), progress: Arc::default(), winget: None };
         d.load_db();
         d
     }
@@ -370,11 +421,12 @@ impl Pkgd {
         };
         let mut t = WebTransport;
         let (mut installed, mut files, mut bytes, mut version, mut skipped) = (0usize, 0usize, 0usize, String::new(), 0usize);
+        let plan: Vec<String> = plan.into_iter().filter(|p| !loos_pkgd::service::BASE_PACKAGES.contains(&p.as_str()) && self.db.version(p).is_none()).collect();
+        self.progress[1].store(plan.len() as u32, Ordering::Relaxed);
         for pkg in plan {
-            if loos_pkgd::service::BASE_PACKAGES.contains(&pkg.as_str()) || self.db.version(&pkg).is_some() {
-                continue;
-            }
+            self.progress[0].store(installed as u32, Ordering::Relaxed);
             let mut sink = FsSink::new(self.be.0.cast(), &self.root);
+            sink.wine = pkg.starts_with("wine-");
             let r = match self.service.install_named(&pkg, &mut t, &mut sink) {
                 Ok(r) => r,
                 Err(e) => {
@@ -413,14 +465,17 @@ impl Pkgd {
     /// one, else its program of the same name (a terminal program). False when there is nothing to run.
     fn register_deb(&mut self, name: &str, paths: &[String]) -> bool {
         const ENV: [&str; 2] = ["LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib", "XDG_DATA_DIRS=/usr/local/share:/usr/share"];
-        for p in paths.iter().filter(|p| p.starts_with("usr/share/applications/") && p.ends_with(".desktop")) {
-            let Some(text) = self.read_rel(p, 64 << 10) else { continue };
-            if let Some(e) = DesktopEntry::parse(&String::from_utf8_lossy(&text)) {
-                return self.register(name, &e.name, &ENV, &e.argv, e.terminal);
-            }
+        let entries: Vec<(&String, DesktopEntry)> = paths.iter().filter(|p| p.starts_with("usr/share/applications/") && p.ends_with(".desktop")).filter_map(|p| Some((p, DesktopEntry::parse(&String::from_utf8_lossy(&self.read_rel(p, 64 << 10)?))?))).collect();
+        // Of several the one called like the package, then one that starts a program called so, then one with a window.
+        let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        if let Some((_, e)) = entries.into_iter().min_by_key(|(p, e)| (file(p) != alloc::format!("{name}.desktop"), file(&e.argv[0]) != name || e.argv.len() > 1, e.terminal)) {
+            return self.register(name, &e.name, &ENV, &e.argv, e.terminal);
         }
         let bins = [alloc::format!("usr/bin/{name}"), alloc::format!("usr/games/{name}"), alloc::format!("bin/{name}")];
-        let bin = bins.iter().find(|b| self.rel_exists(b)).or_else(|| paths.iter().find(|p| p.starts_with("usr/bin/") || p.starts_with("usr/games/")));
+        let own = || paths.iter().filter(|p| p.starts_with("usr/bin/") || p.starts_with("usr/games/"));
+        // Whatever begins most like the package's name.
+        let alike = |p: &str| file(p).bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
+        let bin = bins.iter().find(|b| self.rel_exists(b)).or_else(|| own().min_by_key(|p| core::cmp::Reverse(alike(p))));
         match bin.cloned() {
             Some(b) => self.register(name, name, &ENV, &[alloc::format!("/{b}")], true),
             None => false,
@@ -457,6 +512,11 @@ impl Pkgd {
             text.push_str(&quote(a));
         }
         text.push_str(" \"$@\"\n");
+        self.register_script(key, title, &text, terminal)
+    }
+
+    /// The same with a script that is there already.
+    fn register_script(&mut self, key: &str, title: &str, text: &str, terminal: bool) -> bool {
         self.unregister(key);
         let rel = Self::script_rel(key, terminal);
         if !self.write_rel(&rel, text.as_bytes(), true) {
@@ -482,44 +542,75 @@ impl Pkgd {
         self.write_rel(APPS_LIST, list.as_bytes(), false);
     }
 
-    /// Queries one live catalogue. Ubuntu reads the loaded index; Snap and Flathub fetch over
-    /// HTTPS; Winget downloads and parses its own 23 MiB index once and caches it.
-    pub fn search_remote(&mut self, origin: Origin, query: &str, limit: usize) -> Vec<RemoteHit> {
-        match origin {
-            Origin::Ubuntu => self.search(query, limit).into_iter().map(|h| RemoteHit {
-                origin,
-                id: h.package.clone(),
-                name: h.package,
-                publisher: "Ubuntu".into(),
-                version: h.version,
-                summary: h.description.lines().next().unwrap_or("").into(),
-                description: h.description,
-                category: h.section,
-            }).collect(),
-            Origin::Snap => {
-                let mut t = WebTransport;
-                if query.is_empty() { catalog::snap_featured(&mut t, limit) } else { catalog::snap_search(&mut t, query, limit) }.unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
-            }
-            Origin::Flathub => {
-                let mut t = WebTransport;
-                if query.is_empty() { catalog::flathub_popular(&mut t, limit) } else { catalog::flathub_search(&mut t, query, limit) }.unwrap_or_default().into_iter().map(RemoteHit::from_app).collect()
-            }
-            Origin::Winget => {
-                // The Winget index carries no popularity, so there is nothing to list unasked.
-                if query.is_empty() {
-                    return Vec::new();
-                }
-                if self.winget.is_none() {
-                    let mut t = WebTransport;
-                    self.winget = catalog::winget_index(&mut t).ok().map(Arc::new);
-                }
-                match &self.winget {
-                    Some(idx) => catalog::winget_search(idx, query, limit).into_iter().map(RemoteHit::from_app).collect(),
-                    None => Vec::new(),
-                }
-            }
-            Origin::Loos => Vec::new(),
+    /// A page of one live catalogue, and whether there is more: what matches `query`, or without one everything (of
+    /// `category`), the most popular first where a source knows that. Ubuntu reads the loaded index; Winget downloads and
+    /// parses its own 23 MiB index once and caches it; the others are asked over HTTPS each time.
+    /// An error says why there is nothing, for the user.
+    pub fn browse(&mut self, origin: Origin, query: &str, category: Option<&str>, page: usize) -> Result<(Vec<RemoteHit>, bool), String> {
+        const SIZE: usize = 40;
+        let t = &mut WebTransport;
+        // Where there are no categories, a word does.
+        let word = match category {
+            Some(c) if query.is_empty() => catalog::category_word(c),
+            _ => query,
+        };
+        let list = match origin {
+            Origin::Ubuntu => return Ok(self.browse_ubuntu(query, category, page, SIZE)),
+            // (It has no pages.)
+            Origin::Snap if !query.is_empty() => if page == 0 { catalog::snap_search(t, query, 120).map(|l| (l, false)) } else { Ok((Vec::new(), false)) },
+            Origin::Snap => catalog::snap_browse(t, category, page).map(|l| l.map_or((Vec::new(), false), |l| (l, true))),
+            Origin::Flathub if !query.is_empty() => if page == 0 { catalog::flathub_search(t, query, 120).map(|l| (l, false)) } else { Ok((Vec::new(), false)) },
+            Origin::Flathub => catalog::flathub_browse(t, category, page, SIZE).map(|l| { let more = l.len() == SIZE; (l, more) }),
+            Origin::Winget => self.winget_index().map(|i| catalog::winget_search(&i, word, page, SIZE)).map(|l| { let more = l.len() == SIZE; (l, more) }),
+            // (Some of a page are no apps and left out.)
+            Origin::Chocolatey => chocolatey::list(t, word, page, SIZE).map(|l| { let more = !l.is_empty(); (l, more) }),
+            Origin::Loos => Ok((Vec::new(), false)),
+        };
+        list.map(|(l, more)| (l.into_iter().map(RemoteHit::from_app).collect(), more)).map_err(|e| format!("{}: {}", origin.label(), explain(&e)))
+    }
+
+    /// The loaded Ubuntu index. Without a search, libraries and other parts of programs are left out.
+    fn browse_ubuntu(&self, query: &str, category: Option<&str>, page: usize, size: usize) -> (Vec<RemoteHit>, bool) {
+        const PARTS: [&str; 18] = ["libs", "libdevel", "oldlibs", "debug", "doc", "python", "perl", "ruby", "php", "javascript", "java", "haskell", "golang", "rust", "ocaml", "introspection", "localization", "metapackages"];
+        let q = query.to_ascii_lowercase();
+        let mut found = self.service.index.entries.iter().filter(|e| {
+            let section = e.section.rsplit('/').next().unwrap_or("");
+            let kind = category.is_none_or(|c| match c {
+                "internet" => ["web", "net", "mail", "news", "comm"].contains(&section),
+                "productivity" => ["editors", "text", "tex"].contains(&section),
+                "development" => ["devel", "vcs", "interpreters"].contains(&section),
+                "media" => ["sound", "video"].contains(&section),
+                "graphics" => section == "graphics",
+                "games" => section == "games",
+                "utilities" => ["utils", "misc", "otherosfs"].contains(&section),
+                _ => ["admin", "shells", "kernel", "x11"].contains(&section),
+            });
+            kind && if q.is_empty() { !PARTS.contains(&section) } else { e.package.to_ascii_lowercase().contains(&q) || e.description.to_ascii_lowercase().contains(&q) }
+        }).skip(page * size);
+        let list = found.by_ref().take(size).map(|e| RemoteHit {
+            origin: Origin::Ubuntu,
+            id: e.package.clone(),
+            name: e.package.clone(),
+            publisher: "Ubuntu".into(),
+            version: e.version.clone(),
+            summary: e.description.lines().next().unwrap_or("").into(),
+            description: e.description.clone(),
+            category: e.section.clone(),
+        }).collect();
+        (list, found.next().is_some())
+    }
+
+    /// Number of apps in Winget's index, once that is there.
+    pub fn winget_apps(&self) -> usize {
+        self.winget.as_ref().map_or(0, |i| i.apps.len())
+    }
+
+    /// Winget's index, fetched once.
+    fn winget_index(&mut self) -> Result<Arc<loos_pkgd::wingetidx::Index>, Error> {
+        if self.winget.is_none() {
+            self.winget = Some(Arc::new(catalog::winget_index(&mut WebTransport)?));
         }
+        self.winget.clone().ok_or(Error::NotFound)
     }
 
     /// Absolute path inside the Programs volume.
@@ -571,25 +662,41 @@ impl Pkgd {
         self.be.with(|b| b.fs_stat(p.as_ptr(), &mut e))
     }
 
-    /// Installs a Winget package: fetch the manifest, download the selected installer, verify its
-    /// SHA-256, then extract (zip/msix) or stage it with a runnable script. Returns the status line.
+    /// Installs a Winget package: fetches the manifest and the installer it names for this machine, and verifies that.
     pub fn install_winget(&mut self, id: &str, now: i64) -> Result<String, String> {
         self.ensure_root();
-        if self.winget.is_none() {
-            let mut t = WebTransport;
-            self.winget = catalog::winget_index(&mut t).ok().map(Arc::new);
-        }
-        let app = self
-            .winget
-            .as_ref()
-            .and_then(|i| i.apps.iter().find(|a| a.id == id))
+        let index = self.winget_index().map_err(|e| alloc::format!("Winget: {}", explain(&e)))?;
+        let app = index
+            .apps
+            .iter()
+            .find(|a| a.id == id)
             .cloned()
             .ok_or_else(|| alloc::format!("{id} is not in the Winget index"))?;
         let mut t = WebTransport;
         let list = catalog::winget_installers(&mut t, &app).map_err(|e| alloc::format!("Winget manifest: {}", explain(&e)))?;
         let inst = catalog::choose_winget_installer(&list).cloned().ok_or_else(|| "the manifest has no x64 installer".to_string())?;
         let data = t.get(&inst.url, MAX_DOWNLOAD - (1 << 20)).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
-        self.stage_winget(id, &inst, &data, now)
+        let name = if app.name.is_empty() { id.split_once('.').map_or(id, |(_, n)| n).to_string() } else { app.name };
+        self.install_windows(id, &name, &app.version, &inst, &data, now)
+    }
+
+    /// Installs a Chocolatey package: what its script names, or what it brings itself. The script does not run.
+    pub fn install_chocolatey(&mut self, id: &str, now: i64) -> Result<String, String> {
+        self.ensure_root();
+        let mut t = WebTransport;
+        let mut plan = chocolatey::plan(&mut t, id).map_err(|e| match e {
+            Error::Script(why) => alloc::format!("{id} cannot be installed here: {why}. Winget may have it too"),
+            e => alloc::format!("Chocolatey: {}", explain(&e)),
+        })?;
+        if !plan.installer.url.is_empty() {
+            plan.data = t.get(&plan.installer.url, MAX_DOWNLOAD - (1 << 20)).map_err(|e| alloc::format!("Download failed: {}", explain(&e)))?;
+        }
+        self.install_windows(&alloc::format!("choco:{id}"), &plan.title, &plan.version, &plan.installer, &plan.data, now)
+    }
+
+    /// Where the files of a Windows app are that the Store downloaded.
+    fn windows_dir(key: &str) -> String {
+        key.strip_prefix("choco:").map_or_else(|| alloc::format!("winget/{key}"), |id| alloc::format!("chocolatey/{id}"))
     }
 
     /// Unpacks a zip/MSIX/APPX payload under `base` (a Programs-relative directory) and returns the
@@ -654,75 +761,273 @@ impl Pkgd {
         exe
     }
 
-    /// Verifies, extracts or stages already-downloaded Winget installer bytes. Separated from the
-    /// network path so the checks and the generated launchers are testable offline.
-    fn stage_winget(&mut self, id: &str, inst: &catalog::WingetInstaller, data: &[u8], now: i64) -> Result<String, String> {
-        if !loos_pkgstate::sha256::verify(data, &inst.sha256) {
-            return Err(alloc::format!("SHA-256 mismatch for {}; nothing was installed", inst.url));
+    /// Verifies a downloaded Windows app. An archive or a program is there at once; an installer runs next, in Wine, and
+    /// [`Self::check_jobs`] sees what it left. Separated from the network, so that it can be tested without.
+    fn install_windows(&mut self, key: &str, name: &str, version: &str, inst: &Installer, data: &[u8], now: i64) -> Result<String, String> {
+        if !inst.sum.verify(data) {
+            return Err(alloc::format!("Checksum mismatch for {}; nothing was installed", inst.url));
         }
-        let dir = alloc::format!("winget/{id}");
+        let dir = Self::windows_dir(key);
         self.mkdirs(&dir);
-        let file = inst.url.rsplit('/').next().unwrap_or("installer").split('?').next().unwrap_or("installer");
-        let file = file.replace(['/', '\\', ':'], "_");
-        let staged = alloc::format!("{dir}/{file}");
-        if !self.write_rel(&staged, data, false) {
-            return Err("the Programs volume rejected the installer".into());
+        let file = inst.url.split('?').next().unwrap_or("").rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or("installer");
+        let mut file: String = file.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') { c } else { '_' }).collect();
+        let lower = file.to_ascii_lowercase();
+        let ends = |e: &str| lower.ends_with(e);
+        let msi = matches!(inst.kind.as_str(), "msi" | "wix") || ends(".msi");
+        let archive = !msi && (matches!(inst.kind.as_str(), "zip" | "msix" | "appx") || [".zip", ".msix", ".appx", ".msixbundle", ".appxbundle"].iter().any(|e| ends(e)));
+        // Wine goes by the name.
+        if !archive && !ends(".exe") && !ends(".msi") {
+            file.push_str(if msi { ".msi" } else { ".exe" });
         }
-        // A zip/MSIX is a portable package: extract it and start its program through Wine. Anything
-        // else is an installer that Wine has to run first.
-        let lower_url = inst.url.to_ascii_lowercase();
-        let msi = matches!(inst.kind.as_str(), "msi" | "wix") || lower_url.ends_with(".msi");
-        let archive = !msi
-            && (matches!(inst.kind.as_str(), "zip" | "msix" | "appx")
-                || lower_url.ends_with(".zip")
-                || lower_url.ends_with(".msix")
-                || lower_url.ends_with(".appx"));
-        let portable = if archive { self.unpack_app(data, &alloc::format!("{dir}/app"), 1) } else { None };
-        if archive && portable.is_none() {
-            return Err(alloc::format!("{file} was verified but holds no Windows program LoOS can start"));
+        let program = if archive {
+            let base = alloc::format!("{dir}/app");
+            let found = self.unpack_app(data, &base, 1);
+            // The manifest knows better than a look at the files.
+            inst.program.as_ref().map(|p| alloc::format!("{base}/{p}")).filter(|p| self.rel_exists(p)).or(found).ok_or_else(|| alloc::format!("{file} was verified but holds no Windows program LoOS can start"))?
+        } else {
+            let staged = alloc::format!("{dir}/{file}");
+            if !self.write_rel(&staged, data, false) {
+                return Err("the Programs volume rejected the installer".into());
+            }
+            staged
+        };
+        self.ensure_wine(now)?;
+        if !inst.installs {
+            if !self.register_windows(key, name, &Self::inner(&program)) {
+                return Err("the Programs volume rejected the launcher".into());
+            }
+            self.write_rel(&Self::note(key, "installed"), alloc::format!("{version}\n").as_bytes(), false);
+            self.status = alloc::format!("{name} {version}: verified and unpacked. Added to Start");
+            return Ok(self.status.clone());
         }
-        let extracted = portable.is_some();
-        let target = Self::inner(portable.as_deref().unwrap_or(&staged));
-        let wine = self.ensure_wine(now)?;
-        let mut cmd = crate::openwith::command(crate::openwith::Opener::Windows, &target);
-        let at = cmd.iter().position(|a| !a.contains('=')).unwrap_or(0);
-        cmd[at] = wine;
-        let argv = cmd.split_off(at);
-        let mut env: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        env.push("LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib");
-        let name = id.split_once('.').map_or(id, |(_, n)| n);
-        let title = if extracted { name.to_string() } else { alloc::format!("{name} (setup)") };
-        if !self.register(id, &title, &env, &argv, false) {
-            return Err("the Programs volume rejected the launcher".into());
+        let command = inst.command(&Self::inner(&program));
+        if !self.start_job(Work { key: key.into(), title: name.into(), version: version.into(), removes: false, before: self.traces(), looks: 0 }, &[command]) {
+            return Err("the Programs volume rejected the installer's script".into());
         }
-        if !extracted {
-            self.setup = self.launch(id);
-        }
-        self.status = alloc::format!(
-            "winget {} {}: {} ({}), SHA-256 verified{}",
-            id,
-            inst.arch,
-            file,
-            if data.len() >= 1 << 20 { alloc::format!("{} MB", data.len() >> 20) } else { alloc::format!("{} KB", (data.len() + 1023) / 1024) },
-            if extracted { ", extracted. Added to Start" } else { ". Its installer runs next; the app then appears in Start" }
-        );
+        self.status = alloc::format!("{name} {version}: verified. Its installer runs now");
         Ok(self.status.clone())
     }
 
-    /// Wine, from the compatibility payload when it ships one, else installed from Ubuntu.
-    fn ensure_wine(&mut self, now: i64) -> Result<String, String> {
-        const AT: [&str; 2] = ["usr/bin/wine64", "usr/lib/wine/wine64"];
-        if let Some(p) = AT.iter().find(|p| self.rel_exists(p)) {
-            return Ok(Self::inner(p));
-        }
-        self.install_packages("wine64", now, &mut Vec::new()).map_err(|e| alloc::format!("Windows apps need Wine, and installing it from Ubuntu failed: {e}"))?;
-        AT.iter().find(|p| self.rel_exists(p)).map(|p| Self::inner(p)).ok_or_else(|| "Wine installed, but its wine64 program is missing".into())
+    /// The launcher and Start entry of a Windows program or shortcut.
+    fn register_windows(&mut self, key: &str, title: &str, path: &str) -> bool {
+        let mut cmd = crate::openwith::command(crate::openwith::Opener::Windows, path);
+        let at = cmd.iter().position(|a| !a.contains('=')).unwrap_or(0);
+        let argv = cmd.split_off(at);
+        let mut env: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        env.push(WINE_LIBS);
+        self.register(key, title, &env, &argv, false)
     }
 
-    /// Installs a Flathub app: download its `flatpakref`, install the Flatpak CLI closure from the
-    /// Ubuntu index when it is missing, then leave an executable that adds the remote, installs the
-    /// app ref and runs it. Flatpak itself performs the OSTree install; LoOS' bwrap shim makes the
-    /// run non-sandboxed and this status line says so instead of implying confinement.
+    /// A file about `key` beside its launcher.
+    fn note(key: &str, what: &str) -> String {
+        let script = Self::script_rel(key, false);
+        alloc::format!("{}.{what}", script.trim_end_matches(".sh"))
+    }
+
+    /// Writes the script that runs `commands` in Wine and then says that it is done; the desktop opens it next.
+    fn start_job(&mut self, work: Work, commands: &[Vec<String>]) -> bool {
+        let quote = |a: &str| alloc::format!("'{}'", a.replace('\'', "'\\''"));
+        let note = |what: &str| quote(&Self::inner(&Self::note(&work.key, what)));
+        let mut text = String::from("#!/bin/sh\n");
+        // Offers to download .NET and a browser engine would wait for an answer; Wine's own menu entries nobody reads.
+        for e in crate::openwith::command(crate::openwith::Opener::Windows, "").iter().map(String::as_str).filter(|e| e.contains('=')).chain([WINE_LIBS, "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"]) {
+            let (k, v) = e.split_once('=').unwrap_or((e, ""));
+            text.push_str(&alloc::format!("export {k}={}\n", quote(v)));
+        }
+        text.push_str(&alloc::format!("w=/usr/bin/wine64\n[ -e \"$WINEPREFIX/drive_c/windows/system32/kernel32.dll\" ] || $w wineboot -i\n$w uninstaller --list > {}\ncode=0\n", note("before")));
+        for c in commands {
+            text.push_str("$w");
+            c.iter().for_each(|a| text.push_str(&alloc::format!(" {}", quote(a))));
+            text.push_str(" || code=$?\n");
+        }
+        text.push_str(&alloc::format!("$w uninstaller --list > {}\necho $code > {}\n", note("after"), note("done")));
+        // Wine's first start was cut short (the machine was switched off): it does not repair that itself. What is there of
+        // Windows is made again; nobody's files are in it.
+        if self.rel_exists("home/.wine") && !(self.rel_exists("home/.wine/system.reg") && self.rel_exists(&alloc::format!("{DRIVE}/windows/system32/kernel32.dll"))) {
+            for f in ["system.reg", "user.reg", "userdef.reg", ".update-timestamp", "drive_c/windows"] {
+                self.delete(&alloc::format!("home/.wine/{f}"));
+            }
+        }
+        self.delete(&Self::note(&work.key, "done"));
+        let script = Self::note(&work.key, "job.sh");
+        if !self.write_rel(&script, text.as_bytes(), true) {
+            return false;
+        }
+        self.setup = Some(self.root_path(&script));
+        self.jobs.retain(|j| j.key != work.key);
+        self.jobs.push(work);
+        true
+    }
+
+    fn delete(&self, rel: &str) {
+        let p = cs(&self.root_path(rel));
+        // SAFETY: path is NUL-terminated.
+        self.be.with(|b| unsafe { be_fs_remove(b, p.as_ptr()) });
+    }
+
+    /// Whether the installer or uninstaller of `key` runs.
+    pub fn works_on(&self, key: &str) -> bool {
+        self.jobs.iter().any(|j| j.key == key)
+    }
+    /// Whether any does.
+    pub fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    /// Looks whether an installer or uninstaller has ended, and says what came of it.
+    pub fn check_jobs(&mut self) -> Option<Result<String, String>> {
+        for i in 0..self.jobs.len() {
+            let done = Self::note(&self.jobs[i].key, "done");
+            let Some(code) = self.read_rel(&done, 16).and_then(|b| core::str::from_utf8(&b).ok()?.trim().parse::<i32>().ok()) else { continue };
+            self.jobs[i].looks += 1;
+            let work = self.jobs[i].clone();
+            let now = self.traces();
+            // Some installers and all uninstallers leave a part of the work to a process that goes on for a moment.
+            let settled = if work.removes { !now.iter().any(|t| work.before.contains(t)) } else { now.iter().any(|t| t.ends_with(".lnk") && !work.before.contains(t)) };
+            if !settled && work.looks < if work.removes { 30 } else { 10 } {
+                continue;
+            }
+            self.jobs.remove(i);
+            let result = if work.removes && settled {
+                Ok(alloc::format!("{} was removed", work.title))
+            } else if work.removes {
+                Err(alloc::format!("The uninstaller of {} ended, but the app is still there. It may be running", work.title))
+            } else { self.installed(&work, code, &now) };
+            for what in ["done", "job.sh", "before", "after"] {
+                self.delete(&Self::note(&work.key, what));
+            }
+            self.status = result.clone().unwrap_or_else(|e| e);
+            return Some(result);
+        }
+        None
+    }
+
+    /// An installer has ended: finds its app and adds that to Start.
+    fn installed(&mut self, work: &Work, code: i32, now: &[String]) -> Result<String, String> {
+        let list = |s: &Self, what: &str| s.read_rel(&Self::note(&work.key, what), 256 << 10).map(|b| String::from_utf8_lossy(&b).lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        let (before, after) = (list(self, "before"), list(self, "after"));
+        // How to get rid of it again: what Wine lists for that now and did not before (`id|||name`).
+        let own: Vec<String> = after.into_iter().filter(|l| !before.contains(l)).filter_map(|l| Some(l.split_once("|||")?.0.to_string())).collect();
+        let new: Vec<&String> = now.iter().filter(|t| !work.before.contains(t)).collect();
+        let shortcut = best(new.iter().filter(|t| t.ends_with(".lnk")).map(|t| t.as_str()), &work.title);
+        let program = shortcut.map(String::from).or_else(|| {
+            let found: Vec<String> = new.iter().filter(|t| !t.ends_with(".lnk")).flat_map(|d| self.find(d, ".exe", 2)).collect();
+            best(found.iter().map(String::as_str), &work.title).map(String::from)
+        });
+        // An update leaves the shortcuts and the entry that were there.
+        let again = self.rel_exists(&Self::note(&work.key, "installed"));
+        if program.is_none() && own.is_empty() && !again && code != 0 {
+            self.delete(&Self::windows_dir(&work.key));
+            return Err(alloc::format!("The installer of {} ended without installing it (code {code})", work.title));
+        }
+        if !own.is_empty() {
+            self.write_rel(&Self::note(&work.key, "uninstall"), own.join("\n").as_bytes(), false);
+        }
+        self.write_rel(&Self::note(&work.key, "installed"), alloc::format!("{}\n", work.version).as_bytes(), false);
+        // The installer has done its work.
+        self.delete(&Self::windows_dir(&work.key));
+        let Some(p) = program else {
+            return Ok(if again { alloc::format!("{} is up to date", work.title) } else { alloc::format!("{} is installed. It has no program to open", work.title) });
+        };
+        let title = p.strip_suffix(".lnk").and_then(|p| p.rsplit('/').next()).unwrap_or(&work.title).to_string();
+        if !self.register_windows(&work.key, &title, &Self::inner(&p)) {
+            return Err("the Programs volume rejected the launcher".into());
+        }
+        Ok(alloc::format!("{title} is installed and in Start"))
+    }
+
+    /// What an installer can leave for a user to find: shortcuts, and folders with programs.
+    fn traces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for menu in ["ProgramData/Microsoft/Windows/Start Menu", "users/user/AppData/Roaming/Microsoft/Windows/Start Menu", "users/user/Desktop", "users/Public/Desktop"] {
+            out.extend(self.find(&alloc::format!("{DRIVE}/{menu}"), ".lnk", 4));
+        }
+        for programs in ["Program Files", "Program Files (x86)", "users/user/AppData/Local/Programs"] {
+            let dir = alloc::format!("{DRIVE}/{programs}");
+            // (Wine has some of its own from the start.)
+            out.extend(self.list(&dir).into_iter().filter(|e| e.1 && !["Common Files", "Internet Explorer", "Windows Media Player", "Windows NT"].contains(&e.0.as_str())).map(|e| alloc::format!("{dir}/{}", e.0)));
+        }
+        out
+    }
+
+    /// Names in a folder, and whether they are folders.
+    fn list(&self, dir: &str) -> Vec<(String, bool)> {
+        let mut ents = alloc::vec![FsEntry::EMPTY; 256];
+        let p = cs(&self.root_path(dir));
+        // SAFETY: ents holds that many entries; the path is NUL-terminated.
+        let n = self.be.with(|b| unsafe { be_fs_list(b, p.as_ptr(), ents.as_mut_ptr().cast(), ents.len() as i32) });
+        ents[..n.clamp(0, 256) as usize].iter().map(|e| (String::from_utf8_lossy(e.name.split(|b| *b == 0).next().unwrap_or(&[])).into_owned(), e.is_dir)).filter(|e| e.0 != "." && e.0 != "..").collect()
+    }
+
+    /// Files under `dir` that end so, at most `depth` folders down.
+    fn find(&self, dir: &str, end: &str, depth: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, is_dir) in self.list(dir) {
+            let path = alloc::format!("{dir}/{name}");
+            if is_dir && depth > 0 {
+                out.extend(self.find(&path, end, depth - 1));
+            } else if !is_dir && name.to_ascii_lowercase().ends_with(end) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// The version of a Windows app the Store installed.
+    pub fn windows_version(&self, key: &str) -> Option<String> {
+        self.read_rel(&Self::note(key, "installed"), 128).map(|b| String::from_utf8_lossy(&b).trim().to_string())
+    }
+
+    /// Windows apps the Store installed that their source has in another version now.
+    pub fn updates(&mut self) -> Result<Vec<RemoteHit>, String> {
+        let mut out = Vec::new();
+        for mut hit in self.installed_apps().collect::<Vec<_>>() {
+            let key = if hit.origin == Origin::Chocolatey { alloc::format!("choco:{}", hit.id) } else { hit.id.clone() };
+            let Some(have) = self.windows_version(&key) else { continue };
+            let new = match hit.origin {
+                Origin::Winget => self.winget_index().map(|i| i.apps.iter().find(|a| a.id == hit.id).map(|a| a.version.clone())),
+                Origin::Chocolatey => chocolatey::version(&mut WebTransport, &hit.id).map(Some),
+                _ => continue,
+            }.map_err(|e| alloc::format!("{}: {}", hit.origin.label(), explain(&e)))?;
+            if let Some(new) = new.filter(|n| *n != have) {
+                hit.summary = alloc::format!("{have} is installed");
+                hit.version = new;
+                out.push(hit);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Wine, from the compatibility payload when it ships one, else from the Wine project's own packages.
+    fn ensure_wine(&mut self, now: i64) -> Result<(), String> {
+        const AT: &str = "usr/bin/wine64";
+        if self.rel_exists(AT) {
+            return Ok(());
+        }
+        if !self.service.ready() {
+            self.refresh(now)?;
+        }
+        // Ubuntu has a package of that name too, with a Wine that runs no installers.
+        if self.service.find("wine-stable-amd64").is_none() {
+            self.refresh(now)?;
+            if self.service.find("wine-stable-amd64").is_none() {
+                return Err("Windows apps need Wine, and dl.winehq.org, where it comes from, does not answer".into());
+            }
+        }
+        // Libraries Wine opens itself and its package does not ask for: fonts (it crashes without), secure connections, 3D.
+        for name in ["libfreetype6", "libfontconfig1", "libgnutls30t64", "libvulkan1", "wine-stable"] {
+            self.install_packages(name, now, &mut Vec::new()).map_err(|e| alloc::format!("Windows apps need Wine, and installing it failed: {e}"))?;
+        }
+        let mut sink = FsSink::new(self.be.0.cast(), &self.root);
+        for (name, to) in [("wine64", "wine"), ("wine", "wine"), ("wineserver", "wineserver")] {
+            sink.link(&alloc::format!("usr/bin/{name}"), &alloc::format!("/opt/wine-stable/bin/{to}"));
+        }
+        if self.rel_exists(AT) { Ok(()) } else { Err("Wine installed, but its wine program is missing".into()) }
+    }
+
+    /// Installs a Flathub app: downloads its `flatpakref`, installs the Flatpak client from the Ubuntu index when it is
+    /// missing, and leaves two scripts: one that installs the app, which runs next in a terminal and shows Flatpak's own
+    /// progress, and one that starts it. The app runs in Flatpak's sandbox, by the real bubblewrap.
     pub fn install_flathub(&mut self, id: &str, now: i64) -> Result<String, String> {
         let mut t = WebTransport;
         self.install_flathub_with(&mut t, id, now)
@@ -742,79 +1047,56 @@ impl Pkgd {
         if !self.write_rel(&ref_rel, &data, false) {
             return Err("the Programs volume rejected the Flatpak ref".into());
         }
-        let mut installed_cli = false;
         if !self.rel_exists("usr/bin/flatpak") {
             self.install_packages("flatpak", now, &mut Vec::new())
                 .map_err(|e| alloc::format!("Flatpak CLI is required and its Ubuntu closure failed: {e}"))?;
-            installed_cli = true;
             if !self.rel_exists("usr/bin/flatpak") {
                 return Err("flatpak installed, but /programs/usr/bin/flatpak is missing".into());
             }
         }
         let ref_path = Self::inner(&ref_rel);
-        // Ubuntu's bubblewrap needs namespaces LoOS does not have; the shim runs the app unsandboxed.
-        if !self.write_rel("usr/bin/bwrap", BWRAP_SHIM, true) || !self.write_rel("flatpak/system.conf", SYSTEM_BUS, false) {
-            return Err("the Programs volume rejected the Flatpak support files".into());
+        let name = data.split(|b| *b == b'\n').find_map(|l| l.strip_prefix(b"Title=")).and_then(|t| core::str::from_utf8(t).ok());
+        let name = name.map(|t| t.trim().trim_end_matches(" from flathub")).filter(|t| !t.is_empty()).unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id));
+        let get = alloc::format!("if ! /usr/bin/flatpak info --user {id} >/dev/null 2>&1; then echo 'Installing {id} from Flathub'; /usr/bin/flatpak install --user --assumeyes --from '{ref_path}' || exit 1; fi");
+        if !self.write_script(&Self::flatpak_script(id, "install"), &alloc::format!("{get}\necho '{id} is installed. Open it from Start.'\n")) {
+            return Err("the Programs volume rejected the Flathub installer".into());
         }
-        // Flatpak wants a system bus. The first start installs the ref (a large download done by
-        // Flatpak itself), then every start runs it.
-        let cmd = alloc::format!(
-            "set -e; mkdir -p /run/dbus; /usr/bin/dbus-daemon --config-file=/flatpak/system.conf --fork --nopidfile; F=/usr/bin/flatpak; $F remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; $F info --user {id} >/dev/null 2>&1 || $F install --user --noninteractive '{ref_path}'; exec $F run --user --no-session-bus --no-a11y-bus --no-documents-portal {id}"
-        );
-        let env = ["HOME=/home/user", "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/libexec", "XDG_DATA_HOME=/home/.local/share", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"];
-        let name = id.rsplit('.').next().unwrap_or(id);
-        if !self.register(id, name, &env, &["/bin/sh".into(), "-c".into(), cmd], true) {
+        // (Started before it was installed, or after that failed, it installs first.)
+        let run = alloc::format!("{get}; exec /usr/bin/flatpak run --user {id} \"$@\"");
+        if !self.register(id, name, &FLATPAK_ENV, &["/bin/sh".into(), "-c".into(), run, "sh".into()], false) {
             return Err("the Programs volume rejected the Flathub launcher".into());
         }
-        self.status = alloc::format!(
-            "Flathub {id}: {}ref saved. Added to Start; the first start downloads it through Flatpak (unsandboxed)",
-            if installed_cli { "Flatpak installed from Ubuntu, " } else { "" }
-        );
+        self.setup = Some(self.root_path(&Self::flatpak_script(id, "install")));
+        self.status = alloc::format!("{name}: Flatpak downloads and installs it now, in a terminal window");
         Ok(self.status.clone())
     }
 
-    /// Installs a Snap Store package (non-sandboxed): downloads, verifies SHA3-384, extracts
-    /// SquashFS under `/programs/snap/<name>` and remembers the default app command.
+    fn flatpak_script(id: &str, what: &str) -> String {
+        alloc::format!("flatpak/{id}.{what}.tty.sh")
+    }
+    /// A script for the terminal that works with Flatpak.
+    fn write_script(&self, rel: &str, body: &str) -> bool {
+        let env: String = FLATPAK_ENV.iter().map(|e| alloc::format!("export {e}\n")).collect();
+        self.write_rel(rel, alloc::format!("#!/bin/sh\n{env}{body}").as_bytes(), true)
+    }
+
+    /// Installs a snap: downloads, verifies SHA3-384, extracts it under `/snap/<name>`, and once each what it needs (its base,
+    /// and the runtimes it names). It runs without snapd's confinement ([`loos_pkgd::snaprun`]).
     pub fn install_snap(&mut self, name: &str, _now: i64) -> Result<String, String> {
+        use loos_pkgd::snaprun;
         self.ensure_root();
         let (r, skipped) = self.fetch_snap(name)?;
-        // A snap is built against its base snap's libraries: fetch that too, once.
-        if let Some(base) = &r.base {
-            if !self.rel_exists(&alloc::format!("snap/{base}/meta/snap.yaml")) {
-                self.fetch_snap(base).map_err(|e| alloc::format!("{name} needs the {base} runtime: {e}"))?;
+        let runtimes = self.snap_yaml(name).map(|y| snaprun::providers(&y)).unwrap_or_default();
+        for need in r.base.iter().chain(&runtimes) {
+            if self.snap_yaml(need).is_none() {
+                self.fetch_snap(need).map_err(|e| alloc::format!("{name} needs the {need} runtime: {e}"))?;
             }
         }
         let mut added = "it has no app command to start";
-        if let Some(c) = &r.command {
-            let inner = Self::inner(&alloc::format!("snap/{name}"));
-            let cmd = c.join("/");
-            let mut argv = Vec::new();
-            if let Some(base) = &r.base {
-                argv.push("/usr/bin/loos-bind".to_string());
-                for d in ["usr", "bin", "lib", "lib64"] {
-                    let from = alloc::format!("snap/{base}/{d}");
-                    if self.rel_exists(&from) {
-                        argv.push(alloc::format!("{}:/{d}", Self::inner(&from)));
-                    }
-                }
-                argv.push("--".into());
-            }
-            argv.push(alloc::format!("{inner}/{}", cmd.trim_start_matches('/').trim_start_matches("$SNAP/")));
-            let data = alloc::format!("/home/snap/{name}");
-            self.mkdirs(data.trim_start_matches('/'));
-            let env = [
-                alloc::format!("SNAP={inner}"),
-                alloc::format!("SNAP_NAME={name}"),
-                "SNAP_ARCH=amd64".into(),
-                alloc::format!("SNAP_USER_DATA={data}"),
-                alloc::format!("SNAP_USER_COMMON={data}"),
-                alloc::format!("SNAP_DATA={data}"),
-                alloc::format!("SNAP_COMMON={data}"),
-                alloc::format!("LD_LIBRARY_PATH={inner}/lib:{inner}/lib/x86_64-linux-gnu:{inner}/usr/lib:{inner}/usr/lib/x86_64-linux-gnu"),
-                alloc::format!("PATH={inner}/bin:{inner}/usr/bin:/usr/bin:/bin"),
-            ];
-            let env: Vec<&str> = env.iter().map(String::as_str).collect();
-            if self.register(&alloc::format!("snap:{name}"), name, &env, &argv, true) {
+        if let Some(l) = snaprun::launcher(name, r.revision, &*self) {
+            l.folders.iter().for_each(|f| drop(self.mkdirs(f)));
+            self.write_rel(snaprun::SNAPCTL.0, snaprun::SNAPCTL.1.as_bytes(), true);
+            if self.register_script(&alloc::format!("snap:{name}"), name, &l.script, l.terminal) {
                 added = "Added to Start";
             }
         }
@@ -828,6 +1110,10 @@ impl Pkgd {
             if skipped > 0 { format!(" ({skipped} links skipped)") } else { String::new() }
         );
         Ok(self.status.clone())
+    }
+
+    fn snap_yaml(&self, name: &str) -> Option<String> {
+        self.read_rel(&format!("snap/{name}/meta/snap.yaml"), 1 << 20).and_then(|b| String::from_utf8(b).ok())
     }
 
     /// Downloads, verifies (SHA3-384) and extracts one snap into `snap/<name>`.
@@ -852,8 +1138,36 @@ impl Pkgd {
     /// Removes an installed app: its Start entry, launcher and files.
     pub fn remove(&mut self, name: &str) -> Result<String, String> {
         self.ensure_root();
+        let title = self.installed_apps().find(|h| h.id == name.strip_prefix("choco:").unwrap_or(name)).map_or_else(|| name.to_string(), |h| h.name);
         self.unregister(name);
-        if let Some(dir) = name.strip_prefix("snap:").map(|n| format!("snap/{n}")).or_else(|| self.rel_exists(&format!("winget/{name}")).then(|| format!("winget/{name}"))) {
+        if self.windows_version(name).is_some() {
+            let entries = self.read_rel(&Self::note(name, "uninstall"), 64 << 10).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let registry: Vec<String> = ["system.reg", "user.reg"].iter().filter_map(|f| Some(String::from_utf8_lossy(&self.read_rel(&alloc::format!("home/.wine/{f}"), 32 << 20)?).into_owned())).collect();
+            // (Wine's own uninstaller asks, whatever it is told.)
+            let commands: Vec<Vec<String>> = entries.lines().filter(|l| !l.is_empty()).map(|l| registry.iter().find_map(|r| catalog::uninstall_command(r, l)).unwrap_or_else(|| ["uninstaller", "--remove", l].map(String::from).to_vec())).collect();
+            for f in [Self::note(name, "installed"), Self::note(name, "uninstall"), Self::windows_dir(name)] {
+                self.delete(&f);
+            }
+            if !commands.is_empty() {
+                // Its own uninstaller does it. What it is to take away: its shortcut.
+                let shortcut: Vec<String> = self.traces().into_iter().filter(|t| t.ends_with(&alloc::format!("/{title}.lnk"))).collect();
+                if self.start_job(Work { key: name.into(), title: title.clone(), version: String::new(), removes: true, before: shortcut, looks: 0 }, &commands) {
+                    self.status = alloc::format!("{title}: its uninstaller runs now");
+                    return Ok(self.status.clone());
+                }
+            }
+        }
+        if self.rel_exists(&format!("flatpak/{name}.flatpakref")) {
+            // What Flatpak installed it also takes away, with the runtimes nobody else needs.
+            let rel = Self::flatpak_script(name, "remove");
+            self.write_script(&rel, &format!("/usr/bin/flatpak uninstall --user --assumeyes --delete-data {name}\n/usr/bin/flatpak uninstall --user --assumeyes --unused\n"));
+            self.setup = Some(self.root_path(&rel));
+            for f in [format!("flatpak/{name}.flatpakref"), Self::flatpak_script(name, "install")] {
+                // SAFETY: path is NUL-terminated.
+                self.be.with(|b| unsafe { be_fs_remove(b, cs(&self.root_path(&f)).as_ptr()) });
+            }
+        }
+        if let Some(dir) = name.strip_prefix("snap:").map(|n| format!("snap/{n}")) {
             // SAFETY: path is NUL-terminated.
             self.be.with(|b| unsafe { be_fs_remove(b, cs(&self.root_path(&dir)).as_ptr()) });
         }
@@ -866,7 +1180,7 @@ impl Pkgd {
             let _ = self.db.remove(name);
             self.save_db();
         }
-        self.status = alloc::format!("{name} removed");
+        self.status = alloc::format!("{title} was removed");
         Ok(self.status.clone())
     }
 
@@ -881,6 +1195,11 @@ impl Pkgd {
     fn save_db(&self) {
         self.mkdirs(DB_DIR);
         self.write_rel(DB_FILE, self.db.to_text().as_bytes(), false);
+    }
+
+    /// Packages the install under way has done, and all of them.
+    pub fn progress(&self) -> (u32, u32) {
+        (self.progress[0].load(Ordering::Relaxed), self.progress[1].load(Ordering::Relaxed))
     }
 
     /// Current status line for the Store.
@@ -920,7 +1239,7 @@ impl Pkgd {
 
     /// True when apt owns a package record or the app has a launcher.
     pub fn is_installed(&self, name: &str) -> bool {
-        self.db.version(name).is_some() || self.script_of(name).is_some()
+        self.db.version(name).is_some() || self.script_of(name).is_some() || self.rel_exists(&Self::note(name, "installed"))
     }
 
     /// The installer the last install needs run, once.
@@ -936,41 +1255,18 @@ impl Pkgd {
             let key = kw.strip_prefix("installed ")?;
             let (origin, id) = match key.strip_prefix("snap:") {
                 Some(n) => (Origin::Snap, n),
+                None if key.starts_with("choco:") => (Origin::Chocolatey, &key[6..]),
                 None if self.db.version(key).is_some() => (Origin::Ubuntu, key),
-                None if self.rel_exists(&alloc::format!("winget/{key}")) => (Origin::Winget, key),
+                None if self.windows_version(key).is_some() => (Origin::Winget, key),
                 None => (Origin::Flathub, key),
             };
-            Some(RemoteHit { origin, id: id.into(), name: name.into(), publisher: String::new(), version: self.db.version(key).unwrap_or("").into(), summary: "Installed".into(), description: String::new(), category: String::new() })
+            Some(RemoteHit { origin, id: id.into(), name: name.into(), publisher: String::new(), version: self.db.version(key).map(String::from).or_else(|| self.windows_version(key)).unwrap_or_default(), summary: "Installed".into(), description: String::new(), category: String::new() })
         }).collect::<Vec<_>>().into_iter()
     }
 
     /// The launcher of an installed app, as a `/programs/...` path.
     pub fn launch(&self, name: &str) -> Option<String> {
         self.script_of(name).map(|r| self.root_path(&r))
-    }
-
-    /// A short list of indexed packages matching `q` (name or description).
-    pub fn search(&self, q: &str, limit: usize) -> Vec<AptHit> {
-        let q = q.to_ascii_lowercase();
-        if q.len() < 2 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for e in &self.service.index.entries {
-            if e.package.to_ascii_lowercase().contains(&q) || e.description.to_ascii_lowercase().contains(&q) {
-                out.push(AptHit {
-                    package: e.package.clone(),
-                    version: e.version.clone(),
-                    section: e.section.clone(),
-                    description: e.description.clone(),
-                    size: e.size,
-                });
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        out
     }
 }
 
@@ -1039,19 +1335,19 @@ impl RemoteHit {
     }
 }
 
-/// One Ubuntu index hit for the Store's repository search.
-#[derive(Clone, Debug)]
-pub struct AptHit {
-    /// Package name.
-    pub package: String,
-    /// Version.
-    pub version: String,
-    /// Section.
-    pub section: String,
-    /// Description.
-    pub description: String,
-    /// `.deb` size.
-    pub size: u64,
+/// Of an installer's shortcuts or programs the one that is the app `title`: called so, or the first that is nothing else.
+fn best<'a>(paths: impl Iterator<Item = &'a str>, title: &str) -> Option<&'a str> {
+    const NOT: [&str; 20] = ["unins", "remove ", "setup", "install", "update", "crash", "report", "help", "manual", "readme", "read me", "release notes", "license", "website", "web site", "documentation", "homepage", "faq", "vc_redist", "elevate"];
+    let words: Vec<String> = title.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    paths.enumerate().filter_map(|(i, p)| {
+        let file = p.rsplit('/').next()?.to_lowercase();
+        let name = file.rsplit_once('.').map_or(file.as_str(), |f| f.0);
+        if NOT.iter().any(|n| name.contains(n) && !title.to_lowercase().contains(n)) {
+            return None;
+        }
+        let hits = words.iter().filter(|w| name.contains(w.as_str())).count();
+        Some(((usize::MAX - hits, name.len(), i), p))
+    }).min().map(|b| b.1)
 }
 
 /// The first `Executable="..."` an AppxManifest declares: the app's entry point.
@@ -1077,6 +1373,7 @@ fn explain(e: &Error) -> String {
         Error::NotFound => "package not found in the configured index".into(),
         Error::Compression => "the package uses an unsupported data.tar compression".into(),
         Error::Archive => "the .deb payload is malformed or a file would not fit the volume".into(),
+        Error::Script(m) => (*m).into(),
         Error::Sink => "the filesystem rejected a package file".into(),
     }
 }
@@ -1210,18 +1507,20 @@ mod tests {
             ("Uninstall.exe", b"MZ unused"),
             ("Tool.exe", b"MZ tool"),
         ]);
-        let inst = catalog::WingetInstaller {
+        let inst = Installer {
             arch: "x64".into(),
             kind: "zip".into(),
             url: "https://example.invalid/Tool.zip".into(),
-            sha256: loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&zip)),
+            sum: Checksum::Sha256(loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&zip))),
             silent: None,
+            program: None,
+            installs: false,
         };
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        let msg = d.stage_winget("Vendor.Tool", &inst, &zip, 0).unwrap();
-        assert!(msg.contains("SHA-256 verified") && msg.contains("extracted"), "{msg}");
+        let msg = d.install_windows("Vendor.Tool", "Tool", "1.0", &inst, &zip, 0).unwrap();
+        assert!(msg.contains("verified") && msg.contains("Added to Start"), "{msg}");
         assert!(d.is_installed("Vendor.Tool"));
         assert_eq!(d.launch("Vendor.Tool").as_deref(), Some("/programs/var/lib/loos-apps/Vendor.Tool.sh"));
         assert_eq!(d.take_setup(), None, "a portable app has no installer to run");
@@ -1238,22 +1537,97 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_installer_runs_and_its_shortcut_goes_to_start() {
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let menu = "home/.wine/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs";
+        d.write_rel(&alloc::format!("{menu}/Other.lnk"), b"L", false);
+        let inst = Installer { arch: "neutral".into(), kind: "exe".into(), url: String::new(), sum: Checksum::Checked, silent: Some("/S /x=\"a b\"".into()), program: None, installs: true };
+        d.install_windows("choco:7zip", "7-Zip", "26.6", &inst, b"MZ setup", 0).unwrap();
+        assert_eq!(d.take_setup().as_deref(), Some("/programs/var/lib/loos-apps/choco-7zip.job.sh"));
+        let script = String::from_utf8(d.read_rel("var/lib/loos-apps/choco-7zip.job.sh", 4096).unwrap()).unwrap();
+        assert!(script.contains("$w '/chocolatey/7zip/installer.exe' '/S' '/x=a b' || code=$?\n"), "{script}");
+        assert!(d.works_on("choco:7zip") && !d.is_installed("choco:7zip") && d.check_jobs().is_none(), "it still runs");
+        // What the installer leaves.
+        for f in ["7-Zip Help.lnk", "7-Zip File Manager.lnk", "Uninstall 7-Zip.lnk"] {
+            d.write_rel(&alloc::format!("{menu}/7-Zip/{f}"), b"L", false);
+        }
+        d.write_rel("var/lib/loos-apps/choco-7zip.before", b"Old|||Old App\r\n", false);
+        d.write_rel("var/lib/loos-apps/choco-7zip.after", b"Old|||Old App\r\n7-Zip|||7-Zip 26.06\r\n", false);
+        d.write_rel("var/lib/loos-apps/choco-7zip.done", b"0\n", false);
+        assert_eq!(d.check_jobs(), Some(Ok("7-Zip File Manager is installed and in Start".into())));
+        assert!(!d.has_jobs() && d.apps_list().starts_with("app|7-Zip File Manager|/programs/var/lib/loos-apps/choco-7zip.sh|"));
+        let apps: Vec<_> = d.installed_apps().collect();
+        assert_eq!((apps.len(), apps[0].id.as_str(), apps[0].origin, apps[0].version.as_str()), (1, "7zip", Origin::Chocolatey, "26.6"));
+        // Its own uninstaller takes it away.
+        d.write_rel("home/.wine/system.reg", b"[Software\\\\Uninstall\\\\7-Zip] 1\n\"UninstallString\"=\"C:\\\\Program Files\\\\7-Zip\\\\Uninstall.exe\"\n", false);
+        d.remove("choco:7zip").unwrap();
+        let script = String::from_utf8(d.read_rel("var/lib/loos-apps/choco-7zip.job.sh", 4096).unwrap()).unwrap();
+        assert!(script.contains("$w 'C:\\Program Files\\7-Zip\\Uninstall.exe' '/S' || code=$?\n"), "{script}");
+        assert!(!d.is_installed("choco:7zip") && d.apps_list().is_empty());
+        d.write_rel("var/lib/loos-apps/choco-7zip.done", b"0\n", false);
+        assert!(d.check_jobs().is_none(), "its shortcut is still there: a moment");
+        d.delete(&alloc::format!("{menu}/7-Zip"));
+        assert_eq!(d.check_jobs(), Some(Ok("7-Zip File Manager was removed".into())));
+    }
+
+    #[test]
+    fn an_installer_that_fails_leaves_nothing() {
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let inst = Installer { arch: "x64".into(), kind: "nullsoft".into(), url: "https://e/a.exe?x=/b".into(), sum: Checksum::Checked, silent: None, program: None, installs: true };
+        d.install_windows("A.B", "B", "1", &inst, b"MZ", 0).unwrap();
+        d.write_rel("var/lib/loos-apps/A.B.done", b"2\n", false);
+        let end = (0..20).find_map(|_| d.check_jobs());
+        assert!(matches!(&end, Some(Err(e)) if e.contains("code 2")), "{end:?}");
+        assert!(!d.is_installed("A.B") && !d.rel_exists("winget/A.B/a.exe"));
+    }
+
+    #[test]
+    fn the_right_program_of_an_ubuntu_package_is_the_app() {
+        let mut m = winget_mem();
+        let be = m.vtable();
+        let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
+        let mut started = |name: &str, files: &[(&str, &str)]| {
+            files.iter().for_each(|(p, t)| assert!(d.write_rel(p, t.as_bytes(), true)));
+            assert!(d.register_deb(name, &files.iter().map(|f| f.0.to_string()).collect::<Vec<_>>()));
+            let script = d.script_of(name).unwrap();
+            String::from_utf8(d.read_rel(&script, 4096).unwrap()).unwrap().lines().last().unwrap().to_string()
+        };
+        let entry = |name: &str, exec: &str| alloc::format!("[Desktop Entry]\nName={name}\nExec={exec}\n");
+        assert_eq!(started("foot", &[("usr/share/applications/foot-server.desktop", &entry("Foot Server", "foot --server")), ("usr/share/applications/foot.desktop", &entry("Foot", "foot"))]), "exec 'foot' \"$@\"");
+        assert_eq!(started("ripgrep", &[("usr/bin/other", "x"), ("usr/bin/rip", "x")]), "exec '/usr/bin/rip' \"$@\"");
+    }
+
+    #[test]
+    fn the_right_shortcut_is_the_app() {
+        let of = |l: &[&'static str], t: &str| best(l.iter().copied(), t);
+        assert_eq!(of(&["m/VLC/Documentation.lnk", "m/VLC/VideoLAN Website.lnk", "m/VLC/VLC media player skinned.lnk", "m/VLC/VLC media player.lnk"], "VLC media player"), Some("m/VLC/VLC media player.lnk"));
+        assert_eq!(of(&["p/uninstall.exe", "p/thing.exe"], "Something else"), Some("p/thing.exe"));
+        assert_eq!(of(&["p/uninstall.exe"], "X"), None);
+    }
+
+    #[test]
     fn an_msixbundle_unpacks_the_x64_package() {
         let manifest = br#"<Package><Applications><Application Executable="Main.exe" EntryPoint="App"/></Applications></Package>"#;
         let inner_x64 = stored_zip(&[("AppxManifest.xml", manifest), ("z.exe", b"MZ helper"), ("Main.exe", b"MZ x64")]);
         let inner_arm = stored_zip(&[("App.exe", b"MZ arm64")]);
         let bundle = stored_zip(&[("App_x64.msix", &inner_x64), ("App_arm64.msix", &inner_arm)]);
-        let inst = catalog::WingetInstaller {
+        let inst = Installer {
             arch: "x64".into(),
             kind: "msix".into(),
             url: "https://example.invalid/App.msixbundle".into(),
-            sha256: loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&bundle)),
+            sum: Checksum::Sha256(loos_pkgstate::sha256::hex(&loos_pkgstate::sha256::digest(&bundle))),
             silent: None,
+            program: None,
+            installs: false,
         };
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        d.stage_winget("Vendor.App", &inst, &bundle, 0).unwrap();
+        d.install_windows("Vendor.App", "App", "1.0", &inst, &bundle, 0).unwrap();
         let text = String::from_utf8(d.read_rel("var/lib/loos-apps/Vendor.App.sh", 4096).unwrap()).unwrap();
         // The declared entry point wins over the shortest .exe in the package.
         assert!(text.contains("/app/App_x64/Main.exe"), "{text}");
@@ -1262,18 +1636,20 @@ mod tests {
     #[test]
     fn winget_installer_with_a_bad_hash_installs_nothing() {
         let zip = stored_zip(&[("Tool.exe", b"MZ tool")]);
-        let inst = catalog::WingetInstaller {
+        let inst = Installer {
             arch: "x64".into(),
             kind: "zip".into(),
             url: "https://example.invalid/Tool.zip".into(),
-            sha256: "0".repeat(64),
+            sum: Checksum::Sha256("0".repeat(64)),
             silent: None,
+            program: None,
+            installs: false,
         };
         let mut m = winget_mem();
         let be = m.vtable();
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
-        let err = d.stage_winget("Vendor.Tool", &inst, &zip, 0).unwrap_err();
-        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        let err = d.install_windows("Vendor.Tool", "Tool", "1.0", &inst, &zip, 0).unwrap_err();
+        assert!(err.contains("Checksum mismatch"), "{err}");
         assert!(!d.is_installed("Vendor.Tool"));
         assert_eq!(d.launch("Vendor.Tool"), None);
     }
@@ -1288,14 +1664,21 @@ mod tests {
         let mut d = Pkgd::new(&be as *const ShellBackend as *const c_void);
         let mut t = RefOnly(Vec::new());
         let msg = d.install_flathub_with(&mut t, "org.test.App", 0).unwrap();
-        assert!(msg.contains("unsandboxed"), "{msg}");
+        assert!(msg.contains("in a terminal window"), "{msg}");
         assert_eq!(t.0, ["https://dl.flathub.org/repo/appstream/org.test.App.flatpakref".to_string()]);
-        assert_eq!(d.launch("org.test.App").as_deref(), Some("/programs/var/lib/loos-apps/org.test.App.tty.sh"));
-        let text = String::from_utf8(d.read_rel("var/lib/loos-apps/org.test.App.tty.sh", 4096).unwrap()).unwrap();
+        assert_eq!(d.launch("org.test.App").as_deref(), Some("/programs/var/lib/loos-apps/org.test.App.sh"));
+        assert_eq!(d.take_setup().as_deref(), Some("/programs/flatpak/org.test.App.install.tty.sh"), "the download begins at once, where it can be seen");
+        let setup = String::from_utf8(d.read_rel("flatpak/org.test.App.install.tty.sh", 4096).unwrap()).unwrap();
+        assert!(setup.contains("flatpak install --user --assumeyes --from '/flatpak/org.test.App.flatpakref'") && !setup.contains("/programs"), "{setup}");
+        assert!(!d.rel_exists("usr/bin/bwrap"), "the sandbox is Flatpak's own");
+        let text = String::from_utf8(d.read_rel("var/lib/loos-apps/org.test.App.sh", 4096).unwrap()).unwrap();
         assert!(text.contains("/flatpak/org.test.App.flatpakref") && !text.contains("/programs"), "{text}");
         assert!(text.contains("export LD_LIBRARY_PATH='/usr/lib/x86_64-linux-gnu:"), "{text}");
         assert!(text.contains("run --user") && text.contains("org.test.App"), "{text}");
         assert!(d.is_installed("org.test.App"));
+        d.remove("org.test.App").unwrap();
+        assert_eq!(d.take_setup().as_deref(), Some("/programs/flatpak/org.test.App.remove.tty.sh"));
+        assert!(!d.is_installed("org.test.App") && !d.rel_exists("flatpak/org.test.App.flatpakref"));
     }
 
     #[test]

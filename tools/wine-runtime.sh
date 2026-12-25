@@ -175,6 +175,8 @@ cp -a /usr/share/wine/wine.inf "$stage/usr/share/wine/"
 # desktop never comes up, so every GUI program keeps starting another explorer.exe).
 reg=$stage/home/.wine/user.reg
 grep -q '^\[Software\\\\Wine\\\\Drivers\]' "$reg" || printf '\n[Software\\\\Wine\\\\Drivers] 1700000000\n"Graphics"="wayland"\n' >> "$reg"
+# Sound goes to LoOS's card through ALSA; there is no PulseAudio to look for first.
+grep -q '^"Audio"=' "$reg" || sed -i 's/^"Graphics"="wayland"$/&\n"Audio"="alsa"/' "$reg"
 cat <<EOF
 /usr/bin/wine64
 /usr/bin/wineserver

@@ -169,19 +169,37 @@ impl Parser<'_> {
                         b'r' => s.push('\r'),
                         b't' => s.push('\t'),
                         b'u' => {
-                            let h = self.b.get(self.i..self.i + 4)?;
-                            let h = core::str::from_utf8(h).ok()?;
-                            let n = u32::from_str_radix(h, 16).ok()?;
-                            self.i += 4;
-                            s.push(char::from_u32(n)?);
+                            let mut n = self.hex4()?;
+                            // What does not fit in 16 bits (emoji) comes as two halves; one alone means nothing.
+                            if (0xd800..0xdc00).contains(&n) && self.b[self.i..].starts_with(b"\\u") {
+                                let at = self.i;
+                                self.i += 2;
+                                match self.hex4()? {
+                                    low @ 0xdc00..=0xdfff => n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00),
+                                    _ => self.i = at,
+                                }
+                            }
+                            s.push(char::from_u32(n).unwrap_or(char::REPLACEMENT_CHARACTER));
                         }
                         _ => return None,
                     }
                 }
                 c if c < 0x20 => return None,
-                c => s.push(c as char),
+                _ => {
+                    // The text up to the next character that means something, as it is.
+                    let from = self.i - 1;
+                    while self.b.get(self.i).is_some_and(|c| !matches!(c, b'"' | b'\\' | 0..=0x1f)) {
+                        self.i += 1;
+                    }
+                    s.push_str(core::str::from_utf8(&self.b[from..self.i]).ok()?);
+                }
             }
         }
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let h = self.b.get(self.i..self.i + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+        self.i += 4;
+        u32::from_str_radix(core::str::from_utf8(h).ok()?, 16).ok()
     }
     fn number(&mut self) -> Option<Value> {
         let start = self.i;
@@ -227,5 +245,13 @@ mod tests {
         let v = parse(r#"{"a":["x\n",true,null,{"b":-3}]}"#).unwrap();
         assert_eq!(v.get("a").unwrap().as_arr().unwrap()[0].as_str(), Some("x\n"));
         assert_eq!(v.get("a").unwrap().as_arr().unwrap()[3].get("b").unwrap().as_i64(), Some(-3));
+    }
+
+    #[test]
+    fn text_in_any_language() {
+        let v = parse(r#"["you’re Zürich 日本 \u00fc", "\ud83d\ude80 go", "half \ud83d \ud83dx \udc00", "a\\u0041"]"#).unwrap();
+        let t: Vec<&str> = v.as_arr().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(t, ["you’re Zürich 日本 ü", "🚀 go", "half \u{fffd} \u{fffd}x \u{fffd}", "a\\u0041"]);
+        assert_eq!((parse(r#""\u12"#), parse("\"a\nb\"")), (None, None));
     }
 }

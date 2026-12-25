@@ -19,14 +19,18 @@ extern crate alloc;
 
 pub mod index;
 pub mod catalog;
+pub mod chocolatey;
 pub mod json;
 pub mod sqlite;
 pub mod wingetidx;
 pub mod openpgp;
+pub mod pe;
+pub mod pwsh;
 pub mod release;
 pub mod service;
 pub mod sha3;
 pub mod snap;
+pub mod snaprun;
 pub mod snapstore;
 pub mod sources;
 
@@ -63,6 +67,8 @@ pub enum Error {
     Compression,
     /// The .deb is malformed.
     Archive,
+    /// A package's install script is beyond what is read of it, for this reason.
+    Script(&'static str),
     /// A caller-owned sink refused a file.
     Sink,
 }

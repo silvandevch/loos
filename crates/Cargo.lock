@@ -113,6 +113,7 @@ version = "0.1.0"
 dependencies = [
  "lkm-gui",
  "lkm-net",
+ "loos-bluetooth",
  "loos-kffi",
  "loos-lin",
  "loos-net",
@@ -194,6 +195,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "loos-bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "loos-boottest"
 version = "0.1.0"
 dependencies = [
@@ -223,7 +228,9 @@ version = "0.1.0"
 name = "loos-dpkg"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "ruzstd",
+ "xz4rust",
 ]
 
 [[package]]
@@ -331,6 +338,7 @@ version = "0.1.0"
 name = "loos-lin"
 version = "0.1.0"
 dependencies = [
+ "loos-bluetooth",
  "loos-fs",
  "loos-khal",
  "loos-net",

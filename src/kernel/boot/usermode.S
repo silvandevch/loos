@@ -4,21 +4,29 @@
  *
  * Per-CPU block (addressed through GS in kernel mode; IA32_KERNEL_GS_BASE points at it while user code runs):
  *   0 kernel rsp left by run_user   8 user rsp scratch   16 spare   24 kernel CR3   32 struct uframe *   40 processor number
- *   48 entry stack top   56 local APIC EOI register
+ *   48 entry stack top   56 local APIC EOI register   64 what goes into CR3 on the way back from ring 3
  *
  * struct uframe (layout shared with crates/kffi/src/lin.rs): gpr[16] in x86 encoding order (rax rcx rdx rbx rsp rbp rsi rdi
  * r8-r15), vector, error, rip, cs, rflags, rsp, ss, cr3 (24 qwords), 1024-byte XSAVE (or FXSAVE) area at offset 192
  * (64-byte aligned). */
 .text
+/* uint64_t run_user(struct uframe *f, uint64_t how): returns the trap vector (0x100 = syscall). `how` is about the FPU state:
+ * 1 = the registers hold it already, 2 = leave it in them afterwards (user_fpu_save gets it): the kernel does not use them. */
 .global run_user
-run_user:                               /* uint64_t run_user(struct uframe *f): returns the trap vector (0x100 = syscall) */
-    pushq %rbp; pushq %rbx; pushq %r12; pushq %r13; pushq %r14; pushq %r15
+run_user:
+    pushq %rbp; pushq %rbx; pushq %r12; pushq %r13; pushq %r14; pushq %r15; pushq %rsi
     cli                                 /* application processors run with interrupts on; from here to iretq an interrupt
                                          * would find the user's CR3 or GS. iretq turns them on again (user RFLAGS). */
     movq %rsp, %gs:0
     movq %rdi, %gs:32
     movq %cr3, %rax
     movq %rax, %gs:24
+    testl $0xfff, 8*23(%rdi)            /* an address space with a tag of its own leaves the kernel's (0) in the TLB */
+    jz 1f
+    btsq $63, %rax
+1:  movq %rax, %gs:64
+    testl $1, %esi
+    jnz 2f
     cmpb $0, user_xsave(%rip)
     je 1f
     movl user_xfeatures(%rip), %eax
@@ -85,19 +93,28 @@ usave_gprs:
     movq %rsp, %rsi
     movl $23, %ecx
     rep movsq                           /* frame -> uframe */
+    movq %gs:64, %rax
+    movq %rax, %cr3                     /* back on the kernel address space */
+    movq %gs:0, %rsp
+    popq %rsi
+    testl $2, %esi
+    jnz 1f
+    movq %r8, %rdi
+    call user_fpu_save
+1:  popq %r15; popq %r14; popq %r13; popq %r12; popq %rbx; popq %rbp
+    movq 8*16(%r8), %rax                /* vector */
+    ret
+
+/* void user_fpu_save(struct uframe *f): the FPU registers into the frame. Changes rax and rdx only. */
+.global user_fpu_save
+user_fpu_save:
     cmpb $0, user_xsave(%rip)
     je 1f
     movl user_xfeatures(%rip), %eax
     xorl %edx, %edx
-    xsave 192(%r8)
-    jmp 2f
-1:  fxsave 192(%r8)
-2:
-    movq %gs:24, %rax
-    movq %rax, %cr3                     /* back on the kernel address space */
-    movq %gs:0, %rsp
-    popq %r15; popq %r14; popq %r13; popq %r12; popq %rbx; popq %rbp
-    movq 8*16(%r8), %rax                /* vector */
+    xsave 192(%rdi)
+    ret
+1:  fxsave 192(%rdi)
     ret
 
 /* Vector 0x20, the local-APIC timer that ends a user thread's slice (or another processor that wants this one out of
@@ -116,6 +133,11 @@ ktimer_stub:
     jz 1f
     movl $5000, 0x2d0(%rax)
     movl $0, (%rax)
+    pushq %rcx
+    movq %gs:40, %rcx
+    leaq user_timer_due(%rip), %rax
+    movq $1, (%rax,%rcx,8)            /* long ago, but it runs */
+    popq %rcx
 1:  popq %rax
     addq $16, %rsp
     iretq
@@ -283,7 +305,7 @@ kignore_stub:
 .section .bss
 .balign 16
 .global ucpu
-ucpu:   .skip 64
+ucpu:   .skip 80
 .global kirq_seen
 kirq_seen: .skip 4
 .balign 4096

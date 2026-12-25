@@ -18,6 +18,8 @@ extern "C" {
 const ROOTS: &[u8] = include_bytes!("../../../../certs/roots.bin");
 /// Largest page fetched for the browser.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
+/// Largest file for the package installers.
+const MAX_FILE: usize = 512 << 20;
 const MAX_REDIRECTS: usize = 6;
 const CONNECT_MS: u64 = 10_000;
 const IDLE_MS: u64 = 15_000;
@@ -210,6 +212,18 @@ impl Conn<'_> {
         Ok(true)
     }
 
+    fn close(mut self) {
+        if let Some(t) = self.tls.as_mut() {
+            let bye = t.close();
+            if let Ok(n) = net() {
+                let _ = n.stack.tcp_send(self.h, &bye);
+            }
+        }
+        if let Ok(n) = net() {
+            let _ = n.stack.tcp_close(self.h);
+        }
+    }
+
     fn write(&mut self, data: &[u8]) -> Result<(), String> {
         match &mut self.tls {
             Some(t) => {
@@ -234,25 +248,74 @@ fn header<'a>(h: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// Decodes a chunked body; `Some` once the terminating chunk has arrived.
-fn dechunk(mut d: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let eol = d.windows(2).position(|w| w == b"\r\n")?;
-        let size = usize::from_str_radix(core::str::from_utf8(&d[..eol]).ok()?.split(';').next()?.trim(), 16).ok()?;
-        d = &d[eol + 2..];
-        if size == 0 {
-            return Some(out);
+/// A chunked body on its way: what is decoded, and how far.
+#[derive(Default)]
+struct Chunks {
+    out: Vec<u8>,
+    at: usize,
+}
+impl Chunks {
+    /// Goes on with the body `d` as far as it is there. `Some(true)` once the last chunk has arrived, `None` if it is none.
+    fn go_on(&mut self, d: &[u8]) -> Option<bool> {
+        loop {
+            let rest = &d[self.at..];
+            let Some(eol) = rest.windows(2).take(1024).position(|w| w == b"\r\n") else { return (rest.len() < 1024).then_some(false) };
+            let size = usize::from_str_radix(core::str::from_utf8(&rest[..eol]).ok()?.split(';').next()?.trim(), 16).ok()?;
+            if size == 0 {
+                return Some(true);
+            }
+            let from = eol + 2;
+            let end = from.checked_add(size)?;
+            if rest.len() < end.checked_add(2)? {
+                return Some(false);
+            }
+            self.out.extend_from_slice(&rest[from..end]);
+            self.at += end + 2;
         }
-        if d.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&d[..size]);
-        d = &d[size + 2..];
     }
 }
 
-fn get_once(u: &Url, roots: &RootStore, max_body: usize, extra: &str) -> Result<Response, String> {
+/// The certificate authorities, read once: that takes longer than a small download.
+fn root_store() -> &'static RootStore {
+    static STORE: Global<Option<&'static RootStore>> = Global::new(None);
+    if let Some(s) = *STORE.get() {
+        return s;
+    }
+    let s: &'static RootStore = alloc::boxed::Box::leak(alloc::boxed::Box::new(thread::outside(roots)));
+    *STORE.get() = Some(s);
+    s
+}
+
+/// A connection the server keeps open for the next request to it, and since when: many small files come from one place.
+struct Idle {
+    to: (bool, String, u16),
+    conn: Conn<'static>,
+    since: u64,
+}
+static IDLE: Global<Option<Idle>> = Global::new(None);
+/// How long it is kept.
+const KEEP_MS: u64 = 4_000;
+
+/// Closes the connection that is kept when nobody came for it in time (or, with `all`, at once).
+pub fn tidy(all: bool) {
+    if IDLE.get().as_ref().is_some_and(|i| all || now_ms().wrapping_sub(i.since) > KEEP_MS) {
+        if let Some(i) = IDLE.get().take() {
+            i.conn.close();
+        }
+    }
+}
+fn kept(u: &Url) -> Option<Conn<'static>> {
+    let i = IDLE.get().take()?;
+    let open = net().ok().is_some_and(|n| n.stack.tcp_state(i.conn.h) == Some(State::Established) && !n.stack.tcp_eof(i.conn.h));
+    if open && i.to.0 == u.https && i.to.1 == u.host && i.to.2 == u.port {
+        return Some(i.conn);
+    }
+    i.conn.close();
+    None
+}
+
+fn connect(u: &Url) -> Result<Conn<'static>, String> {
+    let roots = root_store();
     let ip = resolve(&u.host)?;
     let h = net()?.stack.tcp_connect(IpAddr::V4(Ipv4Addr::from(ip)), u.port).map_err(|_| "no route to the host".to_string())?;
     let t0 = now_ms();
@@ -284,48 +347,103 @@ fn get_once(u: &Url, roots: &RootStore, max_body: usize, extra: &str) -> Result<
             }
         }
     }
+    Ok(c)
+}
+
+fn get_once(u: &Url, max_body: usize, extra: &str, send: Option<&str>) -> Result<Response, String> {
+    if let Some(c) = kept(u) {
+        let mut answered = false;
+        match ask(c, u, max_body, extra, send, &mut answered) {
+            // The server had closed it just then: that says nothing about the request.
+            Err(_) if !answered && !thread::cancelled() => {}
+            r => return r,
+        }
+    }
+    let c = connect(u)?;
+    ask(c, u, max_body, extra, send, &mut false)
+}
+
+/// Sends the request and reads the answer; `answered` once anything came.
+fn ask(mut c: Conn<'static>, u: &Url, max_body: usize, extra: &str, send: Option<&str>, answered: &mut bool) -> Result<Response, String> {
     let extra = if extra.is_empty() { String::new() } else { format!("\r\n{extra}") };
+    let (method, body) = send.map_or(("GET", String::new()), |b| ("POST", format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len())));
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}{}\r\nUser-Agent: LoOS-Package/1.0\r\nAccept: */*\r\nAccept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        u.path, u.host, extra
+        "{method} {} HTTP/1.1\r\nHost: {}{}\r\nUser-Agent: LoOS-Package/1.0\r\nAccept: */*\r\nAccept-Language: en\r\nAccept-Encoding: identity\r\n{body}Connection: keep-alive\r\n\r\n{}",
+        u.path, u.host, extra, send.unwrap_or("")
     );
     c.write(req.as_bytes())?;
     let mut raw = Vec::new();
     let mut idle = now_ms();
     let mut looked = usize::MAX;
-    loop {
+    let mut chunks = Chunks::default();
+    // Whether what is there has not been looked at since `raw` grew.
+    let mut again = false;
+    'more: loop {
         let before = raw.len();
-        let open = c.read(&mut raw)?;
+        let open = again || c.read(&mut raw)?;
         if raw.len() != before {
             idle = now_ms();
         }
-        if raw.len() == looked && open {
+        if raw.len() == looked && open && !core::mem::take(&mut again) {
             if now_ms() - idle > IDLE_MS {
                 return fail("the server stopped sending data");
             }
             continue; // nothing new to look at
         }
         looked = raw.len();
+        *answered |= looked > 0;
         if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = core::str::from_utf8(&raw[..end]).map_err(|_| "bad response header".to_string())?;
             let body = &raw[end + 4..];
             let complete = if header(head, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-                dechunk(body)
+                match chunks.go_on(body) {
+                    Some(true) => Some(None),
+                    Some(false) if open => None,
+                    _ => return fail("the server's answer broke off"),
+                }
             } else if let Some(n) = header(head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-                (body.len() >= n).then(|| body[..n].to_vec())
+                if n > max_body {
+                    return fail("the file is larger than allowed here");
+                }
+                let all = end + 4 + n;
+                if raw.capacity() < all {
+                    // In one go: growing step by step would need three times the memory in the end.
+                    let more = all - raw.len();
+                    if raw.try_reserve_exact(more).is_err() {
+                        return fail(format!("there is not enough free memory for this download ({} MB)", n >> 20));
+                    }
+                    again = true;
+                    continue 'more;
+                }
+                (body.len() >= n).then_some(Some(n))
             } else if !open {
-                Some(body.to_vec())
+                Some(Some(body.len()))
             } else {
                 None
             };
-            if let Some(body) = complete.or_else(|| (!open).then(|| body.to_vec())) {
+            if complete.is_none() && !open {
+                return fail("the connection broke before everything had arrived");
+            }
+            if let Some(len) = complete {
                 let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let location = header(head, "location").map(|s| s.to_string());
-                if let Some(t) = c.tls.as_mut() {
-                    let bye = t.close();
-                    let _ = tcp_write(h, &bye);
+                let used = end + 4 + len.unwrap_or(chunks.at);
+                let framed = len.is_none() || header(head, "content-length").is_some();
+                // (After chunks comes an empty line, which may not be here yet.)
+                let clean = if len.is_some() { raw.len() == used } else { raw[used..] == *b"0\r\n\r\n" };
+                if open && framed && clean && head.starts_with("HTTP/1.1") && !header(head, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close")) {
+                    if let Some(old) = IDLE.get().replace(Idle { to: (u.https, u.host.clone(), u.port), conn: c, since: now_ms() }) {
+                        old.conn.close();
+                    }
+                } else {
+                    c.close();
                 }
-                let _ = net()?.stack.tcp_close(h);
+                // Taken over, not copied: installers are large.
+                let body = len.map_or(chunks.out, |n| {
+                    raw.drain(..end + 4);
+                    raw.truncate(n);
+                    raw
+                });
                 return Ok(Response { status, location, body });
             }
         } else if !open {
@@ -358,12 +476,11 @@ fn absolute(base: &Url, loc: &str) -> String {
 }
 
 /// GETs `url`, following redirects. Returns the body and the final URL. With `pages`, a server's error page is a result too.
-fn get_with_limit(url: &str, max_body: usize, extra: &str, pages: bool) -> Result<(Vec<u8>, String), String> {
-    let store = thread::outside(roots);
+fn get_with_limit(url: &str, max_body: usize, extra: &str, send: Option<&str>, pages: bool) -> Result<(Vec<u8>, String), String> {
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = parse_url(&cur)?;
-        let r = get_once(&u, &store, max_body, extra)?;
+        let r = get_once(&u, max_body, extra, send)?;
         match r.status {
             301 | 302 | 303 | 307 | 308 => {
                 let Some(l) = r.location else { return fail("redirect without a Location") };
@@ -415,17 +532,17 @@ pub struct Failure {
 /// Fetches a URL: the body (at most `max` bytes) and the address it came from in the end. `headers` are extra request
 /// lines, each ending in CR LF.
 pub fn fetch(url: &str, max: usize, headers: &str) -> Result<(Vec<u8>, String), Failure> {
-    get(url, max, headers, true)
+    get(url, max, headers, None, true)
 }
 /// Fetches a file: unlike with [`fetch`], a server's error page is a failure.
 pub fn fetch_file(url: &str, max: usize) -> Result<Vec<u8>, Failure> {
-    get(url, max, "", false).map(|(body, _)| body)
+    get(url, max, "", None, false).map(|(body, _)| body)
 }
-fn get(url: &str, max: usize, headers: &str, pages: bool) -> Result<(Vec<u8>, String), Failure> {
+fn get(url: &str, max: usize, headers: &str, send: Option<&str>, pages: bool) -> Result<(Vec<u8>, String), Failure> {
     let r = if off() {
         Err(Failure { reason: "The network is switched off. Turn it on from the bar or in Settings, Privacy.".into(), offline: false })
     } else {
-        net_ready().map_err(|reason| Failure { reason, offline: true }).and_then(|()| get_with_limit(url, max, headers, pages).map_err(|reason| Failure { reason, offline: false }))
+        net_ready().map_err(|reason| Failure { reason, offline: true }).and_then(|()| get_with_limit(url, max, headers, send, pages).map_err(|reason| Failure { reason, offline: false }))
     };
     if let Err(f) = &r {
         *LAST_ERROR.get() = f.reason.clone();
@@ -513,20 +630,27 @@ pub unsafe extern "C" fn loos_net_fetch(url: *const u8, out: *mut u8, cap: usize
     unsafe { give(r, out, cap, out_len, final_url, final_cap) }
 }
 
-/// A file, as it is, with a caller-selected limit.
+/// A file, as it is, with a caller-selected limit. With `json`, the answer to that text. A server's error page is a failure.
+/// `out` takes over what came: nobody knows beforehand how much that is.
 ///
 /// # Safety
-/// As [`loos_net_fetch`]; `headers` is NUL-terminated or null.
+/// `url`, `headers` and `json` are NUL-terminated or null; `out` is the caller's own.
 #[no_mangle]
-pub unsafe extern "C" fn loos_net_fetch_raw(url: *const u8, out: *mut u8, cap: usize, out_len: *mut usize, final_url: *mut u8, final_cap: usize, headers: *const u8, max_body: usize) -> i32 {
+pub unsafe extern "C" fn loos_net_fetch_raw(url: *const u8, out: *mut Vec<u8>, headers: *const u8, json: *const u8, max_body: usize) -> i32 {
     // SAFETY: per contract.
-    let (Some(url), Some(headers)) = (unsafe { (text(url), text(headers)) }) else { return -1 };
+    let (Some(url), Some(headers), Some(send)) = (unsafe { (text(url), text(headers), text(json)) }) else { return -1 };
     // A header block must not end the request or start a second one.
     if headers.contains("\r\n\r\n") || headers.contains('\n') && !headers.contains("\r\n") {
         return -1;
     }
-    // SAFETY: per contract.
-    unsafe { give(fetch(url, max_body.min(192 << 20), headers), out, cap, out_len, final_url, final_cap) }
+    match get(url, max_body.min(MAX_FILE), headers, Some(send).filter(|s| !s.is_empty()), false) {
+        Ok((body, _)) => {
+            // SAFETY: per contract.
+            unsafe { *out = body };
+            1
+        }
+        Err(f) => if f.offline { 0 } else { -1 },
+    }
 }
 
 /// The reason of the last failure. Returns its length.

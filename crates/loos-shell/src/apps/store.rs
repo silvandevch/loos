@@ -5,11 +5,12 @@
 //! `loos-store`; this module owns pixels, pointer handling and the local library file.
 //!
 //! Nothing is listed or installed here without a real source behind it: every Install goes through
-//! [`crate::pkgd`], which downloads, verifies, installs and adds the app to Start. The featured
-//! shelf is the only compiled-in list; the source views and Discover search read the live indexes.
+//! [`crate::pkgd`], which downloads, verifies, installs and adds the app to Start. Everything listed
+//! comes from the sources' own live indexes, a page at a time as the list is scrolled. The compiled-in
+//! shelf holds LoOS's own apps, and is what Discover shows until the sources answer.
 #![allow(clippy::missing_safety_doc, missing_docs)]
 
-use super::{cs, term::Host, BeHost, MOD_CTRL};
+use super::{cs, BeHost, MOD_CTRL};
 use crate::draw::{mix, Rect, Theme};
 use crate::ffi::{self};
 use crate::font::ShellFont;
@@ -33,6 +34,11 @@ const PAD: i32 = 24;
 const CARD_H: i32 = 112;
 const CARD_GAP: i32 = 14;
 const TOAST_MS: u32 = 3600;
+/// So many rows a list has at most: every one is kept. A search finds the others.
+const MOST: usize = 5000;
+
+/// A page of apps: the copy of the package service that asked for it, the apps, whether there are more, and what went wrong.
+type Listed = (Pkgd, Vec<RemoteHit>, bool, Vec<String>);
 
 /// Store window state.
 pub struct StoreUi {
@@ -43,8 +49,8 @@ pub struct StoreUi {
     status: String,
     /// When the toast expires.
     status_until: u32,
-    /// A built-in the desktop should open (NUL-terminated, taken by `loos_store_take_launch`).
-    launch: [u8; 48],
+    /// What the desktop should open: a built-in's name or a program's path (taken by `loos_store_take_launch`).
+    launch: String,
     /// Last clicked result and its timestamp (double-click).
     last_click: i32,
     last_click_ms: u32,
@@ -56,6 +62,8 @@ pub struct StoreUi {
     /// A standalone refresh was requested from the Updates page.
     pkg_refresh: bool,
     pkg_refresh_at: u32,
+    /// Why the last refresh failed.
+    pkg_trouble: String,
     /// Rows of the live views: search results, a source's own listing, or the installed apps.
     hits: Vec<RemoteHit>,
     /// Source for the active live view.
@@ -63,6 +71,13 @@ pub struct StoreUi {
     /// A remote listing waiting to run (query).
     remote_job: Option<String>,
     remote_job_at: u32,
+    /// The next page of the list, and whether there is one.
+    page: usize,
+    more: bool,
+    /// Sources a search has still to ask for this page: what each finds shows at once.
+    asks: Vec<Origin>,
+    /// When to look after running installers.
+    jobs_at: u32,
     /// The install waiting to run (source, id), and the earliest frame to start it.
     job: Option<(Origin, String)>,
     job_at: u32,
@@ -71,7 +86,9 @@ pub struct StoreUi {
     /// The refresh, install or removal under way: it works on a copy of `pkg`, which takes its place at the end.
     work: Option<Job<(Pkgd, Result<String, String>)>>,
     /// The listing under way, and the copy of `pkg` that has the indexes it fetched.
-    listing: Option<Job<(Pkgd, Vec<RemoteHit>)>>,
+    listing: Option<Job<Listed>>,
+    /// Why a source has nothing to show.
+    trouble: String,
     /// Set when apps were installed or removed, so the desktop rebuilds Start.
     apps_changed: bool,
     apt_sel: usize,
@@ -87,7 +104,7 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         model: Store::new(),
         status: String::new(),
         status_until: 0,
-        launch: [0; 48],
+        launch: String::new(),
         last_click: -1,
         last_click_ms: 0,
         rail_scroll: 0,
@@ -95,20 +112,27 @@ pub extern "C" fn loos_store_new(be: *const c_void) -> *mut StoreUi {
         pkg: Box::new(Pkgd::new(be)),
         pkg_refresh: false,
         pkg_refresh_at: 0,
+        pkg_trouble: String::new(),
         hits: Vec::new(),
         live_source: Origin::Ubuntu,
         remote_job: None,
         remote_job_at: 0,
+        page: 0,
+        more: false,
+        asks: Vec::new(),
+        jobs_at: 0,
         job: None,
         job_at: 0,
         removal: None,
         work: None,
         listing: None,
+        trouble: String::new(),
         apps_changed: false,
         apt_sel: 0,
         apt_scroll: 0,
     };
     s.sync_library();
+    s.refresh_live(0);
     Box::into_raw(Box::new(s))
 }
 
@@ -122,15 +146,16 @@ pub unsafe extern "C" fn loos_store_busy(app: *const c_void) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn loos_store_take_launch(app: *mut c_void, out: *mut c_char, cap: usize) -> bool {
     let Some(s) = (unsafe { (app as *mut StoreUi).as_mut() }) else { return false };
-    if s.launch[0] == 0 || out.is_null() || cap == 0 {
+    let target = core::mem::take(&mut s.launch);
+    // (Half a path is another path.)
+    if target.is_empty() || out.is_null() || target.len() >= cap {
         return false;
     }
-    let n = s.launch.iter().position(|&b| b == 0).unwrap_or(s.launch.len()).min(cap - 1);
+    let n = target.len();
     // SAFETY: the caller provides `cap` bytes.
-    unsafe { core::ptr::copy_nonoverlapping(s.launch.as_ptr(), out as *mut u8, n) };
+    unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out as *mut u8, n) };
     // SAFETY: as above; n < cap.
     unsafe { *out.add(n) = 0 };
-    s.launch.fill(0);
     true
 }
 
@@ -157,9 +182,7 @@ impl StoreUi {
     }
 
     fn set_launch(&mut self, target: &str) {
-        self.launch.fill(0);
-        let n = target.len().min(self.launch.len() - 1);
-        self.launch[..n].copy_from_slice(&target.as_bytes()[..n]);
+        self.launch = target.into();
     }
 
     fn toast(&mut self, msg: String, now: u32) {
@@ -167,65 +190,80 @@ impl StoreUi {
         self.status_until = now.wrapping_add(TOAST_MS);
     }
 
-    /// True when the grid shows rows from a source (or the installed list) instead of the shelf.
-    fn is_live(&self) -> bool {
+    /// The search, or nothing if it is too short for one.
+    fn query(&self) -> String {
+        let q = String::from_utf8_lossy(self.model.query_bytes()).trim().to_string();
+        if q.len() < 2 { String::new() } else { q }
+    }
+
+    /// The sources the view shows.
+    fn sources(&self) -> Vec<Origin> {
+        let search = !self.query().is_empty();
         match self.model.view {
-            View::Discover => self.model.query_bytes().len() >= 2,
-            View::Installed => true,
-            v => v.is_live(),
+            View::Discover => match self.model.source {
+                Some(Source::Loos) => Vec::new(),
+                // (Without a search Winget is in alphabetical order, which is nothing to discover, and Ubuntu's index is a
+                // 20 MB download. Both have a page of their own.)
+                Some(Source::Windows) => if search { alloc::vec![Origin::Winget, Origin::Chocolatey] } else { alloc::vec![Origin::Chocolatey] },
+                Some(Source::Linux) => if search { alloc::vec![Origin::Flathub, Origin::Snap, Origin::Ubuntu] } else { alloc::vec![Origin::Flathub, Origin::Snap] },
+                _ if search => alloc::vec![Origin::Winget, Origin::Flathub, Origin::Chocolatey, Origin::Snap, Origin::Ubuntu],
+                _ => alloc::vec![Origin::Chocolatey, Origin::Flathub, Origin::Snap],
+            },
+            View::Ubuntu => alloc::vec![Origin::Ubuntu],
+            View::Snap => alloc::vec![Origin::Snap],
+            View::Flathub => alloc::vec![Origin::Flathub],
+            View::Winget => alloc::vec![Origin::Winget],
+            View::Chocolatey => alloc::vec![Origin::Chocolatey],
+            View::Installed | View::Updates => Vec::new(),
         }
     }
 
-    /// Refills the live rows for the active view and query.
+    /// Refills the live rows for the active view, filters and query.
     fn refresh_live(&mut self, now: u32) {
-        let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
+        let q = self.query();
         self.hits.clear();
+        self.trouble.clear();
         self.remote_job = None;
         self.listing = None;
         self.apt_sel = 0;
         self.apt_scroll = 0;
-        let q = if q.len() < 2 { String::new() } else { q };
-        let delay = match self.model.view {
+        (self.page, self.more) = (0, false);
+        self.asks.clear();
+        self.live_source = self.sources().first().copied().unwrap_or(Origin::Loos);
+        let what = match self.model.view {
             View::Discover => {
-                if q.is_empty() {
-                    return;
-                }
-                // Shelf matches are there at once; the sources answer a moment later.
-                self.hits = CATALOG.iter().filter(|a| loos_store::model::matches(a, q.as_bytes())).map(shelf_hit).collect();
-                700
+                // The shelf is there at once; the sources answer a moment later.
+                let m = &self.model;
+                self.hits = CATALOG.iter().filter(|a| m.source.is_none_or(|s| s == a.source) && m.category.is_none_or(|c| c == a.category) && loos_store::model::matches(a, q.as_bytes())).map(shelf_hit).collect();
+                "the sources"
             }
             View::Installed => {
                 let q = q.to_ascii_lowercase();
                 self.hits = CATALOG.iter().filter(|a| a.preinstalled).map(shelf_hit).chain(self.pkg.installed_apps()).filter(|h| h.name.to_ascii_lowercase().contains(&q)).collect();
                 return;
             }
-            View::Ubuntu => {
-                self.live_source = Origin::Ubuntu;
-                self.hits = self.pkg.search_remote(Origin::Ubuntu, &q, 200);
+            View::Ubuntu if !self.pkg.ready() => {
+                if !self.pkg_refresh && self.pkg_trouble.is_empty() {
+                    // Whoever comes here wants the index. (Once: a mirror that fails is asked again from Updates.)
+                    self.pkg_refresh = true;
+                    self.pkg_refresh_at = now;
+                    self.toast("Fetching Ubuntu's package index (20 MB)...".into(), now);
+                }
                 return;
             }
-            View::Snap => {
-                self.live_source = Origin::Snap;
-                250
-            }
-            View::Flathub => {
-                self.live_source = Origin::Flathub;
-                250
-            }
-            View::Winget => {
-                self.live_source = Origin::Winget;
-                if q.is_empty() {
-                    return;
-                }
-                700
-            }
-            View::Updates => return,
+            View::Updates => "the sources of your apps",
+            View::Winget if self.pkg.winget_apps() == 0 => "Winget: its index is 20 MB",
+            _ => self.live_source.label(),
         };
+        if self.live_source == Origin::Loos && self.model.view != View::Updates {
+            return;
+        }
         // Not at every letter: a moment after the last one.
-        let what = if self.model.view == View::Discover { "every source" } else { self.live_source.label() };
-        self.toast(format!("Contacting {what}..."), now);
+        if self.live_source != Origin::Ubuntu {
+            self.toast(format!("Contacting {what}..."), now);
+        }
+        self.remote_job_at = now.wrapping_add(if q.is_empty() { 150 } else { 700 });
         self.remote_job = Some(q);
-        self.remote_job_at = now.wrapping_add(delay);
     }
 
     /// Starts what is due and takes in what is done. True if there is something new to show.
@@ -248,6 +286,7 @@ impl StoreUi {
                         Origin::Ubuntu => pkg.install(&id, at),
                         Origin::Snap => pkg.install_snap(&id, at),
                         Origin::Winget => pkg.install_winget(&id, at),
+                        Origin::Chocolatey => pkg.install_chocolatey(&id, at),
                         Origin::Flathub => pkg.install_flathub(&id, at),
                         Origin::Loos => Err(String::new()),
                     };
@@ -272,7 +311,7 @@ impl StoreUi {
             let refreshed = core::mem::take(&mut self.pkg_refresh);
             if !refreshed {
                 (self.job, self.removal) = (None, None);
-                // A Windows installer has to run before there is an app: start it now.
+                // An installer or uninstaller has to run now.
                 if let Some(setup) = self.pkg.take_setup().filter(|_| r.is_ok()) {
                     self.set_launch(&setup);
                 }
@@ -280,43 +319,149 @@ impl StoreUi {
                 self.apps_changed = true;
                 self.sync_library();
             }
+            if refreshed {
+                self.pkg_trouble = r.as_ref().err().cloned().unwrap_or_default();
+            }
             self.toast(r.unwrap_or_else(|e| e), now);
             if refreshed || self.model.view == View::Installed {
                 self.refresh_live(now);
             }
             news = true;
         }
-        if now >= self.remote_job_at {
-            if let Some(q) = self.remote_job.take() {
-                self.list(q);
+        // An installer that ran leaves an app; an uninstaller takes one away.
+        if self.work.is_none() && self.pkg.has_jobs() && now.wrapping_sub(self.jobs_at) as i32 >= 0 {
+            self.jobs_at = now.wrapping_add(700);
+            if let Some(r) = self.pkg.check_jobs() {
+                self.apps_changed = true;
+                self.toast(r.unwrap_or_else(|e| e), now);
+                self.sync_library();
+                if self.model.view == View::Installed {
+                    self.refresh_live(now);
+                }
+                news = true;
             }
         }
-        if let Some((mut pkg, found)) = self.listing.as_ref().and_then(Job::take) {
+        if now >= self.remote_job_at {
+            if self.remote_job.take().is_some() {
+                self.list();
+            }
+        }
+        if let Some((mut pkg, found, more, trouble)) = self.listing.as_ref().and_then(Job::take) {
             self.listing = None;
             self.pkg.keep_winget(pkg.take_winget());
-            if self.model.view == View::Discover { self.hits.extend(found) } else { self.hits = found }
-            if self.hits.is_empty() {
-                let q = String::from_utf8_lossy(self.model.query_bytes()).to_string();
-                self.toast(format!("No results{}", if q.len() < 2 { String::new() } else { format!(" for \"{q}\"") }), now);
+            // What the sources have takes the place of the shelf; without an answer that stays.
+            if self.page == 0 && !found.is_empty() && self.model.view == View::Discover && self.query().is_empty() {
+                self.hits.clear();
+            }
+            let had = self.hits.len();
+            for h in found {
+                // (Snap's categories overlap, and lists move while one reads them.)
+                // The source knows more about an app than the shelf does.
+                match self.hits.iter_mut().find(|o| o.origin == h.origin && o.id == h.id) {
+                    Some(o) if o.version.is_empty() && !h.version.is_empty() => {
+                        let (summary, description) = (core::mem::take(&mut o.summary), core::mem::take(&mut o.description));
+                        *o = h;
+                        if o.summary.is_empty() {
+                            (o.summary, o.description) = (summary, description);
+                        }
+                    }
+                    Some(_) => {}
+                    None => self.hits.push(h),
+                }
+            }
+            self.sort_hits();
+            // (A failure of one source is no news while others still answer.)
+            if !trouble.is_empty() {
+                self.trouble = trouble.join("\n");
+            }
+            if !self.asks.is_empty() {
+                self.more |= more;
+                self.ask();
+                return true;
+            }
+            let more = more || core::mem::take(&mut self.more);
+            self.page += 1;
+            // A page with nothing new is followed by another, but not for ever.
+            self.more = more && (self.hits.len() > had || self.page < 20) && self.hits.len() < MOST;
+            if let Some(t) = trouble.into_iter().next() {
+                self.toast(t, now);
+            } else if self.hits.is_empty() && self.model.view != View::Updates {
+                let q = self.query();
+                self.toast(format!("No results{}", if q.is_empty() { String::new() } else { format!(" for \"{q}\"") }), now);
             }
             news = true;
         }
         news
     }
 
-    /// Asks the view's source, or all of them for a Discover search.
-    fn list(&mut self, q: String) {
+    /// Fetches the next page: one of every source the view shows, mixed; in a search one source after the other, the
+    /// quick ones first.
+    fn list(&mut self) {
+        self.trouble.clear();
+        self.more = false;
+        self.asks = self.sources();
+        if !self.query().is_empty() {
+            self.asks.sort_by_key(|o| [Origin::Flathub, Origin::Snap, Origin::Chocolatey, Origin::Winget].iter().position(|q| q == o).unwrap_or(4));
+        }
+        self.ask();
+    }
+
+    fn ask(&mut self) {
         let mut pkg = (*self.pkg).clone();
-        // Ubuntu joins once its index is loaded; fetching it unasked is a 20 MB download.
-        let all = [Origin::Winget, Origin::Snap, Origin::Flathub, Origin::Ubuntu];
-        let (sources, limit) = if self.model.view == View::Discover { (all.to_vec(), 24) } else { (alloc::vec![self.live_source], 120) };
+        let q = self.query();
+        let sources: Vec<Origin> = if q.is_empty() { core::mem::take(&mut self.asks) } else { self.asks.drain(..self.asks.len().min(1)).collect() };
+        let (category, page, updates) = (self.model.category.map(Category::id), self.page, self.model.view == View::Updates);
         self.listing = Some(work::start("store listing", true, move |c| {
-            let mut found = Vec::new();
-            for origin in sources.into_iter().take_while(|_| !c.cancelled()) {
-                found.extend(pkg.search_remote(origin, &q, limit));
+            let (mut lists, mut more, mut trouble) = (Vec::new(), false, Vec::new());
+            if updates {
+                match pkg.updates() {
+                    Ok(l) => lists.push(l.into_iter()),
+                    Err(why) => trouble.push(why),
+                }
             }
-            (pkg, found)
+            for origin in sources.into_iter().take_while(|_| !c.cancelled()) {
+                match pkg.browse(origin, &q, category, page) {
+                    Ok((l, m)) => {
+                        lists.push(l.into_iter());
+                        more |= m;
+                    }
+                    Err(why) => trouble.push(why),
+                }
+            }
+            let mut found = Vec::new();
+            loop {
+                let row: Vec<RemoteHit> = lists.iter_mut().filter_map(Iterator::next).collect();
+                if row.is_empty() {
+                    break;
+                }
+                found.extend(row);
+            }
+            (pkg, found, more, trouble)
         }));
+    }
+
+    /// In a search, what is called like that comes first, whatever source it is from. The chosen app stays chosen.
+    fn sort_hits(&mut self) {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let q = plain(&self.query());
+        if q.is_empty() {
+            return;
+        }
+        let chosen = self.hits.get(self.apt_sel).filter(|_| self.apt_sel > 0).map(|h| (h.origin, h.id.clone()));
+        self.hits.sort_by_cached_key(|h| {
+            let n = plain(&h.name);
+            if n == q || plain(&h.id) == q || h.id.rsplit('.').next().is_some_and(|i| plain(i) == q) { 0 } else if n.starts_with(&q) { 1 } else if n.contains(&q) { 2 } else { 3 }
+        });
+        self.apt_sel = chosen.and_then(|(o, id)| self.hits.iter().position(|h| h.origin == o && h.id == id)).unwrap_or(0);
+    }
+
+    /// The end of the list is near: the next page.
+    fn want_more(&mut self, now: u32) {
+        if self.more && self.listing.is_none() && self.remote_job.is_none() {
+            self.more = false;
+            self.remote_job = Some(self.query());
+            self.remote_job_at = now;
+        }
     }
 
     fn remove_app(&mut self, key: &str, now: u32) {
@@ -362,7 +507,11 @@ fn shelf_source(a: &CatalogApp) -> (Origin, &'static str) {
 
 /// The package daemon's name for an app (snaps are prefixed: their names collide with apt's).
 fn key_of(origin: Origin, id: &str) -> String {
-    if origin == Origin::Snap { format!("snap:{id}") } else { id.into() }
+    match origin {
+        Origin::Snap => format!("snap:{id}"),
+        Origin::Chocolatey => format!("choco:{id}"),
+        _ => id.into(),
+    }
 }
 
 // ------------------------------------------------------------------ small drawing helpers
@@ -436,35 +585,11 @@ fn monogram(name: &str) -> String {
     }
 }
 
-fn size_label(a: &CatalogApp) -> String {
-    if a.preinstalled {
-        "Built in".into()
-    } else if a.size_mb == 0 {
-        "<1 MB".into()
-    } else if a.size_mb >= 1024 {
-        format!("{}.{} GB", a.size_mb / 1024, (a.size_mb % 1024) * 10 / 1024)
-    } else {
-        format!("{} MB", a.size_mb)
-    }
-}
-
-fn source_badge(ui: &UiCtx, x: i32, y: i32, a: &CatalogApp) -> i32 {
-    let t = tm(ui);
-    let c = a.source.color();
-    let fg = mix(c, t.text, 55);
-    let bg = mix(t.surface_hi, c, 38);
-    badge(ui, x, y, a.source.label(), fg, bg)
-}
-
 fn badge(ui: &UiCtx, x: i32, y: i32, label: &str, fg: u32, bg: u32) -> i32 {
     let w = tw(label, 10, true) + 16;
     fill(ui, Rect::new(x, y, w, 20), bg, 10);
     txt(ui, x + 8, y + 4, label, fg, 10, true);
     w
-}
-
-fn icon_tile(ui: &UiCtx, r: Rect, a: &CatalogApp, mono_size: i32, rad: i32) {
-    tile(ui, r, &monogram(a.name), a.accent, mono_size, rad);
 }
 
 fn tile(ui: &UiCtx, r: Rect, label: &str, base: u32, mono_size: i32, rad: i32) {
@@ -542,18 +667,9 @@ fn frame(s: &mut StoreUi, u: *mut UiCtx, w: i32, h: i32) {
 
     sidebar(s, ui, rail, h, now);
     header(s, ui, t, grid_x, grid_w, head_h, search, tf, &placeholder, now);
-    let live = s.is_live();
-    if live {
-        apt_grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
-    } else {
-        grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
-    }
+    apt_grid(s, ui, t, grid_view, cols, card_w, tf, ui.now_ms);
     if let Some(d) = detail {
-        if live {
-            apt_details(s, ui, t, d);
-        } else {
-            details(s, ui, t, d);
-        }
+        apt_details(s, ui, t, d);
     }
     toast(s, ui, t, grid_view, now);
 }
@@ -589,6 +705,7 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
         (View::Snap, "Snap Store"),
         (View::Flathub, "Flathub"),
         (View::Winget, "Winget"),
+        (View::Chocolatey, "Chocolatey"),
         (View::Updates, "Updates"),
     ]
     .into_iter()
@@ -607,18 +724,27 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
         nav_icon(ui, Rect::new(r.x + 12, r.y + 9, 18, 18), i, if sel { t.accent } else { t.text_dim });
         txt(ui, r.x + 40, r.y + 10, label, ink, 13, sel);
         let count = match v {
-            View::Discover => CATALOG.len(),
+            View::Discover => 0,
             View::Installed => s.model.installed_count().max(CATALOG.iter().filter(|a| a.preinstalled).count() + s.pkg.installed_apps().count()),
             View::Ubuntu => s.pkg.packages(),
-            View::Snap | View::Flathub | View::Winget => {
+            View::Winget if s.pkg.winget_apps() > 0 => s.pkg.winget_apps(),
+            View::Snap | View::Flathub | View::Winget | View::Chocolatey => {
                 if s.model.view == v { s.hits.len() } else { 0 }
             }
             View::Updates => 0,
         };
-        let cs_ = alloc::format!("{count}");
+        let cs_ = match count {
+            0 => String::new(),
+            n if n >= 10_000 => format!("{}k", n / 1000),
+            n => format!("{n}"),
+        };
         let cw = tw(&cs_, 11, false);
         txt(ui, r.x + r.w - 10 - cw, r.y + 11, &cs_, t.text_dim, 11, false);
         if hot && ui.pressed && !ui.consumed_click {
+            // What was searched in the sources is seldom what one looks for among one's own apps.
+            if matches!(v, View::Installed | View::Updates) {
+                s.model.set_query(b"");
+            }
             s.model.set_view(v);
             s.refresh_live(now);
             ui.consumed_click = true;
@@ -643,12 +769,10 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
         let col = src.map_or(t.text_dim, |x| x.color());
         dot(ui, r.x + 12, r.y + 12, 3, if sel { col } else { mix(col, t.surface, 90) });
         txt(ui, r.x + 24, r.y + 4, label, if sel { t.text } else { t.text_dim }, 12, sel);
-        let n = src.map_or(CATALOG.len(), |x| s.model.source_total(x));
-        let ns = alloc::format!("{n}");
-        let nw = tw(&ns, 10, false);
-        txt(ui, r.x + r.w - 8 - nw, r.y + 5, &ns, t.text_dim, 10, false);
         if hot && ui.pressed && !ui.consumed_click {
             s.model.set_source(*src);
+            s.model.set_view(View::Discover);
+            s.refresh_live(now);
             ui.consumed_click = true;
         }
         y += 24;
@@ -668,12 +792,12 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
             fill(ui, r, mix(t.surface, t.surface_hi, 150), 7);
         }
         txt(ui, r.x + 10, r.y + 3, cat.label(), if sel { t.text } else { t.text_dim }, 12, sel);
-        let n = s.model.category_total(cat);
-        let ns = alloc::format!("{n}");
-        let nw = tw(&ns, 10, false);
-        txt(ui, r.x + r.w - 8 - nw, r.y + 4, &ns, t.text_dim, 10, false);
         if hot && ui.pressed && !ui.consumed_click {
             s.model.set_category(if sel { None } else { Some(cat) });
+            if matches!(s.model.view, View::Installed | View::Updates) {
+                s.model.set_view(View::Discover);
+            }
+            s.refresh_live(now);
             ui.consumed_click = true;
         }
         y += 22;
@@ -689,9 +813,8 @@ fn sidebar(s: &mut StoreUi, ui: &mut UiCtx, rail: i32, h: i32, now: u32) {
     txt(ui, card.x + 27, card.y + 11, "Local only", t.text, 12, true);
     txt(ui, card.x + 12, card.y + 32, "No account. No telemetry.", t.text_dim, 10, false);
     ui::clip_pop(ui, saved);
-    let _ = now;
     // The rail can scroll on very short windows; the scrollbar only appears when it must.
-    let content_h = if h >= 700 { h } else { 638 };
+    let content_h = if h >= 700 { h } else { 670 };
     ui::vscroll(ui, b"store-rail", Rect::new(0, 0, rail, h), content_h, &mut s.rail_scroll);
 }
 
@@ -701,39 +824,41 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
     let title = s.model.view.title();
     txt(ui, x, 24, title, t.text, 30, true);
     let q_empty = s.model.query_bytes().is_empty();
-    let sub = if s.model.view == View::Updates && q_empty {
-        "Everything is checked locally. Nothing is downloaded without your say-so.".to_string()
-    } else if s.model.view == View::Ubuntu {
-        let n = s.pkg.packages();
-        if n == 0 {
-            "Refresh the package index from Updates, then search by name or description.".to_string()
-        } else {
-            format!("{} signed packages. {} installed by pkgd. Search by name or description.", n, s.pkg.installed_count())
-        }
-    } else if s.model.view == View::Installed {
-        "Installed apps are also in Start.".to_string()
-    } else if s.model.view.is_live() {
-        match (q_empty, s.model.view) {
-            (true, View::Snap) => "Featured by the Snap Store. Type to search all of it.".to_string(),
-            (true, View::Flathub) => "Popular on Flathub. Type to search all of it.".to_string(),
-            (true, _) => "Type a name to search the Winget catalogue.".to_string(),
-            _ => format!("{} results from {}. Nothing is installed until you ask.", s.hits.len(), s.live_source.label()),
-        }
-    } else if !q_empty {
-        let qs = core::str::from_utf8(s.model.query_bytes()).unwrap_or("").to_string();
-        format!("{} results for \"{}\" from every source.", s.hits.len(), ellipsize(&qs, 120, 12, false))
-    } else {
-        "Featured apps. Search looks through Winget, Snap, Flathub and Ubuntu.".to_string()
+    let kind = s.model.category.map_or(String::new(), |c| format!("{}: ", c.label()));
+    let sub = kind + &match s.model.view {
+        View::Updates => "Windows apps from Winget and Chocolatey that have a newer version.".to_string(),
+        View::Installed => "Installed apps are also in Start.".to_string(),
+        View::Ubuntu if s.pkg.packages() == 0 => "Every program of Ubuntu.".to_string(),
+        View::Ubuntu => format!("{} signed packages, {} installed.", s.pkg.packages(), s.pkg.installed_count()),
+        _ if !q_empty => format!("{}{} results. Nothing is installed until you ask.", s.hits.len(), if s.more { "+" } else { "" }),
+        View::Discover if s.model.source == Some(Source::Loos) => "The apps LoOS comes with.".to_string(),
+        View::Discover => "Popular now on Chocolatey, Flathub and Snap. Search looks through every source.".to_string(),
+        View::Snap => "Featured by the Snap Store, then category by category.".to_string(),
+        View::Flathub => "All of Flathub, the most installed first.".to_string(),
+        View::Chocolatey => "All of Chocolatey, the most downloaded first.".to_string(),
+        View::Winget => match s.pkg.winget_apps() {
+            0 => "All of Microsoft's Winget catalogue.".to_string(),
+            n => format!("All {n} apps of the Winget catalogue, by name."),
+        },
     };
-    txt(ui, x, 62, &ellipsize(&sub, w - 4, 12, false), t.text_dim, 12, false);
+    // (Beside the search field, or above it in a narrow window.)
+    let room = if search.x > x { search.x - x - 12 } else { w - 4 };
+    txt(ui, x, 62, &ellipsize(&sub, room, 12, false), t.text_dim, 12, false);
 
     // Search field. The magnifier is drawn because the font has no icon glyph.
     let before = s.model.query;
+    // Its clear button lies in the field, which would take the click.
+    let clear = Rect::new(search.x + search.w - 28, search.y + 8, 22, 22);
+    if !q_empty && ui.pressed && !ui.consumed_click && ui::hovered(ui, clear) {
+        s.model.query.fill(0);
+        s.model.qcaret = 0;
+        ui.focus = tf;
+        ui.consumed_click = true;
+    }
     if ui::textfield_left(ui, search, &mut s.model.query, &mut s.model.qcaret, placeholder.as_bytes(), 34) {
         // Enter in the search box acts on the selection, like the grid.
-        match s.hits.get(s.apt_sel).cloned().filter(|_| s.is_live()) {
-            Some(h) => live_action(s, &h, now),
-            None => action(s, ui, t, now),
+        if let Some(h) = s.hits.get(s.apt_sel).cloned() {
+            live_action(s, &h, now);
         }
     }
     if before != s.model.query {
@@ -753,158 +878,13 @@ fn header(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, x: i32, w: i32, head_h: i32
     }
     // Clear button inside the field.
     if !q_empty {
-        let cr = Rect::new(search.x + search.w - 28, search.y + 8, 22, 22);
-        let hot = ui::hovered(ui, cr);
+        let hot = ui::hovered(ui, clear);
         if hot {
-            fill(ui, cr, mix(t.surface, t.text_dim, 30), 6);
+            fill(ui, clear, mix(t.surface, t.text_dim, 30), 6);
         }
-        txt(ui, cr.x + 8, cr.y + 2, "x", if hot { t.text } else { t.text_dim }, 13, false);
-        if hot && ui.pressed && !ui.consumed_click {
-            s.model.query.fill(0);
-            s.model.qcaret = 0;
-            s.model.selected = 0;
-            s.model.scroll = 0;
-            s.grid_scroll = 0;
-            s.model.refresh();
-            s.refresh_live(now);
-            ui.focus = tf;
-            ui.consumed_click = true;
-        }
+        txt(ui, clear.x + 8, clear.y + 2, "x", if hot { t.text } else { t.text_dim }, 13, false);
     }
     let _ = head_h;
-}
-
-fn grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, card_w: i32, tf: u32, now: u32) {
-    let n = s.model.nresults;
-    if n == 0 {
-        empty(s, ui, t, view);
-        return;
-    }
-    let rows = ((n as i32) + cols - 1) / cols;
-    let content_h = rows * (CARD_H + CARD_GAP) - CARD_GAP;
-    if ui::hovered(ui, view) && ui.wheel != 0 {
-        s.grid_scroll -= ui.wheel * 42;
-        ui.wheel = 0;
-    }
-    s.grid_scroll = s.grid_scroll.clamp(0, (content_h - view.h).max(0));
-
-    // Keyboard navigation only while a card (or the grid itself) owns focus. The search field
-    // and the detail buttons keep their own Enter.
-    let focused_card = s.model.results().position(|a| ui::id(a.id.as_bytes()) == ui.focus);
-    if let Some(pos) = focused_card {
-        if pos != s.model.selected {
-            s.model.select(pos);
-        }
-    }
-    let on_card = focused_card.is_some() || ui.focus == 0;
-    if ui.focus != tf && on_card {
-        let mut moved = false;
-        if ui::take_key(ui, crate::compositor::KEY_LEFT, 0) {
-            s.model.select_grid(-1, 0, cols);
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_RIGHT, 0) {
-            s.model.select_grid(1, 0, cols);
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_UP, 0) {
-            s.model.select_grid(0, -1, cols);
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_DOWN, 0) {
-            s.model.select_grid(0, 1, cols);
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_HOME, 0) {
-            s.model.select(0);
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_END, 0) {
-            s.model.select(s.model.nresults.saturating_sub(1));
-            moved = true;
-        }
-        if ui::take_key(ui, crate::compositor::KEY_ENTER, 0) {
-            action(s, ui, t, now);
-        }
-        if moved && s.model.nresults != 0 {
-            let row = s.model.selected as i32 / cols;
-            let top = row * (CARD_H + CARD_GAP);
-            if top < s.grid_scroll {
-                s.grid_scroll = top;
-            } else if top + CARD_H > s.grid_scroll + view.h {
-                s.grid_scroll = top + CARD_H - view.h;
-            }
-            if let Some(a) = s.model.selected_app() {
-                ui.focus = ui::id(a.id.as_bytes());
-            }
-        }
-    }
-    s.grid_scroll = s.grid_scroll.clamp(0, (content_h - view.h).max(0));
-
-    let saved = ui::clip_push(ui, view);
-    for pos in 0..n {
-        let row = pos as i32 / cols;
-        let col = pos as i32 % cols;
-        let r = Rect::new(view.x + col * (card_w + CARD_GAP), view.y + row * (CARD_H + CARD_GAP) - s.grid_scroll, card_w, CARD_H);
-        if r.y + r.h < view.y - 2 || r.y > view.y + view.h + 2 {
-            continue;
-        }
-        let Some(a) = s.model.results().nth(pos) else { continue };
-        let sel = pos == s.model.selected;
-        let hot = ui::hovered(ui, r);
-        let accent = a.accent;
-        let bg = if sel {
-            mix(t.surface_hi, accent, 34)
-        } else if hot {
-            mix(t.surface, t.surface_hi, 165)
-        } else {
-            mix(t.surface, t.surface_hi, 105)
-        };
-        fill(ui, r, bg, 14);
-        stroke(ui, r, 14, if sel { 2 } else { 1 }, if sel { mix(accent, 0xFFFF_FFFF, 60) } else { mix(t.border, accent, 12) });
-        // A hairline highlight across the top gives the card the least possible gloss.
-        // SAFETY: live framebuffer.
-        unsafe { ffi::fb_hline(ui.fb, ui.clip, r.x + 16, r.y + 1, r.w - 32, mix(t.border, 0xFFFF_FFFF, 26)) };
-        if sel {
-            // A soft halo, not an idle animation: it only follows the selection.
-            glow(ui, r.x + 42, r.y + 42, 70, accent, 32);
-        }
-        icon_tile(ui, Rect::new(r.x + 16, r.y + 18, 54, 54), a, 24, 15);
-        let text_x = r.x + 86;
-        let text_w = r.w - 86 - 14;
-        txt(ui, text_x, r.y + 16, &ellipsize(a.name, text_w - 18, 15, true), t.text, 15, true);
-        if a.featured {
-            dot(ui, r.x + r.w - 17, r.y + 22, 3, accent);
-        }
-        txt(ui, text_x, r.y + 38, &ellipsize(a.publisher, text_w, 11, false), t.text_dim, 11, false);
-        txt(ui, text_x, r.y + 58, &ellipsize(a.summary, text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
-        let sw = source_badge(ui, text_x, r.y + 82, a);
-        let idx = s.model.result_index(pos).unwrap_or(0);
-        if s.model.is_installed(idx) {
-            let lw = tw("Installed", 10, false);
-            let x = r.x + r.w - 14 - lw;
-            dot(ui, x - 8, r.y + 92, 3, t.success);
-            txt(ui, x, r.y + 86, "Installed", t.success, 10, false);
-        } else {
-            txt(ui, text_x + sw + 8, r.y + 84, a.runtime.label(), t.text_dim, 10, false);
-        }
-
-        // A card is one target: select on press, open or install on a quick second press.
-        if hot && ui.pressed && !ui.consumed_click {
-            let dbl = s.last_click == pos as i32 && now.wrapping_sub(s.last_click_ms) <= 420;
-            s.model.select(pos);
-            ui.focus = ui::id(a.id.as_bytes());
-            s.last_click = pos as i32;
-            s.last_click_ms = now;
-            ui.consumed_click = true;
-            if dbl {
-                action(s, ui, t, now);
-            }
-        }
-        ui::a11y_register(ui, ui::id(a.id.as_bytes()), ui::A11Y_BUTTON, a.name.as_bytes(), b"", r, sel, true);
-    }
-    ui::clip_pop(ui, saved);
-    ui::vscroll(ui, b"store-grid", view, content_h, &mut s.grid_scroll);
 }
 
 fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
@@ -914,38 +894,21 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
     stroke(ui, Rect::new(cx - 34, cy - 34, 68, 68), 34, 2, mix(t.border, t.accent, 40));
     fill(ui, Rect::new(cx - 20, cy - 20, 40, 40), mix(t.surface_hi, t.accent, 28), 20);
     dot(ui, cx, cy, 3, t.accent);
-    let title = if s.model.view == View::Updates {
-        if s.pkg.ready() {
-            "No updates to show"
-        } else {
-            "No package index yet"
-        }
-    } else if s.model.view.is_live() {
-        if s.model.query_bytes().len() < 2 {
-            "Search the catalogue"
-        } else {
-            "No matches"
-        }
+    let trouble = if s.model.view == View::Ubuntu && !s.pkg.ready() { s.pkg_trouble.clone() } else { s.trouble.clone() };
+    let asks = s.listing.is_some() || s.remote_job.is_some();
+    let (title, body) = if s.model.view == View::Ubuntu && s.pkg_refresh {
+        ("Fetching the package index", "Its signature is checked against Ubuntu's key. This takes a moment, once.")
+    } else if asks {
+        ("Asking", "The answer comes from the source itself.")
+    } else if !trouble.is_empty() {
+        ("This source did not answer", trouble.as_str())
+    } else if s.model.view == View::Updates {
+        ("Everything is up to date", "Linux apps are updated by their own sources.")
     } else {
-        "Nothing here yet"
+        ("No matches", "Try another word, category or source.")
     };
     let title_w = tw(title, 20, true);
     txt(ui, cx - title_w / 2, cy + 52, title, t.text, 20, true);
-    let body = if s.model.view == View::Updates && s.pkg.ready() {
-        "The local library matches the loaded index. Refresh on the right for newer metadata."
-    } else if s.model.view == View::Updates {
-        "Refresh the Ubuntu package index on the right to compare versions."
-    } else if s.model.view.is_live() {
-        if s.model.query_bytes().len() < 2 {
-            "Type at least two characters to search the selected catalogue."
-        } else {
-            "Nothing in this catalogue matches that search."
-        }
-    } else if !s.model.query_bytes().is_empty() {
-        "No app matches that search. Try a publisher, a category or a source."
-    } else {
-        "This shelf is empty. Try another source or category."
-    };
     let bw = tw(body, 12, false);
     txt(ui, cx - bw / 2, cy + 84, &ellipsize(body, view.w - 24, 12, false), t.text_dim, 12, false);
     if s.model.view != View::Updates && (!s.model.query_bytes().is_empty() || s.model.source.is_some() || s.model.category.is_some()) {
@@ -955,226 +918,14 @@ fn empty(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect) {
             s.model.qcaret = 0;
             s.model.set_source(None);
             s.model.set_category(None);
-            s.model.select(0);
+            s.refresh_live(ui.now_ms);
         }
     }
-}
-
-fn details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
-    fill_rect(ui, panel, mix(t.surface, t.desktop, 34));
-    // SAFETY: live framebuffer.
-    unsafe { ffi::fb_vline(ui.fb, ui.clip, panel.x, 0, panel.h, mix(t.border, t.accent, 24)) };
-    // Concentric rings give tall windows depth without another image or animation.
-    let ring = mix(mix(t.surface, t.desktop, 34), t.accent, 16);
-    let (rx, ry) = (panel.x + panel.w / 2, panel.h / 2 + 120);
-    stroke(ui, Rect::new(rx - 150, ry - 150, 300, 300), 150, 1, ring);
-    stroke(ui, Rect::new(rx - 104, ry - 104, 208, 208), 104, 1, mix(ring, t.surface, 70));
-
-    if s.model.view == View::Updates && s.model.nresults == 0 {
-        let cx = panel.x + panel.w / 2;
-        glow(ui, cx, 190, 150, t.accent, 28);
-        stroke(ui, Rect::new(cx - 36, 154, 72, 72), 36, 2, mix(t.border, t.accent, 60));
-        fill(ui, Rect::new(cx - 24, 166, 48, 48), mix(t.surface_hi, t.accent, 30), 24);
-        dot(ui, cx, 190, 4, t.accent);
-        let title = "Package index";
-        let w = tw(title, 20, true);
-        txt(ui, cx - w / 2, 248, title, t.text, 20, true);
-        let status = s.pkg.status().to_string();
-        let sw = tw(&status, 11, false);
-        txt(ui, cx - sw.min(panel.w - 24) / 2, 280, &ellipsize(&status, panel.w - 32, 11, false), t.text_dim, 11, false);
-        {
-            let sub = format!("{} packages · {}", s.pkg.packages(), s.pkg.label());
-            let bw = tw(&sub, 10, false);
-            txt(ui, cx - bw / 2, 302, &sub, mix(t.text_dim, t.text, 50), 10, false);
-        }
-        let br = Rect::new(cx - 112, 334, 224, 42);
-        if s.pkg_refresh {
-            fill(ui, br, mix(t.surface_hi, t.accent, 26), 8);
-            stroke(ui, br, 8, 1, mix(t.border, t.accent, 55));
-            dot(ui, br.x + 18, br.y + 21, 4, t.accent);
-            txt(ui, br.x + 30, br.y + 12, "Contacting archive.ubuntu.com...", t.text, 11, true);
-        } else if ui::button_accent(ui, br, b"Refresh from Ubuntu") {
-            s.pkg_refresh = true;
-            s.pkg_refresh_at = ui.now_ms.wrapping_add(300);
-            s.toast("Contacting archive.ubuntu.com...".into(), ui.now_ms);
-        }
-        let note = "InRelease is verified against the bundled Ubuntu archive keyring; every index and .deb is then checked against its SHA-256 before install.";
-        let saved = ui::clip_push(ui, Rect::new(panel.x + 24, 392, panel.w - 48, 100));
-        ui::paragraph(ui, panel.x + 24, 396, panel.w - 48, note.as_bytes(), t.text_dim);
-        ui::clip_pop(ui, saved);
-        return;
-    }
-    let Some(a) = s.model.selected_app() else {
-        let cx = panel.x + panel.w / 2;
-        let title = "No app selected";
-        let w = tw(title, 18, true);
-        txt(ui, cx - w / 2, panel.h / 2 - 12, title, t.text, 18, true);
-        let body = "Pick a card, or clear the search and filters.";
-        let bw = tw(body, 11, false);
-        txt(ui, cx - bw / 2, panel.h / 2 + 18, body, t.text_dim, 11, false);
-        return;
-    };
-    let idx = s.model.result_index(s.model.selected).unwrap_or(0);
-    let installed = s.model.is_installed(idx);
-    let accent = a.accent;
-    // On tall windows, a low-contrast monogram fills the space below the facts instead of
-    // leaving a dead panel; the action card still owns the bottom.
-    if panel.h >= 780 {
-        let m = monogram(a.name);
-        let w = tw(&m, 154, true);
-        let bg = mix(t.surface, t.desktop, 34);
-        txt(ui, panel.x + (panel.w - w) / 2, panel.h / 2 + 34, &m, mix(bg, accent, 26), 154, true);
-    }
-    glow(ui, panel.x + panel.w / 2, 96, 160, accent, 55);
-    icon_tile(ui, Rect::new(panel.x + 24, 28, 84, 84), a, 38, 22);
-    let name = ellipsize(a.name, panel.w - 48, 24, true);
-    txt(ui, panel.x + 24, 128, &name, t.text, 24, true);
-    txt(ui, panel.x + 24, 160, &ellipsize(a.publisher, panel.w - 48, 12, false), t.text_dim, 12, false);
-    let mut bx = panel.x + 24;
-    bx += source_badge(ui, bx, 186, a);
-    bx += 6;
-    let rc = mix(t.surface_hi, accent, 30);
-    badge(ui, bx, 186, a.runtime.label(), mix(accent, t.text, 60), rc);
-
-    let action_y = panel.h - 154;
-    // Content is clipped above the action card so a long description never runs under the button.
-    let saved = ui::clip_push(ui, Rect::new(panel.x + 20, 216, panel.w - 40, (action_y - 228).max(40)));
-    let dy = 218;
-    let ph = ui::paragraph(ui, panel.x + 24, dy, panel.w - 48, a.description.as_bytes(), mix(t.text_dim, t.text, 35));
-    let mut y = dy + ph + 18;
-    let label = |ui: &mut UiCtx, x: i32, y: i32, k: &str, v: &str| {
-        txt(ui, x, y, k, t.text_dim, 10, false);
-        txt(ui, x, y + 14, &ellipsize(v, panel.w / 2 - 30, 12, true), t.text, 12, true);
-    };
-    label(ui, panel.x + 24, y, "Version", a.version);
-    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "Size", &size_label(a));
-    y += 38;
-    label(ui, panel.x + 24, y, "Category", a.category.label());
-    label(ui, panel.x + 24 + (panel.w - 48) / 2, y, "License", a.license);
-    y += 38;
-    txt(ui, panel.x + 24, y, "Package", t.text_dim, 10, false);
-    txt(ui, panel.x + 24, y + 14, &ellipsize(a.package, panel.w - 48, 11, false), mix(t.text_dim, t.text, 45), 11, false);
-    y += 40;
-    // The same app often exists in more than one world. Say so: it is the point of the store.
-    let mut bx2 = panel.x + 24;
-    let mut first = true;
-    let mut row = 0;
-    for b in CATALOG.iter().filter(|b| b.name == a.name && b.source != a.source) {
-        if first {
-            txt(ui, panel.x + 24, y, "Also available from", t.text_dim, 10, false);
-            y += 18;
-            first = false;
-        }
-        let c = b.source.color();
-        let w = badge(ui, bx2, y, b.source.label(), mix(c, t.text, 55), mix(t.surface_hi, c, 38));
-        bx2 += w + 6;
-        if bx2 > panel.x + panel.w - 70 {
-            bx2 = panel.x + 24;
-            y += 24;
-            row += 1;
-            if row >= 2 {
-                break;
-            }
-        }
-    }
-    // More from the same publisher fills tall detail panels with a real discovery path.
-    let more = CATALOG.iter().filter(|b| b.publisher == a.publisher && b.id != a.id).count().min(3);
-    if more > 0 && action_y - y > 96 {
-        y += 10;
-        txt(ui, panel.x + 24, y, &ellipsize(&format!("More from {}", a.publisher), panel.w - 48, 10, false), t.text_dim, 10, false);
-        y += 20;
-        for m in CATALOG.iter().filter(|b| b.publisher == a.publisher && b.id != a.id).take(more) {
-            dot(ui, panel.x + 30, y + 7, 3, m.accent);
-            txt(ui, panel.x + 40, y, &ellipsize(m.name, panel.w - 130, 12, false), t.text, 12, false);
-            let c = m.source.color();
-            let bw = tw(m.source.label(), 10, true) + 16;
-            badge(ui, panel.x + panel.w - 24 - bw, y - 3, m.source.label(), mix(c, t.text, 55), mix(t.surface_hi, c, 34));
-            y += 24;
-        }
-    }
-    ui::clip_pop(ui, saved);
-
-    // Action card pinned to the bottom of the pane.
-    fill(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), mix(t.surface_hi, t.surface, 45), 14);
-    stroke(ui, Rect::new(panel.x + 16, action_y, panel.w - 32, 140), 14, 1, mix(t.border, accent, 26));
-    let r = Rect::new(panel.x + 28, action_y + 14, panel.w - 56, 42);
-    let (origin, id) = shelf_source(a);
-    let key = key_of(origin, id);
-    let busy = s.job.as_ref().is_some_and(|(o, i)| (*o, i.as_str()) == (origin, id)) || (s.pkg_refresh && origin == Origin::Ubuntu);
-    let unavailable = origin == Origin::Ubuntu && s.pkg.ready() && !s.pkg.has_package(id);
-    if busy {
-        fill(ui, r, mix(t.surface_hi, accent, 26), 8);
-        stroke(ui, r, 8, 1, mix(t.border, accent, 55));
-        dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, &under_way(s), t.text, 12, true);
-    } else if unavailable && !installed {
-        fill(ui, r, mix(t.surface_hi, t.surface, 60), 8);
-        stroke(ui, r, 8, 1, t.border);
-        txt(ui, r.x + 14, r.y + 8, "Not in the Ubuntu index", t.text_dim, 12, true);
-        txt(ui, r.x + 14, r.y + 24, "check /etc/apt/sources.list", t.text_dim, 9, false);
-    } else if installed {
-        match a.launch.map(String::from).or_else(|| s.pkg.launch(&key)) {
-            Some(target) => {
-                if ui::button(ui, r, b"Open") {
-                    s.set_launch(&target);
-                }
-            }
-            None => {
-                fill(ui, r, mix(t.surface_hi, t.success, 24), 8);
-                stroke(ui, r, 8, 1, mix(t.border, t.success, 50));
-                dot(ui, r.x + 18, r.y + r.h / 2, 4, t.success);
-                txt(ui, r.x + 30, r.y + 12, "Installed", t.text, 13, true);
-            }
-        }
-        if !a.preinstalled && ui::button(ui, Rect::new(r.x, action_y + 62, r.w, 30), b"Remove") {
-            s.remove_app(&key, ui.now_ms);
-        }
-    } else if ui::button_accent(ui, r, b"Install") {
-        start_install(s, idx, ui.now_ms);
-    }
-    // The execution path, in plain words.
-    if !installed || a.preinstalled {
-        let saved = ui::clip_push(ui, Rect::new(panel.x + 28, action_y + 62, panel.w - 56, 38));
-        ui::paragraph(ui, panel.x + 28, action_y + 62, panel.w - 56, a.runtime.detail().as_bytes(), t.text_dim);
-        ui::clip_pop(ui, saved);
-    }
-    dot(ui, panel.x + 32, action_y + 118, 3, t.success);
-    let footer = match origin {
-        Origin::Loos => "Stays on this device.".to_string(),
-        Origin::Ubuntu if s.pkg.ready() && s.pkg.signed() => format!("{} · InRelease signature verified", s.pkg.label()),
-        _ => format!("From {}", origin.label()),
-    };
-    txt(ui, panel.x + 42, action_y + 112, &ellipsize(&footer, panel.w - 68, 10, false), mix(t.text_dim, t.text, 40), 10, false);
-}
-
-fn action(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, now: u32) {
-    let _ = t;
-    let Some(a) = s.model.selected_app() else { return };
-    let idx = s.model.result_index(s.model.selected).unwrap_or(0);
-    if s.model.is_installed(idx) {
-        if let Some(target) = a.launch {
-            let n = target.len().min(s.launch.len() - 1);
-            s.launch[..n].copy_from_slice(&target.as_bytes()[..n]);
-            s.launch[n] = 0;
-        }
-    } else {
-        start_install(s, idx, now);
-    }
-    let _ = ui;
-}
-
-fn start_install(s: &mut StoreUi, idx: usize, now: u32) {
-    let Some(a) = CATALOG.get(idx) else { return };
-    if s.model.is_installed(idx) {
-        return;
-    }
-    let (origin, id) = shelf_source(a);
-    queue(s, origin, id, a.name, now);
 }
 
 /// Queues one install.
 fn queue(s: &mut StoreUi, origin: Origin, id: &str, name: &str, now: u32) {
-    if s.job.is_some() || s.pkg_refresh || s.removal.is_some() || origin == Origin::Loos {
+    if s.job.is_some() || s.pkg_refresh || s.removal.is_some() || origin == Origin::Loos || s.pkg.works_on(&key_of(origin, id)) {
         return;
     }
     s.job = Some((origin, id.into()));
@@ -1183,6 +934,7 @@ fn queue(s: &mut StoreUi, origin: Origin, id: &str, name: &str, now: u32) {
         Origin::Ubuntu => "archive.ubuntu.com",
         Origin::Snap => "api.snapcraft.io",
         Origin::Winget => "cdn.winget.microsoft.com",
+        Origin::Chocolatey => "community.chocolatey.org",
         Origin::Flathub => "dl.flathub.org",
         Origin::Loos => "",
     };
@@ -1204,21 +956,13 @@ fn toast(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, now: u32) {
 }
 
 
-fn size_bytes(n: u64) -> String {
-    if n >= 1 << 20 {
-        format!("{} MB", (n + (1 << 20) - 1) >> 20)
-    } else if n >= 1024 {
-        format!("{} KB", (n + 1023) / 1024)
-    } else {
-        format!("{} B", n)
-    }
-}
-
 /// What the work under way has done so far.
 fn under_way(s: &StoreUi) -> String {
-    match s.work.as_ref().map_or(0, Job::moved) >> 20 {
-        0 => "Downloading and verifying...".into(),
-        mb => format!("Downloading and verifying, {mb} MB..."),
+    let mb = s.work.as_ref().map_or(0, Job::moved) >> 20;
+    match s.pkg.progress() {
+        (n, all) if all > 1 => format!("Package {} of {all}, {mb} MB", (n + 1).min(all)),
+        _ if mb > 0 => format!("Downloading, {mb} MB..."),
+        _ => "Downloading and verifying...".into(),
     }
 }
 
@@ -1232,6 +976,7 @@ fn origin_color(o: Origin) -> u32 {
         Origin::Snap => 0xFF6C_5CE7,
         Origin::Flathub => 0xFF62_9EEF,
         Origin::Winget => 0xFF4C_9AFF,
+        Origin::Chocolatey => 0xFFB0_7A4B,
         Origin::Loos => 0xFF5F_E3C0,
     }
 }
@@ -1246,7 +991,7 @@ fn hit_blurb(h: &RemoteHit) -> &str {
 
 fn monogram_of(h: &RemoteHit) -> &str {
     let t = hit_title(h);
-    &t[..1.min(t.len())]
+    &t[..t.chars().next().map_or(0, char::len_utf8)]
 }
 
 fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, card_w: i32, tf: u32, now: u32) {
@@ -1310,8 +1055,8 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         txt(ui, text_x, r.y + 16, &ellipsize(hit_title(&hit), text_w - 18, 15, true), t.text, 15, true);
         txt(ui, text_x, r.y + 38, &ellipsize(&hit.version, text_w, 11, false), t.text_dim, 11, false);
         txt(ui, text_x, r.y + 58, &ellipsize(hit_blurb(&hit), text_w, 12, false), mix(t.text_dim, t.text, 55), 12, false);
-        badge(ui, text_x, r.y + 82, hit.origin.label(), mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
-        txt(ui, text_x + 58, r.y + 84, &hit.category, t.text_dim, 10, false);
+        let bw = badge(ui, text_x, r.y + 82, hit.origin.label(), mix(accent, t.text, 55), mix(t.surface_hi, accent, 38));
+        txt(ui, text_x + bw + 8, r.y + 84, &ellipsize(&hit.category, text_w - bw - 74, 10, false), t.text_dim, 10, false);
         if hit.origin == Origin::Loos || s.pkg.is_installed(&key_of(hit.origin, &hit.id)) {
             let lw = tw("Installed", 10, false);
             let x = r.x + r.w - 14 - lw;
@@ -1331,11 +1076,18 @@ fn apt_grid(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, view: Rect, cols: i32, ca
         ui::a11y_register(ui, ui::id(hit.id.as_bytes()), ui::A11Y_BUTTON, hit_title(&hit).as_bytes(), b"", r, sel, true);
     }
     ui::clip_pop(ui, saved);
+    if s.apt_scroll + 2 * view.h > content_h {
+        s.want_more(now);
+    }
     ui::vscroll(ui, b"store-live-grid", view, content_h, &mut s.apt_scroll);
 }
 
 /// Open the app if it is here, else install it.
 fn live_action(s: &mut StoreUi, hit: &RemoteHit, now: u32) {
+    if s.model.view == View::Updates {
+        queue(s, hit.origin, &hit.id, hit_title(hit), now);
+        return;
+    }
     if hit.origin == Origin::Loos {
         s.set_launch(&hit.id);
         return;
@@ -1357,9 +1109,8 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         let title = if s.model.view == View::Installed { "Nothing matches".to_string() } else { format!("Search {}", s.live_source.label()) };
         let w = tw(&title, 18, true);
         txt(ui, cx - w / 2, panel.h / 2 - 12, &title, t.text, 18, true);
-        let body = "Type at least two characters to search the selected catalogue.";
-        let bw = tw(body, 11, false);
-        txt(ui, cx - bw / 2, panel.h / 2 + 18, &ellipsize(body, panel.w - 24, 11, false), t.text_dim, 11, false);
+        let body = "Pick an app to see what it is.";
+        txt(ui, cx - tw(body, 11, false) / 2, panel.h / 2 + 18, body, t.text_dim, 11, false);
         return;
     };
     let accent = origin_color(hit.origin);
@@ -1413,13 +1164,15 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     let key = key_of(hit.origin, &hit.id);
     let installed = hit.origin == Origin::Loos || s.pkg.is_installed(&key);
     let launch = if hit.origin == Origin::Loos { Some(hit.id.clone()) } else { s.pkg.launch(&key) };
-    let busy = s.job.as_ref().is_some_and(|(o, i)| *o == hit.origin && *i == hit.id) || s.pkg_refresh;
+    let runs = s.pkg.works_on(&key);
+    let busy = s.job.as_ref().is_some_and(|(o, i)| *o == hit.origin && *i == hit.id) || s.pkg_refresh || runs;
+    let update = s.model.view == View::Updates;
     if busy {
         fill(ui, r, mix(t.surface_hi, accent, 26), 8);
         stroke(ui, r, 8, 1, mix(t.border, accent, 55));
         dot(ui, r.x + 18, r.y + r.h / 2, 4, accent);
-        txt(ui, r.x + 30, r.y + 12, &under_way(s), t.text, 12, true);
-    } else if installed {
+        txt(ui, r.x + 30, r.y + 12, &if runs { "Its installer runs...".to_string() } else { under_way(s) }, t.text, 12, true);
+    } else if installed && !update {
         match launch {
             Some(path) => {
                 if ui::button(ui, r, b"Open") {
@@ -1438,6 +1191,8 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
         }
     } else {
         let label: &[u8] = match hit.origin {
+            _ if update => b"Update",
+            Origin::Chocolatey => b"Install from Chocolatey",
             Origin::Snap => b"Install from Snap Store",
             Origin::Flathub => b"Install from Flathub",
             Origin::Winget => b"Install from Winget",
@@ -1450,8 +1205,9 @@ fn apt_details(s: &mut StoreUi, ui: &mut UiCtx, t: Theme, panel: Rect) {
     let note: &[u8] = match hit.origin {
         Origin::Ubuntu => b"Downloads the signed package and every non-base dependency, verifies each .deb, and writes it to the Programs volume.",
         Origin::Snap => b"Downloads the published snap, verifies SHA3-384, and extracts SquashFS into the Programs volume.",
-        Origin::Winget => b"Verifies the installer's SHA-256, unpacks or runs it with Wine (installed from Ubuntu if missing).",
-        Origin::Flathub => b"Installs Flatpak from Ubuntu when needed; the first start downloads the app and runs it unsandboxed.",
+        Origin::Winget => b"Verifies the installer's SHA-256 and installs it with Wine (from WineHQ if missing). Then it is in Start.",
+        Origin::Chocolatey => b"Reads the package's script without running it, verifies the installer and installs it with Wine.",
+        Origin::Flathub => b"Downloads the app with Flatpak (installed from Ubuntu when missing). It runs in Flatpak's sandbox.",
         Origin::Loos => b"A native LoOS app.",
     };
     if !installed {
@@ -1474,8 +1230,6 @@ mod tests {
         assert_eq!(monogram("7-Zip"), "7");
         assert_eq!(monogram("qBittorrent"), "Q");
         assert_eq!(monogram("!!!"), "?");
-        let a = &CATALOG[0];
-        assert_eq!(size_label(a), "Built in");
     }
 
     #[test]
@@ -1489,7 +1243,6 @@ mod tests {
     fn every_catalog_entry_has_visible_identity() {
         for a in CATALOG {
             assert!(!monogram(a.name).is_empty());
-            assert!(!size_label(a).is_empty());
         }
     }
 
@@ -1522,6 +1275,8 @@ mod tests {
             (View::Snap, Origin::Snap, "firefox"),
             (View::Flathub, Origin::Flathub, "org.mozilla.firefox"),
             (View::Winget, Origin::Winget, "Mozilla.Firefox"),
+            (View::Chocolatey, Origin::Chocolatey, "Firefox"),
+            (View::Discover, Origin::Chocolatey, "Firefox"),
         ] {
             s.model.set_view(view);
             s.live_source = origin;
@@ -1544,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn shelf_installs_go_to_their_real_source() {
+    fn installs_go_to_their_real_source() {
         let _g = crate::test_lock();
         let mut m = crate::backend_mem::MemBackend::new();
         let be = m.vtable();
@@ -1552,13 +1307,39 @@ mod tests {
         // SAFETY: p is the Store just created above.
         let s = unsafe { &mut *p };
         for (entry, origin, id) in [("snap.hello-world", Origin::Snap, "hello-world"), ("gnu.hello.linux", Origin::Ubuntu, "hello"), ("7zip.7zip.windows", Origin::Winget, "7zip.7zip")] {
-            let idx = CATALOG.iter().position(|a| a.id == entry).expect("on the shelf");
-            start_install(s, idx, 1000);
+            let a = CATALOG.iter().find(|a| a.id == entry).expect("on the shelf");
+            live_action(s, &shelf_hit(a), 1000);
             assert_eq!(s.job.take(), Some((origin, id.to_string())));
             assert!(s.status.starts_with("Contacting "));
-            assert!(!s.model.is_installed(idx), "nothing is installed until the source delivers it");
         }
         // SAFETY: created by loos_store_new; no other references remain.
+        drop(unsafe { Box::from_raw(p) });
+    }
+
+    #[test]
+    fn views_and_filters_choose_the_sources() {
+        let _g = crate::test_lock();
+        let mut m = crate::backend_mem::MemBackend::new();
+        let be = m.vtable();
+        let p = loos_store_new(&be as *const _ as *const c_void);
+        // SAFETY: as above.
+        let s = unsafe { &mut *p };
+        s.refresh_live(0);
+        assert!(!s.hits.is_empty() && s.remote_job.as_deref() == Some(""), "the shelf now, the sources next");
+        s.model.set_query(b"vlc");
+        assert_eq!(s.sources(), [Origin::Winget, Origin::Flathub, Origin::Chocolatey, Origin::Snap, Origin::Ubuntu]);
+        s.model.set_source(Some(Source::Windows));
+        assert_eq!(s.sources(), [Origin::Winget, Origin::Chocolatey]);
+        s.model.set_source(Some(Source::Loos));
+        s.refresh_live(0);
+        assert!(s.remote_job.is_none(), "LoOS's own apps are here");
+        s.model.set_view(View::Chocolatey);
+        assert_eq!(s.sources(), [Origin::Chocolatey]);
+        assert_eq!(key_of(Origin::Chocolatey, "vlc"), "choco:vlc");
+        for c in Category::ALL {
+            assert!(loos_pkgd::catalog::CATEGORIES.contains(&c.id()));
+        }
+        // SAFETY: as above.
         drop(unsafe { Box::from_raw(p) });
     }
 }

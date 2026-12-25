@@ -28,6 +28,10 @@ fn main() {
     let mut back = vec![0u32; (w * h) as usize];
     let mut d = Desktop::boxed();
     assert!(d.init(back.as_mut_ptr(), w, h, 0, alloc, std::ptr::null_mut()));
+    // The desktop starts bare; the review shots show Files, Task Manager and Settings open.
+    for slot in [0, 2, 1] {
+        d.open(slot);
+    }
     let save = |back: &[u32], path: &str| {
         let mut f = std::fs::File::create(path).unwrap();
         write!(f, "P6\n{w} {h}\n255\n").unwrap();

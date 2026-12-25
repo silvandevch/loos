@@ -1,5 +1,6 @@
 //! Operations on whole paths and trees, made of the basic [`FileSystem`] calls.
 use crate::{FileSystem, VfsError};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -31,39 +32,47 @@ pub enum WalkError<E> {
 
 /// Resolves the links in an absolute path; `follow_last` is about the final component, which may be missing.
 pub fn walk<E>(path: &str, follow_last: bool, mut look: impl FnMut(&str) -> core::result::Result<Step, E>) -> core::result::Result<String, WalkError<E>> {
+    let up = |cur: &mut String| cur.truncate(cur.rfind('/').unwrap_or(0));
     let mut hops = 0;
-    let mut pending: Vec<String> = path.split('/').rev().map(String::from).collect();
-    let mut cur: Vec<String> = Vec::new();
-    while let Some(c) = pending.pop() {
-        match c.as_str() {
+    // What is still to go, from `at` on; and where it is so far, without the `/` at the end.
+    let (mut rest, mut at) = (Cow::Borrowed(path), 0);
+    let mut cur = String::with_capacity(path.len());
+    while at < rest.len() {
+        let c = rest[at..].split('/').next().unwrap_or("");
+        at += c.len() + 1;
+        match c {
             "" | "." => continue,
             ".." => {
-                cur.pop();
+                up(&mut cur);
                 continue;
             }
-            _ => cur.push(c),
+            _ => {
+                cur.push('/');
+                cur.push_str(c);
+            }
         }
-        let last = pending.iter().all(|x| x.is_empty() || x == ".");
+        let left = rest.get(at..).unwrap_or("");
+        let last = left.split('/').all(|x| x.is_empty() || x == ".");
         if last && !follow_last {
             break;
         }
-        match look(&format!("/{}", cur.join("/"))).map_err(WalkError::Lookup)? {
+        match look(&cur).map_err(WalkError::Lookup)? {
             Step::Link(t) => {
                 hops += 1;
                 if hops > 40 {
                     return Err(WalkError::Loop);
                 }
-                cur.pop();
+                up(&mut cur);
                 if t.starts_with('/') {
                     cur.clear();
                 }
-                pending.extend(t.split('/').rev().map(String::from));
+                (rest, at) = (Cow::Owned(format!("{t}/{left}")), 0);
             }
             Step::Missing if !last => return Err(WalkError::Missing),
             _ => {}
         }
     }
-    Ok(format!("/{}", cur.join("/")))
+    Ok(if cur.is_empty() { "/".into() } else { cur })
 }
 
 /// [`walk`] on a file system.

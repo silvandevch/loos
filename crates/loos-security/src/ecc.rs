@@ -1,7 +1,9 @@
-//! ECDSA signature verification on NIST P-256 and P-384 (FIPS 186-4), for certificate chains and TLS CertificateVerify.
+//! ECDSA signature verification on NIST P-256 and P-384 (FIPS 186-4), for certificate chains and TLS CertificateVerify,
+//! and the key agreement on them (SP 800-56A), for TLS servers that take no other.
 //!
-//! Verification only: every input is public, so the arithmetic is plain variable-time Montgomery multiplication with
-//! Jacobian points and a joint (Shamir) double-and-add. Nothing here ever handles a secret.
+//! The arithmetic is plain variable-time Montgomery multiplication with Jacobian points. For verification every input is
+//! public. The secret of a key agreement goes through a ladder that does the same steps for every bit; what is left of
+//! timing is in single additions. Such a secret is for one connection: do not use this for keys that stay.
 
 use crate::{Error, Result};
 use alloc::vec::Vec;
@@ -322,6 +324,72 @@ impl Ctx {
     }
 }
 
+impl Ctx {
+    /// `k * p`: for every bit one addition and one doubling.
+    fn ladder(&self, k: &U, p: &Pt) -> Pt {
+        let mut r = [self.inf(), *p];
+        for i in (0..64 * self.f.k).rev() {
+            let bit = (k[i / 64] >> (i % 64) & 1) as usize;
+            r[1 - bit] = self.add(&r[0], &r[1]);
+            r[bit] = self.dbl(&r[bit]);
+        }
+        r[0]
+    }
+    /// The coordinates, or `None` at infinity.
+    fn affine(&self, p: &Pt) -> Option<(U, U)> {
+        if is_zero(&p.z) {
+            return None;
+        }
+        let f = &self.f;
+        let zi = f.inv(&p.z);
+        let zi2 = f.mul(&zi, &zi);
+        Some((f.from_m(&f.mul(&p.x, &zi2)), f.from_m(&f.mul(&p.y, &f.mul(&zi2, &zi)))))
+    }
+    /// A secret number from random bytes: of the curve's length, and not 0.
+    fn scalar(&self, secret: &[u8]) -> Result<U> {
+        let mut d = from_be(secret).filter(|_| secret.len() == self.f.k * 8).ok_or(Error::Invalid)?;
+        if cmp(&d, &self.n.m) != core::cmp::Ordering::Less {
+            d = sub_raw(&d, &self.n.m).0;
+        }
+        if is_zero(&d) { Err(Error::Invalid) } else { Ok(d) }
+    }
+}
+fn put_be(out: &mut Vec<u8>, v: &U, k: usize) {
+    v[..k].iter().rev().for_each(|w| out.extend_from_slice(&w.to_be_bytes()));
+}
+
+/// The public point (`04 || X || Y`) for a secret of 32 (P-256) or 48 random bytes (P-384).
+pub fn ecdh_public(curve: Curve, secret: &[u8]) -> Result<Vec<u8>> {
+    let c = Ctx::new(curve);
+    let (x, y) = c.affine(&c.ladder(&c.scalar(secret)?, &c.g)).ok_or(Error::Invalid)?;
+    let mut out = alloc::vec![4];
+    put_be(&mut out, &x, c.f.k);
+    put_be(&mut out, &y, c.f.k);
+    Ok(out)
+}
+
+/// What both sides know: the X coordinate of the secret times the other side's public point.
+pub fn ecdh_shared(curve: Curve, secret: &[u8], peer: &[u8]) -> Result<Vec<u8>> {
+    let c = Ctx::new(curve);
+    let len = c.f.k * 8;
+    if peer.len() != 1 + 2 * len || peer[0] != 4 {
+        return Err(Error::Parse);
+    }
+    let (x, y) = (from_be(&peer[1..1 + len]).ok_or(Error::Parse)?, from_be(&peer[1 + len..]).ok_or(Error::Parse)?);
+    if [x, y].iter().any(|v| cmp(v, &c.f.m) != core::cmp::Ordering::Less) {
+        return Err(Error::Parse);
+    }
+    let (x, y) = (c.f.to_m(&x), c.f.to_m(&y));
+    // A point of another curve would give the secret away.
+    if !c.on_curve(&x, &y) {
+        return Err(Error::Denied);
+    }
+    let (x, _) = c.affine(&c.ladder(&c.scalar(secret)?, &Pt { x, y, z: c.f.one })).ok_or(Error::Denied)?;
+    let mut out = Vec::new();
+    put_be(&mut out, &x, c.f.k);
+    Ok(out)
+}
+
 fn der_int(b: &[u8]) -> Result<(&[u8], &[u8])> {
     if b.len() < 2 || b[0] != 0x02 {
         return Err(Error::Parse);
@@ -427,6 +495,36 @@ mod tests {
         ("p384", "sha256", "0483232f69c89f65570798d7412c999524cb13b4a75e38a33d2be5d2d4727806447a9cb491acfb43337a0152e68b91291529baf18610d72d2274f8ed8b358a0fb9f0ac31ed7c436f10def5180884fde973656e8b4f0f3d1efb1dbbc91bc560f5a4", "b73e987f16f97186f31b66977fba4379251886742ec0bcfd5e8209002ec74d29", "30640230555b5f553ab1c697e64b3db02272544020c218d9d70f9748e47c1cea799be1e5b1a5e3d83a3033ce37f2d6373d61e142023026465fba781faf703430824d51065387376369078b6752a8f3aa1e1fd2bdcfa86b831d06a3cbb481404b87c4d4d204e4"),
         ("p384", "sha384", "0483232f69c89f65570798d7412c999524cb13b4a75e38a33d2be5d2d4727806447a9cb491acfb43337a0152e68b91291529baf18610d72d2274f8ed8b358a0fb9f0ac31ed7c436f10def5180884fde973656e8b4f0f3d1efb1dbbc91bc560f5a4", "4ee6a8dfe2a31cdb68c08beeb36104b95530c4e1e73b84c6bbb238657e9b48890dea59599a3ca3019c7fe48effd8ca73", "3065023009f7f11f5f0588a3327f0d34011855f4a65671d0093045d4c67cce7ea6314133253d5624ab66037c4fec32cb7856257b023100c8650f2afb293907ddcd8be8ead1d7361cd4bdf17a333821c40a80ddf099e7d9695c9f7e9f558529facfd848787714ac"),
     ];
+
+    /// RFC 5903, section 8.
+    #[test]
+    fn key_agreement_vectors() {
+        let h = crate::hash::hex;
+        for (curve, i, gix, giy, r, grx, gry, shared) in [
+            (Curve::P256, "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",
+             "dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180", "5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3",
+             "c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53",
+             "d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63", "56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+             "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"),
+            (Curve::P384, "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194",
+             "667842d7d180ac2cde6f74f37551f55755c7645c20ef73e31634fe72b4c55ee6de3ac808acb4bdb4c88732aee95f41aa", "9482ed1fc0eeb9cafc4984625ccfc23f65032149e0e144ada024181535a0f38eeb9fcff3c2c947dae69b4c634573a81c",
+             "41cb0779b4bdb85d47846725fbec3c9430fab46cc8dc5060855cc9bda0aa2942e0308312916b8ed2960e4bd55a7448fc",
+             "e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571", "dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c",
+             "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746"),
+        ] {
+            let point = |x: &str, y: &str| [alloc::vec![4], h(x), h(y)].concat();
+            assert_eq!(ecdh_public(curve, &h(i)).unwrap(), point(gix, giy));
+            assert_eq!(ecdh_public(curve, &h(r)).unwrap(), point(grx, gry));
+            assert_eq!(ecdh_shared(curve, &h(i), &point(grx, gry)).unwrap(), h(shared));
+            assert_eq!(ecdh_shared(curve, &h(r), &point(gix, giy)).unwrap(), h(shared));
+            // Not on the curve, cut, and no secret at all.
+            let mut bad = point(gix, giy);
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(ecdh_shared(curve, &h(i), &bad), Err(Error::Denied));
+            assert!(ecdh_shared(curve, &h(i), &bad[..40]).is_err());
+            assert!(ecdh_public(curve, &alloc::vec![0; h(i).len()]).is_err());
+        }
+    }
 
     #[test]
     fn openssl_signatures_verify_and_tampering_fails() {

@@ -1,0 +1,10 @@
+[package]
+name = "loos-bluetooth"
+description = "Bluetooth host: finding devices, and talking to Low Energy ones (GATT). No I/O of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

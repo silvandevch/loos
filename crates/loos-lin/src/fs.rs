@@ -175,6 +175,9 @@ impl Pager for FilePager {
 
 /// Normalise `path` against `cwd` (handles `.`/`..`/repeated slashes); never escapes `/`.
 pub fn normalize(cwd: &str, path: &str) -> String {
+    if loos_vfs::is_normal(path) {
+        return path.into();
+    }
     let mut parts: Vec<&str> = Vec::new();
     let full = if path.starts_with('/') { path.to_string() } else { format!("{cwd}/{path}") };
     for c in full.split('/') {
@@ -254,7 +257,7 @@ fn kind(k: FileKind) -> Kind {
 
 impl<T: FileSystem> LinFs for T {
     fn lstat(&mut self, path: &str) -> Result<Stat, i64> {
-        let e = self.stat(path).map_err(errno)?;
+        let e = self.meta(path).map_err(errno)?;
         let size = if e.kind == FileKind::Dir { 4096 } else { e.size };
         let id = owner(path);
         Ok(Stat { ino: e.id, kind: kind(e.kind), mode: e.mode, size, nlink: 1, uid: id, gid: id, mtime: e.mtime.min(i64::MAX as u64) as i64, rdev: 0 })

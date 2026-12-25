@@ -9,6 +9,9 @@ publish = false
 [features]
 default = []
 alloc = []
+bcj = []
+crc64 = []
+delta = []
 
 [lib]
 name = "xz4rust"

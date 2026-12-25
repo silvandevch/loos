@@ -21,6 +21,7 @@ about = "Linux, Windows and macOS programs"
 kernel = { package = "loos-kffi", path = "../../kffi" }
 lkm-gui = { path = "../gui" }
 lkm-net = { path = "../net" }
+loos-bluetooth = { path = "../../loos-bluetooth" }
 loos-lin = { path = "../../loos-lin" }
 loos-net = { path = "../../loos-net" }
 loos-prism = { path = "../../loos-prism" }

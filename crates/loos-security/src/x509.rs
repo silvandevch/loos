@@ -424,6 +424,17 @@ impl Cert {
             _ => Err(Error::Unsupported),
         }
     }
+
+    /// The same for a TLS 1.2 ServerKeyExchange, where `0x0401` rsa_pkcs1_sha256 is allowed too, and an ECDSA scheme names
+    /// the hash only.
+    pub fn verify_tls12(&self, scheme: u16, msg: &[u8], sig: &[u8]) -> Result<()> {
+        match (scheme, &self.ec) {
+            (0x0401, None) => self.verify_pkcs1(msg, sig),
+            (0x0403, Some((curve, q))) => ecdsa_verify(*curve, q, &sha256(msg), sig),
+            (0x0503, Some((curve, q))) => ecdsa_verify(*curve, q, &sha384(msg), sig),
+            _ => self.verify_tls(scheme, msg, sig),
+        }
+    }
 }
 
 /// Trusted roots plus a local distrust list (by fingerprint). Nothing is fetched from the network.

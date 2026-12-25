@@ -7,6 +7,8 @@
 use crate::{BlockDev, FsError, Result};
 use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 const MAGIC: u32 = 0x7371_7368;
@@ -71,6 +73,8 @@ pub struct DirEntry {
 pub enum Compression {
     /// zlib/gzip.
     Gzip,
+    /// LZO1X.
+    Lzo,
     /// XZ/LZMA2.
     Xz,
     /// Zstandard.
@@ -119,17 +123,26 @@ pub struct Squashfs<D: BlockDev> {
     dev: D,
     sb: Super,
     comp: Compression,
+    meta: Meta,
+    /// The block of file ends that was used last: small files that follow each other share one.
+    ends: Option<(u32, Arc<Vec<u8>>)>,
 }
+
+/// Unpacked blocks of inodes and folders by place, with the place of the one after each.
+type Meta = BTreeMap<u64, (Arc<Vec<u8>>, u64)>;
+/// How many of them are kept.
+const META_KEPT: usize = 64;
 
 impl<D: BlockDev> Squashfs<D> {
     /// Opens an image.
     pub fn new(dev: D) -> Result<Self> {
-        let mut s = Self { dev, sb: Super { block_size: 0, fragments: 0, compression: 0, root_inode: 0, inode_table: 0, dir_table: 0, fragment_table: 0 }, comp: Compression::Unsupported(0) };
+        let mut s = Self { dev, sb: Super { block_size: 0, fragments: 0, compression: 0, root_inode: 0, inode_table: 0, dir_table: 0, fragment_table: 0 }, comp: Compression::Unsupported(0), meta: Meta::new(), ends: None };
         let mut b = [0u8; 96];
         s.dev.read_at(0, &mut b)?;
         s.sb = Super::parse(&b)?;
         s.comp = match s.sb.compression {
             1 => Compression::Gzip,
+            3 => Compression::Lzo,
             4 => Compression::Xz,
             6 => Compression::Zstd,
             n => Compression::Unsupported(n),
@@ -162,41 +175,37 @@ impl<D: BlockDev> Squashfs<D> {
         if e.kind != Kind::Dir {
             return Err(FsError::NotDir);
         }
-        let inode = self.inode(ref_)?;
-        let Inode::Dir { start, offset, size, .. } = inode else { return Err(FsError::NotDir) };
-        let mut cur = MetaCursor::new(&mut self.dev, self.comp, self.sb.dir_table + start as u64, offset as usize)?;
-        let data = cur.read_exact(size as usize)?;
         let mut out = Vec::new();
-        let mut p = 0;
+        for (name, kind, ino, at) in self.names(ref_)? {
+            out.push(DirEntry { name, kind, ino, entry: self.stat_inode(at)? });
+        }
+        Ok(out)
+    }
+
+    /// What is in the folder whose inode is at `r`: name, kind, inode number, and where the inode is.
+    fn names(&mut self, r: u64) -> Result<Vec<(String, Kind, u32, u64)>> {
+        let Inode::Dir { start, offset, size, .. } = self.inode(r)? else { return Err(FsError::NotDir) };
+        let mut cur = MetaCursor::new(&mut self.dev, &mut self.meta, self.comp, self.sb.dir_table + u64::from(start), offset as usize)?;
+        let data = cur.read_exact((size as usize).saturating_sub(3))?; // the size counts `.` and `..`, which are not there
+        let (mut out, mut p) = (Vec::new(), 0);
         while p + 12 <= data.len() {
-            let count = u32(&data, p) as usize;
-            let block = u32(&data, p + 4);
-            let base = u32(&data, p + 8);
+            let (count, block, base) = (u32(&data, p) as usize, u32(&data, p + 4), u32(&data, p + 8));
             p += 12;
-            for _ in 0..count + 1 {
+            for _ in 0..=count {
                 if p + 8 > data.len() {
                     return Err(FsError::Corrupt);
                 }
-                let off = u16(&data, p);
-                let delta = u16(&data, p + 2) as u32;
-                let ty = u16(&data, p + 4);
-                let n = u16(&data, p + 6) as usize + 1;
-                p += 8;
-                if p + n > data.len() {
-                    return Err(FsError::Corrupt);
-                }
-                let name = core::str::from_utf8(&data[p..p + n]).map_err(|_| FsError::Corrupt)?.to_string();
-                p += n;
-                let ino = base.wrapping_add(delta);
-                let ref_ = ((block as u64) << 16) | off as u64;
-                let entry = self.stat_inode(ref_)?;
-                let kind = match ty {
+                let (off, delta, n) = (u16(&data, p), u32::from(u16(&data, p + 2)), u16(&data, p + 6) as usize + 1);
+                let kind = match u16(&data, p + 4) {
                     1 | 8 => Kind::Dir,
                     2 | 9 => Kind::File,
                     3 | 10 => Kind::Symlink,
                     _ => Kind::Special,
                 };
-                out.push(DirEntry { name, kind, ino, entry });
+                p += 8;
+                let name = data.get(p..p + n).and_then(|b| core::str::from_utf8(b).ok()).ok_or(FsError::Corrupt)?;
+                p += n;
+                out.push((name.to_string(), kind, base.wrapping_add(delta), u64::from(block) << 16 | u64::from(off)));
             }
         }
         Ok(out)
@@ -227,33 +236,27 @@ impl<D: BlockDev> Squashfs<D> {
     /// Extracts the whole tree through `sink`. Paths are relative (`usr/bin/hello`).
     pub fn extract(&mut self, sink: &mut dyn Sink) -> Result<usize> {
         let mut n = 0;
-        self.extract_dir("", sink, &mut n)?;
+        self.extract_dir("", self.sb.root_inode, sink, &mut n)?;
         Ok(n)
     }
 
-    fn extract_dir(&mut self, prefix: &str, sink: &mut dyn Sink, n: &mut usize) -> Result<()> {
-        let dir = if prefix.is_empty() { "/".to_string() } else { alloc::format!("/{prefix}") };
-        let entries = self.list(&dir)?;
-        for e in entries {
-            let rel = if prefix.is_empty() { e.name.clone() } else { alloc::format!("{prefix}/{}", e.name) };
-            match e.kind {
-                Kind::Dir => {
-                    sink.mkdir(&rel, e.entry.mode)?;
-                    *n += 1;
-                    self.extract_dir(&rel, sink, n)?;
+    fn extract_dir(&mut self, prefix: &str, dir: u64, sink: &mut dyn Sink, n: &mut usize) -> Result<()> {
+        for (name, kind, _, at) in self.names(dir)? {
+            let path = if prefix.is_empty() { name } else { alloc::format!("{prefix}/{name}") };
+            match self.inode(at)? {
+                Inode::Dir { mode, .. } if kind == Kind::Dir => {
+                    sink.mkdir(&path, mode)?;
+                    self.extract_dir(&path, at, sink, n)?;
                 }
-                Kind::File => {
-                    let data = self.read_file(&alloc::format!("/{rel}"))?;
-                    sink.file(&rel, e.entry.mode, &data)?;
-                    *n += 1;
+                Inode::File { mode, .. } if kind == Kind::File => {
+                    let data = self.read_inode_file(at)?;
+                    sink.file(&path, mode, &data)?;
                 }
-                Kind::Symlink => {
-                    let target = self.read_link(&alloc::format!("/{rel}"))?;
-                    sink.symlink(&rel, &target)?;
-                    *n += 1;
-                }
-                Kind::Special => {}
+                Inode::Symlink { target, .. } if kind == Kind::Symlink => sink.symlink(&path, &target)?,
+                Inode::Special { .. } => continue,
+                _ => return Err(FsError::Corrupt),
             }
+            *n += 1;
         }
         Ok(())
     }
@@ -301,47 +304,7 @@ impl<D: BlockDev> Squashfs<D> {
             if e.kind != Kind::Dir {
                 return Err(FsError::NotDir);
             }
-            let dir = self.inode(ref_)?;
-            let Inode::Dir { start, offset, size, .. } = dir else { return Err(FsError::NotDir) };
-            let mut cur = MetaCursor::new(&mut self.dev, self.comp, self.sb.dir_table + start as u64, offset as usize)?;
-            let data = cur.read_exact(size as usize)?;
-            let mut p = 0;
-            let mut found = None;
-            while p + 12 <= data.len() {
-                let count = u32(&data, p) as usize;
-                let block = u32(&data, p + 4);
-                let base = u32(&data, p + 8);
-                p += 12;
-                for _ in 0..count + 1 {
-                    if p + 8 > data.len() {
-                        return Err(FsError::Corrupt);
-                    }
-                    let off = u16(&data, p);
-                    let delta = u16(&data, p + 2) as u32;
-                    let ty = u16(&data, p + 4);
-                    let n = u16(&data, p + 6) as usize + 1;
-                    p += 8;
-                    if p + n > data.len() {
-                        return Err(FsError::Corrupt);
-                    }
-                    let name = core::str::from_utf8(&data[p..p + n]).map_err(|_| FsError::Corrupt)?;
-                    p += n;
-                    if name == part {
-                        let kind = match ty {
-                            1 | 8 => Kind::Dir,
-                            2 | 9 => Kind::File,
-                            3 | 10 => Kind::Symlink,
-                            _ => Kind::Special,
-                        };
-                        found = Some((((block as u64) << 16) | off as u64, base.wrapping_add(delta), kind));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let (r, _, _) = found.ok_or(FsError::NotFound)?;
+            let r = self.names(ref_)?.into_iter().find(|n| n.0 == part).ok_or(FsError::NotFound)?.3;
             ref_ = r;
         }
         let e = self.stat_inode(ref_)?;
@@ -362,7 +325,7 @@ impl<D: BlockDev> Squashfs<D> {
     fn inode(&mut self, r: u64) -> Result<Inode> {
         let block = self.sb.inode_table + (r >> 16);
         let off = (r & 0xFFFF) as usize;
-        let mut c = MetaCursor::new(&mut self.dev, self.comp, block, off)?;
+        let mut c = MetaCursor::new(&mut self.dev, &mut self.meta, self.comp, block, off)?;
         let base = c.read_exact(16)?;
         let ty = u16(&base, 0);
         let mode = u16(&base, 2) & 0o7777;
@@ -425,6 +388,11 @@ impl<D: BlockDev> Squashfs<D> {
         let mut out = Vec::with_capacity(size as usize);
         let mut off = start as u64;
         for &raw in &sizes {
+            if raw == 0 {
+                // A block of zeros only.
+                out.resize((out.len() + self.sb.block_size as usize).min(size as usize), 0);
+                continue;
+            }
             let len = (raw & !COMPRESSED_DATA) as usize;
             let mut buf = alloc::vec![0u8; len];
             self.dev.read_at(off, &mut buf)?;
@@ -448,7 +416,18 @@ impl<D: BlockDev> Squashfs<D> {
         Ok(out)
     }
 
-    fn fragment(&mut self, index: u32) -> Result<Vec<u8>> {
+    fn fragment(&mut self, index: u32) -> Result<Arc<Vec<u8>>> {
+        match &self.ends {
+            Some((i, b)) if *i == index => Ok(b.clone()),
+            _ => {
+                let b = Arc::new(self.read_fragment(index)?);
+                self.ends = Some((index, b.clone()));
+                Ok(b)
+            }
+        }
+    }
+
+    fn read_fragment(&mut self, index: u32) -> Result<Vec<u8>> {
         if index >= self.sb.fragments {
             return Err(FsError::Corrupt);
         }
@@ -457,7 +436,7 @@ impl<D: BlockDev> Squashfs<D> {
         self.dev.read_at(self.sb.fragment_table + ptr_index * 8, &mut p)?;
         let block = u64::from_le_bytes(p);
         let slot = (index as usize % 512) * 16;
-        let mut c = MetaCursor::new(&mut self.dev, self.comp, block, slot)?;
+        let mut c = MetaCursor::new(&mut self.dev, &mut self.meta, self.comp, block, slot)?;
         let b = c.read_exact(16)?;
         let start = u64(&b, 0);
         let raw_size = u32(&b, 8);
@@ -477,6 +456,7 @@ impl<D: BlockDev> Squashfs<D> {
     fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         match self.comp {
             Compression::Gzip => gunzip(data, limit),
+            Compression::Lzo => crate::lzo::decode(data, limit),
             Compression::Xz => xz4rust_decode(data, limit),
             Compression::Zstd => zstd_decode(data, limit),
             Compression::Unsupported(_) => Err(FsError::Unsupported),
@@ -493,15 +473,16 @@ enum Inode {
 
 struct MetaCursor<'a, D: BlockDev> {
     dev: &'a mut D,
+    meta: &'a mut Meta,
     comp: Compression,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     pos: usize,
     next: u64,
 }
 
 impl<'a, D: BlockDev> MetaCursor<'a, D> {
-    fn new(dev: &'a mut D, comp: Compression, block: u64, pos: usize) -> Result<Self> {
-        let mut c = Self { dev, comp, data: Vec::new(), pos: 0, next: block };
+    fn new(dev: &'a mut D, meta: &'a mut Meta, comp: Compression, block: u64, pos: usize) -> Result<Self> {
+        let mut c = Self { dev, meta, comp, data: Arc::default(), pos: 0, next: block };
         c.load(block)?;
         if pos > c.data.len() {
             return Err(FsError::Corrupt);
@@ -510,6 +491,10 @@ impl<'a, D: BlockDev> MetaCursor<'a, D> {
         Ok(c)
     }
     fn load(&mut self, block: u64) -> Result<()> {
+        if let Some((data, next)) = self.meta.get(&block) {
+            (self.data, self.next) = (data.clone(), *next);
+            return Ok(());
+        }
         let mut h = [0u8; 2];
         self.dev.read_at(block, &mut h)?;
         let hdr = u16::from_le_bytes(h);
@@ -520,12 +505,17 @@ impl<'a, D: BlockDev> MetaCursor<'a, D> {
         let mut raw = alloc::vec![0u8; len];
         self.dev.read_at(block + 2, &mut raw)?;
         self.next = block + 2 + len as u64;
-        self.data = if hdr & COMPRESSED_METADATA != 0 { raw } else { Self::decomp(self.comp, &raw, SQUASHFS_METADATA_SIZE)? };
+        self.data = Arc::new(if hdr & COMPRESSED_METADATA != 0 { raw } else { Self::decomp(self.comp, &raw, SQUASHFS_METADATA_SIZE)? });
+        if self.meta.len() >= META_KEPT {
+            self.meta.clear();
+        }
+        self.meta.insert(block, (self.data.clone(), self.next));
         Ok(())
     }
     fn decomp(comp: Compression, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         match comp {
             Compression::Gzip => gunzip(data, limit),
+            Compression::Lzo => crate::lzo::decode(data, limit),
             Compression::Xz => xz4rust_decode(data, limit),
             Compression::Zstd => zstd_decode(data, limit),
             Compression::Unsupported(_) => Err(FsError::Unsupported),
@@ -694,6 +684,20 @@ mod tests {
             assert_eq!(s.read_file("/hello.txt").unwrap(), b"hello\n");
             assert_eq!(s.read_file("/sub/nested.txt").unwrap(), b"nested\n");
             assert_eq!(s.read_link("/sub/link").unwrap(), "../hello.txt");
+        }
+    }
+
+    #[test]
+    fn blocks_of_zeros_and_full_folders() {
+        // mksquashfs of: `holes` (300 KiB of zeros, "end", 200 KiB of zeros), `many/0`..`many/999` (each with its number)
+        for img in [include_bytes!("../tests/data/holes-xz.sqfs").as_slice(), include_bytes!("../tests/data/holes-zstd.sqfs").as_slice(), include_bytes!("../tests/data/holes-lzo.sqfs").as_slice()] {
+            let mut s = Squashfs::new(MemDev::from_image(img.to_vec())).unwrap();
+            let f = s.read_file("/holes").unwrap();
+            assert_eq!((f.len(), &f[300 << 10..(300 << 10) + 3]), ((500 << 10) + 3, &b"end"[..]));
+            assert_eq!(f.iter().filter(|b| **b != 0).count(), 3);
+            assert_eq!(s.list("/many").unwrap().len(), 1000);
+            assert_eq!(s.read_file("/many/742").unwrap(), b"742");
+            assert_eq!(s.read_file("/many/1000"), Err(FsError::NotFound));
         }
     }
 

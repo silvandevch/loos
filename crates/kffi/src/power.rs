@@ -9,6 +9,7 @@ extern "C" {
 /// Restarts the machine; files are written first.
 pub fn restart() -> ! {
     tree::save();
+    crate::log::serial_direct();
     kprintln!("power: restarting");
     for _ in 0..100_000 {
         if inb(0x64) & 2 == 0 {
@@ -25,6 +26,7 @@ pub fn restart() -> ! {
 /// Turns the machine off; files are written first. Returns if the firmware did not do it.
 pub fn off() {
     tree::save();
+    crate::log::serial_direct();
     kprintln!("power: shutting down");
     // SAFETY: the ACPI S5 sequence.
     unsafe { acpi_poweroff() };

@@ -92,17 +92,36 @@ pub fn fetch_info(name: &str, t: &mut dyn Transport) -> Result<SnapInfo, Error> 
     Ok(info)
 }
 
+/// Bigger images are fetched and kept in pieces of this size.
+const PIECE: u64 = 64 << 20;
+
+/// The image, in pieces of `piece` bytes if it is longer than that.
+fn fetch(info: &SnapInfo, piece: u64, t: &mut dyn Transport) -> Result<Vec<Vec<u8>>, Error> {
+    if info.size <= piece {
+        return Ok(alloc::vec![t.get(&info.url, (info.size as usize).saturating_add(1).max(1 << 20))?]);
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < info.size {
+        let n = piece.min(info.size - at);
+        let part = t.get_headers(&info.url, n as usize, &[("Range", &format!("bytes={at}-{}", at + n - 1))])?;
+        if part.len() as u64 != n {
+            return Err(Error::Hash);
+        }
+        out.push(part);
+        at += n;
+    }
+    Ok(out)
+}
+
 /// Downloads, verifies and extracts a snap through `sink`.
 pub fn install(name: &str, t: &mut dyn Transport, sink: &mut dyn Sink) -> Result<SnapInstallReport, Error> {
     let info = fetch_info(name, t)?;
-    let data = t.get(&info.url, (info.size as usize).saturating_add(1).max(1 << 20))?;
-    if data.len() as u64 != info.size {
+    let data = fetch(&info, PIECE, t)?;
+    if data.iter().map(|p| p.len() as u64).sum::<u64>() != info.size || hex_lower(&sha3::sha3_384_of(data.iter().map(Vec::as_slice))) != info.sha3_384 {
         return Err(Error::Hash);
     }
-    if hex_lower(&sha3::sha3_384(&data)) != info.sha3_384 {
-        return Err(Error::Hash);
-    }
-    let mut snap = Snap::from_bytes(data)?;
+    let mut snap = Snap::from_pieces(data)?;
     let version = snap.version().unwrap_or(&info.version).to_string();
     let snap_name = snap.name().unwrap_or(&info.name).to_string();
     let command = snap.default_command();
@@ -132,8 +151,10 @@ mod tests {
             }
             Ok(b)
         }
-        fn get_headers(&mut self, url: &str, max: usize, _h: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
-            self.get(url, max)
+        fn get_headers(&mut self, url: &str, max: usize, h: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
+            let Some((_, r)) = h.iter().find(|h| h.0 == "Range") else { return self.get(url, max) };
+            let (from, to) = r.strip_prefix("bytes=").and_then(|r| r.split_once('-')).unwrap();
+            Ok(self.get(url, usize::MAX)?[from.parse().unwrap()..=to.parse().unwrap()].to_vec())
         }
     }
 
@@ -167,6 +188,20 @@ mod tests {
         assert_eq!(r.revision, 29);
         assert!(m.files > 3);
         assert_eq!(r.command, Some(alloc::vec!["bin".to_string(), "echo".to_string()]));
+    }
+
+    #[test]
+    fn a_big_one_comes_in_pieces() {
+        let snap = include_bytes!("../../loos-fs/tests/data/hello-world.snap").to_vec();
+        let info = SnapInfo { name: "x".into(), version: String::new(), revision: 1, arch: "amd64".into(), url: "u".into(), sha3_384: String::new(), size: snap.len() as u64 };
+        let mut t = T { files: BTreeMap::from([("u".into(), snap.clone())]) };
+        for piece in [1000, 4096, snap.len() as u64 - 1, snap.len() as u64] {
+            let p = fetch(&info, piece, &mut t).unwrap();
+            assert_eq!((p.len() as u64, p.concat() == snap), (info.size.div_ceil(piece), true));
+            assert_eq!(sha3::sha3_384_of(p.iter().map(Vec::as_slice)), sha3::sha3_384(&snap));
+            let (mut s, mut whole) = (Snap::from_pieces(p).unwrap(), Snap::from_bytes(snap.clone()).unwrap());
+            assert_eq!(s.read_file("/bin/echo").unwrap(), whole.read_file("/bin/echo").unwrap());
+        }
     }
 
     #[test]

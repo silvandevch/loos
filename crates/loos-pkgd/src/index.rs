@@ -59,7 +59,8 @@ impl Index {
         let mut entries = Vec::new();
         for st in stanzas {
             let (Some(package), Some(version), Some(arch)) = (st.get("Package"), st.get("Version"), st.get("Architecture")) else { continue };
-            if arch != "amd64" && arch != "all" {
+            // (32-bit packages are only in the index of a source that was asked for them.)
+            if !matches!(arch, "amd64" | "i386" | "all") {
                 continue;
             }
             let (Some(filename), Some(hash)) = (st.get("Filename"), st.get("SHA256")) else { continue };

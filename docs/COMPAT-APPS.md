@@ -104,6 +104,19 @@ Wine's Wayland driver, which shows up as a LoOS window.
 | Runtime stage | `tools/wine-runtime.sh OUTDIR` | Host Wine (WoW64 build) + Mesa's software Vulkan (lavapipe); debug info stripped (1.6 GB → ~0.75 GB); cached per Wine version. `DXVK_DIR`/`VKD3D_DIR` (or `OUTDIR/dxvk`, `OUTDIR/vkd3d-proton`) install full DXVK 8/9/10/11 and vkd3d-proton 12. `WINE_I386=0` drops 32-bit DLLs. The stage never downloads. |
 | Prefix | built by the same script | `C:` drive + registry made with `wineboot` on the host for user `user`; Wine Gecko installed from the host MSIs by default, Wine Mono opt-in (`WINE_MONO=1`, needs an output volume that can hold Wine's `?` file names); only `c:`/`z:` links ship, nothing from the build host's home. D3D DLL overrides and CSMT are set in the registry. |
 | Test | `boot/lin_app_test.sh win-notepad` / `win-winecfg` / `win-dxdiag` / `win-doom` | Boots LoOS in QEMU, starts the program, types, compares screenshots. `win-doom` runs Chocolate Doom + Freedoom (`out/win-apps/doom`, `tests/lin/run-doom.sh`), a real Windows game: in-game, 4 vCPUs, ~28 fps at its 35 fps cap and ~65 fps uncapped (`-timedemo`). |
+| Speed test | `LOOS_GPU=vulkan boot/win_game_test.sh` | Runs `tests/win/gamebench.c`, a Direct3D 9 and 11 program with many draw calls, with and without vsync. Prints frames per second, frame times, and whether its sound had gaps. `DRAWS`, `SIZE` (`"0 0"` is fullscreen), `SEC`, `MIN_FPS`. |
+
+Frames per second of that program in QEMU with the host's GPU, 4 processors of a throttled laptop, on 2026-12-25 ("before" is 2026-12-24, one run each):
+
+| | before, vsync | now, vsync | now, without vsync |
+|---|--:|--:|--:|
+| Direct3D 11, 2,000 draw calls, 1280x720 | 24 | 59 | 66 |
+| Direct3D 9, 2,000 draw calls, 1280x720 | 45 | 59 | 60 |
+| Direct3D 11, 1,000 draw calls, 1920x1080 fullscreen | | 59 | 86 |
+| Direct3D 9, 1,000 draw calls, 1920x1080 fullscreen | | 60 | 76 |
+
+Sound goes from Wine through ALSA to `/dev/snd` ([LINUX-COMPAT.md](LINUX-COMPAT.md)). A game that asks for the whole screen gets it, taskbar
+included; only the light that shows network use stays visible.
 
 Game runtime: full **DXVK** (D3D 8/9/10/11) and **vkd3d-proton** (D3D 12) are installed when a release bundle is
 provided in `DXVK_DIR`/`VKD3D_DIR` (or dropped in `OUTDIR/dxvk` and `OUTDIR/vkd3d-proton`). The build never
@@ -124,7 +137,7 @@ Linux-layer fixes Wine needed (each has a test in `crates/loos-lin/tests/lin.rs`
   `preadv`/`pwritev`, and the `sched_getattr` surface that Wine, DXVK and
   vkd3d-proton probe at startup.
 
-Game limits today: on real hardware Mesa is still software (lavapipe), which caps the frame rate, and there is no sound or gamepad input for
+Game limits today: on real hardware Mesa is still software (lavapipe), which caps the frame rate, and there is no gamepad input for
 programs yet. Threads of every process run on all application processors ([LINUX-COMPAT.md](LINUX-COMPAT.md)).
 
 Wine uses the kernel's `/dev/ntsync` objects for fast synchronization when available and

@@ -12,12 +12,14 @@ pub mod appsnap;
 pub mod ops;
 pub mod overlay;
 pub mod parts;
+mod contents;
 mod ramfs;
 pub mod records;
 pub mod squashfs;
 
 pub use ramfs::RamFs;
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -142,10 +144,30 @@ pub struct Space {
     pub free: u64,
 }
 
+/// What an [`Entry`] says in numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct Meta {
+    pub kind: FileKind,
+    pub size: u64,
+    pub mtime: u64,
+    pub mode: u32,
+    pub id: u64,
+}
+impl Meta {
+    fn of(e: &Entry) -> Self {
+        Self { kind: e.kind, size: e.size, mtime: e.mtime, mode: e.mode, id: e.id }
+    }
+}
+
 /// A mounted filesystem backend.
 pub trait FileSystem {
     /// Returns metadata for a path relative to the backend root.
     fn stat(&mut self, path: &str) -> Result<Entry, VfsError>;
+    /// The numbers of [`Self::stat`], without the texts: what programs ask for all the time.
+    fn meta(&mut self, path: &str) -> Result<Meta, VfsError> {
+        self.stat(path).map(|e| Meta::of(&e))
+    }
     /// Lists a directory relative to the backend root.
     fn read_dir(&mut self, path: &str) -> Result<Vec<Entry>, VfsError>;
     /// Reads at most `buf.len()` bytes from a file.
@@ -258,6 +280,9 @@ pub struct Flush {
 /// removes one component and is clamped at the root. This function never lets `..` escape `/` and
 /// never uses string-prefix matching for component boundaries.
 pub fn normalize_absolute(path: &str) -> Result<String, VfsError> {
+    if is_normal(path) {
+        return Ok(path.into());
+    }
     if path.is_empty() || !path.starts_with('/') || path.bytes().any(|b| b == 0) {
         return Err(VfsError::InvalidPath);
     }
@@ -280,6 +305,11 @@ pub fn normalize_absolute(path: &str) -> Result<String, VfsError> {
         out.push_str(component);
     }
     Ok(out)
+}
+
+/// Whether [`normalize_absolute`] would leave `path` as it is.
+pub fn is_normal(path: &str) -> bool {
+    path == "/" || path.strip_prefix('/').is_some_and(|p| !p.as_bytes().contains(&0) && p.split('/').all(|c| !matches!(c, "" | "." | "..")))
 }
 
 /// Alias for [`normalize_absolute`].
@@ -323,6 +353,8 @@ pub struct MountManager {
     /// What [`Self::stat`] found lately, by normalized path: directories, symbolic links, and names nothing has. Not
     /// files: one can change through another name.
     names: BTreeMap<String, Option<Entry>>,
+    /// The same for files, until anything is written: a file can have several names, or be written under one of its own.
+    files: BTreeMap<String, Entry>,
 }
 
 /// Names kept.
@@ -342,6 +374,7 @@ impl MountManager {
             mounts: Vec::new(),
             next_mount_id: 1,
             names: BTreeMap::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -424,6 +457,7 @@ impl MountManager {
         self.next_mount_id = self.next_mount_id.checked_add(1).unwrap_or(1);
         self.volumes[volume_index].mounted = true;
         self.names.clear();
+        self.files.clear();
         self.mounts.push(Mount {
             info: MountInfo {
                 id,
@@ -453,20 +487,30 @@ impl MountManager {
         self.volumes[volume_index].backend.flush()?;
         self.volumes[volume_index].mounted = false;
         self.names.clear();
+        self.files.clear();
         self.mounts.remove(index);
         Ok(())
     }
 
     /// Returns metadata for a path.
     pub fn stat(&mut self, path: &str) -> Result<Entry, VfsError> {
-        if let Some(known) = self.names.get(path) {
-            return known.clone().ok_or(VfsError::Fs(FsError::NotFound));
+        if let Some(known) = self.known(path) {
+            return known.cloned();
         }
         let canonical = self.canonicalize(path)?;
         let (index, subpath) = self.locate(&canonical)?;
-        let r = self.volumes[self.mounts[index].volume_index].backend.stat(&subpath);
+        let r = self.volumes[self.mounts[index].volume_index].backend.stat(subpath);
         let known = match &r {
-            Ok(e) if e.kind != FileKind::File => Some(Some(e.clone())),
+            Ok(e) if e.kind == FileKind::File => {
+                if canonical == path {
+                    if self.files.len() >= MAX_NAMES {
+                        self.files.clear();
+                    }
+                    self.files.insert(canonical.into_owned(), e.clone());
+                }
+                return r;
+            }
+            Ok(e) => Some(Some(e.clone())),
             Err(VfsError::Fs(FsError::NotFound)) => Some(None),
             _ => None,
         };
@@ -475,14 +519,29 @@ impl MountManager {
             if self.names.len() >= MAX_NAMES {
                 self.names.clear();
             }
-            self.names.insert(canonical, known);
+            self.names.insert(canonical.into_owned(), known);
         }
         r
+    }
+    /// What an earlier [`Self::stat`] found.
+    fn known(&self, path: &str) -> Option<Result<&Entry, VfsError>> {
+        if let Some(e) = self.files.get(path) {
+            return Some(Ok(e));
+        }
+        Some(self.names.get(path)?.as_ref().ok_or(VfsError::Fs(FsError::NotFound)))
+    }
+    /// The numbers of [`Self::stat`].
+    pub fn meta(&mut self, path: &str) -> Result<Meta, VfsError> {
+        match self.known(path) {
+            Some(known) => known.map(Meta::of),
+            None => self.stat(path).map(|e| Meta::of(&e)),
+        }
     }
 
     /// Forgets what is known about `path`, everything below it, and the directory it is in.
     fn forget(&mut self, path: &str) {
-        let Ok(p) = self.canonicalize(path) else { return self.names.clear() };
+        self.files.clear();
+        let Ok(p) = self.canonicalize(path).map(Cow::into_owned) else { return self.names.clear() };
         if p == "/" {
             return self.names.clear();
         }
@@ -519,6 +578,7 @@ impl MountManager {
         if self.mounts[index].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
+        self.files.clear();
         let volume_index = self.mounts[index].volume_index;
         self.volumes[volume_index]
             .backend
@@ -537,6 +597,7 @@ impl MountManager {
         if self.mounts[index].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
+        self.files.clear();
         let vi = self.mounts[index].volume_index;
         self.volumes[vi].backend.truncate(&subpath, len)
     }
@@ -581,6 +642,7 @@ impl MountManager {
         if self.mounts[index].info.read_only {
             return Err(VfsError::Fs(FsError::ReadOnly));
         }
+        let subpath = subpath.into_owned();
         self.forget(path);
         let vi = self.mounts[index].volume_index;
         Ok((self.volumes[vi].backend.as_mut(), subpath))
@@ -649,7 +711,7 @@ impl MountManager {
         self.mounts[index].info.open_handles += 1;
         Ok(Handle {
             mount_id,
-            path: subpath,
+            path: subpath.into_owned(),
         })
     }
 
@@ -660,22 +722,25 @@ impl MountManager {
             .ok_or(VfsError::VolumeNotFound)
     }
 
-    fn resolve(&self, path: &str) -> Result<(usize, String), VfsError> {
-        self.locate(&self.canonicalize(path)?)
+    fn resolve<'a>(&self, path: &'a str) -> Result<(usize, Cow<'a, str>), VfsError> {
+        Ok(match self.canonicalize(path)? {
+            Cow::Borrowed(p) => self.locate(p).map(|(i, s)| (i, Cow::Borrowed(s)))?,
+            Cow::Owned(p) => self.locate(&p).map(|(i, s)| (i, Cow::Owned(s.into())))?,
+        })
     }
 
     /// The mount of a canonical path, and the path in it.
-    fn locate(&self, canonical: &str) -> Result<(usize, String), VfsError> {
+    fn locate<'a>(&self, canonical: &'a str) -> Result<(usize, &'a str), VfsError> {
         let index = self
             .longest_mount(canonical)
             .ok_or(VfsError::MountNotFound)?;
         let mountpoint = &self.mounts[index].info.mountpoint;
         let suffix = if mountpoint == "/" {
-            canonical.to_string()
+            canonical
         } else if canonical == mountpoint {
-            String::from("/")
+            "/"
         } else {
-            canonical[mountpoint.len()..].to_string()
+            &canonical[mountpoint.len()..]
         };
         Ok((index, suffix))
     }
@@ -700,7 +765,7 @@ impl MountManager {
             .map(|(i, _)| i)
     }
 
-    fn canonicalize(&self, path: &str) -> Result<String, VfsError> {
+    fn canonicalize<'a>(&self, path: &'a str) -> Result<Cow<'a, str>, VfsError> {
         if let Some((drive, rest)) = split_drive(path) {
             let alias = self
                 .mounts
@@ -717,9 +782,9 @@ impl MountManager {
                     rest.replace('\\', "/")
                 ))?
             };
-            return join_paths(&alias, &tail);
+            return join_paths(&alias, &tail).map(Cow::Owned);
         }
-        let normalized = normalize_absolute(path)?;
+        let normalized = if is_normal(path) { Cow::Borrowed(path) } else { Cow::Owned(normalize_absolute(path)?) };
         let mut best: Option<(&Mount, &str)> = None;
         for mount in &self.mounts {
             for alias in &mount.info.aliases {
@@ -732,12 +797,12 @@ impl MountManager {
             }
         }
         if let Some((mount, alias)) = best {
-            let suffix = if normalized == alias {
+            let suffix = if normalized == *alias {
                 "/"
             } else {
                 &normalized[alias.len()..]
             };
-            return join_paths(&mount.info.mountpoint, suffix);
+            return join_paths(&mount.info.mountpoint, suffix).map(Cow::Owned);
         }
         Ok(normalized)
     }
@@ -797,6 +862,9 @@ impl Vfs {
 }
 
 impl FileSystem for Vfs {
+    fn meta(&mut self, path: &str) -> Result<Meta, VfsError> {
+        self.manager().meta(path)
+    }
     fn stat(&mut self, path: &str) -> Result<Entry, VfsError> {
         self.manager().stat(path)
     }
@@ -1355,10 +1423,24 @@ mod fat_create_rename_tests {
         v.remove("/b/x", false).unwrap();
         v.remove("/b", true).unwrap();
         assert_eq!((there(&mut v, "/b"), there(&mut v, "/b/x")), (None, None));
-        // Sizes are always read.
+        // A file is another one after every change, whichever way it was made; asked twice, so that the second is from memory.
+        let size = |v: &mut Vfs, p: &str| (v.stat(p).map(|e| e.size).ok(), v.meta(p).map(|m| m.size).ok());
+        let same = |n: u64| (Some(n), Some(n));
         v.create_file("/f").unwrap();
-        assert_eq!(v.stat("/f").unwrap().size, 0);
+        assert_eq!(size(&mut v, "/f"), same(0));
         v.write("/f", 0, b"123").unwrap();
-        assert_eq!(v.stat("/f").unwrap().size, 3);
+        assert_eq!((size(&mut v, "/f"), size(&mut v, "/programs/f")), (same(3), same(3)));
+        v.write("/programs/f", 3, b"45").unwrap();
+        assert_eq!(size(&mut v, "/f"), same(5));
+        v.truncate("/f", 1).unwrap();
+        assert_eq!(size(&mut v, "/f"), same(1));
+        v.chmod("/f", 0o600).unwrap();
+        assert_eq!(v.meta("/f").unwrap().mode & 0o777, 0o600);
+        v.create_file("/g").unwrap();
+        assert_eq!(size(&mut v, "/g"), same(0));
+        v.rename("/f", "/g").unwrap();
+        assert_eq!((size(&mut v, "/f"), size(&mut v, "/g")), ((None, None), same(1)));
+        v.remove("/g", false).unwrap();
+        assert_eq!(size(&mut v, "/g"), (None, None));
     }
 }

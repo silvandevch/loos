@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use kernel::console::Video;
-use kernel::services::{Process, GPU};
+use kernel::services::{Process, GPU, SOUND};
 use kernel::{kprintln, smp, tree};
 use loos_lin::fs::LinFs;
 use loos_lin::mem::{DevicePage, Page};
@@ -15,6 +15,7 @@ use loos_vfs::Vfs;
 
 use crate::engine::{self, Engine};
 use crate::say;
+use crate::apis::Services;
 use crate::windows::Windows;
 
 extern "C" {
@@ -24,6 +25,7 @@ extern "C" {
 /// The desktop's side of running programs.
 struct State {
     windows: Windows,
+    services: Services,
     /// Programs started here that have not ended, and those whose end nobody asked for yet.
     running: Vec<Pid>,
     ended: Vec<(Pid, i32)>,
@@ -38,7 +40,7 @@ unsafe impl Sync for Cell {}
 static STATE: Cell = Cell(UnsafeCell::new(None));
 fn state() -> &'static mut State {
     // SAFETY: see the Sync impl; references are not kept across calls that could come back here.
-    unsafe { &mut *STATE.0.get() }.get_or_insert_with(|| State { windows: Windows::new(), running: Vec::new(), ended: Vec::new(), bridge: None, bridge_at: 0 })
+    unsafe { &mut *STATE.0.get() }.get_or_insert_with(|| State { windows: Windows::new(), services: Services::new(), running: Vec::new(), ended: Vec::new(), bridge: None, bridge_at: 0 })
 }
 
 /// The Linux layer's view of the kernel network: the NIC-backed stack and its pump.
@@ -47,8 +49,9 @@ impl loos_lin::sys::LinNet for KLinNet {
     fn stack(&mut self) -> Option<&mut loos_net::stack::Stack> {
         lkm_net::net_stack()
     }
-    fn pump(&mut self, now_ms: u64) {
-        lkm_net::poll(now_ms);
+    fn pump(&mut self, _: u64) {
+        // The network has one clock, the kernel's: its timers and the Linux clock differ.
+        lkm_net::poll(u64::from(kernel::log::now_ms()));
     }
     fn dns_server(&self) -> Option<[u8; 4]> {
         lkm_net::dns_server()
@@ -127,6 +130,9 @@ fn new_system() -> LinSystem<Vfs> {
     if GPU.get().is_some() {
         sys.attach_gpu(KLinGpu);
     }
+    if let Some(s) = SOUND.get() {
+        sys.attach_sound(u64::from(s.latency()));
+    }
     sys
 }
 
@@ -145,7 +151,8 @@ pub(crate) fn boot_words(cmd: &str) -> Option<Vec<String>> {
     Some(String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
-/// `strace`, `strace:46,47` (only those calls), `strace@text` (only the first process whose arguments contain it).
+/// `strace`, `strace:46,47` (only those calls), `strace@text` (only the first process whose arguments contain it, or
+/// with `/` first, that runs this file).
 fn trace(sys: &mut LinSystem<Vfs>, arg: Option<String>) {
     let Some(arg) = arg else { return };
     let (what, whom) = arg.split_once('@').map_or((arg.as_str(), None), |(w, p)| (w, Some(p.to_string())));
@@ -173,6 +180,7 @@ pub(crate) fn start(mut argv: Vec<String>) -> Result<Pid, String> {
         "XDG_CURRENT_DESKTOP=LoOS",
         "XDG_DATA_DIRS=/usr/local/share:/usr/share",
         "WAYLAND_DISPLAY=wayland-0",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
         "GDK_BACKEND=wayland",
         "QT_QPA_PLATFORM=wayland",
         "MOZ_ENABLE_WAYLAND=1",
@@ -184,6 +192,10 @@ pub(crate) fn start(mut argv: Vec<String>) -> Result<Pid, String> {
         // Toolkits draw with the processor, into memory they share with the desktop.
         env.extend(["GSK_RENDERER=cairo", "GDK_DISABLE=gl,vulkan,dmabuf", "LIBGL_ALWAYS_SOFTWARE=1"].map(String::from));
     }
+    if tree::tree().lstat("/usr/bin/Xwayland").is_ok() {
+        // For programs that know only X11. Java waits for a window manager that puts windows into others unless told.
+        env.extend(["DISPLAY=:0", "_JAVA_AWT_WM_NONREPARENTING=1"].map(String::from));
+    }
     // Leading `VAR=value` entries are extra environment: FOO=1,/usr/bin/app,arg
     while argv.first().is_some_and(|a| a.contains('=') && !a.starts_with('/')) {
         let var = argv.remove(0);
@@ -192,10 +204,12 @@ pub(crate) fn start(mut argv: Vec<String>) -> Result<Pid, String> {
         env.retain(|e| !e.starts_with(name));
         env.push(var);
     }
+    let service_env = env.clone();
     let Some(program) = argv.first().cloned() else { return Err("no program named".into()) };
     let e = Engine::start(new_system);
     let st = state();
     trace(&mut e.sys, traced);
+    e.sys.set_service_env(&service_env);
     let desk = desktop();
     if let Some(d) = desk.as_deref() {
         let wa = d.comp.work_area;
@@ -241,6 +255,7 @@ pub(crate) fn start(mut argv: Vec<String>) -> Result<Pid, String> {
     }
     st.windows.programs.insert(pid, program);
     st.running.push(pid);
+    st.services.pump(&mut e.sys, desktop(), |sys, pid| st.windows.program(sys, pid)); // so that they know how things are before it asks
     engine::pump(); // somebody runs it right away
     Ok(pid)
 }
@@ -253,11 +268,10 @@ pub(crate) fn pump() {
     if !e.sys.diag.is_empty() {
         say(&core::mem::take(&mut e.sys.diag));
     }
-    for b in e.sys.console_take() {
-        kernel::log::serial_putc(b);
-    }
+    kernel::log::write(&e.sys.console_take());
     let mut desk = desktop();
     let pictures = st.windows.pump(&mut e.sys, desk.as_deref_mut());
+    st.services.pump(&mut e.sys, desk.as_deref_mut(), |sys, pid| st.windows.program(sys, pid));
     st.windows.follow_focus(&mut e.sys, desk.as_deref().map_or(0, |d| d.comp.focus));
     let now = kernel::log::now_ms();
     if let (Some(d), Some((w32, size))) = (desk.filter(|_| now.wrapping_sub(st.bridge_at) >= 50), &st.bridge) {
@@ -357,6 +371,8 @@ fn report() {
     }
     let (steps, us, longest) = kernel::stat::main_loop();
     kprintln!("lin: desktop: {steps} steps, {} ms, longest {longest} us", us / 1000);
+    let threads: Vec<String> = kernel::thread::list().iter().filter(|t| t.cpu_us > 1000).map(|t| alloc::format!("{} {} ms", t.name, t.cpu_us / 1000)).collect();
+    kprintln!("lin: kernel threads since the start: {}", threads.join(", "));
 }
 
 /// Runs one program in the foreground until it ends: `loos run linux ...`, and `loos.lin=` of the boot configuration. It
@@ -392,10 +408,7 @@ pub(crate) fn run(argv: Vec<String>, screen: Option<&Video>) -> i32 {
     }
     let status = status.unwrap_or(0);
     if let Some(e) = engine::get() {
-        for b in e.sys.console_take() {
-            kernel::log::serial_putc(b);
-        }
-
+        kernel::log::write(&e.sys.console_take());
     }
     report();
     // The Linux GUI corpus paints a known green client rectangle; report its pixels so the headless QEMU proof checks

@@ -27,7 +27,7 @@ drive() {
 }
 drive & driver=$!
 phases=${1:+&run=$1}
-LIN_MESA=${LOOS_GPU:-} LOOS_CMDLINE=${SHOTS:+loos.gpushot} LOOS_BOOT_OUT=$out QEMU_SMP=${QEMU_SMP:-4} QEMU_MEM=${QEMU_MEM:-6G} QEMU_EXTRA="-monitor unix:$mon,server,nowait ${QEMU_EXTRA:-}" TIMEOUT=${TIMEOUT:-240} \
+QEMU_NIC=${QEMU_NIC:-virtio-net-pci} LIN_MESA=${LOOS_GPU:-} LOOS_CMDLINE=${SHOTS:+loos.gpushot} LOOS_BOOT_OUT=$out QEMU_SMP=${QEMU_SMP:-4} QEMU_MEM=${QEMU_MEM:-6G} QEMU_EXTRA="-monitor unix:$mon,server,nowait ${QEMU_EXTRA:-}" TIMEOUT=${TIMEOUT:-240} \
     "$here/lin_firefox_test.sh" "http://10.0.2.2:$port/index.html?sec=${SEC:-6}$phases" > "$out/build.log" 2>&1
 kill $driver 2>/dev/null; wait $driver 2>/dev/null
 python3 - "$res" "${MIN_FPS:-0}" <<'P'

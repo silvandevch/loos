@@ -97,6 +97,8 @@ pub fn command(op: Opener, path: &str) -> Vec<String> {
         Opener::Windows => vec![
             "WINEPREFIX=/home/.wine".into(),
             "USER=user".into(),
+            // Wine asks X11 first where there is one. Its Wayland driver is what LoOS shows itself.
+            "DISPLAY=".into(),
             "WINEDEBUG=err+all,fixme-all".into(),
             // Fast synchronisation when the Linux layer has futex_waitv; Wine 11 ignores it and uses its
             // wineserver/ntsync path, older Wine/Proton builds take it.
@@ -185,9 +187,9 @@ mod tests {
     #[test]
     fn commands_per_layer() {
         let w = command(Opener::Windows, "/home/user/Downloads/game.exe");
-        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(5));
-        assert_eq!(&w[6..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
-        assert!(w[..5].iter().all(|e| e.contains('=')), "environment first");
+        assert_eq!(w.iter().position(|a| a == "/usr/bin/wine64"), Some(6));
+        assert_eq!(&w[7..], ["start", "/wait", "/unix", "/home/user/Downloads/game.exe"]);
+        assert!(w[..6].iter().all(|e| e.contains('=')), "environment first");
         assert_eq!(command(Opener::Linux, "/home/user/a.out"), ["/home/user/a.out"]);
         assert_eq!(command(Opener::Mac, "/Applications/X.app"), ["/Applications/X.app"]);
         assert!(command(Opener::Document, "/x.txt").is_empty());

@@ -223,8 +223,12 @@ impl Tcb {
     }
 
     fn emit_ack(&mut self) {
-        let (s, a) = (self.snd_nxt, self.rcv_nxt);
-        self.emit(ACK, s, a, Vec::new());
+        let (s, a, win) = (self.snd_nxt, self.rcv_nxt, self.window());
+        // One that is still waiting to go out can say it all. (Not if it says the same: the other side counts those.)
+        match self.out.last_mut() {
+            Some(o) if o.flags == ACK && o.data.is_empty() && o.seq == s && o.ack != a => (o.ack, o.win) = (a, win),
+            _ => self.emit(ACK, s, a, Vec::new()),
+        }
     }
 
     fn fail(&mut self, why: Fail) {
@@ -504,5 +508,32 @@ impl Tcb {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use core::net::Ipv4Addr;
+
+    /// Segments that come together get one answer, but one that comes twice gets its own: the sender counts those.
+    #[test]
+    fn one_acknowledgement_for_many_segments() {
+        let (a, b) = ((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 40000), (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443));
+        let mut t = Tcb::connect(a, b, 100, 0);
+        let seg = |seq: u32, flags: u8, n: usize| Seg { sport: b.1, dport: a.1, seq, ack: 101, flags, win: 60000, data: vec![1; n] };
+        t.on_segment(&seg(500, SYN | ACK, 0), 0);
+        assert_eq!(t.take_out().len(), 2);
+        for k in 0..5 {
+            t.on_segment(&seg(501 + k * 1000, ACK, 1000), 1);
+        }
+        let out = t.take_out();
+        assert_eq!(out.iter().map(|s| (s.flags, s.ack, s.data.len())).collect::<Vec<_>>(), [(ACK, 5501, 0)]);
+        assert_eq!(usize::from(out[0].win), (RX_CAP - 5000).min(0xffff));
+        t.on_segment(&seg(5501, ACK, 1000), 2);
+        t.on_segment(&seg(9501, ACK, 1000), 2);
+        t.on_segment(&seg(9501, ACK, 1000), 2);
+        assert_eq!(t.take_out().iter().map(|s| s.ack).collect::<Vec<_>>(), [6501, 6501, 6501]);
     }
 }

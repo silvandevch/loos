@@ -7,7 +7,7 @@
 //! Coordinates are device pixels, the same as the program's buffers.
 #![allow(missing_docs)]
 
-use crate::compositor::{ev, ShellEvent, WF_HOLES, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR};
+use crate::compositor::{ev, ShellEvent, WF_FULLSCREEN, WF_HOLES, WF_NOCHROME, WF_NOFOCUS, WF_NOTASKBAR};
 use crate::desktop::Desktop;
 use crate::draw::Rect;
 use alloc::boxed::Box;
@@ -66,6 +66,8 @@ pub struct Hosted {
     solid: Vec<bool>,
     /// What the GPU drew into it, bottom to top.
     gpu: Vec<GpuPiece>,
+    /// Where it was before it had the whole screen.
+    before: Option<Rect>,
     /// Modifiers as last told.
     mods: u32,
     /// Keys go straight here (the compositor's queue only knows shell key codes).
@@ -128,7 +130,7 @@ impl Desktop {
             wd.min_h = 1;
         }
         self.comp.set_rect(win, Rect::new(x, y, w, h));
-        let mut hw = Hosted { win, framed, mods: 0, px: alloc::vec![0; (cw * ch) as usize], w: cw, h: ch, solid: alloc::vec![false; ch as usize], gpu: Vec::new(), keys: VecDeque::new() };
+        let mut hw = Hosted { win, framed, before: None, mods: 0, px: alloc::vec![0; (cw * ch) as usize], w: cw, h: ch, solid: alloc::vec![false; ch as usize], gpu: Vec::new(), keys: VecDeque::new() };
         self.comp.set_client(win, hw.px.as_mut_ptr(), cw, ch, cw);
         while self.comp.pop_event(win, &mut ShellEvent::default()) {} // creation's own resize/move/focus
         if toplevel {
@@ -186,7 +188,7 @@ impl Desktop {
                 }
             }
         });
-        let (ptr, framed) = (hw.px.as_mut_ptr(), hw.framed);
+        let (ptr, framed, full) = (hw.px.as_mut_ptr(), hw.framed, hw.before.is_some());
         let solid = solid_rows(&hw.solid);
         if resized && !framed {
             let r = self.comp.get(win).map_or(Rect::new(0, 0, 0, 0), |wd| wd.rect);
@@ -194,6 +196,7 @@ impl Desktop {
             let wa = self.comp.work_area;
             let x = if w <= wa.w { r.x.min(wa.x + wa.w - w).max(wa.x) } else { wa.x };
             let y = if h <= wa.h { r.y.min(wa.y + wa.h - h).max(wa.y) } else { wa.y };
+            let (x, y) = if full { ((self.comp.screen_w - w) / 2, (self.comp.screen_h - h) / 2) } else { (x, y) };
             self.comp.set_rect(win, Rect::new(x, y, w, h));
             // our own set_rect is not a shell resize: drop its RESIZE so the program is not told to redraw at
             // the size it just drew
@@ -216,7 +219,8 @@ impl Desktop {
         hw.gpu.extend_from_slice(pieces);
         let Some(w) = self.comp.get_mut(win) else { return };
         w.flags = if pieces.is_empty() { w.flags & !WF_HOLES } else { w.flags | WF_HOLES };
-        let r = w.rect;
+        let id = w.id;
+        let r = self.comp.get(id).map_or(Rect::default(), |w| self.comp.client_rect(w));
         self.gpu_news = self.gpu_news.union(Rect::new(r.x + news.x, r.y + news.y, news.w, news.h).intersect(r));
     }
 
@@ -229,15 +233,37 @@ impl Desktop {
         for i in 0..self.comp.nwin as usize {
             let Some(w) = self.comp.get(self.comp.order[i]).filter(|w| w.flags & WF_HOLES != 0 && self.comp.is_shown(w) && !hidden) else { continue };
             let Some(hw) = self.hosted.as_ref().and_then(|l| l.iter().find(|h| h.win == w.id)) else { continue };
+            let inner = self.comp.client_rect(w);
             for p in &hw.gpu {
-                let all = Rect::new(w.rect.x + p.at.x, w.rect.y + p.at.y, p.at.w, p.at.h);
-                let at = all.intersect(w.rect).intersect(screen);
+                let all = Rect::new(inner.x + p.at.x, inner.y + p.at.y, p.at.w, p.at.h);
+                let at = all.intersect(inner).intersect(screen);
                 if !at.is_empty() {
                     out.push(GpuPiece { from: (p.from.0 + at.x - all.x, p.from.1 + at.y - all.y), at, ..*p });
                 }
             }
         }
         (out, core::mem::take(&mut self.gpu_news).intersect(screen))
+    }
+
+    /// The program wants the whole screen for `win`, or no longer. It draws at the size it needs by itself.
+    pub fn host_fullscreen(&mut self, win: i32, on: bool) {
+        let Some(r) = self.comp.get(win).map(|w| w.rect) else { return };
+        let screen = Rect::new(0, 0, self.comp.screen_w, self.comp.screen_h);
+        let Some(hw) = self.hosted_get(win).filter(|h| h.before.is_some() != on && !h.framed) else { return };
+        let to = if on {
+            hw.before = Some(r);
+            Rect::new((screen.w - r.w) / 2, (screen.h - r.h) / 2, r.w, r.h)
+        } else {
+            let old = hw.before.take().unwrap_or(r);
+            Rect::new(old.x, old.y, r.w, r.h)
+        };
+        if let Some(w) = self.comp.get_mut(win) {
+            w.flags = if on { w.flags | WF_FULLSCREEN } else { w.flags & !WF_FULLSCREEN };
+        }
+        self.drain_compositor(win, false);
+        self.comp.set_rect(win, to);
+        self.drain_compositor(win, true); // the program knows its size
+        self.comp.damage_all(); // the bar goes, or comes back
     }
 
     /// Sets the title shown on the taskbar and in Alt+Tab.
@@ -463,6 +489,34 @@ mod tests {
         assert_eq!(d.comp.get(win).map(|w| w.solid.y), Some(2));
         d.host_frame(win, 400, 300, Rect::new(10, 200, 20, 1), &frame(0x10));
         assert_eq!(d.comp.get(win).map(|w| w.solid), Some(Rect::new(0, 2, 400, 198)));
+    }
+
+    #[test]
+    fn a_game_gets_the_whole_screen_and_gives_it_back() {
+        let (mut d, fb) = desk(1280, 800);
+        let win = d.host_open(b"game", 400, 300, true, Some((100, 100)));
+        let frame = |w: i32, h: i32| alloc::vec![0xFF33_6699u32; (w * h) as usize];
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &frame(400, 300));
+        d.host_fullscreen(win, true);
+        d.host_frame(win, 1280, 800, Rect::new(0, 0, 1280, 800), &frame(1280, 800));
+        d.render();
+        assert_eq!(d.comp.get(win).unwrap().rect, Rect::new(0, 0, 1280, 800));
+        // The pointer is in the middle and the network light at the top, which nothing may cover. The bar is nowhere.
+        let strange: Vec<_> = (0..1280 * 800).filter(|i| fb[*i] & 0xFF_FFFF != 0x33_6699).map(|i| (i % 1280, i / 1280)).collect();
+        assert!(strange.iter().all(|p| (600..700).contains(&p.0) && ((380..460).contains(&p.1) || p.1 < 40)), "{strange:?}");
+        drain(&mut d, win);
+        click(&mut d, 640, 795);
+        assert!(drain(&mut d, win).iter().any(|e| matches!(e, HostEvent::Button { x: 640, y: 795, down: true, .. })), "where the bar would be, the game is");
+        // Another window in front of it: the bar is back.
+        let other = d.host_open(b"other", 200, 100, true, Some((10, 10)));
+        assert!(!d.comp.fullscreen());
+        d.host_close(other);
+        assert!(d.comp.fullscreen());
+        d.host_fullscreen(win, false);
+        d.host_frame(win, 400, 300, Rect::new(0, 0, 400, 300), &frame(400, 300));
+        d.render();
+        assert_eq!(d.comp.get(win).unwrap().rect, Rect::new(100, 100, 400, 300));
+        assert!(fb[1280 * 740..].iter().any(|p| p & 0xFF_FFFF != 0x33_6699) && !d.comp.fullscreen());
     }
 
     #[test]

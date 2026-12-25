@@ -85,6 +85,7 @@ __attribute__((noreturn)) void kbugcheck(uint32_t code, const uint64_t p[4], con
 {
     __asm__ volatile("cli");
     if (in_bugcheck++) { outb(0xf4, 0x13); for (;;) __asm__ volatile("hlt"); }   /* nested: stop now */
+    serial_direct();
     char name[64]; loos_kbugcheck_name(code, name, sizeof name);
     serial_puts("\n*** STOP "); serial_hex(code); serial_puts(" "); serial_puts(name); serial_puts("\n    params");
     for (int i = 0; i < 4; i++) { serial_puts(" "); serial_hex(p[i]); }

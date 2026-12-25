@@ -69,6 +69,8 @@ enum Iface {
     PointerConstraints,
     LockedPointer,
     ConfinedPointer,
+    XwaylandShell,
+    XwaylandSurface,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,8 @@ struct Surface {
     pending_cbs: Vec<u32>,
     xdg: Option<u32>,
     role_top: Option<u32>,
+    /// It is a window of an X program.
+    x: Option<XWindow>,
     /// Content of the last commit (`0xAARRGGBB`, premultiplied as wl_shm defines), width, height.
     pixels: Rc<Pixels>,
     size: (u32, u32),
@@ -163,6 +167,8 @@ struct Obj {
     positioner: Option<Positioner>,
     /// xdg_popup: the parent's wl_surface and the popup's place relative to the parent's window geometry.
     placed: Option<Placement>,
+    /// A toplevel that wants the whole screen.
+    fullscreen: bool,
     /// wl_data_source: the MIME types it offers.
     mimes: Vec<String>,
     /// Relative pointer: the wl_pointer it follows. Pointer constraint: the wl_pointer it constrains.
@@ -314,8 +320,35 @@ pub struct Frame {
     pub app_id: Vec<u8>,
     /// False for popups/menus (no window decoration, no taskbar entry).
     pub toplevel: bool,
+    /// The desktop draws a title bar and border around it: the program has none.
+    pub framed: bool,
+    /// `xdg_toplevel.set_fullscreen`: it wants the whole screen, without the taskbar.
+    pub fullscreen: bool,
     /// A popup's place next to its parent ([`Placement`]).
     pub placed: Option<Placement>,
+}
+
+/// A window of an X program, as the window manager for those ([`crate::xwm`]) sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XWindow {
+    pub title: Vec<u8>,
+    /// The program's name.
+    pub class: Vec<u8>,
+    /// False for menus and the like.
+    pub toplevel: bool,
+    /// It wants a title bar.
+    pub framed: bool,
+    /// A menu's place.
+    pub placed: Option<Placement>,
+}
+
+/// What the user did to the window of an X program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XEvent {
+    Focus,
+    /// Width, height, and whether it is maximized.
+    Resize(u32, u32, bool),
+    Close,
 }
 
 /// A buffer of the GPU's in a window.
@@ -344,7 +377,7 @@ const DMABUF: &str = "zwp_linux_dmabuf_v1";
 /// Pixel formats GPU buffers may have (`AR24`, `XR24`), and their layouts: as the driver likes it, and row by row.
 const GPU_FORMATS: [u32; 2] = [0x3432_5241, 0x3432_5258];
 const GPU_LAYOUTS: [u64; 2] = [0x00ff_ffff_ffff_ffff, 0];
-const GLOBALS: [(&str, u32, Iface); 14] = [
+const GLOBALS: [(&str, u32, Iface); 15] = [
     ("wl_compositor", 5, Iface::Compositor),
     ("wl_subcompositor", 1, Iface::Subcompositor),
     ("wl_shm", 1, Iface::Shm),
@@ -360,6 +393,8 @@ const GLOBALS: [(&str, u32, Iface); 14] = [
     // Relative motion and pointer capture: Wine's Wayland driver needs both for mouse look in games.
     ("zwp_relative_pointer_manager_v1", 1, Iface::RelativePointerManager),
     ("zwp_pointer_constraints_v1", 1, Iface::PointerConstraints),
+    // Xwayland says with it which surface is which X window.
+    ("xwayland_shell_v1", 1, Iface::XwaylandShell),
     // GPU buffers; only offered when there is a GPU.
     (DMABUF, 4, Iface::Dmabuf),
     ("wl_display", 0, Iface::Display), // sentinel, never advertised
@@ -406,6 +441,9 @@ pub struct Server {
     fetches: Vec<Fetch>,
     /// The screen is the GPU's: its buffers are shown without fetching them.
     pub direct: bool,
+    /// Surfaces of X windows and their numbers, and what happened to those windows, for the window manager.
+    x_serials: Vec<(u32, u64)>,
+    x_events: Vec<(u32, XEvent)>,
 }
 
 impl Default for Server {
@@ -425,7 +463,7 @@ impl Server {
         let mut objects = BTreeMap::new();
         objects.insert(1, new_obj(Iface::Display, 1));
         let globals = GLOBALS.iter().filter(|g| g.1 > 0 && g.0 != DMABUF).enumerate().map(|(i, g)| Global { name: i as u32 + 1, interface: g.0, version: g.1 }).collect();
-        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0, fetches: Vec::new(), direct: false }
+        Self { objects, globals, events: Vec::new(), out_fds: Vec::new(), in_fds: VecDeque::new(), clip: None, selection_source: None, clip_writes: Vec::new(), next_token: 1, next_server_id: 0xff00_0000, closed: Vec::new(), moves: Vec::new(), activations: Vec::new(), serial: 1, screen: (1024, 768), work_area: (1024, 720), keymap_size: 0, pointer_focus: None, key_focus: None, last_motion: None, constraint: None, time_ms: 0, fetches: Vec::new(), direct: false, x_serials: Vec::new(), x_events: Vec::new() }
     }
 
     /// Lets clients show GPU buffers. Before the first request.
@@ -578,6 +616,9 @@ impl Server {
     /// The window manager gave the toplevel showing `surface` this size (snap, maximize, restore): send a configure so
     /// the client draws at it. `maximized` adds the maximized state (toolkits then drop their resize margins).
     pub fn resize(&mut self, surface: u32, w: u32, h: u32, maximized: bool) {
+        if self.x_event(surface, XEvent::Resize(w, h, maximized)) {
+            return;
+        }
         let Some(top) = self.objects.get(&surface).and_then(|o| o.surf.as_ref()).and_then(|s| s.role_top) else { return };
         if let Some(xdg) = self.objects.get(&top).and_then(|o| o.surface) {
             self.configure_toplevel_as(xdg, top, (w, h), maximized.then_some(1));
@@ -586,8 +627,57 @@ impl Server {
 
     /// Ask the toplevel showing `surface` to close (the user clicked the window's close button).
     pub fn close(&mut self, surface: u32) {
+        if self.x_event(surface, XEvent::Close) {
+            return;
+        }
         if let Some(top) = self.objects.get(&surface).and_then(|o| o.surf.as_ref()).and_then(|s| s.role_top) {
             self.event(top, 1, &[]);
+        }
+    }
+
+    /// Notes `e` if `surface` is the window of an X program.
+    fn x_event(&mut self, surface: u32, e: XEvent) -> bool {
+        let is = self.objects.get(&surface).and_then(|o| o.surf.as_ref()).is_some_and(|s| s.x.is_some());
+        if is {
+            self.x_events.push((surface, e));
+        }
+        is
+    }
+    pub(crate) fn take_x_events(&mut self) -> Vec<(u32, XEvent)> {
+        core::mem::take(&mut self.x_events)
+    }
+    /// Surfaces that got a number since the last call.
+    pub(crate) fn take_x_serials(&mut self) -> Vec<(u32, u64)> {
+        core::mem::take(&mut self.x_serials)
+    }
+    pub(crate) fn keep_x_serial(&mut self, surface: u32, serial: u64) {
+        if self.objects.contains_key(&surface) {
+            self.x_serials.push((surface, serial));
+        }
+    }
+    /// The surface with a number.
+    pub(crate) fn x_surface(&mut self, serial: u64) -> Option<u32> {
+        let i = self.x_serials.iter().position(|s| s.1 == serial)?;
+        Some(self.x_serials.swap_remove(i).0)
+    }
+    pub(crate) fn x_activate(&mut self, surface: u32) {
+        self.activations.push(surface);
+    }
+    pub(crate) fn x_move(&mut self, surface: u32) {
+        self.moves.push(surface);
+    }
+    /// Surface `surface` is this window of an X program, or none any more.
+    pub(crate) fn set_x_window(&mut self, surface: u32, window: Option<XWindow>) {
+        let Some(s) = self.objects.get_mut(&surface).and_then(|o| o.surf.as_mut()) else { return };
+        if s.x == window {
+            return;
+        }
+        s.x = window;
+        if s.x.is_none() {
+            s.dirty = None;
+            self.closed.push(surface);
+        } else if s.size.0 > 0 {
+            s.dirty = Some(Area::ALL);
         }
     }
 
@@ -692,6 +782,9 @@ impl Server {
 
     /// Give keyboard focus to `surface`.
     pub fn keyboard_focus(&mut self, surface: u32) {
+        if self.key_focus != Some(surface) {
+            self.x_event(surface, XEvent::Focus);
+        }
         if self.key_focus == Some(surface) {
             return;
         }
@@ -821,6 +914,17 @@ impl Server {
                 }
             }
             (Registry, 0) => self.bind(p)?,
+            (XwaylandShell, 1) => {
+                let id = self.new_id(p, 0, XwaylandSurface, object)?;
+                self.objects.get_mut(&id).unwrap().surface = Some(get_u32(p.get(4..).ok_or(Error::Malformed)?)?);
+            }
+            (XwaylandSurface, 0) => {
+                let serial = u64::from(get_u32(p)?) | u64::from(get_u32(p.get(4..).ok_or(Error::Malformed)?)?) << 32;
+                if let Some(s) = self.objects[&object].surface {
+                    self.x_serials.push((s, serial));
+                }
+            }
+            (XwaylandShell, 0) | (XwaylandSurface, 1) => self.destroy(object),
             (Compositor, 0) => {
                 let id = self.new_id(p, 0, Surface, object)?;
                 self.objects.get_mut(&id).unwrap().surf = Some(self::Surface::default());
@@ -1117,6 +1221,9 @@ impl Server {
                     11 => (self.screen, Some(2)),
                     _ => ((0, 0), None),
                 };
+                if let Some(o) = self.objects.get_mut(&object).filter(|_| op >= 11) {
+                    o.fullscreen = op == 11;
+                }
                 if let Some(xdg) = self.objects.get(&object).and_then(|o| o.surface) {
                     self.configure_toplevel_as(xdg, object, size, state);
                 }
@@ -1453,7 +1560,7 @@ impl Server {
             }
         }
         let s = self.objects.get(&root).and_then(|o| o.surf.as_ref()).ok_or(Error::InvalidState)?;
-        if s.xdg.is_none() && s.role_top.is_none() {
+        if s.xdg.is_none() && s.role_top.is_none() && s.x.is_none() {
             return Ok(()); // not a window (yet)
         }
         let Some((size, visible)) = self.layout(root) else { return Ok(()) };
@@ -1505,11 +1612,15 @@ impl Server {
         self.layers(root, -(gx as i32), -(gy as i32), 0, &mut layers);
         let s = self.objects.get(&root)?.surf.as_ref()?;
         let (xdg, top) = (s.xdg, s.role_top);
-        let (title, app_id, toplevel, placed) = match top.and_then(|t| self.objects.get(&t)) {
-            Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel, o.placed),
-            None => (Vec::new(), Vec::new(), xdg.is_none(), None),
+        let (title, app_id, toplevel, fullscreen, placed) = match top.and_then(|t| self.objects.get(&t)) {
+            Some(o) => (o.title.as_bytes().to_vec(), o.app_id.as_bytes().to_vec(), o.iface == Iface::XdgToplevel, o.fullscreen, o.placed),
+            None => match &s.x {
+                Some(x) => (x.title.clone(), x.class.clone(), x.toplevel, false, x.placed),
+                None => (Vec::new(), Vec::new(), xdg.is_none(), false, None),
+            },
         };
-        Some(Frame { surface: root, width, height, area: in_window(a), news: in_window(news), pictures: layers.iter().filter_map(|l| l.gpu.clone().map(|(bo, memory)| GpuPicture { bo, memory, at: (l.x, l.y, l.size.0, l.size.1) })).collect(), layers, title, app_id, toplevel, placed })
+        let framed = s.x.as_ref().is_some_and(|x| x.framed);
+        Some(Frame { surface: root, width, height, area: in_window(a), news: in_window(news), pictures: layers.iter().filter_map(|l| l.gpu.clone().map(|(bo, memory)| GpuPicture { bo, memory, at: (l.x, l.y, l.size.0, l.size.1) })).collect(), layers, title, app_id, toplevel, framed, fullscreen, placed })
     }
 
     /// A window is on screen: tell its surfaces (once) that they entered the output. Toolkits use
@@ -1634,7 +1745,7 @@ impl Server {
 }
 
 fn new_obj(iface: Iface, version: u32) -> Obj {
-    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, mimes: Vec::new(), pointer: None, plane: None }
+    Obj { iface, version, surface: None, pool: None, buffer: None, surf: None, title: String::new(), app_id: String::new(), geometry: None, awaiting_initial_commit: false, positioner: None, placed: None, fullscreen: false, mimes: Vec::new(), pointer: None, plane: None }
 }
 
 /// A surface of a window that is to be drawn: its pixels, their size, and where they are in the window.

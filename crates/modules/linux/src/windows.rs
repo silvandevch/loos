@@ -106,7 +106,7 @@ impl Windows {
     }
 
     /// The started program that `pid` belongs to; its own file if it cut its ties.
-    fn program(&self, sys: &LinSystem<Vfs>, pid: Pid) -> Option<Vec<u8>> {
+    pub(crate) fn program(&self, sys: &LinSystem<Vfs>, pid: Pid) -> Option<Vec<u8>> {
         let mut at = pid;
         for _ in 0..64 {
             if let Some(path) = self.programs.get(&at) {
@@ -157,6 +157,12 @@ impl Windows {
         let mut pictures = Vec::new();
         self.sync_clipboard(sys);
         if let Some(d) = desk.as_deref_mut() {
+            let [_, r, g, b] = d.comp.theme.surface.to_be_bytes().map(u32::from);
+            for n in sys.sync_desktop(r * 3 + g * 6 + b < 1280) {
+                // The user is asked before a program's first one.
+                let app = alloc::format!("{}\0", if n.app.is_empty() { "Linux" } else { &n.app });
+                loos_shell::notify::publish(&mut d.notify, app.as_bytes(), n.title.as_bytes(), n.body.as_bytes(), loos_shell::notify::NOTE_NORMAL, b"", 0);
+            }
             let wa = d.comp.work_area;
             sys.wayland_work_area = (wa.w.max(1) as u32, wa.h.max(1) as u32);
             self.route(sys, d);
@@ -240,7 +246,7 @@ impl Windows {
             None => {
                 let name = if title.is_empty() { &b"Linux application"[..] } else { &title[..] };
                 let program = client.and_then(|pid| self.program(sys, pid));
-                let win = d.host_open_for(program.as_deref(), name, w, h, frame.toplevel, at, false);
+                let win = d.host_open_for(program.as_deref(), name, w, h, frame.toplevel, at, frame.framed);
                 if win == 0 {
                     sys.wayland_redraw(conn, frame.surface); // the window table is full: later
                     return None;
@@ -255,6 +261,9 @@ impl Windows {
                 win
             }
         };
+        if frame.toplevel {
+            d.host_fullscreen(win, frame.fullscreen);
+        }
         // a repositioned popup (xdg_popup.reposition) moves with its new place
         if let (Some((x, y)), Some(r)) = (at, d.comp.get(win).map(|w| w.rect)) {
             if (r.x, r.y) != (x, y) {

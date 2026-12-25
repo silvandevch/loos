@@ -8,7 +8,7 @@ out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
 # Rebuilding a multi-GB rootfs takes minutes: skip it when the arguments, every source file (path, size, mtime)
 # and this script are what the existing tar was built from.
-key=$( { printf '%s\n' "$@" "${LIN_MESA:-}"; for b in "$@"; do case $b in ln:*) ;; *) find -L "${b%%=/*}" -printf '%p %s %T@\n' 2>/dev/null || true ;; esac; done
+key=$( { printf '%s\n' "$@" "${LIN_MESA:-}" "x11=${LIN_X11:-}"; for b in "$@"; do case $b in ln:*) ;; *) find -L "${b%%=/*}" -printf '%p %s %T@\n' 2>/dev/null || true ;; esac; done
          cat "$0" "$here/xkb-keymap.py" "$here/bwrap-shim.sh" 2>/dev/null; } | md5sum | cut -d' ' -f1)
 if [ -s "$out" ] && [ "$(cat "$out.key" 2>/dev/null)" = "$key" ]; then echo "$out: unchanged (cached)"; exit 0; fi
 rm -f "$out.key"
@@ -45,7 +45,26 @@ if [ -n "${LIN_MESA:-}" ]; then
         [ -e "$f" ] && { add "$f"; deps "$f"; }
     done
 fi
+# The X server for programs that know only X11 (LIN_X11=1): LoOS starts it when the first one connects.
+if [ -n "${LIN_X11:-}" ] && [ -x /usr/bin/Xwayland ] && [ -x /usr/bin/xkbcomp ]; then
+    for f in /usr/bin/Xwayland /usr/bin/xkbcomp; do add "$f"; deps "$f"; done
+    mkdir -p "$stage/usr/share/X11/xkb"; tar -C "$(realpath /usr/share/X11/xkb)" --hard-dereference -cf - . | tar -C "$stage/usr/share/X11/xkb" -xf -
+fi
+# Sound: ALSA's own configuration, and LoOS's card for everything (libasound converts what the card does not play itself). The
+# host's would send it to a sound server that is not there.
+if [ -e "$stage/usr/lib64/libasound.so.2" ] || [ -e "$stage/lib64/libasound.so.2" ]; then
+    for f in /usr/share/alsa/alsa.conf /usr/share/alsa/cards/aliases.conf /usr/share/alsa/pcm/*.conf /usr/share/alsa/ctl/default.conf; do [ -e "$f" ] && add "$f"; done
+    mkdir -p "$stage/etc"
+    printf 'pcm.!default { type plug slave.pcm "hw:0,0" }\nctl.!default { type hw card 0 }\n' > "$stage/etc/asound.conf"
+fi
+# HTTPS in browsers: NSS loads its cryptography and the list of certificate authorities by name.
+if [ -e "$stage/usr/lib64/libnss3.so" ] || [ -e "$stage/lib64/libnss3.so" ]; then
+    for f in /usr/lib64/{libsoftokn3,libfreebl3,libfreeblpriv3}.{so,chk} /usr/lib64/libnssckbi.so /usr/share/pki/ca-trust-source/ca-bundle.trust.p11-kit; do
+        [ -e "$f" ] && { add "$f"; deps "$f"; }
+    done
+fi
 add /lib64/ld-linux-x86-64.so.2
+[ -d /usr/lib/locale/C.utf8 ] && { mkdir -p "$stage/usr/lib/locale"; cp -rL /usr/lib/locale/C.utf8 "$stage/usr/lib/locale/"; }   # LANG=C.UTF-8: without it programs print ? for every other character
 for l in bin sbin lib; do [ -e "$stage/$l" ] || ln -s "usr/$l" "$stage/$l"; done   # merged-/usr layout
 # Files staged below /bin itself make it a folder of its own: what is in /usr/bin is there too (scripts want /bin/sh).
 if [ -d "$stage/bin" ] && [ ! -L "$stage/bin" ]; then
@@ -53,7 +72,10 @@ if [ -d "$stage/bin" ] && [ ! -L "$stage/bin" ]; then
 fi
 mkdir -p "$stage/usr/bin"; [ -e "$stage/usr/sbin" ] || ln -s bin "$stage/usr/sbin"
 mkdir -p "$stage/usr/share/loos"
-if [ -e "$stage/usr/bin/bash" ] || [ -e "$stage/bin/bash" ]; then   # bwrap stand-in (no namespaces yet: runs unsandboxed)
+# Sandboxes: GTK decodes every icon in one. The stand-in runs things without, where this machine has no bubblewrap.
+if [ -x /usr/bin/bwrap ]; then
+    [ -e "$stage/usr/bin/bwrap" ] || { add /usr/bin/bwrap; deps /usr/bin/bwrap; }
+elif [ -e "$stage/usr/bin/bash" ] || [ -e "$stage/bin/bash" ]; then
     install -m 755 "$here/bwrap-shim.sh" "$stage/usr/bin/bwrap"; add /usr/bin/env
 fi
 python3 "$here/xkb-keymap.py" > "$stage/usr/share/loos/keymap.xkb" || rm -f "$stage/usr/share/loos/keymap.xkb"   # wl_keyboard keymap

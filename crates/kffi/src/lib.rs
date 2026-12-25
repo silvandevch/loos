@@ -155,6 +155,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
             Ok(())
         }
     }
+    log::serial_direct();
     let mut b = Buf([0; 384], 0);
     let _ = core::fmt::write(&mut b, format_args!("LoOS kernel: Rust panic: {info}\n"));
     let n = b.1;

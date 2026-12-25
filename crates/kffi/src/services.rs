@@ -31,11 +31,21 @@ impl<T: ?Sized> Slot<T> {
 /// A sound card.
 pub trait Sound {
     fn name(&self) -> String;
-    /// Keeps the output ring filled; at least every 80 ms while something plays.
+    /// Keeps the output ring filled; at least every 40 ms while something plays.
     fn poll(&self);
+    /// Frames it holds between [`Player::play`] and the speaker.
+    fn latency(&self) -> u32;
     fn volume(&self, percent: i32, muted: bool);
     /// The sound of a volume change.
     fn chime(&self);
+}
+
+/// Whoever has sound to play: 48 kHz, stereo.
+pub trait Player {
+    /// How many frames there are now, at least, of everybody who plays; `None`: nobody does.
+    fn ready(&self) -> Option<usize>;
+    /// The card needs these frames next: adds to them.
+    fn play(&self, out: &mut [i32]);
 }
 
 /// What a [`Gpu`] can do.
@@ -88,6 +98,14 @@ pub trait Gpu {
     fn ask(&self, message: &[u8], answer: &mut [u8]) -> Option<u32>;
     /// Fences done since the last call.
     fn finished(&self) -> Vec<u64>;
+}
+
+/// A Bluetooth adapter: packets of its host interface (HCI) go out and come in. What they mean is `loos-bluetooth`'s.
+pub trait Radio {
+    fn command(&self, packet: &[u8]) -> bool;
+    fn data(&self, packet: &[u8]) -> bool;
+    /// Hands over what came: pieces of events (true) and of data.
+    fn receive(&self, got: &mut dyn FnMut(bool, &[u8]));
 }
 
 /// A process of a program runtime.
@@ -180,13 +198,15 @@ pub fn background() {
 }
 
 pub static SOUND: Slot<dyn Sound> = Slot::new();
+pub static PLAYER: Slot<dyn Player> = Slot::new();
 pub static PROGRAMS: Slot<dyn Programs> = Slot::new();
 pub static GPU: Slot<dyn Gpu> = Slot::new();
+pub static RADIO: Slot<dyn Radio> = Slot::new();
 pub static DRIVERS: Slot<dyn DriverManager> = Slot::new();
 pub static INSTALLER: Slot<Installer> = Slot::new();
 
 /// Whether a provider lives in `range`.
 pub(crate) fn used_by(range: &Range<usize>) -> bool {
-    SOUND.within(range) || GPU.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range)
+    SOUND.within(range) || PLAYER.within(range) || GPU.within(range) || RADIO.within(range) || PROGRAMS.within(range) || DRIVERS.within(range) || INSTALLER.within(range)
         || tasks().iter().any(|t| range.contains(&(core::ptr::from_ref(*t).cast::<u8>() as usize)))
 }

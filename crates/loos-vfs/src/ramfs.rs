@@ -1,4 +1,5 @@
 //! The RAM file system: the boot image, scratch directories, and the writable layer of a live system.
+use crate::contents::Contents;
 use crate::overlay::UpperFs;
 use crate::{FileSystem, Space, VfsError};
 use alloc::borrow::Cow;
@@ -11,8 +12,7 @@ use loos_fs::{Entry, FileKind, FsError};
 type Result<T> = core::result::Result<T, VfsError>;
 
 enum Node {
-    /// Contents: owned, or borrowed from the boot image (copied on the first write).
-    File(Cow<'static, [u8]>),
+    File(Contents),
     Dir,
     Link(String),
 }
@@ -28,8 +28,8 @@ struct Ent {
 
 /// Time of entries made before the clock is known.
 const EPOCH_DEFAULT: u64 = 1_700_000_000;
-/// Largest file.
-const MAX_FILE: u64 = 1 << 30;
+/// Largest file: what is not written takes no memory.
+const MAX_FILE: u64 = 1 << 44;
 
 /// In-memory filesystem. Paths are absolute and normalized.
 pub struct RamFs {
@@ -114,13 +114,13 @@ impl RamFs {
         self.ents.get_mut(p).ok_or(VfsError::Fs(FsError::NotFound))
     }
     /// A regular file about to change: stamped with the current time.
-    fn change_file(&mut self, p: &str) -> Result<&mut Vec<u8>> {
+    fn change_file(&mut self, p: &str) -> Result<&mut Contents> {
         let now = self.now;
         let e = self.change(p)?;
         match &mut e.node {
             Node::File(d) => {
                 e.mtime = now;
-                Ok(d.to_mut())
+                Ok(d)
             }
             Node::Dir => Err(VfsError::Fs(FsError::IsDir)),
             Node::Link(_) => Err(VfsError::Fs(FsError::InvalidName)),
@@ -163,7 +163,7 @@ impl RamFs {
     }
     /// Add (or replace) a file, creating parent directories.
     pub fn add_file(&mut self, path: &str, data: &[u8], mode: u32) {
-        self.add(path, Node::File(Cow::Owned(data.to_vec())), mode);
+        self.add(path, Node::File(Contents::from(Cow::Owned(data.to_vec()))), mode);
     }
     /// Add a symlink.
     pub fn add_symlink(&mut self, path: &str, target: &str) {
@@ -176,14 +176,14 @@ impl RamFs {
     /// Every regular file as `(absolute path, contents)`.
     pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.ents.iter().filter_map(|(p, e)| match &e.node {
-            Node::File(d) => Some((p.as_str(), &d[..])),
+            Node::File(d) => Some((p.as_str(), d.solid()?)),
             _ => None,
         })
     }
     /// Whole-file read helper.
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         match &self.ents.get(path)?.node {
-            Node::File(d) => Some(d),
+            Node::File(d) => d.solid(),
             _ => None,
         }
     }
@@ -221,7 +221,7 @@ impl RamFs {
             let body = off + 512;
             let Some(end) = body.checked_add(size as usize).filter(|&e| e <= tar.len()) else { break };
             let node = match h[156] {
-                b'0' | 0 => Some((Node::File(keep(body, end)), (mode & 0o7777) as u32)),
+                b'0' | 0 => Some((Node::File(keep(body, end).into()), (mode & 0o7777) as u32)),
                 b'5' => Some((Node::Dir, 0o755)),
                 b'2' => Some((Node::Link(cstr(157, 257)), 0o777)),
                 _ => None,
@@ -268,44 +268,35 @@ impl FileSystem for RamFs {
     fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
         match &self.get(path)?.node {
             Node::File(d) => {
-                let off = offset.min(d.len() as u64) as usize;
-                let n = buf.len().min(d.len() - off);
-                buf[..n].copy_from_slice(&d[off..off + n]);
-                Ok(n)
+                Ok(d.read(offset.min(d.len() as u64) as usize, buf))
             }
             Node::Dir => Err(VfsError::Fs(FsError::IsDir)),
             Node::Link(_) => Err(VfsError::Fs(FsError::InvalidName)),
         }
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
-        let end = offset.checked_add(data.len() as u64).filter(|&e| e <= MAX_FILE).ok_or(VfsError::Fs(FsError::NoSpace))? as usize;
+        if offset.checked_add(data.len() as u64).is_none_or(|e| e > MAX_FILE) {
+            return Err(VfsError::Fs(FsError::NoSpace));
+        }
         if data.is_empty() {
             return self.read(path, 0, &mut []).map(drop); // no change, but the same errors
         }
-        let d = self.change_file(path)?;
-        if d.len() < end {
-            d.try_reserve(end - d.len()).map_err(|_| VfsError::Fs(FsError::NoSpace))?;
-            d.resize(end, 0);
-        }
-        d[offset as usize..end].copy_from_slice(data);
-        Ok(())
+        if self.change_file(path)?.write(offset as usize, data) { Ok(()) } else { Err(VfsError::Fs(FsError::NoSpace)) }
     }
     fn create_file(&mut self, path: &str) -> Result<()> {
         if self.ents.contains_key(path) {
-            self.change_file(path)?.clear();
+            self.change_file(path)?.truncate(0);
             return Ok(());
         }
         self.check_new(path)?;
-        self.insert(path, Node::File(Cow::Owned(Vec::new())), 0o644);
+        self.insert(path, Node::File(Contents::default()), 0o644);
         Ok(())
     }
     fn truncate(&mut self, path: &str, len: u64) -> Result<()> {
         if len > MAX_FILE {
             return Err(VfsError::Fs(FsError::NoSpace));
         }
-        let d = self.change_file(path)?;
-        d.try_reserve((len as usize).saturating_sub(d.len())).map_err(|_| VfsError::Fs(FsError::NoSpace))?;
-        d.resize(len as usize, 0);
+        self.change_file(path)?.truncate(len as usize);
         Ok(())
     }
     fn mkdir(&mut self, path: &str, mode: u32) -> Result<()> {

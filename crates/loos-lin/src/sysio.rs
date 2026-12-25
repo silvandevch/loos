@@ -78,6 +78,8 @@ impl<F: LinFs> LinSystem<F> {
             FKind::PidFd(pid) => Wait::Process(pid),
             FKind::Epoll(i) => Wait::Epoll(i),
             FKind::SyncFile(_) => Wait::Gpu,
+            FKind::Pcm(ref s) => Wait::Sound(s.borrow().id),
+            FKind::SndControl => return Ready::default(),
             _ => return Ready { read: true, write: true, ..Ready::default() },
         };
         self.polled.push(key);
@@ -105,6 +107,11 @@ impl<F: LinFs> LinSystem<F> {
                 self.due_at(self.now_ns + 100_000);
                 let FKind::SyncFile(fences) = &f.borrow().kind else { return Ready::default() };
                 read(self.fences_done(fences))
+            }
+            Wait::Sound(_) => {
+                let FKind::Pcm(s) = &f.borrow().kind else { return Ready::default() };
+                let (write, err) = s.borrow().ready();
+                Ready { write, err, ..Ready::default() }
             }
             Wait::Event(i) => Ready { write: self.eventfds[i].0 < u64::MAX - 1, ..read(self.eventfds[i].0 > 0) },
             Wait::Sock(i) => self.sock_ready(i),

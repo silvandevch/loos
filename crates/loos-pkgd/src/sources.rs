@@ -21,7 +21,33 @@ pub struct Source {
     pub trusted: bool,
 }
 
+/// The Wine project's own packages. Ubuntu's Wine has no part for 32-bit programs, which most installers are.
+const WINEHQ: &str = "https://dl.winehq.org/wine-builds/ubuntu";
+
 impl Source {
+    /// The Wine project's packages for `series`; `arch` `i386` has the part for 32-bit Windows programs.
+    pub fn winehq(series: &str, arch: &str) -> Self {
+        Self { uri: WINEHQ.into(), suite: series.into(), components: alloc::vec!["main".into()], arch: arch.into(), enabled: true, trusted: false }
+    }
+
+    /// Whether `package` is taken from this source: whoever signs Wine's packages has no say about any other, and Ubuntu's
+    /// empty package `wine-stable` is another thing.
+    pub fn may_have(&self, package: &str) -> bool {
+        let wine = package.starts_with("wine-stable") || package.starts_with("wine-devel") || package.starts_with("wine-staging");
+        if self.uri == WINEHQ { wine && package.ends_with("-i386") == (self.arch == "i386") } else { !wine }
+    }
+
+    /// Whose signature a Release of this source needs.
+    pub fn keyring(&self) -> crate::openpgp::Keyring {
+        use crate::openpgp::Keyring;
+        if self.uri == WINEHQ { Keyring::winehq() } else { Keyring::ubuntu_archive() }
+    }
+
+    /// Whether the others are of use without this one.
+    pub fn optional(&self) -> bool {
+        self.uri == WINEHQ
+    }
+
     /// An Ubuntu archive source for `series`.
     pub fn ubuntu(series: &str) -> Self {
         Self {

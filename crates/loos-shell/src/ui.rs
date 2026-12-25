@@ -980,10 +980,30 @@ pub fn paragraph(u: &mut UiCtx, x: i32, y: i32, w: i32, s: &[u8], c: u32) -> i32
     let mut off = 0usize;
     let mut yy = y;
     let s = bytes0(s);
+    // Texts from the net may end their lines as Windows does.
+    let plain: alloc::vec::Vec<u8>;
+    let s = if s.contains(&b'\r') {
+        plain = s.iter().copied().filter(|b| *b != b'\r').collect();
+        &plain[..]
+    } else {
+        s
+    };
     while off < s.len() {
+        if s[off] == b'\n' {
+            // An empty line is half a line high.
+            off += 1;
+            if s.get(off) == Some(&b'\n') {
+                yy += 11;
+            }
+            continue;
+        }
         let mut n = 0usize;
         let mut cut = 0usize;
         while off + n < s.len() && n < 255 {
+            if s[off + n] == b'\n' {
+                cut = n;
+                break;
+            }
             let cand = &s[off..off + n + 1];
             if fw(cand) > w {
                 break;

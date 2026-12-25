@@ -18,11 +18,9 @@ mode=${1:-test}; url=${2:-${LOFOX_URL:-}}
 # (same reason lin_app_test.sh defaults under ~/.cache/loos-build).
 out=${LOOS_BOOT_OUT:-${LOOS_BUILD:-$HOME/.cache/loos-build}/lofox}; mkdir -p "$out"; out=$(cd "$out" && pwd)
 
-# Stage the LoFox payload (Firefox tree + LoOS defaults) once per out dir.
+# The LoFox payload (Firefox tree + LoOS defaults), kept per out dir and brought up to date.
 stage=$out/stage
-if [ ! -x "$stage/usr/lib64/firefox/firefox" ]; then
-    bash "$root/ports/lofox/stage.sh" "$stage" >/dev/null || { echo "lofox staging failed"; exit 1; }
-fi
+bash "$root/ports/lofox/stage.sh" "$stage" >/dev/null || { echo "lofox staging failed"; exit 1; }
 
 # Local test page: unmistakable green, so "did Gecko paint content?" is a
 # pixel question, not an eyeball question.

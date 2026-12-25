@@ -230,7 +230,7 @@ impl<F: LinFs> LinSystem<F> {
                     self.drop_fifo_open(tid);
                 }
                 if let Wait::NtSync(id) = wait {
-                    self.ntsync_waits.remove(&id);
+                    self.ntsync_waits.remove(id);
                 }
                 self.resume(tid);
             }
@@ -257,6 +257,7 @@ impl<F: LinFs> LinSystem<F> {
         if parent.acts[SIGCHLD as usize].flags & SA_NOCLDSTOP != 0 && matches!(code, CLD_STOPPED | CLD_CONTINUED) {
             return;
         }
+        let pid = self.pid_for(parent, pid);
         self.deferred.push((ppid, None, SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status), errno: 0 }));
     }
 
@@ -285,7 +286,7 @@ impl<F: LinFs> LinSystem<F> {
                 return Delivery::None;
             };
             let sig = info.signo;
-            let act = self.procs[&pid].acts[sig as usize];
+            let act = self.procs.get(&pid).unwrap().acts[sig as usize];
             if sig != SIGKILL && act.handler == 1 {
                 continue;
             }
@@ -460,7 +461,6 @@ impl<F: LinFs> LinSystem<F> {
         let mut hup = Vec::new();
         for c in self.procs.values_mut().filter(|c| c.ppid == pid) {
             c.ppid = heir;
-            c.local_ppid = heir;
             if c.pdeath != 0 && c.exit.is_none() {
                 hup.push((c.pid, c.pdeath));
             }
@@ -475,6 +475,11 @@ impl<F: LinFs> LinSystem<F> {
         let parent_alive = ppid != 0 && (self.procs.contains_key(&ppid) || self.threads.values().any(|t| t.pid == ppid));
         let unwanted = self.procs.get(&ppid).is_some_and(|q| q.acts[SIGCHLD as usize].handler == 1 || q.acts[SIGCHLD as usize].flags & SA_NOCLDWAIT != 0);
         self.ended.push((pid, status));
+        self.service_ended(pid, status);
+        if !Rc::ptr_eq(&p.mnt_ns, &self.root_ns) {
+            p.mnt_ns = self.root_ns.clone(); // a zombie has no use for its own
+            self.sweep_mounts();
+        }
         if parent_alive {
             self.procs.insert(pid, p);
             let (code, value) = if status & 0x7f == 0 { (CLD_EXITED, status >> 8 & 0xff) } else { (CLD_KILLED, status & 0x7f) };
@@ -484,18 +489,20 @@ impl<F: LinFs> LinSystem<F> {
             }
         }
         // Dead zombies whose parent is gone.
-        self.procs.retain(|_, c| c.exit.is_none() || c.ppid != 0);
+        self.procs.retain(|c| c.exit.is_none() || c.ppid != 0);
         if heir != 0 {
             self.wake_on(Wait::Child);
         }
     }
 
-    /// The nearest living ancestor with `PR_SET_CHILD_SUBREAPER`, or 0.
+    /// Who gets the children of `p`: the nearest living ancestor with `PR_SET_CHILD_SUBREAPER`, or 0.
     fn reaper(&self, p: &Process) -> Pid {
         let mut at = p.ppid;
         for _ in 0..64 {
             let Some(q) = self.procs.get(&at) else { return 0 };
-            if q.subreaper && q.exit.is_none() {
+            // The first process of a PID namespace takes in everybody else's children there.
+            let first = q.local_pid == 1 && Rc::ptr_eq(&q.pid_ns, &p.pid_ns) && !Rc::ptr_eq(&q.pid_ns, &self.root_pid_ns);
+            if (q.subreaper || first) && q.exit.is_none() {
                 return at;
             }
             at = q.ppid;
@@ -535,7 +542,12 @@ impl<F: LinFs> LinSystem<F> {
     }
 
     pub(super) fn sys_wait4(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
-        let (want, group) = (a[0] as i32, p.pgid);
+        let group = p.pgid;
+        let want = match a[0] as i32 {
+            w if w > 0 => self.pid_seen(p, w as u32).map_or(w, |w| w as i32),
+            w if w < -1 => -(Self::group_seen(p, w.unsigned_abs()) as i32),
+            w => w,
+        };
         let pick = |c: &Process| match want {
             -1 => true,
             0 => c.pgid == group,
@@ -558,8 +570,9 @@ impl<F: LinFs> LinSystem<F> {
             let ns = self.procs.get(&pid).map_or(0, |c| c.cpu_ns + c.child_ns);
             p.mem.write(a[3], &rusage(ns, 0))?;
         }
+        let shown = self.pid_for(p, pid);
         self.news_read(p, pid);
-        Ok(Sys::Ret(i64::from(pid)))
+        Ok(Sys::Ret(shown.into()))
     }
 
     pub(super) fn sys_waitid(&mut self, p: &mut Process, tid: Pid, nr: u64, a: [u64; 6]) -> Result<Sys, i64> {
@@ -573,7 +586,10 @@ impl<F: LinFs> LinSystem<F> {
                 _ => return err(EBADF),
             };
         }
-        let group = if id == 0 { p.pgid } else { id };
+        if idtype == 1 {
+            id = self.pid_seen(p, id).unwrap_or(id);
+        }
+        let group = if id == 0 { p.pgid } else { Self::group_seen(p, id) };
         let news = self.child_news(p, opts, |c| match idtype {
             0 => true,
             2 => c.pgid == group,
@@ -589,7 +605,7 @@ impl<F: LinFs> LinSystem<F> {
             return Ok(Sys::Ret(0));
         };
         if info != 0 {
-            let uid = p.uid;
+            let (uid, pid) = (p.uid, self.pid_for(p, pid));
             p.mem.write(info, &SigInfo { signo: SIGCHLD, code, pid, uid, value: u64::from(status), errno: 0 }.bytes())?;
         }
         if opts & 0x0100_0000 == 0 {
@@ -630,7 +646,7 @@ impl<F: LinFs> LinSystem<F> {
                     self.deferred.extend(all.into_iter().filter(|_| sig != 0).map(|q| (q, None, info)));
                     return ok(0);
                 }
-                let group = if to == 0 { p.pgid } else { to.unsigned_abs() };
+                let group = if to == 0 { p.pgid } else { Self::group_seen(p, to.unsigned_abs()) };
                 if sig == 0 {
                     let there = p.pgid == group || self.procs.values().any(|q| q.pgid == group);
                     return if there { ok(0) } else { err(ESRCH) };
@@ -726,7 +742,7 @@ impl<F: LinFs> LinSystem<F> {
         let blank = self.blank_process(pid);
         self.procs.insert(pid, core::mem::replace(p, blank));
         let r = self.take_signal(tid, mask);
-        *p = self.procs.remove(&pid).unwrap();
+        *p = *self.procs.remove(&pid).unwrap();
         r
     }
 

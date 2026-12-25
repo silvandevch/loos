@@ -715,6 +715,10 @@ impl<D: Dev> Store<D> {
         *r.delta.entry((ino, start)).or_default() += by;
         if r.new && r.delta.values().all(|n| *n == 0) {
             self.data.remove(&at);
+            // Its data must not go to the disk any more: the space may have new data by then, beginning somewhere else.
+            if let Some(d) = self.waiting.remove(&at) {
+                self.waiting_bytes -= d.len();
+            }
             self.drop_csums(at, len)?;
             self.group_mut(at)?.give(at, len);
         }

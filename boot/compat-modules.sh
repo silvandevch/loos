@@ -70,21 +70,14 @@ fi
 rm -f "$out/lofox-present"
 if [ "${LOOS_LOFOX:-1}" != 0 ]; then
     lofoxstage=${LOOS_BUILD:-$HOME/.cache/loos-build}/lofox-stage
-    if [ ! -x "$lofoxstage/usr/lib64/firefox/firefox" ]; then
-        if bash "$root/ports/lofox/stage.sh" "$lofoxstage" ${LOFOX_FIREFOX_DIR:-} >"$out/lofox-stage.log" 2>&1; then
-            :
-        else
-            echo "compat-modules: LoFox skipped (no Firefox payload; see $out/lofox-stage.log)" >&2
-        fi
-    fi
+    # Every time: the staged tree is kept between builds, and its launcher, settings and Firefox are to be the ones of now.
+    bash "$root/ports/lofox/stage.sh" "$lofoxstage" ${LOFOX_FIREFOX_DIR:-} >"$out/lofox-stage.log" 2>&1 ||
+        echo "compat-modules: LoFox could not be staged (see $out/lofox-stage.log)" >&2
     if [ -x "$lofoxstage/usr/lib64/firefox/firefox" ]; then
         seed="$lofoxstage/home-user/.config/lofox/profile"
         mkdir -p "$seed"
-        # The staged copy is kept between builds; its settings are the ones of now.
         sed 's/^pref(/user_pref(/' "$root/ports/lofox/defaults/pref/lofox.js" > "$work/user.js"
         cmp -s "$work/user.js" "$seed/user.js" || cp "$work/user.js" "$seed/user.js"
-        cmp -s "$root/ports/lofox/defaults/pref/lofox.js" "$lofoxstage/usr/lib64/firefox/defaults/pref/lofox.js" ||
-            install -m 644 "$root/ports/lofox/defaults/pref/lofox.js" "$lofoxstage/usr/lib64/firefox/defaults/pref/lofox.js"
         items+=("$lofoxstage/usr/lib64/firefox=/usr/lib64/firefox"
                 "$lofoxstage/usr/bin/lofox=/usr/bin/lofox"
                 "$lofoxstage/usr/share/lofox=/usr/share/lofox"
@@ -101,6 +94,6 @@ if [ "${LOOS_LOFOX:-1}" != 0 ]; then
         touch "$out/lofox-present"
     fi
 fi
-bash "$root/tools/lin-rootfs.sh" "$linrt" "${items[@]}" >/dev/null
+LIN_X11=1 bash "$root/tools/lin-rootfs.sh" "$linrt" "${items[@]}" >/dev/null
 echo "winroot=$winrt"
 echo "initrd=$linrt"

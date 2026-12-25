@@ -6,9 +6,9 @@ use alloc::format;
 use alloc::string::String;
 use kernel::kprintln;
 use kernel::log::now_ms;
-use kernel::services::{Sound, SOUND};
+use kernel::services::{Sound, PLAYER, SOUND};
 use kernel::thread::{self, Class, Job};
-use loos_drivers::hda::{Hda, ARENA_BYTES};
+use loos_drivers::hda::{Hda, ARENA_BYTES, LEAD};
 use loos_drv::{by_class, Device, Dma, Global, Regs};
 
 /// The field order is the drop order: first the device stops, then its memory goes.
@@ -35,7 +35,14 @@ impl Sound for Output {
         .unwrap_or_default()
     }
     fn poll(&self) {
-        with(|h| h.poll());
+        let player = PLAYER.get().and_then(|p| Some((p.ready()?, p)));
+        with(|h| match player {
+            Some((ready, p)) => h.poll(Some((ready, &mut |out: &mut [i32]| p.play(out)))),
+            None => h.poll(None),
+        });
+    }
+    fn latency(&self) -> u32 {
+        LEAD as u32 / 4
     }
     fn volume(&self, percent: i32, muted: bool) {
         with(|h| (h.mixer.volume, h.mixer.muted) = (percent.clamp(0, 100) as u32, muted));
@@ -56,7 +63,7 @@ fn init() -> Result<(), String> {
                 *CARD.get() = Some(c);
                 kprintln!("snd: {}, pin {pin} <- DAC {dac}", OUTPUT.name());
                 SOUND.set(Some(&OUTPUT));
-                // The ring holds 85 ms: whatever else is slow, this goes on.
+                // The ring holds 43 ms: whatever else is slow, this goes on.
                 *FEEDER.get() = Some(thread::spawn("sound", Class::Urgent, || {
                     while !thread::cancelled() {
                         OUTPUT.poll();

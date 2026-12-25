@@ -97,7 +97,7 @@ impl<F: LinFs> LinSystem<F> {
             self.unfile(tid, wait, &t.poll_on);
         }
         self.futex_sets.retain(|_, (id, _)| *id != tid);
-        self.ntsync_waits.retain(|_, w| w.tid != tid);
+        self.ntsync_waits.remove_thread(tid);
         self.drop_fifo_open(tid);
         Some(t)
     }
@@ -160,8 +160,11 @@ impl<F: LinFs> LinSystem<F> {
 
     /// Something about `key` changed: whoever waits for it, or polls it, looks again (in [`Self::drain`]).
     pub(super) fn wake_on(&mut self, key: Wait) {
-        if let Some(list) = self.waiters.get(&key) {
-            self.wakeq.extend(list);
+        // A thread that waits for many things looks at all of them: once is enough.
+        for tid in self.waiters.get(&key).into_iter().flatten() {
+            if !self.wakeq.contains(tid) {
+                self.wakeq.push_back(*tid);
+            }
         }
     }
 
@@ -170,6 +173,7 @@ impl<F: LinFs> LinSystem<F> {
             while let Some(tid) = self.wakeq.pop_front() {
                 let Some(t) = self.threads.get_mut(&tid) else { continue };
                 let TState::Blocked { restart, wait, deadline } = t.state.clone() else { continue };
+                let parent = t.pid;
                 if matches!(wait, Wait::Poll | Wait::Tty(_) | Wait::Signal) {
                     t.resume_deadline = deadline;
                 }
@@ -179,9 +183,10 @@ impl<F: LinFs> LinSystem<F> {
                         self.syscall_inner(tid, nr, a);
                     }
                     None => {
+                        let child = if let Wait::VFork(c) = wait { self.procs.get(&parent).map_or(c, |p| self.pid_for(p, c)) } else { 0 };
                         if !matches!(wait, Wait::NtSync(_)) {
                             if let Some(t) = self.threads.get_mut(&tid) {
-                                t.regs.rax = if let Wait::VFork(c) = wait { u64::from(c) } else { 0 };
+                                t.regs.rax = child.into();
                             }
                         }
                     }
@@ -267,8 +272,8 @@ impl<F: LinFs> LinSystem<F> {
             let line = core::iter::successors(Some(q), |q| self.procs.get(q).map(|p| p.ppid).filter(|p| *p != 0));
             pid.is_some_and(|f| line.take(16).any(|q| q == f))
         }).collect();
-        for (q, p) in &mut self.procs {
-            p.front = family.contains(q);
+        for p in self.procs.values_mut() {
+            p.front = family.contains(&p.pid);
         }
     }
 
@@ -356,7 +361,7 @@ impl<F: LinFs> LinSystem<F> {
                     continue;
                 }
                 Wait::FutexSet(id) => drop(self.futex_sets.remove(&id)),
-                Wait::NtSync(id) => drop(self.ntsync_waits.remove(&id)),
+                Wait::NtSync(id) => self.ntsync_waits.remove(id),
                 _ => {}
             }
             if let Some(t) = self.threads.get_mut(&tid) {

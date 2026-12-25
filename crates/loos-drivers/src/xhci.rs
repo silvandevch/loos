@@ -39,10 +39,13 @@ const T_CONFIGURE: u32 = 12;
 const E_TRANSFER: u8 = 32;
 const E_COMMAND: u8 = 33;
 
+/// Room for one packet from a Bluetooth adapter.
+const RADIO_LEN: usize = 1024;
+
 const RING_TRBS: usize = 64;
 const RING_BYTES: usize = RING_TRBS * 16;
-/// Minimum arena size.
-pub const ARENA_BYTES: usize = 0x4_0000;
+/// Minimum arena size: room for a dozen devices.
+pub const ARENA_BYTES: usize = 0x10_0000;
 
 /// An event TRB.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +87,8 @@ pub enum Kind {
     Mouse,
     /// Bulk-only mass storage.
     MassStorage,
+    /// Bluetooth adapter.
+    Bluetooth,
     /// Enumerated but unsupported.
     Other,
 }
@@ -105,6 +110,8 @@ struct Dev {
     sectors: u64,
     block: u32,
     tag: u32,
+    /// Bluetooth: the sizes of an event packet and a data packet on the wire.
+    lens: [usize; 2],
 }
 
 /// Summary of an enumerated device.
@@ -381,7 +388,7 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
         self.dma.w32(e0 + 16, 8);
         self.stage = 3;
         self.command(self.dma.phys(in_ctx), 0, (T_ADDRESS << 10) | (u32::from(slot) << 24))?;
-        self.devs.push(Dev { slot, kind: Kind::Other, ep0, buf, eps: Vec::new(), in_dci: 0, out_dci: 0, kbd: KeyboardDecoder::default(), sectors: 0, block: 512, tag: 1 });
+        self.devs.push(Dev { slot, kind: Kind::Other, ep0, buf, eps: Vec::new(), in_dci: 0, out_dci: 0, kbd: KeyboardDecoder::default(), sectors: 0, block: 512, tag: 1, lens: [0; 2] });
         let di = self.devs.len() - 1;
 
         self.stage = 4;
@@ -422,6 +429,15 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
                         want.push(o);
                     }
                 }
+                (0xe0, 1, 1) if kind == Kind::Other => {
+                    let bulk = |dir_in| itf.endpoints.iter().find(|e| e.kind == EpKind::Bulk && e.dir_in == dir_in).copied();
+                    if let (Some(&events), Some(i), Some(o)) = (kep, bulk(true), bulk(false)) {
+                        kind = Kind::Bluetooth;
+                        (self.devs[di].in_dci, self.devs[di].out_dci) = (i.dci(), o.dci());
+                        self.devs[di].lens = [usize::from(events.max_packet).clamp(8, RADIO_LEN), usize::from(i.max_packet).clamp(8, RADIO_LEN)];
+                        want.extend([events, i, o]);
+                    }
+                }
                 _ => {}
             }
         }
@@ -436,6 +452,7 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
                 self.stage = 9;
                 self.msc_init(di)?
             }
+            Kind::Bluetooth => (0..2).for_each(|n| self.arm_radio(di, n)),
             Kind::Other => {}
         }
         Ok(DeviceInfo { slot, kind })
@@ -474,6 +491,7 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
     }
 
     // ------------------------------------------------------------------ transfers
+    /// What is sent (`dir_in` false) is in the device's buffer already.
     fn control(&mut self, di: usize, s: [u8; 8], len: usize, dir_in: bool) -> Result<Vec<u8>, DriverError> {
         if len > 0x1_0000 {
             return Err(DriverError::Invalid);
@@ -532,6 +550,59 @@ impl<M: Mmio, D: DmaArena> Xhci<M, D> {
             return Err(DriverError::Protocol);
         }
         Ok(len - (e.status & 0xff_ffff) as usize)
+    }
+
+    // ------------------------------------------------------------------ Bluetooth
+    fn radio(&self) -> Option<usize> {
+        self.devs.iter().position(|d| d.kind == Kind::Bluetooth)
+    }
+    /// Lets the adapter send the next piece of an event (0) or of data (1). One packet at a time: a transfer that is as long
+    /// as a packet ends with it, whether it is the last of its event or not.
+    fn arm_radio(&mut self, di: usize, n: usize) {
+        let d = &self.devs[di];
+        let (dci, buf, len) = (if n == 0 { d.eps.first().map_or(0, |e| e.dci) } else { d.in_dci }, d.buf + 0x1000 * (n + 1), d.lens[n]);
+        let _ = self.queue_normal(di, dci, buf, len);
+    }
+    /// Sends a command to the Bluetooth adapter.
+    pub fn radio_command(&mut self, packet: &[u8]) -> Result<(), DriverError> {
+        let di = self.radio().ok_or(DriverError::Invalid)?;
+        let len = u16::try_from(packet.len()).ok().filter(|n| *n <= 258).ok_or(DriverError::Invalid)?;
+        self.dma.write(self.devs[di].buf, packet);
+        self.control(di, setup(0x20, 0, 0, 0, len), packet.len(), false).map(|_| ())
+    }
+    /// Sends data over the Bluetooth adapter.
+    pub fn radio_data(&mut self, packet: &[u8]) -> Result<(), DriverError> {
+        let di = self.radio().filter(|_| packet.len() <= 0x1000).ok_or(DriverError::Invalid)?;
+        let (dci, buf) = (self.devs[di].out_dci, self.devs[di].buf + 0x4000);
+        self.dma.write(buf, packet);
+        self.bulk(di, dci, buf, packet.len()).map(|_| ())
+    }
+    /// What the Bluetooth adapter sent: pieces of events (true) and of data, in the order they came.
+    pub fn radio_receive(&mut self, got: &mut dyn FnMut(bool, &[u8])) {
+        let Some(di) = self.radio() else { return };
+        while let Some(e) = self.next_event() {
+            if self.pending.len() < 256 {
+                self.pending.push_back(e);
+            }
+        }
+        let (slot, events, data) = (self.devs[di].slot, self.devs[di].eps.first().map_or(0, |e| e.dci), self.devs[di].in_dci);
+        while let Some(i) = self.pending.iter().position(|e| e.kind == E_TRANSFER && e.slot() == slot && (e.dci() == events || e.dci() == data)) {
+            let e = self.pending.remove(i).unwrap();
+            if !matches!(e.code(), 1 | 13) {
+                self.devs[di].kind = Kind::Other; // it was pulled out
+                return;
+            }
+            let n = usize::from(e.dci() == data);
+            let mut b = [0; RADIO_LEN];
+            let b = &mut b[..self.devs[di].lens[n].saturating_sub((e.status & 0xff_ffff) as usize)];
+            self.dma.read(self.devs[di].buf + 0x1000 * (n + 1), b);
+            got(n == 0, b);
+            self.arm_radio(di, n);
+        }
+    }
+    /// Whether there is a Bluetooth adapter.
+    pub fn has_radio(&self) -> bool {
+        self.radio().is_some()
     }
 
     // ------------------------------------------------------------------ HID

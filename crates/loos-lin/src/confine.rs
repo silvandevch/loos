@@ -2,6 +2,8 @@
 use super::*;
 
 /// `CAP_*` numbers.
+pub(super) const CAP_NET_ADMIN: u32 = 12;
+/// See [`CAP_NET_ADMIN`].
 pub(super) const CAP_SYS_CHROOT: u32 = 18;
 /// See [`CAP_SYS_CHROOT`].
 pub(super) const CAP_SYS_ADMIN: u32 = 21;
@@ -9,6 +11,9 @@ pub(super) const CAP_SYS_ADMIN: u32 = 21;
 const CAP_ALL: u64 = (1 << 41) - 1;
 /// Whom an id without a place in the user namespace belongs to ("nobody").
 const OVERFLOW_ID: u32 = 65534;
+
+/// Where the contents of `tmpfs` mounts are.
+const STAGES: &str = "/run/loos-mnt";
 
 const NEWNS: u64 = 0x2_0000;
 const NEWUTS: u64 = 0x0400_0000;
@@ -41,6 +46,13 @@ impl Process {
             }
             return Ok(());
         }
+        if kind == MapKind::UserLimit {
+            if !self.may(CAP_SYS_ADMIN) {
+                return err(EPERM);
+            }
+            self.user_limit = text.trim().parse().map_err(|_| EINVAL)?;
+            return Ok(());
+        }
         let own = if kind == MapKind::Uid { self.outside.0 } else { self.outside.1 };
         let map = if kind == MapKind::Uid { &mut self.uid_map } else { &mut self.gid_map };
         let numbers: Vec<u32> = text.split_whitespace().map(|n| n.parse().map_err(|_| EINVAL)).collect::<Result<_, _>>()?;
@@ -64,8 +76,11 @@ impl<F: LinFs> LinSystem<F> {
     /// way.
     pub(super) fn enter_new(&mut self, p: &mut Process, flags: u64) -> Result<(), i64> {
         if flags & NEWUSER != 0 {
+            // One in the other counts for all of them: a sandbox that allows one more makes it, and nobody in there any.
+            p.user_limit = p.user_limit.checked_sub(1).ok_or(ENOSPC)?;
             // The user is nobody until the maps are written, and may do everything, to what is new here.
-            (p.userns, p.setgroups, p.outside) = (true, true, (p.uid, p.gid));
+            // (Without `setgroups` it stays without.)
+            (p.userns, p.outside) = (true, (p.uid, p.gid));
             (p.uid_map, p.gid_map) = (Vec::new(), Vec::new());
             (p.uid, p.gid) = (OVERFLOW_ID, OVERFLOW_ID);
             p.caps = (CAP_ALL, CAP_ALL);
@@ -117,26 +132,140 @@ impl<F: LinFs> LinSystem<F> {
     /// `chroot`: the folder becomes `/`, and nothing outside it has a name any more.
     pub(super) fn sys_chroot(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
         let path = p.mem.read_cstr(a[0], 4096)?;
-        let real = self.path_for(p, AT_FDCWD, &path, true)?;
+        let (real, seen) = self.find(p, AT_FDCWD, &path, true)?;
         if self.stat_abs(p, &real)?.kind != Kind::Dir {
             return err(ENOTDIR);
         }
         if !p.may(CAP_SYS_CHROOT) {
             return err(EPERM);
         }
+        let dir = seen.unwrap_or_else(|| real.clone());
         // `/proc/self` is the caller, whoever asks later.
         let real = real.strip_prefix("/proc/self").map_or(real.clone(), |rest| format!("/proc/{}{rest}", p.pid));
-        let seen = normalize(&p.cwd, &path);
-        let mut ns = MountNs { next_stage: p.mnt_ns.borrow().next_stage, ..MountNs::default() };
-        for m in &p.mnt_ns.borrow().entries {
-            if let Some(rest) = m.target.strip_prefix(seen.trim_end_matches('/')).filter(|r| r.len() > 1 && r.starts_with('/')) {
-                ns.set(rest, &m.source, &m.fstype, m.flags);
-            }
-        }
-        ns.set("/", &real, "chroot", 0);
+        let ns = p.mnt_ns.borrow().rooted(&dir, &real);
         self.set_mounts(p, ns);
+        Self::follow_root(p, &dir, "/");
         self.share_fs(p);
         Ok(Sys::Ret(0))
+    }
+
+    /// The root is `new` now, and the one before at `old` in it (`/`: nowhere): what `p` has open and where it is get their
+    /// new names.
+    fn follow_root(p: &mut Process, new: &str, old: &str) {
+        p.cwd = crate::mountns::moved(&p.cwd, new, old).unwrap_or_else(|| "/".into());
+        for f in p.fds.values() {
+            let mut f = f.file.borrow_mut();
+            let path = f.seen.take().or_else(|| match &f.kind { FKind::Dir(d) => Some(d.clone()), _ => None });
+            f.seen = path.and_then(|s| crate::mountns::moved(&s, new, old));
+        }
+    }
+
+    // ---------------------------------------------------------------- mounts
+
+    pub(super) fn sys_mount(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        const REMOUNT: u64 = 0x20;
+        const BIND: u64 = 0x1000;
+        const REC: u64 = 0x4000;
+        const PROPAGATION: u64 = 0xf << 17;
+        const KEPT: u64 = 0xf; // read-only, nosuid, nodev, noexec
+        // Before Linux 2.4 a number had to be there; programs still send it.
+        let flags = if a[3] >> 16 == 0xc0ed { a[3] & 0xffff } else { a[3] };
+        let mut text = |at: u64| if at == 0 { Ok(String::new()) } else { p.mem.read_cstr(at, 4096) };
+        let (source, target, fstype, options) = (text(a[0])?, text(a[1])?, text(a[2])?, if flags & (BIND | PROPAGATION) == 0 { text(a[4])? } else { String::new() });
+        let (real, seen) = self.find(p, AT_FDCWD, &target, true)?;
+        let (real, seen) = Self::through_fd(p, &real).unwrap_or((real, seen));
+        let at = seen.unwrap_or_else(|| real.clone());
+        self.stat_abs(p, &real)?;
+        if !p.may(CAP_SYS_ADMIN) {
+            return err(EPERM);
+        }
+        if flags & PROPAGATION != 0 {
+            return Ok(Sys::Ret(0)); // namespaces do not hear of each other's mounts here
+        }
+        if flags & REMOUNT != 0 {
+            return if at == "/" || p.mnt_ns.borrow_mut().remount(&at, flags & KEPT) { Ok(Sys::Ret(0)) } else { err(EINVAL) };
+        }
+        if flags & BIND != 0 {
+            let (from, place) = self.find(p, AT_FDCWD, &source, true)?;
+            let (from, place) = Self::through_fd(p, &from).unwrap_or((from, place));
+            self.stat_abs(p, &from)?;
+            if let Some((kind, id)) = Self::ns_node(p, &from) {
+                p.mnt_ns.borrow_mut().set(&at, &format!("{NSFS}{}/{id}", kind.name()), "nsfs", 0);
+                return Ok(Sys::Ret(0));
+            }
+            let place = place.unwrap_or(from);
+            p.mnt_ns.borrow_mut().bind(&place, &at, flags & REC != 0);
+            return Ok(Sys::Ret(0));
+        }
+        let shows = match fstype.as_str() {
+            "proc" => "/proc".into(),
+            "devtmpfs" => "/dev".into(),
+            "devpts" => "/dev/pts".into(),
+            "sysfs" => "/sys".into(),
+            "tmpfs" | "mqueue" => {
+                let dir = format!("{STAGES}/{}", self.new_ns());
+                let mode = options.split(',').find_map(|o| u32::from_str_radix(o.strip_prefix("mode=")?, 8).ok()).unwrap_or(0o1777);
+                let _ = self.fs.mkdir(STAGES, 0o755);
+                self.fs.mkdir(&dir, mode)?;
+                dir
+            }
+            _ => return err(ENODEV),
+        };
+        p.mnt_ns.borrow_mut().set(&at, &shows, &fstype, flags & KEPT);
+        Ok(Sys::Ret(0))
+    }
+
+    pub(super) fn sys_umount2(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        let target = p.mem.read_cstr(a[0], 4096)?;
+        // `.` after `pivot_root(".", ".")` is the old root, whatever the folder is called now.
+        let at = if target == "." && p.mnt_ns.borrow().old_root_here { "/".into() } else { self.find(p, AT_FDCWD, &target, a[1] & 8 == 0)?.1.unwrap_or_else(|| normalize(&p.cwd, &target)) };
+        if !p.may(CAP_SYS_ADMIN) {
+            return err(EPERM);
+        }
+        if p.mnt_ns.borrow_mut().remove(&at) { Ok(Sys::Ret(0)) } else { err(EINVAL) }
+    }
+
+    pub(super) fn sys_pivot_root(&mut self, p: &mut Process, a: [u64; 6]) -> Result<Sys, i64> {
+        let (new, old) = (p.mem.read_cstr(a[0], 4096)?, p.mem.read_cstr(a[1], 4096)?);
+        let mut place = |path: &str| self.find(p, AT_FDCWD, path, true).map(|(real, seen)| seen.unwrap_or(real));
+        let (new, old) = (place(&new)?, place(&old)?);
+        if !p.may(CAP_SYS_ADMIN) {
+            return err(EPERM);
+        }
+        if !p.mnt_ns.borrow_mut().pivot(&new, &old) {
+            return err(EINVAL);
+        }
+        let old = crate::mountns::moved(&old, &new, "/").unwrap_or_default();
+        Self::follow_root(p, &new, &old);
+        self.share_fs(p);
+        Ok(Sys::Ret(0))
+    }
+
+    /// Mount namespaces that nobody is in any more go, and with them what was in their `tmpfs`.
+    pub(super) fn sweep_mounts(&mut self) {
+        let root = Rc::as_ptr(&self.root_ns) as usize;
+        let gone: Vec<usize> = self.ns_reg.iter().filter(|(id, ns)| **id != root && Rc::strong_count(ns) == 1).map(|(id, _)| *id).collect();
+        let stage = |m: &crate::mountns::Mount| m.source.strip_prefix(STAGES)?.trim_start_matches('/').split('/').next().map(String::from);
+        for id in gone {
+            let Some(ns) = self.ns_reg.remove(&id) else { continue };
+            for s in ns.borrow().entries.iter().filter_map(stage) {
+                if !self.ns_reg.values().any(|q| q.borrow().entries.iter().filter_map(stage).any(|t| t == s)) {
+                    self.remove_tree(&format!("{STAGES}/{s}"));
+                }
+            }
+        }
+    }
+
+    fn remove_tree(&mut self, dir: &str) {
+        for e in self.fs.list(dir).unwrap_or_default() {
+            let path = format!("{dir}/{}", e.name);
+            if self.fs.lstat(&path).is_ok_and(|s| s.kind == Kind::Dir) {
+                self.remove_tree(&path);
+            } else {
+                let _ = self.fs.remove(&path, false);
+            }
+        }
+        let _ = self.fs.remove(dir, true);
     }
 
     /// Processes made with `CLONE_FS` have one root and working folder.
@@ -193,6 +322,24 @@ impl<F: LinFs> LinSystem<F> {
             at = up;
         }
         false
+    }
+
+    /// What `p` calls process `pid`: 0 if it cannot see it.
+    pub(super) fn pid_for(&self, p: &Process, pid: Pid) -> Pid {
+        if pid == p.pid {
+            return p.local_pid;
+        }
+        match self.procs.get(&pid) {
+            Some(q) if Rc::ptr_eq(&q.pid_ns, &p.pid_ns) => q.local_pid,
+            Some(q) if !self.sees(p, q) => 0,
+            Some(_) => pid,
+            // It ended, but its number may still stand for its group.
+            None => p.pid_ns.borrow().names.iter().find(|(_, g)| **g == pid).map_or(pid, |(n, _)| *n),
+        }
+    }
+    /// The process group (or session) that `p` calls `group`.
+    pub(super) fn group_seen(p: &Process, group: Pid) -> Pid {
+        p.pid_ns.borrow().names.get(&group).copied().unwrap_or(group)
     }
 
     /// The process that `p` calls `pid`: its number in the namespace, or the one `clone` and `wait` gave out.

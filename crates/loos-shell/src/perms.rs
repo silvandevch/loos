@@ -10,7 +10,9 @@ use core::ffi::{c_char, c_void};
 
 pub const PERMS_MAX_REQ: usize = 16;
 pub const PERMS_MAX_USE: usize = 16;
-pub const RES_COUNT: usize = 5;
+pub const RES_COUNT: usize = 6;
+pub const RES_LOCATION: i32 = 4;
+pub const RES_BLUETOOTH: i32 = 5;
 pub const PERM_ASK: i32 = 0;
 pub const PERM_ALLOW: i32 = 1;
 pub const PERM_DENY: i32 = 2;
@@ -72,7 +74,7 @@ pub struct ShellPerms {
     pub comp: *mut Compositor,
 }
 
-const RES_NAMES: [&[u8]; RES_COUNT] = [b"Camera\0", b"Microphone\0", b"Files\0", b"Notifications\0", b"Location\0"];
+const RES_NAMES: [&[u8]; RES_COUNT] = [b"Camera\0", b"Microphone\0", b"Files\0", b"Notifications\0", b"Location: where this computer is\0", b"Bluetooth: find and use devices nearby\0"];
 
 fn put(dst: &mut [u8], src: &[u8]) {
     dst.fill(0);

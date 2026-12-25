@@ -160,6 +160,8 @@ pub struct Desktop {
     pub wall_sig: u64,
     /// Toasts and the notification center ([`crate::notify`]).
     pub notify: crate::notify::ShellNotify,
+    /// What programs may do, and the question about it ([`crate::perms`]).
+    pub perms: crate::perms::ShellPerms,
     /// A program the kernel should start (`openwith::request_text`), taken by `desktop_take_launch`.
     /// All-zero is `None` (Vec's pointer is non-null).
     pub launch: Option<alloc::vec::Vec<u8>>,
@@ -1040,7 +1042,9 @@ impl Desktop {
             }
             let Some(title) = name.strip_suffix(".lnk").filter(|t| !t.to_ascii_lowercase().contains("uninstall")) else { continue };
             // A target too long for Start cannot be launched from there.
-            if full.len() < 128 {
+            // The Store lists the app it installed itself.
+            let known = self.inv.item[..self.inv.n as usize].iter().any(|i| nul(&i.name) == title.as_bytes());
+            if full.len() < 128 && !known {
                 crate::inventory::add(&mut self.inv, title.as_bytes(), full.as_bytes(), b"windows installed", crate::inventory::ITEM_APP);
             }
         }
@@ -1093,9 +1097,7 @@ impl Desktop {
     pub fn open_url(&mut self, url: &[u8]) {
         self.open(A_BROWSER);
         if !self.app[A_BROWSER].is_null() && !url.is_empty() {
-            let mut z = [0u8; 260];
-            let n = url.len().min(259);
-            z[..n].copy_from_slice(&url[..n]);
+            let z: alloc::vec::Vec<u8> = url.iter().copied().take_while(|b| *b != 0).chain([0]).collect();
             unsafe { crate::apps::browser::loos_browser_navigate_to(self.app[A_BROWSER], z.as_ptr() as *const c_char) };
         }
         if self.aw[A_BROWSER].is_open() {
@@ -1160,6 +1162,7 @@ impl Desktop {
             crate::launcher::launcher_init(&mut self.launcher, &self.inv, Some(launch), me);
             crate::taskbar::taskbar_init(&mut self.taskbar, &mut self.comp, &mut self.launcher);
         }
+        self.reload_apps(); // and what was installed before
         let b = &self.be;
         unsafe {
             crate::taskbar::taskbar_configure(
@@ -1178,9 +1181,11 @@ impl Desktop {
         self.taskbar.on_pin = Some(on_pin);
         self.taskbar.user = me;
         self.comp.backdrop = crate::compositor::Overlay { func: Some(icons_cb), user: me };
-        crate::notify::init(&mut self.notify, core::ptr::null_mut(), &mut self.comp);
+        crate::perms::init(&mut self.perms, &self.be, &mut self.comp);
+        crate::notify::init(&mut self.notify, (&raw mut self.perms).cast(), &mut self.comp);
         crate::notify::install(&mut self.notify);
         self.comp.add_overlay(pops_cb, me);
+        crate::perms::install(&mut self.perms); // over everything else
         let wall = unsafe { self.alloc_px(surf) };
         self.comp.set_wallpaper_cache(wall); // null is fine: the wallpaper is then drawn live
         self.settings.boot_scale = self.comp.scale_pct as i32; // what `ui.scale=0` (automatic) restores
@@ -1198,9 +1203,7 @@ impl Desktop {
         self.app[A_FILES] = &mut self.files as *mut _ as *mut c_void;
         self.app[A_SETTINGS] = &mut self.settings as *mut _ as *mut c_void;
         self.app[A_TASKS] = &mut self.tasks as *mut _ as *mut c_void;
-        self.open(A_FILES);
-        self.open(A_TASKS);
-        self.open(A_SETTINGS);
+        // The desktop starts with no windows open: apps open only when the user asks for them.
         self.seen_changes = -1;
         self.sync_look();
         self.mx = w / 2;
@@ -1334,6 +1337,12 @@ impl Desktop {
                     continue;
                 }
                 let down = buttons & b != 0;
+                if down && crate::perms::prompting(&self.perms) {
+                    if b == 1 {
+                        crate::perms::mouse(&mut self.perms, self.mx, self.my, true);
+                    }
+                    continue; // the question about a program comes first
+                }
                 if b == 1 && down && shell_ui {
                     let (taken, act) = crate::popups::clip_press(&mut self.pops, &mut *c, (*c).logical(self.mx), (*c).logical(self.my));
                     if let crate::popups::ClipAct::Paste(i) = act {
@@ -1703,6 +1712,9 @@ impl Desktop {
     }
 
     pub fn key(&mut self, key: u32, ch: u32, mods: u32, down: bool) {
+        if down && crate::perms::key(&mut self.perms, key) {
+            return; // the question about a program comes first
+        }
         // the wizard opened from the live desktop is modal: keys go straight to it
         if self.live_installer_open() {
             if down && key == crate::compositor::KEY_ESC && self.installer.page <= crate::installer::IP_REVIEW {
@@ -1779,6 +1791,9 @@ impl Desktop {
     /// for it), `code` (evdev) for a program's window. Shell shortcuts come first in either case.
     pub fn key_both(&mut self, key: u32, ch: u32, mods: u32, code: u32, down: bool) {
         self.evdev_mods = mods;
+        if down && crate::perms::key(&mut self.perms, key) {
+            return;
+        }
         if !self.is_hosted(self.comp.focus) {
             if key != 0 {
                 self.key(key, ch, mods, down);
@@ -1819,6 +1834,9 @@ impl Desktop {
             self.shortcut(crate::compositor::KEY_ALT, 0, mods, down); // the switcher; the program gets Alt too
         }
         let (key, ch) = crate::hosted::evdev_to_shell(code, mods & MOD_SHIFT != 0);
+        if down && crate::perms::key(&mut self.perms, key) {
+            return;
+        }
         if key != 0 && self.shortcut(key, ch, mods, down) {
             return;
         }
@@ -2673,9 +2691,23 @@ pub(crate) mod tests {
         let mut back = alloc::vec![0u32; (w * h) as usize];
         let mut d = Desktop::boxed();
         assert!(d.init(back.as_mut_ptr(), w, h, 0, test_alloc, core::ptr::null_mut()));
+        // The boot desktop is bare; tests that need windows get the usual three explicitly.
+        for slot in [0, 2, 1] {
+            d.open(slot);
+        }
         d.tick(1000, 9, 41);
         d.render_all();
         (d, back)
+    }
+
+    #[test]
+    fn startup_opens_no_apps() {
+        let _g = crate::test_lock();
+        let mut back = alloc::vec![0u32; 800 * 600];
+        let mut d = Desktop::boxed();
+        assert!(d.init(back.as_mut_ptr(), 800, 600, 0, test_alloc, core::ptr::null_mut()));
+        assert_eq!(d.comp.nwin, 0, "no app window opens at startup");
+        assert!(d.aw.iter().all(|w| !w.is_open()), "Files, Task Manager and Settings stay closed");
     }
 
     #[test]
@@ -2983,6 +3015,57 @@ pub(crate) mod tests {
         assert!(img.px.iter().zip(px).all(|(a, b)| a & 0xFF_FFFF == b & 0xFF_FFFF));
         d.key(b's' as u32, 0, MOD_SUPER | crate::compositor::MOD_SHIFT, true);
         assert!(d.be.fs_read(c"/home/user/Pictures/Screenshots/Screenshot (2).png".as_ptr(), buf.as_mut_ptr() as *mut c_char, 8) > 0, "a new name each time");
+    }
+
+    #[test]
+    fn a_program_is_asked_about_once_and_the_answer_is_kept() {
+        let _g = crate::test_lock();
+        let (mut d, _b) = desk(1280, 720);
+        static SAID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+        use core::sync::atomic::Ordering::SeqCst;
+        unsafe extern "C" fn said(_: *const c_char, r: i32, ok: bool, _: *mut c_void) {
+            SAID.store(r * 10 + i32::from(ok), SeqCst);
+        }
+        let ask = |d: &mut Desktop, app: &[u8], r| crate::perms::request(&mut d.perms, app, r, Some(said), core::ptr::null_mut());
+        let click = |d: &mut Desktop, i: i32| {
+            let r = crate::perms::prompt_rect(&d.comp);
+            (d.mx, d.my) = (r.x + 16 + i * 146 + 60, r.y + r.h - 30);
+            d.pointer(0, 0, 1);
+            d.pointer(0, 0, 0);
+        };
+        // The question is over everything, and the keyboard does not get past it.
+        assert_eq!(ask(&mut d, b"maps\0", 4), crate::perms::PERM_ASK);
+        let open = d.comp.focus;
+        d.tick(20_000, 9, 41);
+        let r = crate::perms::prompt_rect(&d.comp);
+        let px = unsafe { *d.fb.px.add(((r.y - 1) * 1280 + r.x + r.w / 2) as usize) };
+        assert_eq!(px & 0xFF_FFFF, d.comp.theme.accent & 0xFF_FFFF, "it can be seen");
+        d.key(crate::compositor::KEY_ESC + 1, 0, 0, true);
+        click(&mut d, 1);
+        assert_eq!((SAID.load(SeqCst), d.comp.focus), (41, open));
+        assert_eq!(ask(&mut d, b"maps\0", 4), crate::perms::PERM_ALLOW, "not asked again");
+        // Something else is another question, and Esc is no.
+        assert_eq!(ask(&mut d, b"maps\0", 5), crate::perms::PERM_ASK);
+        d.key(crate::compositor::KEY_ESC, 0, 0, true);
+        assert_eq!(SAID.load(SeqCst), 50);
+        ask(&mut d, b"once = more\0", 5);
+        click(&mut d, 0);
+        assert_eq!(SAID.load(SeqCst), 51);
+        // A program's first notification waits for the answer and then shows.
+        let before = crate::notify::count(&d.notify);
+        crate::notify::publish(&mut d.notify, b"mail\0", b"New\0", b"text\0", 0, b"", 0);
+        assert_eq!(crate::notify::count(&d.notify), before);
+        click(&mut d, 1);
+        assert_eq!(crate::notify::count(&d.notify), before + 1);
+        // What was said for good is there after a restart; "once" is not.
+        let text = crate::config::save_text(&d.be);
+        let shown = alloc::string::String::from_utf8(text.clone()).unwrap();
+        assert!(shown.ends_with("[permissions]\nmaps=location:allow\nmail=notifications:allow\n") || shown.contains("maps=location:allow bluetooth:"), "{shown}");
+        assert!(!shown.contains("once"), "{shown}");
+        let (mut n, _b2) = desk(1280, 720);
+        n.apply_config(&text);
+        assert_eq!((ask(&mut n, b"maps\0", 4), ask(&mut n, b"mail\0", 3)), (crate::perms::PERM_ALLOW, crate::perms::PERM_ALLOW));
+        assert_eq!(ask(&mut n, b"once = more\0", 5), crate::perms::PERM_ASK);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+add like icons for apps in the taskbar and startmenu that have one and stuff. also make them appear in taskmanager. also update the website with like the benchmarks and new compatability layer. also optimize the compatability layer so it uses less cpu and ran to run and stuff.

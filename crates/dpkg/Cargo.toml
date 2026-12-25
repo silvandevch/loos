@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 ruzstd = { version = "0.8", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+xz4rust = { path = "../vendor/xz4rust", default-features = false, features = ["alloc", "crc64", "bcj", "delta"] }
 
 [lints]
 workspace = true

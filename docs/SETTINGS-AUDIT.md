@@ -43,6 +43,10 @@ tree, excluding `target/` and vendored crates) before changing the UI.
 
 ### App permissions page (`settings:permissions`) — labelled "Not enforced yet"
 
+Later change (2026-12-25): the broker is installed (`Desktop::perms`), and notifications, location and Bluetooth of Linux and
+Windows programs go through it ([LINUX-COMPAT.md](LINUX-COMPAT.md)). The page has switches for these three again, and answers are
+saved. The rest describes the state before.
+
 - Grants were stored in the RAM backend (`perm_get`/`perm_set`/`perm_state`,
   `backend_mem.rs:494-516`). The permission broker that would read them
   (`crates/loos-shell/src/perms.rs`, `check` at line 129) is never installed in

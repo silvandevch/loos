@@ -63,6 +63,11 @@ impl Keyring {
         Keyring::parse(include_bytes!("../keys/ubuntu-archive-keyring.gpg")).unwrap_or_default()
     }
 
+    /// The Wine project's key, D43F 6401 4536 9C51 D786 DDEA 76F1 A20F F987 672F.
+    pub fn winehq() -> Keyring {
+        Keyring::parse(include_bytes!("../keys/winehq.gpg")).unwrap_or_default()
+    }
+
     /// Finds a key by issuer id.
     pub fn find(&self, id: &[u8; 8]) -> Option<&Key> {
         self.keys.iter().find(|k| &k.id == id)

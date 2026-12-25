@@ -42,7 +42,7 @@ fn main() {
     }
     let pick = catalog::choose_winget_installer(&list).expect("an installer");
     let bytes = t.get(&pick.url, 64 << 20).expect("download");
-    assert!(loos_pkgstate::sha256::verify(&bytes, &pick.sha256), "SHA-256 mismatch");
+    assert!(pick.sum.verify(&bytes), "SHA-256 mismatch");
     println!("verified {} bytes, sha256 ok", bytes.len());
     std::fs::create_dir_all(&out).unwrap();
     let lower = pick.url.to_ascii_lowercase();

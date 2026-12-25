@@ -127,6 +127,8 @@ pub const KEYS: &[Key] = &[
     k("login.auto", Kind::Bool, "0", "Accounts", "Sign in automatically (stored only: not acted on yet, see DEFERRED.md)."),
     // ---- privacy and updates
     k("net.hard_off", Kind::Bool, "0", "Privacy, taskbar network switch", "Hard network switch: 1 blocks all traffic."),
+    k("location.place", Kind::Text(63), "", "Privacy", "Where this computer is, for programs you allow to know: a city as Settings lists it, or `47.38, 8.54`. Empty: they are told nothing."),
+    k("bluetooth.on", Kind::Bool, "1", "Privacy", "Bluetooth for programs. Each is asked about before it may see devices."),
     k("updates.enabled", Kind::Bool, "0", "Updates", "Check for updates after sign-in (opt-in)."),
     k("updates.offline", Kind::Bool, "0", "", "Never contact the update server."),
     k("updates.mirror", Kind::Text(95), "", "", "Update server address. Empty: the official LoOS server. Updates must be signed either way."),
@@ -231,7 +233,7 @@ pub struct LineError {
 
 /// Applies config text to the store. Returns the number of keys set and the rejected lines.
 pub fn load(be: &ShellBackend, text: &[u8]) -> (usize, Vec<LineError>) {
-    let (mut set, mut errs, mut active) = (0, Vec::new(), true);
+    let (mut set, mut errs, mut active, mut grants) = (0, Vec::new(), true, false);
     for (i, raw) in text.split(|&c| c == b'\n').enumerate() {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         let mut err = |msg: String| errs.push(LineError { line: i + 1, msg });
@@ -240,6 +242,11 @@ pub fn load(be: &ShellBackend, text: &[u8]) -> (usize, Vec<LineError>) {
         }
         if line[0] == b'[' {
             active = line == b"[shell]";
+            grants = line == b"[permissions]";
+            continue;
+        }
+        if grants {
+            set += usize::from(core::str::from_utf8(line).is_ok_and(|l| load_grant(be, l)));
             continue;
         }
         if !active {
@@ -266,6 +273,39 @@ pub fn load(be: &ShellBackend, text: &[u8]) -> (usize, Vec<LineError>) {
         }
     }
     (set, errs)
+}
+
+/// What programs are asked about, in the order of `perms::RES_*`.
+const RESOURCES: [&str; crate::perms::RES_COUNT] = ["camera", "microphone", "files", "notifications", "location", "bluetooth"];
+
+/// One line of `[permissions]`: `program=location:allow bluetooth:block`.
+fn load_grant(be: &ShellBackend, line: &str) -> bool {
+    let Some((app, list)) = line.rsplit_once('=') else { return false };
+    list.split(' ').filter_map(|w| w.split_once(':')).filter(|(what, how)| {
+        let ok = match *how { "allow" => true, "block" => false, _ => return false };
+        RESOURCES.iter().position(|r| r == what).is_some_and(|r| be.perm_set(&nul(app), r as i32, ok))
+    }).count() > 0
+}
+
+/// The answers the user gave for good.
+fn save_grants(be: &ShellBackend, o: &mut String) {
+    let mut names = [[0u8; 32]; crate::backend_mem::MAX_APPS];
+    let n = be.perm_apps(names.as_mut_ptr().cast(), names.len() as i32).clamp(0, names.len() as i32) as usize;
+    let mut head = "[permissions]\n";
+    for name in &names[..n] {
+        let app = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        let said: Vec<String> = RESOURCES.iter().enumerate().filter_map(|(r, what)| match be.perm_state_get(name, r as i32) {
+            crate::perms::PERM_ALLOW => Some(format!("{what}:allow")),
+            crate::perms::PERM_DENY => Some(format!("{what}:block")),
+            _ => None,
+        }).collect();
+        // A name that would read as something else is asked about again.
+        let Ok(app) = core::str::from_utf8(app) else { continue };
+        if !said.is_empty() && !app.starts_with(['[', '#']) && !app.contains(char::is_control) {
+            o.push_str(core::mem::take(&mut head));
+            o.push_str(&format!("{app}={}\n", said.join(" ")));
+        }
+    }
 }
 
 /// Every concrete key name (placeholders expanded), in schema order.
@@ -298,6 +338,7 @@ pub fn save_text(be: &ShellBackend) -> Vec<u8> {
             o.push('\n');
         }
     }
+    save_grants(be, &mut o);
     o.into_bytes()
 }
 

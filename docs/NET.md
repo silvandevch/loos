@@ -22,4 +22,10 @@ with ARP/NDP, 1-in-7 frame loss transfer, routing, ICMP/UDP.
 ## Kernel integration
 The module `net` (`crates/modules/net`) owns the stack: polling, DHCP, web requests and sockets for the compatibility layers.
 The NIC drivers `e1000` and `virtio-net` register with it and pull it in as a dependency. When the last NIC goes, its
-connections end; `net` can then be unloaded. `net.hard_off` keeps it from sending anything from the start on.
+connections end; `net` can then be unloaded. In QEMU, take `virtio-net` (`boot/run-desktop.sh` does): sending through its `e1000`
+occupies the processor, with the kernel lock, until QEMU has passed the packet on. Packets that arrive together get one
+acknowledgement (`Stack::rx_more`). `net.hard_off` keeps it from sending anything from the start on.
+
+The web client (`web.rs`) speaks HTTP/1.1 with chunked answers, keeps a connection open for the next request to the same server
+(a package takes 0.2 s then), and takes files up to 512 MiB for the Store (bigger ones are asked for in pieces). TLS (`crates/loos-security/src/tls.rs`) is 1.3 with
+X25519, P-256 or P-384, and 1.2 for servers that have nothing newer: ECDHE with AES-128-GCM and the extended master secret only.

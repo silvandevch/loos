@@ -316,6 +316,11 @@ impl PageBuf {
     pub fn resident(&self) -> usize {
         self.pages.len()
     }
+    /// Number of them with index in `[lo, hi)`. A mapping of the whole buffer costs nothing to count: programs ask often, and
+    /// a GPU's buffers have tens of thousands.
+    fn resident_in(&self, lo: usize, hi: usize) -> usize {
+        if lo == 0 && hi >= self.n { self.pages.len() } else { self.pages.range(lo..hi.max(lo)).count() }
+    }
     /// Split at `byte` (page aligned), returning the tail.
     pub fn split_off(&mut self, byte: usize) -> PageBuf {
         let at = byte / 4096;
@@ -557,7 +562,7 @@ impl UserMem {
     /// Pages backed by memory (private pages; shared buffers counted once per mapping).
     pub fn resident_pages(&self) -> usize {
         self.regions.values().map(|r| match &r.shared {
-            Some((b, o, n)) => b.borrow().present(o / 4096, (o + n) / 4096).count() + if r.cow { r.data.resident() } else { 0 },
+            Some((b, o, n)) => b.borrow().resident_in(o / 4096, (o + n) / 4096) + if r.cow { r.data.resident() } else { 0 },
             None => r.data.resident(),
         }).sum()
     }
@@ -1056,15 +1061,18 @@ impl UserMem {
     pub fn read_cstr(&mut self, addr: u64, max: usize) -> Result<String, i64> {
         let mut out = Vec::new();
         loop {
-            let mut b = [0u8; 1];
-            self.read(addr + out.len() as u64, &mut b)?;
-            if b[0] == 0 {
-                break;
-            }
-            if out.len() >= max {
+            // A piece of the page at a time: what follows the text need not be readable.
+            let (at, mut b) = (addr + out.len() as u64, [0u8; 128]);
+            let b = &mut b[..(4096 - at as usize % 4096).min(128)];
+            self.read(at, b)?;
+            let end = b.iter().position(|c| *c == 0);
+            out.extend_from_slice(&b[..end.unwrap_or(b.len())]);
+            if out.len() > max {
                 return Err(ENAMETOOLONG);
             }
-            out.push(b[0]);
+            if end.is_some() {
+                break;
+            }
         }
         String::from_utf8(out).map_err(|e| {
             let _ = e;

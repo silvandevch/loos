@@ -28,26 +28,32 @@ if [ "${1:-}" = "--check" ]; then check; exit 0; fi
 
 dest=${1:?usage: stage.sh <destdir> [host-firefox-dir]}
 srcff=${2:-/usr/lib64/firefox}
-[ -x "$srcff/firefox" ] || { echo "stage.sh: no Firefox payload at $srcff/firefox" >&2; exit 1; }
+ff=$dest/usr/lib64/firefox
+[ -x "$srcff/firefox" ] || [ -x "$ff/firefox" ] || { echo "stage.sh: no Firefox payload at $srcff/firefox" >&2; exit 1; }
 check
 
-ffver=$("$srcff/firefox" --version 2>/dev/null | head -1 || echo unknown)
 mkdir -p "$dest/usr/lib64" "$dest/usr/bin" "$dest/usr/share/lofox" "$dest/usr/share/applications"
 
-# Firefox payload (distribution defaults of the host build are replaced below).
+# Firefox payload (distribution defaults of the host build are replaced below). A tree that is kept between builds gets
+# the host's Firefox again when that is another one.
 # -L: dereference symlinks — staging targets may be exFAT (the DATA drive),
 # which cannot hold them; real copies also keep the tar builder simple.
-if [ ! -x "$dest/usr/lib64/firefox/firefox" ]; then
-    cp -aL "$srcff" "$dest/usr/lib64/firefox"
+if [ -x "$srcff/firefox" ] && { [ ! -x "$ff/firefox" ] || ! cmp -s "$srcff/application.ini" "$ff/application.ini"; }; then
+    rm -rf "$ff.new"; cp -aL "$srcff" "$ff.new"
+    rm -rf "$ff"; mv "$ff.new" "$ff"
 fi
-install -m 644 "$here/distribution/distribution.ini" "$dest/usr/lib64/firefox/distribution.ini"
-mkdir -p "$dest/usr/lib64/firefox/distribution" "$dest/usr/lib64/firefox/defaults/pref"
-install -m 644 "$here/distribution/policies.json" "$dest/usr/lib64/firefox/distribution/policies.json"
-install -m 644 "$here/defaults/pref/lofox.js" "$dest/usr/lib64/firefox/defaults/pref/lofox.js"
+# Everything of LoFox itself is brought up to date every time; what did not change is not touched (-C), so that a file
+# system made from the tree is not made again for nothing.
+mkdir -p "$ff/distribution" "$ff/defaults/pref"
+install -C -m 644 "$here/distribution/distribution.ini" "$ff/distribution.ini"
+install -C -m 644 "$here/distribution/policies.json" "$ff/distribution/policies.json"
+install -C -m 644 "$here/defaults/pref/lofox.js" "$ff/defaults/pref/lofox.js"
 
-install -m 755 "$here/lofox" "$dest/usr/bin/lofox"
-install -m 644 "$here/home.html" "$dest/usr/share/lofox/home.html"
-install -m 644 "$here/desktop/lofox.desktop" "$dest/usr/share/applications/lofox.desktop"
+install -C -m 755 "$here/lofox" "$dest/usr/bin/lofox"
+install -C -m 644 "$here/home.html" "$dest/usr/share/lofox/home.html"
+install -C -m 644 "$here/desktop/lofox.desktop" "$dest/usr/share/applications/lofox.desktop"
 
-printf 'lofox-staged %s from %s\n' "$ffver" "$srcff" > "$dest/usr/share/lofox/VERSION"
+ffver="Firefox $(sed -n 's/^Version=//p' "$ff/application.ini" | head -1)"
+note="lofox-staged $ffver from $srcff"
+[ "$(cat "$dest/usr/share/lofox/VERSION" 2>/dev/null)" = "$note" ] || echo "$note" > "$dest/usr/share/lofox/VERSION"
 echo "LoFox staged at $dest ($ffver)"

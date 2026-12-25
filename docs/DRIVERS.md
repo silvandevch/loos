@@ -180,6 +180,7 @@ is `#![forbid(unsafe_code)]` and unit-tested against device models (`cargo test 
 | `acpi` | validated RSDP/RSDT/XSDT discovery and MADT parsing (LAPIC/x2APIC processors, IOAPIC, interrupt-source overrides, LAPIC address override) |
 | `loos-kmod` | Linux `.ko` host plus native LoOS ELF driver loader (`load_native`, `NativeDevice` ABI); kernel loader pool recycles executable image memory on unload |
 | `ps2` | i8042 init, set-1 keyboard decoder (E0/E1, shift/caps/ctrl/super, F-keys), mouse 3-byte + IntelliMouse wheel/5-button negotiation |
+| `xhci`, `usb` | xHCI 1.1: HID boot keyboards and mice, bulk-only storage, Bluetooth adapters (class E0/01/01: commands by the control pipe, events and data by one packet at a time; the module `usb` offers them as `kernel::services::RADIO`). No hubs, no plugging in while it runs |
 | `input` | shared `KeyEvent` / `MouseEvent` / `InputEvent` (USB HID will emit the same) |
 | `display` | basic display driver: BGRX/RGBX/BGR24/RGB565 scanout, fill, `present` from a `0x00RRGGBB` backbuffer, software cursor with save-under |
 | `e1000` | 8254x legacy rings, MAC from RAL/RAH or EEPROM, TX/RX polled |

@@ -53,8 +53,9 @@ impl FsDriver for Btrfs {
         Some(Probe { uuid: s.fsid, label: s.label })
     }
     fn mount(&self, dev: Part) -> Result<Mounted, String> {
-        let fs = BtrfsFs::open(Disk(Later(dev))).map_err(|e| format!("the btrfs volume on {} cannot be read: {e}", dev.disk.name()))?;
+        let mut fs = BtrfsFs::open(Disk(Later(dev))).map_err(|e| format!("the btrfs volume on {} cannot be read: {e}", dev.disk.name()))?;
         let (read_only, state) = (fs.why_read_only().map(ToString::to_string), format!("commit {}", fs.generation()));
+        fs.on_trouble = Some(|why| kernel::kprintln!("btrfs: the volume is read-only from now on, as of its last commit: {why}"));
         Ok(Mounted { fs: Box::new(fs), read_only, state })
     }
     fn format(&self, dev: Part, label: &str, uuid: [u8; 16]) -> Result<(), String> {

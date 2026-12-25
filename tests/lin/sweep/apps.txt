@@ -1,0 +1,60 @@
+# name | packages (rpm) besides that of the program | command
+kcalc||kcalc
+kwrite|kf6-ktexteditor|kwrite
+kolourpaint||kolourpaint
+kmines|kf6-kdeclarative libkdegames|kmines
+kpat|libkdegames|kpat
+kmahjongg|libkdegames libkmahjongg libkmahjongg-data|kmahjongg
+konsole||konsole
+dolphin|kio-extras kf6-kio-widgets|dolphin
+okular|okular-part|okular
+gwenview||gwenview
+ark||ark
+elisa||elisa
+filelight||filelight
+kcharselect||kcharselect
+systemsettings|plasma-desktop plasma-workspace|systemsettings
+kinfocenter|plasma-desktop|kinfocenter
+systemmonitor|libksysguard ksystemstats|plasma-systemmonitor
+kfind||kfind
+partitionmanager|kpmcore|partitionmanager
+qbittorrent||qbittorrent
+sqlitebrowser||sqlitebrowser
+qterminal||qterminal
+pcmanfm-qt||pcmanfm-qt
+mediawriter||mediawriter
+thunar|xfconf|thunar
+mousepad||mousepad
+ristretto|xfconf|ristretto
+gnome-disks|udisks2|gnome-disks
+yelp|yelp-libs yelp-xsl|yelp
+remote-viewer||remote-viewer
+virt-manager|virt-manager-common python3-libvirt python3-gobject python3-gobject-base libosinfo gtksourceview4|virt-manager
+vlc|vlc-libs vlc-plugins-base vlc-plugin-ffmpeg vlc-gui-qt vlc-gui-skins2 vlc-plugins-video-out vlc-plugin-pipewire|vlc --no-qt-privacy-ask
+obs|obs-studio-libs|obs
+blender||blender --factory-startup --debug-gpu
+blender-vk||blender --factory-startup --gpu-backend vulkan
+libreoffice|libreoffice-core libreoffice-writer libreoffice-ure libreoffice-ure-common libreoffice-data libreoffice-opensymbol-fonts libreoffice-gtk3 libreoffice-langpack-en|libreoffice --writer --norestore
+dosbox||dosbox
+qt-vlc|vlc-libs vlc-plugins-base vlc-gui-qt|vlc -I qt -vv
+sycoca||kbuildsycoca6 --noincremental
+code|code|/usr/share/code/code --user-data-dir=/tmp/code --disable-extensions
+etcher|balena-etcher|env ELECTRON_ENABLE_LOGGING=1 balena-etcher
+etcher-wl|balena-etcher|balena-etcher --ozone-platform=wayland
+opencode||/opt/OpenCode/ai.opencode.desktop
+firefox||firefox --no-remote
+rustdesk|rustdesk|rustdesk
+krita||krita
+gimp||gimp
+inkscape||inkscape
+glxgears||glxgears
+java-window|java-25-openjdk java-25-openjdk-headless|java /home/sweep/Window.java
+java|java-25-openjdk java-25-openjdk-headless|java /home/sweep/Hello.java
+webkit|webkitgtk6.0 webkit2gtk4.1 python3-gobject python3-gobject-base|python3 /home/sweep/web.py
+flatpak|flatpak flatpak-libs flatpak-session-helper ostree-libs|/home/sweep/flatpak.sh
+python-gtk|python3-gobject python3-gobject-base gtk4 gtk3|python3 /home/sweep/gtk4.py
+node|nodejs nodejs-libs|node /home/sweep/node.js
+ffplay|ffmpeg|ffplay -f lavfi testsrc2=size=1280x720:rate=60
+glxgears-wayland|mesa-demos egl-utils|es2gears_wayland
+bwrap-check||/home/sweep/bwrap.sh
+bus-check||/home/sweep/bus.sh

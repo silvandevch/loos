@@ -28,6 +28,8 @@ pub(super) struct Tty {
     pub(super) size: (u16, u16),
     pub(super) masters: usize,
     pub(super) slaves: usize,
+    /// Packet mode: what the master reads begins with a byte that says what it is (0: output). VTE's terminals want it.
+    packet: bool,
     /// The master is a window of the desktop.
     pub(super) desktop: bool,
     /// A slave was open once: a master read then ends when none is left.
@@ -41,7 +43,7 @@ pub(super) struct Tty {
 
 impl Tty {
     pub(super) fn new() -> Self {
-        Tty { termios: cooked_termios(), line: Vec::new(), input: VecDeque::new(), lines: VecDeque::new(), out: VecDeque::new(), size: (24, 80), masters: 0, slaves: 0, desktop: false, used: false, fg: 0, sid: 0, gen: 0 }
+        Tty { termios: cooked_termios(), line: Vec::new(), input: VecDeque::new(), lines: VecDeque::new(), out: VecDeque::new(), size: (24, 80), masters: 0, slaves: 0, packet: false, desktop: false, used: false, fg: 0, sid: 0, gen: 0 }
     }
     fn flag(&self, word: usize) -> u32 {
         u32::from_le_bytes(self.termios[word * 4..word * 4 + 4].try_into().unwrap())
@@ -376,8 +378,9 @@ impl<F: LinFs> LinSystem<F> {
             return Ok(Err(self.block(tid, Wait::Ptm(i), nr, a, None, true)));
         }
         t.gen += 1;
-        let n = count.min(t.out.len());
-        let data = t.out.drain(..n).collect();
+        let head = usize::from(t.packet);
+        let n = count.saturating_sub(head).min(t.out.len());
+        let data = core::iter::repeat_n(0, head).chain(t.out.drain(..n)).collect();
         self.wake_on(Wait::Tty(i));
         Ok(Ok(data))
     }
@@ -449,9 +452,13 @@ impl<F: LinFs> LinSystem<F> {
                 }
                 self.take_terminal(p, i);
             }
-            0x540f => p.mem.write_u32(arg, self.ttys[i].fg)?,
+            0x540f | 0x5429 => {
+                let group = self.pid_for(p, if req == 0x540f { self.ttys[i].fg } else { self.ttys[i].sid });
+                p.mem.write_u32(arg, group)?;
+            }
             0x5410 => {
-                self.ttys[i].fg = p.mem.read_u32(arg)?;
+                let group = p.mem.read_u32(arg)?;
+                self.ttys[i].fg = Self::group_seen(p, group);
                 self.wake_on(Wait::Tty(i)); // a job brought to the foreground reads on
             }
             0x5411 => p.mem.write_u32(arg, self.ttys[i].out.len() as u32)?,
@@ -469,7 +476,6 @@ impl<F: LinFs> LinSystem<F> {
                 }
             }
             0x5422 => p.ctty = None,
-            0x5429 => p.mem.write_u32(arg, self.ttys[i].sid)?,
             0x541b => {
                 let t = &self.ttys[i];
                 p.mem.write_u32(arg, if master { t.out.len() } else if t.readable() { t.input.len() } else { 0 } as u32)?;
@@ -477,7 +483,8 @@ impl<F: LinFs> LinSystem<F> {
             0x8004_5430 if master => p.mem.write_u32(arg, i as u32)?, // TIOCGPTN
             0x4004_5431 if master => {}                               // TIOCSPTLCK: never locked
             0x8004_5439 if master => p.mem.write_u32(arg, 0)?,
-            0x5420 if master && p.mem.read_u32(arg)? == 0 => {} // packet mode off
+            0x5420 if master => self.ttys[i].packet = p.mem.read_u32(arg)? != 0, // TIOCPKT
+            0x8004_5438 if master => p.mem.write_u32(arg, self.ttys[i].packet.into())?,
             _ => return Ok(None),
         }
         Ok(Some(()))

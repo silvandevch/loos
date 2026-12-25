@@ -236,6 +236,18 @@ impl<F: LinFs> LinSystem<F> {
         Ok(())
     }
 
+    /// A file that is open but has no name (`O_TMPFILE`) gets one: it is the same file afterwards, for whoever has it open.
+    pub(super) fn give_name(&mut self, p: &mut Process, hidden: &str, to: &str) -> Result<(), i64> {
+        if self.fs.lstat(to).is_ok() {
+            return err(EEXIST);
+        }
+        self.fs.rename(hidden, to)?;
+        self.unlinked_open.remove(hidden);
+        self.retarget(p, hidden, to);
+        self.notify(to, IN_CREATE);
+        Ok(())
+    }
+
     pub(super) fn link(&mut self, from: &str, to: &str) -> Result<(), i64> {
         // What is mapped and newer than the file goes into it first: the link may be a copy.
         if let Some(b) = self.page_cache.get(from) {
@@ -397,16 +409,17 @@ impl<F: LinFs> LinSystem<F> {
             }
             "/dev" => {
                 let mut v = list(&["null", "zero", "full", "random", "urandom", "tty", "console", "ptmx", "ntsync"], 2);
-                v.extend(list(&["pts", "dri", "shm"], 4));
+                v.extend(list(if self.has_sound() { &["pts", "dri", "shm", "snd"] } else { &["pts", "dri", "shm"] }, 4));
                 v.extend(list(&["fd", "stdin", "stdout", "stderr"], 10));
                 return Some(v);
             }
+            "/dev/snd" if self.has_sound() => return Some(list(&["controlC0", "pcmC0D0p"], 2)),
             "/dev/dri" => return Some(list(&["card0", "renderD128"], 2)),
             "/proc" => {
                 let mut v = list(&["cpuinfo", "meminfo", "stat", "uptime", "loadavg", "version", "filesystems", "cmdline"], 8);
                 v.extend(list(&["sys", "net"], 4));
                 v.extend(list(&["self", "thread-self", "mounts"], 10));
-                let pids = self.procs.values().filter(|q| self.sees(p, q)).map(|q| q.pid).chain(core::iter::once(p.pid)).collect::<alloc::collections::BTreeSet<_>>();
+                let pids = self.procs.values().filter(|q| self.sees(p, q)).map(|q| self.pid_for(p, q.pid)).chain(core::iter::once(p.local_pid)).collect::<alloc::collections::BTreeSet<_>>();
                 v.extend(pids.into_iter().map(|q| (q.to_string(), u64::from(q), 4)));
                 return Some(v);
             }
@@ -415,7 +428,9 @@ impl<F: LinFs> LinSystem<F> {
                 v.extend((0..self.cpus.max(1)).map(|c| (format!("cpu{c}"), 0x4_0000 + u64::from(c), 4)));
                 return Some(v);
             }
-            "/sys" => return Some(list(if self.has_gpu() { &["devices", "class", "fs", "dev", "bus"] } else { &["devices", "class", "fs"] }, 4)),
+            "/sys" => return Some(list(&["block", "bus", "class", "dev", "devices", "fs", "kernel", "module"], 4)),
+            "/sys/block" | "/sys/kernel" | "/sys/module" => return Some(Vec::new()),
+            "/sys/bus" | "/sys/class" | "/sys/dev" | "/sys/fs" | "/sys/devices" => return Some(Vec::new()),
             _ => {}
         }
         let (q, rest) = self.proc_of(p, path)?;

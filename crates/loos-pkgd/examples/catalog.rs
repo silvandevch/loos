@@ -34,7 +34,7 @@ fn main() {
     let apps = match source.as_str() {
         "snap" => catalog::snap_search(&mut t, &q, 10),
         "flathub" => catalog::flathub_search(&mut t, &q, 10),
-        "winget" => catalog::winget_index(&mut t).map(|idx| catalog::winget_search(&idx, &q, 10)),
+        "winget" => catalog::winget_index(&mut t).map(|idx| catalog::winget_search(&idx, &q, 0, 10)),
         other => {
             eprintln!("unknown source {other} (snap|flathub|winget)");
             std::process::exit(2);

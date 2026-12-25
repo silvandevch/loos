@@ -91,6 +91,8 @@ wm.tiling=1
 | `access.uia` | bool (0/1) | `0` | Accessibility | Screen reader bridge (stored only: not acted on yet, see DEFERRED.md). |
 | `login.auto` | bool (0/1) | `0` | Accounts | Sign in automatically (stored only: not acted on yet, see DEFERRED.md). |
 | `net.hard_off` | bool (0/1) | `0` | Privacy, taskbar network switch | Hard network switch: 1 blocks all traffic. |
+| `location.place` | text ≤63 bytes | `(empty)` | Privacy | Where this computer is, for programs you allow to know: a city as Settings lists it, or `47.38, 8.54`. Empty: they are told nothing. |
+| `bluetooth.on` | bool (0/1) | `1` | Privacy | Bluetooth for programs. Each is asked about before it may see devices. |
 | `updates.enabled` | bool (0/1) | `0` | Updates | Check for updates after sign-in (opt-in). |
 | `updates.offline` | bool (0/1) | `0` | config only | Never contact the update server. |
 | `updates.mirror` | text ≤95 bytes | `(empty)` | config only | Update server address. Empty: the official LoOS server. Updates must be signed either way. |

@@ -149,6 +149,11 @@ impl NetState {
     }
 }
 
+/// The driver of the card, if this computer is connected.
+pub fn connected() -> Option<&'static str> {
+    NET.get().as_ref().filter(|n| n.link && n.cfg.ip != 0 && !off()).map(|n| n.name)
+}
+
 /// The DNS server of the current configuration (`None` while DHCP has not finished or without a NIC).
 pub fn dns_server() -> Option<[u8; 4]> {
     NET.get().as_ref().map(|n| n.cfg.dns.to_be_bytes()).filter(|d| *d != [0; 4])
@@ -236,19 +241,21 @@ pub fn poll(now_ms: u64) {
     if n.dhcp.is_some() && n.since.is_none() {
         n.since = Some(now_ms);
     }
-    // Asking the card takes long, above all a virtual one.
-    if now_ms.wrapping_sub(n.link_at) >= 250 {
+    // Asking the card takes long, above all a virtual one, where everybody waits up to a screen's drawing: seldom while the
+    // cable is there.
+    if now_ms.wrapping_sub(n.link_at) >= if n.link { 5_000 } else { 250 } {
         (n.link, n.link_at) = (n.nic.link_up(), now_ms);
     }
     let mut buf = [0u8; 2048];
-    for _ in 0..32 {
+    for _ in 0..64 {
         let Some(len) = n.nic.recv(&mut buf) else { break };
         n.rx += 1;
         if n.dhcp.as_mut().is_some_and(|d| d.rx(&buf[..len], now_ms)) {
             continue;
         }
-        n.stack.rx(1, &buf[..len]);
+        n.stack.rx_more(1, &buf[..len]);
     }
+    n.stack.pump();
     if let Some(d) = n.dhcp.as_mut().filter(|_| !off) {
         if let Some(f) = d.poll(now_ms) {
             n.tx += u32::from(n.nic.send(&f).is_ok());
@@ -318,6 +325,7 @@ fn pump() {
                 p.network();
             }
         }
+        web::tidy(false);
         if seen != frames || active {
             (frames, busy_until) = (seen, now + 200);
         }
@@ -344,6 +352,7 @@ fn exit() -> Result<(), String> {
     if PUMP.get().take().is_some_and(|p| !p.stop(1000)) {
         return Err("its thread does not end".into());
     }
+    web::tidy(true);
     *NET.get() = None;
     Ok(())
 }

@@ -47,6 +47,22 @@ static void xsave_init(uint64_t cr4)
         __asm__ volatile("xsetbv" : : "c"(0), "a"(user_xfeatures), "d"(0));
     }
 }
+/* Address spaces with a number in the low bits of CR3 (PCID) keep their translations in the TLB while another is in use:
+ * without that every system call begins and ends with an empty one. All processors have it, or it is not used. */
+static int tags, untagged;
+static void tags_init(void)
+{
+    uint32_t a = 1, b, c, d;
+    uint64_t cr3, cr4;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
+    if (!(c & (1u << 17)) || (cr3 & 0xfff)) { untagged = 1; return; }
+    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("movq %0, %%cr4" : : "r"(cr4 | (1ull << 17)));   /* PCIDE */
+    tags = 1;
+}
+int user_tags(void) { return tags && !untagged; }
+
 uint32_t user_xstate_features(void) { return user_xsave ? user_xfeatures : 0; }
 uint32_t user_xstate_size(void) { return user_xsize; }
 
@@ -55,6 +71,9 @@ uint32_t user_xstate_size(void) { return user_xsize; }
  * with interrupts off; ktimer_stub (usermode.S) acknowledges a stray delivery there through lapic_eoi. */
 static volatile uint32_t *timers[SMP_MAX_CPUS];
 static uint32_t timer_per_ms;
+/* When a processor's timer goes off, on the microsecond clock; 0 if it does not run. In a virtual machine each access to it
+ * takes longer than a system call. */
+uint64_t user_timer_due[SMP_MAX_CPUS];
 volatile uint32_t *lapic_eoi;
 
 /* Program one CPU's local APIC for the user slice timer. The 8259s are already masked by the BSP. */
@@ -117,22 +136,36 @@ void cpu_idle_us(uint32_t us)
 int user_timer_ok(void) { return timers[0] != 0; }
 int user_timer_ok_cpu(uint32_t cpu) { return cpu < SMP_MAX_CPUS && timers[cpu] != 0; }
 
-/* Start a slice of `us` microseconds. A tick that expired while the kernel ran (pending in the IRR) is taken here, with
+/* Start a slice of `us` microseconds, at most: a timer that goes off before its end is as good, whoever set it. A tick that expired while the kernel ran (pending in the IRR) is taken here, with
  * the kernel's own handler, instead of cutting the new slice short. */
 void user_timer_arm_cpu(uint32_t cpu, uint32_t us)
 {
     if (cpu >= SMP_MAX_CPUS) return;
     volatile uint32_t *tl = timers[cpu];
     if (!tl) return;
-    tl[0x380 / 4] = 0;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
-    if (!(flags & 0x200) && (tl[0x210 / 4] & 1)) __asm__ volatile("sti; nop; cli" ::: "memory");   /* IRR bit 0x20 */
+    uint64_t now = time_us(), due = user_timer_due[cpu];
+    if (due > now && due <= now + us) return;
+    if (due) {
+        tl[0x380 / 4] = 0;
+        uint64_t flags;
+        __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+        if (!(flags & 0x200) && (tl[0x210 / 4] & 1)) __asm__ volatile("sti; nop; cli" ::: "memory");   /* IRR bit 0x20 */
+    }
+    user_timer_due[cpu] = now + us;
     uint64_t n = (uint64_t)timer_per_ms * us / 1000;
     tl[0x380 / 4] = n ? (n > 0xffffffffu ? 0xffffffffu : (uint32_t)n) : 1;
 }
-void user_timer_stop_cpu(uint32_t cpu) { if (cpu < SMP_MAX_CPUS && timers[cpu]) timers[cpu][0x380 / 4] = 0; }
-void user_timer_eoi_cpu(uint32_t cpu) { if (cpu < SMP_MAX_CPUS && timers[cpu]) timers[cpu][0xb0 / 4] = 0; }
+void user_timer_stop_cpu(uint32_t cpu) {
+    if (cpu >= SMP_MAX_CPUS || !timers[cpu] || !user_timer_due[cpu]) return;
+    user_timer_due[cpu] = 0;
+    timers[cpu][0x380 / 4] = 0;
+}
+void user_timer_eoi_cpu(uint32_t cpu)
+{
+    if (cpu >= SMP_MAX_CPUS || !timers[cpu]) return;
+    timers[cpu][0xb0 / 4] = 0;
+    if (time_us() + 100 >= user_timer_due[cpu]) user_timer_due[cpu] = 0;   /* it was the timer, not another processor */
+}
 void user_timer_arm(uint32_t us) { user_timer_arm_cpu(0, us); }
 void user_timer_stop(void) { user_timer_stop_cpu(0); }
 void user_timer_eoi(void) { user_timer_eoi_cpu(0); }
@@ -157,6 +190,7 @@ void user_init(void)
     cr4 |= (1ull << 9) | (1ull << 10);                            /* OSFXSR, OSXMMEXCPT */
     __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
     xsave_init(cr4);
+    tags_init();
     timer_init();
     __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
     ((uint64_t *)ucpu)[3] = cr3;
@@ -180,6 +214,7 @@ void user_init_ap(uint32_t cpu)
     cr4 |= (1ull << 9) | (1ull << 10);
     __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
     xsave_init(cr4);
+    tags_init();
     timer_base(cpu);
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);                         /* SCE */
     syscall_init();
